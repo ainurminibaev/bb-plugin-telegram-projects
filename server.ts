@@ -236,6 +236,18 @@ export const rpcContract = defineRpcContract({
     input:z.object({threadId:z.string().min(1).max(160)}).strict(),
     output:z.object({kind:z.enum(["owner","group","person"]),chatId:z.number(),topicId:z.number()}).nullable(),
   },
+  // One-search (Stage 2): read-only archive lookup for the tool catalog; rights are enforced inside readArchive.
+  searchArchive:{
+    input:z.object({
+      threadId:z.string().min(1).max(160),
+      words:z.string().max(400).optional(),
+      from:z.string().max(64).optional(),
+      last:z.number().int().min(1).max(20).optional(),
+      chat:z.string().max(120).optional(),
+      message:z.object({chat:z.number().int().safe().optional(),message:z.number().int().positive()}).strict().optional(),
+    }).strict(),
+    output:z.object({json:z.string()}),
+  },
   moveConversationToFolder:{
     input:z.object({confirm:z.literal(true),chatId:z.number().int().safe(),dryRun:z.boolean().default(false)}).strict(),
     output:z.object({path:z.string().optional(),projectId:z.string().optional(),
@@ -2304,6 +2316,16 @@ export default async function plugin(bb: BbPluginApi) {
       if (found.kind==="group") return {kind:"group" as const,chatId:found.chat as number,topicId:(found.topic ?? 0) as number};
       if (found.kind==="person") return {kind:"person" as const,chatId:found.subject as number,topicId:0};
       return owner ? {kind:"owner" as const,chatId:owner,topicId:0} : null;
+    },
+    searchArchive: async ({threadId,words,from,last,chat,message})=>{
+      const json=await readArchive({
+        ...(words!==undefined && {words}),
+        ...(from!==undefined && {from}),
+        ...(last!==undefined && {last}),
+        ...(chat!==undefined && {chat}),
+        ...(message!==undefined && {message}),
+      },threadId,lifetime.signal);
+      return {json};
     },
     moveConversationToFolder: async ({chatId,dryRun})=>{
       if (stateTransferBusy) throw Error("state_transfer_in_progress");

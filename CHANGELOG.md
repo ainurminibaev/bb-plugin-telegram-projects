@@ -1,3 +1,7 @@
+# 0.9.86
+
+- Added read-only plugin RPC `searchArchive` (for unified `search` / `get` in `bb-tool-catalog`, Stage 2): delegates directly to `readArchive` so all chat/person/owner membership checks (`resolveReadableChats` + `getChatMember`) are enforced by the bridge itself.
+
 # 0.9.85
 
 - Archive access for non-owner private chats (`readArchive`: search, exact message ID, attachment download, and `reactions`): group membership is verified live via Telegram `getChatMember` with a 60 s in-memory cache. Silent new members of a `separate`-memory group can read its archive; left/kicked members lose access even if they wrote there earlier; API failures fail closed without caching.
