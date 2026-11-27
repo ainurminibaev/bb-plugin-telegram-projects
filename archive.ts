@@ -96,6 +96,12 @@ function zoneOffset(date:Date,timeZone:string) {
 }
 /** Seconds since epoch for a local date or date-time in a time zone; a date alone ends at the end of the day. */
 export function localSeconds(value:string,timeZone:string,end:boolean) {
+  const trimmed=value.trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const ms=Date.parse(trimmed);
+    if (!Number.isFinite(ms)) throw Error("invalid_date");
+    return Math.floor(ms/1000);
+  }
   const m=/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(value.trim());
   if (!m) throw Error("invalid_date");
   const dateOnly=m[4]===undefined;

@@ -257,3 +257,8 @@ test("С119: a person's reaction to the bot's own message is kept next to it; ta
   db.prepare("DELETE FROM archive WHERE bot=? AND chat=? AND message=?").run(BOT,TEAM,50);
   assert.equal((db.prepare("SELECT count(*) n FROM reactions").get() as any).n,0,"they go with the message");
 });
+
+test("localSeconds accepts ISO-8601 UTC/offset timestamps from toISOString()",()=>{
+  assert.equal(localSeconds("2026-11-27T05:30:00.000Z","Europe/Moscow",false),Math.floor(Date.parse("2026-11-27T05:30:00.000Z")/1000));
+  assert.equal(localSeconds("2026-11-27T08:30:00+03:00","UTC",false),Math.floor(Date.parse("2026-11-27T05:30:00.000Z")/1000));
+});
