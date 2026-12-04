@@ -3808,6 +3808,25 @@ test("0.9.86: an ambiguous outcome counts as possibly sent — one more attempt 
     assert.equal(noticeRows(f).length,0);
   } finally {f.cleanup();}
 });
+test("0.9.86: any Telegram call counts — ambiguous, not sent, not sent: the record is dropped after 3 calls", async () => {
+  const {f}=await noticeSetup();
+  try {
+    f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл"))]);
+    await f.bridge.observe();
+    let calls=0;
+    const outcomes=[new TelegramFailure("telegram_network",1,true),notSent(),notSent()];
+    const tg=(f.bridge as any).d.tg;
+    (f.bridge as any).d.tg=async(method:string,payload:any)=>{
+      if (method!=="sendMessage") return tg(method,payload);
+      const failure=outcomes[calls++];
+      if (failure) throw failure;
+      return tg(method,payload);
+    };
+    for (let i=0;i<5;i++) { dueNow(f); await f.bridge.flush(); }
+    assert.equal(calls,3);
+    assert.equal(noticeRows(f).length,0);
+  } finally {f.cleanup();}
+});
 test("0.9.86: checked before each send — owner changed, source no longer allowed, topic switched, older than 24 h: nothing sent", async () => {
   for (const change of ["owner","sources","binding","age"]) {
     const {f,lines}=await noticeSetup();

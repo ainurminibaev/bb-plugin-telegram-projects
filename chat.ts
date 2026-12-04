@@ -3800,14 +3800,15 @@ export class ChatBridge {
         this.s.put(OWNER_NOTICE_SEEN_KEY + id, Date.now());
       } catch (error) {
         const failure = error instanceof TelegramFailure ? error : undefined;
-        // Неоднозначный исход — «возможно отправлено»: ещё один раз, не больше.
+        // Любой вызов Telegram — попытка; всего не больше трёх при любом сочетании исходов.
+        const attempts = value.attempts + 1;
+        // Неоднозначный исход — «возможно отправлено»: повторно неоднозначно — снять.
         if (failure?.ambiguous && !failure.notSent) {
-          if (value.ambiguous) { drop("the outcome is unknown twice"); continue; }
-          this.s.put(key, {...value, ambiguous: true, retryAt: Date.now() + ownerNoticeBackoffMs(1)} satisfies OwnerNoticeRow);
+          if (value.ambiguous || attempts >= OWNER_NOTICE_ATTEMPTS) { drop("the outcome is unknown after " + attempts + " attempts"); continue; }
+          this.s.put(key, {...value, attempts, ambiguous: true, retryAt: Date.now() + ownerNoticeBackoffMs(attempts)} satisfies OwnerNoticeRow);
           continue;
         }
         // Точно не отправлено или сетевой отказ — до трёх попыток с нарастающей паузой.
-        const attempts = value.attempts + 1;
         if (attempts >= OWNER_NOTICE_ATTEMPTS) { drop("not sent after " + attempts + " attempts: " + String((error as Error)?.message ?? error)); continue; }
         const pause = Math.max(ownerNoticeBackoffMs(attempts), (failure?.retryAfter ?? 0) * 1000);
         this.s.put(key, {...value, attempts, retryAt: Date.now() + pause} satisfies OwnerNoticeRow);
