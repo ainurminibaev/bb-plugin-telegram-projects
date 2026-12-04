@@ -108,7 +108,7 @@ function collectionWindow(input: ChatInput, normalMs: number) {
   return input.forwarded && normalMs ? Math.max(normalMs, FORWARD_COMMENT_MS) : normalMs;
 }
 import {forwardLabel} from "./forward-label";
-import {ownerNoticeText} from "./owner-notice";
+import {OWNER_NOTICE_KEY, ownerNotice, type OwnerNoticeRow} from "./owner-notice";
 export {forwardLabel};
 function forwardedWithQuestion(parts: ChatInput[], texts: string[]) {
   const forwarded = texts.filter((_, i) => parts[i].forwarded)
@@ -328,6 +328,8 @@ export class ChatBridge {
       bbMentions?: () => boolean;
       /** С102: an employee's project; the owner's chat with no binding goes there by itself. */
       employeeProject?: () => string | undefined;
+      /** 0.9.86: виды элементов ленты (или плагины), которым разрешено «уведомление владельцу»; пусто — выключено. */
+      ownerNoticeSources?: () => readonly string[];
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
@@ -607,7 +609,10 @@ export class ChatBridge {
     // и без неё (провайдер-каскад передаёт свой профиль как модель). Явное значение вызывающего важнее.
     let inherited: {providerId: string; model?: string} | undefined;
     if (!args.providerId) {
-      const parent = await this.d.sdk.threads.get({threadId: args.parentThreadId}).catch(() => null);
+      // С парой тредов ошибка чтения родителя останавливает запуск, как раньше; без пары —
+      // подтред запускается на прежнем умолчании BB.
+      const paired = Boolean(this.pairs.of(args.parentThreadId));
+      const parent = await this.d.sdk.threads.get({threadId: args.parentThreadId}).catch(error => { if (paired) throw error; return null; });
       const row = (parent && "thread" in parent ? parent.thread : parent) as {providerId?: string} | null;
       if (row?.providerId) {
         const options = await this.d.sdk.threads.defaultExecutionOptions({threadId: args.parentThreadId}).catch(() => null);
@@ -3231,15 +3236,14 @@ export class ChatBridge {
           }
           if (event.type === "turn/completed" && event.scope.kind === "turn" &&
               this.s.get(observingKey) === event.scope.turnId) this.s.del(observingKey);
-          if (event.type === "item/completed") {
-            // Уведомление владельцу из ленты (owner-notice.ts): готовая строка плагина, без хода модели.
-            const notice = ownerNoticeText(event.data.item as never);
-            const noticeKey = notice && "reply:owner-notice:" + b.threadId + ":" + (event.data.item as {id: string}).id;
-            if (noticeKey && !this.s.get(noticeKey)) {
-              this.s.put(noticeKey, Date.now());
-              this.enqueue(b.topicId, notice!, undefined,
-                "event:" + b.revision + ":owner-notice:" + (event.data.item as {id: string}).id, false);
-            }
+          // Уведомление владельцу из ленты (owner-notice.ts): только от треда, привязанного к теме сейчас,
+          // и только от разрешённого источника. Отметка и исходящая запись — одна запись состояния.
+          if (event.type === "item/completed" && bound) {
+            const notice = ownerNotice(event.data.item as never, this.d.ownerNoticeSources?.() ?? []);
+            const noticeKey = notice && OWNER_NOTICE_KEY + b.threadId + ":" + notice.id;
+            if (noticeKey && !this.s.get(noticeKey))
+              this.s.put(noticeKey, {threadId: b.threadId, topicId: b.topicId, text: notice!.text, at: Date.now(),
+                state: "pending"} satisfies OwnerNoticeRow);
           }
           if (event.scope.kind === "turn" && event.type === "item/completed" &&
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
@@ -3762,7 +3766,37 @@ export class ChatBridge {
     }
     return {text, lastMediaId};
   }
+  /**
+   * Уведомления владельцу — отдельным путём от ответов ассистента: простой текст одной строкой,
+   * без вложений, разметки и очереди треда. Перед отправкой запись помечается «sending»: если
+   * Telegram принял сообщение, а квитанция не сохранилась (падение, обрыв), повтора нет.
+   */
+  private async flushOwnerNotices() {
+    for (const {key, value} of this.s.list<OwnerNoticeRow>(OWNER_NOTICE_KEY)) {
+      if (this.disposed || this.d.signal.aborted) return;
+      if (value.state !== "pending" || (value.retryAt ?? 0) > Date.now()) continue;
+      // Тема переключена на другой тред — строка прежнего треда в неё не идёт.
+      if (this.binding(value.topicId)?.threadId !== value.threadId) {
+        this.s.put(key, {...value, state: "sent", messageId: -1});
+        continue;
+      }
+      this.s.put(key, {...value, state: "sending"} satisfies OwnerNoticeRow);
+      try {
+        const receipt = await this.d.tg("sendMessage", {chat_id: this.d.owner(), text: value.text,
+          message_thread_id: value.topicId || undefined, link_preview_options: {is_disabled: true}});
+        this.s.put(key, {...value, state: "sent", messageId: Number(receipt?.message_id) || -1} satisfies OwnerNoticeRow);
+      } catch (error) {
+        // Точно не ушло — ещё попытка позже; исход неизвестен — оставить «sending», без повтора.
+        const failure = error instanceof TelegramFailure ? error : undefined;
+        const attempts = (value.attempts ?? 0) + 1;
+        if (failure && !failure.ambiguous)
+          this.s.put(key, attempts >= 3 ? {...value, attempts, state: "sent", messageId: -1} :
+            {...value, attempts, state: "pending", retryAt: Date.now() + failure.retryAfter * 1000} satisfies OwnerNoticeRow);
+      }
+    }
+  }
   async flush() {
+    await this.flushOwnerNotices();
     let count = 0;
     for (const { key } of this.s
       .list<Outbox>("chat:out:")

@@ -404,6 +404,7 @@ export default async function plugin(bb: BbPluginApi) {
     topicWindowSinceLast:{type:"boolean",label:"Реплики темы в ходе — только новые после прошлого хода (иначе последние 24 каждый раз)",default:false},
     topicWindowChars:{type:"number",label:"Бюджет знаков на реплики темы в ходе (когда включено «только новые»)",default:6000},
     leadsChatsByDefault:{type:"string",label:"Ведёт общие чаты по умолчанию (из паспорта сотрудника): yes — отвечает владельцу без отметки во всех темах без своего ведущего; no — по отметке; auto — yes, пока в списке нет других ботов организации",default:"auto"},
+    ownerNoticeSources:{type:"string",label:"Кому можно писать владельцу строкой из ленты треда (ownerNotice): виды элементов или плагины через запятую, например agentcli-subscriptions-cascade; пусто — выключено",default:""},
     unaddressedFastDecide:{type:"boolean",label:"Без отметки спрашивать службу быстрых решений, включаться ли агенту (по умолчанию выключено)",default:false},
     curators:{type:"string",label:"Кураторы этого агента (Telegram ID через запятую): вместе с владельцем назначают его ведущим темы",default:""},
     isolatedFileHost:{type:"string",label:"Машина с рабочими файлами группового исполнителя",default:""},
@@ -3487,6 +3488,7 @@ export default async function plugin(bb: BbPluginApi) {
       let currentUrl = "";
       let language: "ru" | "en" = "ru";
       let employeeProjectSetting = "";
+      let ownerNoticeSources: string[] = [];
       let bbMentions: BbMentionsSetting = "auto";
       let typing:(()=>Promise<void>)|undefined;
       let activeAbort: AbortController | undefined;
@@ -3534,6 +3536,7 @@ export default async function plugin(bb: BbPluginApi) {
             try { setUploadLimit(cfg.telegramApiRoot); } catch { /* invalid setting: cloud limit stays */ }
             bbMentions = cfg.bbMentions as BbMentionsSetting;
             employeeProjectSetting = String(cfg.employeeProject ?? "").trim();
+            ownerNoticeSources = String(cfg.ownerNoticeSources ?? "").split(",").map(x => x.trim()).filter(Boolean);
             orgTimeZone = String(cfg.timeZone ?? "").trim();
             if (!bridge) {
               if (spool) await mkdir(spool, { recursive: true, mode: 0o700 });
@@ -3559,6 +3562,7 @@ export default async function plugin(bb: BbPluginApi) {
                 language: () => language,
                 bbMentions: () => bbMentionsOn(store, bbMentions),
                 employeeProject: () => employeeProjectSetting || undefined,
+                ownerNoticeSources: () => ownerNoticeSources,
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),
                 todayOf,
                 wake: wakeChat,

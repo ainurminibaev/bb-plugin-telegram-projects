@@ -8,7 +8,7 @@ import { ChatBridge } from "../chat";
 import { ReplyRoutes } from "../reply-routing";
 import type { Store } from "../model";
 
-const OWNER = 259034221;
+const OWNER = 700000001;
 
 function setup() {
   const data = new Map<string, any>();

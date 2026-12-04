@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { diagnose } from "../settings";
 import { translate, english } from "../locale";
-const BOT_ID = 8461763634;
+const BOT_ID = 7000000002;
 const token = "123456:" + "a".repeat(30);
 test("diagnostics are read only, expose flags and never token or webhook URL", async () => {
   const methods: string[] = [];

@@ -4,7 +4,7 @@ import { acceptGroupUpdate, groupExample, skipExcludedForumUpdate, routeUpdate a
 import {maxImageBytes} from "../group-attachments";
 import {MAX_INCOMING_BYTES} from "../telegram-files";
 const routeUpdate = (u: unknown) => route(u, OWNER_ID);
-const OWNER_ID = 259034221;
+const OWNER_ID = 700000001;
 const chat = { id: OWNER_ID, type: "private" };
 const from = { id: OWNER_ID };
 test("owner text in a topic becomes a chat input", () => {
