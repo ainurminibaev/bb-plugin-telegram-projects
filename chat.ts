@@ -108,7 +108,7 @@ function collectionWindow(input: ChatInput, normalMs: number) {
   return input.forwarded && normalMs ? Math.max(normalMs, FORWARD_COMMENT_MS) : normalMs;
 }
 import {forwardLabel} from "./forward-label";
-import {OWNER_NOTICE_KEY, ownerNotice, type OwnerNoticeRow} from "./owner-notice";
+import {OWNER_NOTICE_KEY, OWNER_NOTICE_SEEN_KEY, OWNER_NOTICE_TTL_MS, OWNER_NOTICE_ATTEMPTS, ownerNotice, ownerNoticeAllowed, ownerNoticeBackoffMs, type OwnerNoticeRow} from "./owner-notice";
 export {forwardLabel};
 function forwardedWithQuestion(parts: ChatInput[], texts: string[]) {
   const forwarded = texts.filter((_, i) => parts[i].forwarded)
@@ -330,6 +330,8 @@ export class ChatBridge {
       employeeProject?: () => string | undefined;
       /** 0.9.86: виды элементов ленты (или плагины), которым разрешено «уведомление владельцу»; пусто — выключено. */
       ownerNoticeSources?: () => readonly string[];
+      /** Строка в журнал моста. */
+      log?: (line: string) => void;
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
@@ -3240,10 +3242,11 @@ export class ChatBridge {
           // и только от разрешённого источника. Отметка и исходящая запись — одна запись состояния.
           if (event.type === "item/completed" && bound) {
             const notice = ownerNotice(event.data.item as never, this.d.ownerNoticeSources?.() ?? []);
-            const noticeKey = notice && OWNER_NOTICE_KEY + b.threadId + ":" + notice.id;
-            if (noticeKey && !this.s.get(noticeKey))
-              this.s.put(noticeKey, {threadId: b.threadId, topicId: b.topicId, text: notice!.text, at: Date.now(),
-                state: "pending"} satisfies OwnerNoticeRow);
+            const owner = this.d.owner();
+            const id = notice && b.threadId + ":" + notice.id;
+            if (notice && id && owner !== undefined && !this.s.get(OWNER_NOTICE_KEY + id) && !this.s.get(OWNER_NOTICE_SEEN_KEY + id))
+              this.s.put(OWNER_NOTICE_KEY + id, {itemId: notice.id, threadId: b.threadId, topicId: b.topicId, owner,
+                source: notice.kind, text: notice.text, state: "pending", attempts: 0, createdAt: Date.now()} satisfies OwnerNoticeRow);
           }
           if (event.scope.kind === "turn" && event.type === "item/completed" &&
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
@@ -3768,30 +3771,46 @@ export class ChatBridge {
   }
   /**
    * Уведомления владельцу — отдельным путём от ответов ассистента: простой текст одной строкой,
-   * без вложений, разметки и очереди треда. Перед отправкой запись помечается «sending»: если
-   * Telegram принял сообщение, а квитанция не сохранилась (падение, обрыв), повтора нет.
+   * без вложений, разметки и очереди треда. «Хотя бы один раз»: запись удаляется только после
+   * подтверждения Telegram (остаётся отметка id на сутки). Перед каждой отправкой — тред всё ещё
+   * привязан к теме, владелец тот же, источник по-прежнему разрешён; иначе запись снимается.
    */
   private async flushOwnerNotices() {
+    const now = Date.now();
+    for (const {key, value} of this.s.list<number>(OWNER_NOTICE_SEEN_KEY))
+      if (now - value > OWNER_NOTICE_TTL_MS) this.s.del(key);
     for (const {key, value} of this.s.list<OwnerNoticeRow>(OWNER_NOTICE_KEY)) {
       if (this.disposed || this.d.signal.aborted) return;
-      if (value.state !== "pending" || (value.retryAt ?? 0) > Date.now()) continue;
-      // Тема переключена на другой тред — строка прежнего треда в неё не идёт.
-      if (this.binding(value.topicId)?.threadId !== value.threadId) {
-        this.s.put(key, {...value, state: "sent", messageId: -1});
-        continue;
-      }
-      this.s.put(key, {...value, state: "sending"} satisfies OwnerNoticeRow);
+      if (value?.state !== "pending") continue;
+      const id = key.slice(OWNER_NOTICE_KEY.length);
+      const drop = (why: string) => {
+        this.s.del(key);
+        this.s.put(OWNER_NOTICE_SEEN_KEY + id, Date.now());
+        this.d.log?.("owner notice " + id + " dropped without sending: " + why);
+      };
+      if (Date.now() - value.createdAt > OWNER_NOTICE_TTL_MS) { drop("older than 24 h"); continue; }
+      if ((value.retryAt ?? 0) > Date.now()) continue;
+      if (this.binding(value.topicId)?.threadId !== value.threadId) { drop("the thread is no longer bound to the topic"); continue; }
+      if (this.d.owner() !== value.owner) { drop("the chat owner changed"); continue; }
+      if (!ownerNoticeAllowed(value.source, this.d.ownerNoticeSources?.() ?? [])) { drop("the source is not allowed"); continue; }
       try {
-        const receipt = await this.d.tg("sendMessage", {chat_id: this.d.owner(), text: value.text,
+        await this.d.tg("sendMessage", {chat_id: value.owner, text: value.text,
           message_thread_id: value.topicId || undefined, link_preview_options: {is_disabled: true}});
-        this.s.put(key, {...value, state: "sent", messageId: Number(receipt?.message_id) || -1} satisfies OwnerNoticeRow);
+        this.s.del(key);
+        this.s.put(OWNER_NOTICE_SEEN_KEY + id, Date.now());
       } catch (error) {
-        // Точно не ушло — ещё попытка позже; исход неизвестен — оставить «sending», без повтора.
         const failure = error instanceof TelegramFailure ? error : undefined;
-        const attempts = (value.attempts ?? 0) + 1;
-        if (failure && !failure.ambiguous)
-          this.s.put(key, attempts >= 3 ? {...value, attempts, state: "sent", messageId: -1} :
-            {...value, attempts, state: "pending", retryAt: Date.now() + failure.retryAfter * 1000} satisfies OwnerNoticeRow);
+        // Неоднозначный исход — «возможно отправлено»: ещё один раз, не больше.
+        if (failure?.ambiguous && !failure.notSent) {
+          if (value.ambiguous) { drop("the outcome is unknown twice"); continue; }
+          this.s.put(key, {...value, ambiguous: true, retryAt: Date.now() + ownerNoticeBackoffMs(1)} satisfies OwnerNoticeRow);
+          continue;
+        }
+        // Точно не отправлено или сетевой отказ — до трёх попыток с нарастающей паузой.
+        const attempts = value.attempts + 1;
+        if (attempts >= OWNER_NOTICE_ATTEMPTS) { drop("not sent after " + attempts + " attempts: " + String((error as Error)?.message ?? error)); continue; }
+        const pause = Math.max(ownerNoticeBackoffMs(attempts), (failure?.retryAfter ?? 0) * 1000);
+        this.s.put(key, {...value, attempts, retryAt: Date.now() + pause} satisfies OwnerNoticeRow);
       }
     }
   }

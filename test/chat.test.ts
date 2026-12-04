@@ -23,6 +23,8 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
   let events: any[] = [];
   let interactions: any[] = [];
   let noticeSources: string[] = [];
+  let ownerNow = OWNER_ID;
+  const logs: string[] = [];
   const thread = {
     id: "thr_one",
     projectId: "proj_one",
@@ -139,8 +141,9 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
     },
     spool: dir,
     collectMs,
-    owner: () => OWNER_ID,
+    owner: () => ownerNow,
     ownerNoticeSources: () => noticeSources,
+    log: (line: string) => logs.push(line),
     baseUrl: "https://bb.example",
     signal: controller.signal,
     rich: () => false,
@@ -181,6 +184,8 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
     press,
     malformedAlbum: () => { malformedAlbum = true; },
     allowNotices: (v: string[]) => { noticeSources = v; },
+    setOwner: (v: number) => { ownerNow = v; },
+    logs,
     loseReceiptFor: (method:string) => { lostReceiptMethod=method; },
     failNextAlbum: (error: TelegramFailure) => { albumFailure = error; },
     failNextDelivery: (error = new TelegramFailure("telegram_429", 20, false), attempts = 1) => {
@@ -3743,26 +3748,104 @@ test("0.9.86: a repeated event and a bridge restart give no second owner line", 
     assert.equal(lines().length,1);
   } finally {f.cleanup();}
 });
-test("0.9.86: crash windows — recorded before sending is sent once after restart; accepted by Telegram without a receipt is not sent again", async () => {
-  const {f,lines}=await noticeSetup();
+const noticeRows=(f:any)=>f.store.list("reply:owner-notice:") as {key:string;value:any}[];
+const dueNow=(f:any)=>{for (const {key,value} of noticeRows(f)) f.store.put(key,{...value,retryAt:0});};
+const notSent=()=>new TelegramFailure("telegram_network",1,false,undefined,true);
+test("0.9.86: at least once — interrupted before the Telegram call, a new bridge instance sends once; delivered — the record is gone, a short id mark stays", async () => {
+  const {f,lines,rewind}=await noticeSetup();
   try {
-    // Window 1: the mark and the outgoing message are one record — a restart before flush sends it once.
     f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл с Claude на Codex"))]);
     await f.bridge.observe();
-    const rows=f.store.list<any>("reply:owner-notice:");
-    assert.equal(rows.length,1);
-    assert.equal(rows[0].value.state,"pending");
-    let bridge=f.restart();
+    const [row]=noticeRows(f);
+    assert.deepEqual({...row.value,createdAt:0},{itemId:"route-1",threadId:"thr_one",topicId:100,owner:OWNER_ID,
+      source:"example-router/route",text:"Перешёл с Claude на Codex",state:"pending",attempts:0,createdAt:0});
+    const bridge=f.restart();
     await bridge.flush(); await bridge.flush();
     assert.deepEqual(lines(),["Перешёл с Claude на Codex"]);
-    // Window 2: Telegram accepts the message, the receipt is lost — after a restart no second send.
-    f.loseReceiptFor("sendMessage");
-    f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл с Claude на Codex")),noticeEvent(2,noticeItem("route-2","Вернулся на Claude"))]);
+    assert.equal(noticeRows(f).length,0);
+    assert.equal(f.store.list("reply:owner-notice-seen:").length,1);
+    rewind();
     await bridge.observe(); await bridge.flush();
-    bridge=f.restart();
-    await bridge.flush(); await bridge.observe(); await bridge.flush();
-    assert.deepEqual(lines(),["Перешёл с Claude на Codex","Вернулся на Claude"]);
+    assert.equal(lines().length,1,"the same event again — no second line");
   } finally {f.cleanup();}
+});
+test("0.9.86: not sent for sure — a second attempt; three failures — dropped with a journal line", async () => {
+  const {f,lines}=await noticeSetup();
+  try {
+    f.setEvents([noticeEvent(1,noticeItem("route-1","Первая"))]);
+    await f.bridge.observe();
+    f.failNextDelivery(notSent(),1);
+    await f.bridge.flush();
+    assert.deepEqual(lines(),[]);
+    assert.equal(noticeRows(f)[0].value.attempts,1);
+    assert.ok(noticeRows(f)[0].value.retryAt>Date.now(),"a pause before the retry");
+    dueNow(f); await f.bridge.flush();
+    assert.deepEqual(lines(),["Первая"]);
+    f.setEvents([noticeEvent(2,noticeItem("route-2","Вторая"))]);
+    await f.bridge.observe();
+    f.failNextDelivery(notSent(),3);
+    await f.bridge.flush(); const pause1=noticeRows(f)[0].value.retryAt-Date.now();
+    dueNow(f); await f.bridge.flush(); const pause2=noticeRows(f)[0].value.retryAt-Date.now();
+    assert.ok(pause2>pause1,"the pause grows");
+    dueNow(f); await f.bridge.flush();
+    assert.deepEqual(lines(),["Первая"]);
+    assert.equal(noticeRows(f).length,0);
+    assert.ok(f.logs.some(l=>/dropped without sending: not sent after 3 attempts/.test(l)));
+  } finally {f.cleanup();}
+});
+test("0.9.86: an ambiguous outcome counts as possibly sent — one more attempt only", async () => {
+  const {f}=await noticeSetup();
+  try {
+    f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл"))]);
+    await f.bridge.observe();
+    const before=f.sent.length;
+    f.loseReceiptFor("sendMessage");   // Telegram took it, the receipt is lost
+    await f.bridge.flush();
+    assert.equal(noticeRows(f).length,1,"stays pending until Telegram confirms");
+    dueNow(f); await f.bridge.flush();
+    dueNow(f); await f.bridge.flush();
+    assert.equal(f.sent.length-before,2,"one retry after an unknown outcome (a rare duplicate is accepted)");
+    assert.equal(noticeRows(f).length,0);
+  } finally {f.cleanup();}
+});
+test("0.9.86: checked before each send — owner changed, source no longer allowed, topic switched, older than 24 h: nothing sent", async () => {
+  for (const change of ["owner","sources","binding","age"]) {
+    const {f,lines}=await noticeSetup();
+    try {
+      f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл"))]);
+      await f.bridge.observe();
+      if (change==="owner") f.setOwner(700000009);
+      if (change==="sources") f.allowNotices([]);
+      if (change==="binding") { const [{key,value}]=f.store.list<any>("chat:binding:"); f.store.put(key,{...value,threadId:"thr_two"}); }
+      if (change==="age") { const [row]=noticeRows(f); f.store.put(row.key,{...row.value,createdAt:Date.now()-25*3_600_000}); }
+      await f.bridge.flush();
+      assert.deepEqual(lines(),[],change);
+      assert.equal(noticeRows(f).length,0,change);
+      assert.equal(f.logs.filter(l=>/dropped without sending/.test(l)).length,1,change);
+    } finally {f.cleanup();}
+  }
+});
+test("0.9.86: 11 delivered notices leave no record with text; id marks expire after 24 h", async () => {
+  const {f,lines}=await noticeSetup();
+  try {
+    f.setEvents(Array.from({length:11},(_,i)=>noticeEvent(i+1,noticeItem("route-"+i,"Строка "+i))));
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.equal(lines().length,11);
+    assert.equal(noticeRows(f).length,0);
+    assert.ok(f.store.list<any>("reply:owner-notice-seen:").every(r=>typeof r.value==="number"));
+    for (const {key} of f.store.list<any>("reply:owner-notice-seen:")) f.store.put(key,Date.now()-25*3_600_000);
+    await f.bridge.flush();
+    assert.equal(f.store.list("reply:owner-notice-seen:").length,0);
+  } finally {f.cleanup();}
+});
+test("0.9.86: the source is allowed only by exact plugin or plugin/kind", async () => {
+  const {ownerNoticeAllowed}=await import("../owner-notice");
+  assert.equal(ownerNoticeAllowed("example-router/route",["example-router"]),true);
+  assert.equal(ownerNoticeAllowed("example-router/route",["example-router/route"]),true);
+  assert.equal(ownerNoticeAllowed("example-router/route/x",["example-router/route"]),false,"nested kind");
+  assert.equal(ownerNoticeAllowed("example-router-fake/route",["example-router"]),false,"lookalike");
+  assert.equal(ownerNoticeAllowed("example-router/other",["example-router/route"]),false);
+  assert.equal(ownerNoticeAllowed("example-router/route",[]),false);
 });
 test("0.9.86: no owner line for another item kind, an unfinished item, a source not allowed, or with sources empty", async () => {
   const {f,lines,rewind}=await noticeSetup();

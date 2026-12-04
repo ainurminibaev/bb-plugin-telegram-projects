@@ -3563,6 +3563,7 @@ export default async function plugin(bb: BbPluginApi) {
                 bbMentions: () => bbMentionsOn(store, bbMentions),
                 employeeProject: () => employeeProjectSetting || undefined,
                 ownerNoticeSources: () => ownerNoticeSources,
+                log: line => bb.log.info("Telegram Projects: " + line),
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),
                 todayOf,
                 wake: wakeChat,
