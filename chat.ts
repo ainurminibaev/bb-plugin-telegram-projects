@@ -108,6 +108,7 @@ function collectionWindow(input: ChatInput, normalMs: number) {
   return input.forwarded && normalMs ? Math.max(normalMs, FORWARD_COMMENT_MS) : normalMs;
 }
 import {forwardLabel} from "./forward-label";
+import {ownerNoticeText} from "./owner-notice";
 export {forwardLabel};
 function forwardedWithQuestion(parts: ChatInput[], texts: string[]) {
   const forwarded = texts.filter((_, i) => parts[i].forwarded)
@@ -602,13 +603,16 @@ export class ChatBridge {
     // The caller chooses the project/environment using the ordinary BB registry.
     // Native spawn validates that pair and handles execution, limits and retries.
     this.s.put(key,{args,state:"sending"});
-    // Пара тредов: без явного выбора подтред создаётся на провайдере действующего треда.
+    // Без явного выбора подтред создаётся на провайдере и модели родителя — с парой тредов
+    // и без неё (провайдер-каскад передаёт свой профиль как модель). Явное значение вызывающего важнее.
     let inherited: {providerId: string; model?: string} | undefined;
-    if (!args.providerId && this.pairs.of(args.parentThreadId)) {
-      const parent = await this.d.sdk.threads.get({threadId: args.parentThreadId});
-      const row = ("thread" in parent ? parent.thread : parent) as {providerId: string};
-      const options = await this.d.sdk.threads.defaultExecutionOptions({threadId: args.parentThreadId}).catch(() => null);
-      inherited = {providerId: row.providerId, ...(options?.model ? {model: options.model} : {})};
+    if (!args.providerId) {
+      const parent = await this.d.sdk.threads.get({threadId: args.parentThreadId}).catch(() => null);
+      const row = (parent && "thread" in parent ? parent.thread : parent) as {providerId?: string} | null;
+      if (row?.providerId) {
+        const options = await this.d.sdk.threads.defaultExecutionOptions({threadId: args.parentThreadId}).catch(() => null);
+        inherited = {providerId: row.providerId, ...(options?.model ? {model: options.model} : {})};
+      }
     }
     const child = await this.d.sdk.threads.spawn({projectId:args.projectId,
       ...(inherited ?? {}),
@@ -3227,6 +3231,16 @@ export class ChatBridge {
           }
           if (event.type === "turn/completed" && event.scope.kind === "turn" &&
               this.s.get(observingKey) === event.scope.turnId) this.s.del(observingKey);
+          if (event.type === "item/completed") {
+            // Уведомление владельцу из ленты (owner-notice.ts): готовая строка плагина, без хода модели.
+            const notice = ownerNoticeText(event.data.item as never);
+            const noticeKey = notice && "reply:owner-notice:" + b.threadId + ":" + (event.data.item as {id: string}).id;
+            if (noticeKey && !this.s.get(noticeKey)) {
+              this.s.put(noticeKey, Date.now());
+              this.enqueue(b.topicId, notice!, undefined,
+                "event:" + b.revision + ":owner-notice:" + (event.data.item as {id: string}).id, false);
+            }
+          }
           if (event.scope.kind === "turn" && event.type === "item/completed" &&
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
             const text = event.data.item.text.trim();

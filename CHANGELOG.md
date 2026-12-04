@@ -1,6 +1,8 @@
 # 0.9.86
 
 - Added read-only plugin RPC `searchArchive` (for unified `search` / `get` in `bb-tool-catalog`, Stage 2): delegates directly to `readArchive` so all chat/person/owner membership checks (`resolveReadableChats` + `getChatMember`) are enforced by the bridge itself.
+- Subthreads inherit the parent's provider and model: a subthread the bridge starts on behalf of a conversation (`spawnDelegated`) is created with the parent thread's `providerId` and model whether or not the chat has a thread pair. Explicit `providerId`/`model` from the caller win. The bridge does not choose a provider; a router provider (for example a subscriptions profile passed as the model) keeps choosing the machine and subscription.
+- Owner notice from the thread timeline: any plugin can put a ready human line into the payload of its extension timeline item as `ownerNotice: {text}`. When such an item completes in a thread bound to the owner's chat (private chat or the owner's topic), the bridge sends the text there as one line without a model turn. One item — one line: a repeated event or a bridge restart gives no duplicate. Group threads and other people's private chats never get it. The bridge does not parse the rest of the payload and does not depend on the source plugin (`owner-notice.ts`, docs/architecture.md).
 
 # 0.9.85
 

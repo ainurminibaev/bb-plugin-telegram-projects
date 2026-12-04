@@ -3614,3 +3614,120 @@ test("a forwarded 2476-character private message reaches the agent in full, and 
     } finally { f.cleanup(); }
   }
 });
+
+// 0.9.86: подтред наследует провайдера и модель родителя всегда; явные значения вызывающего важнее.
+async function delegationSetup() {
+  const f=fixture();
+  await f.bridge.handle(f.input("Work"));
+  const marker=f.calls.find(c=>c[0]==="spawn")[1].input[1];
+  const token=marker.text.match(/route:([^\]]+)/)[1];
+  new ReplyRoutes(f.store).requested("thr_one",{requestId:"original",originPluginId:"telegram-projects",input:[marker]});
+  f.sdk.threads.events.list=async()=>[
+    {seq:1,type:"client/turn/requested",data:{requestId:"original",originPluginId:"telegram-projects",input:[marker]}}];
+  f.thread.providerId="example-router";
+  f.sdk.threads.defaultExecutionOptions=async()=>({model:"example-profile"});
+  const spawned:any[]=[];
+  f.sdk.threads.spawn=async(a:any)=>{spawned.push(a);return {...f.thread,id:"child-"+spawned.length,parentThreadId:"thr_one"};};
+  const base={parentThreadId:"thr_one",routeToken:token,projectId:"proj_one",environmentId:"env_one",text:"Do",title:"Worker"};
+  return {f,spawned,base};
+}
+test("0.9.86: a delegated subthread inherits the parent's provider and model without a thread pair", async () => {
+  const {f,spawned,base}=await delegationSetup();
+  try {
+    assert.equal((f.bridge as any).pairs.of("thr_one"),undefined);
+    await f.bridge.spawnDelegated({...base,deliveryId:"no-pair"});
+    assert.equal(spawned[0].providerId,"example-router");
+    assert.equal(spawned[0].model,"example-profile");
+  } finally {f.cleanup();}
+});
+test("0.9.86: a delegated subthread inherits the parent's provider and model with a thread pair", async () => {
+  const {f,spawned,base}=await delegationSetup();
+  try {
+    (f.bridge as any).pairs.of=()=>({primary:"thr_one",fallback:"thr_other"});
+    await f.bridge.spawnDelegated({...base,deliveryId:"with-pair"});
+    assert.equal(spawned[0].providerId,"example-router");
+    assert.equal(spawned[0].model,"example-profile");
+  } finally {f.cleanup();}
+});
+test("0.9.86: explicit provider and model of the caller are not overwritten by the parent's", async () => {
+  const {f,spawned,base}=await delegationSetup();
+  try {
+    await f.bridge.spawnDelegated({...base,deliveryId:"explicit-provider",providerId:"codex"});
+    assert.equal(spawned[0].providerId,"codex");
+    assert.equal(spawned[0].model,undefined);
+    await f.bridge.spawnDelegated({...base,deliveryId:"explicit-both",providerId:"codex",model:"model-a"});
+    assert.equal(spawned[1].providerId,"codex");
+    assert.equal(spawned[1].model,"model-a");
+    await f.bridge.spawnDelegated({...base,deliveryId:"explicit-model",model:"model-a"});
+    assert.equal(spawned[2].providerId,"example-router");
+    assert.equal(spawned[2].model,"model-a");
+    // The parent cannot be read: the spawn still goes out, on BB's default provider.
+    f.sdk.threads.get=async()=>{throw Error("offline");};
+    (f.bridge as any).validateDelegationParent=async()=>{};
+    await f.bridge.spawnDelegated({...base,deliveryId:"parent-unreadable"});
+    assert.equal(spawned[3].providerId,undefined);
+  } finally {f.cleanup();}
+});
+
+// 0.9.86: уведомление владельцу из ленты — общий признак payload.ownerNotice.text у extension-элемента.
+const noticeItem=(id:string,text:string|undefined,status="completed",kind="example-router/route")=>({
+  type:"extension",id,kind,status,presentation:{label:{pending:"…",completed:"…"},icon:{glyph:"example-router/icon"}},
+  payload:{type:"switch",...(text===undefined?{}:{ownerNotice:{text}})}});
+const noticeEvent=(seq:number,item:any)=>({seq,type:"item/completed",scope:{kind:"turn",turnId:"turn-"+seq},data:{item}});
+async function noticeSetup() {
+  const f=fixture();
+  await f.bridge.handle(f.input("Run"));
+  await f.bridge.observe(); await f.bridge.flush();
+  const before=f.sent.length;
+  const lines=()=>f.sent.slice(before).map(x=>x.text);
+  const rewind=()=>{for (const {key,value} of f.store.list<any>("chat:binding:")) f.store.put(key,{...value,cursor:0});};
+  return {f,lines,rewind};
+}
+test("0.9.86: a switch there and back gives one owner line each, without a model turn", async () => {
+  const {f,lines}=await noticeSetup();
+  try {
+    const turns=f.calls.filter(c=>c[0]==="send"||c[0]==="spawn").length;
+    f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл с Claude на Codex: лимит Claude до 15:00"))]);
+    await f.bridge.observe(); await f.bridge.flush();
+    f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл с Claude на Codex: лимит Claude до 15:00")),
+      noticeEvent(2,noticeItem("route-2","Вернулся на Claude: лимит сброшен"))]);
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.deepEqual(lines(),["Перешёл с Claude на Codex: лимит Claude до 15:00","Вернулся на Claude: лимит сброшен"]);
+    assert.ok(f.sent.slice(-2).every(x=>x.message_thread_id===100));
+    assert.equal(f.calls.filter(c=>c[0]==="send"||c[0]==="spawn").length,turns);
+  } finally {f.cleanup();}
+});
+test("0.9.86: a repeated event and a bridge restart give no second owner line", async () => {
+  const {f,lines,rewind}=await noticeSetup();
+  try {
+    f.setEvents([noticeEvent(1,noticeItem("route-1","Перешёл с Claude на Codex: лимит Claude до 15:00"))]);
+    await f.bridge.observe(); await f.bridge.flush();
+    rewind();
+    await f.bridge.observe(); await f.bridge.flush();
+    rewind();
+    const again=f.restart();
+    await again.observe(); await again.flush();
+    assert.equal(lines().length,1);
+  } finally {f.cleanup();}
+});
+test("0.9.86: no owner line for another item kind, an unfinished item or a thread outside the owner's chat", async () => {
+  const {f,lines,rewind}=await noticeSetup();
+  try {
+    f.setEvents([
+      noticeEvent(1,noticeItem("plain","" )),
+      noticeEvent(2,noticeItem("no-notice",undefined)),
+      noticeEvent(3,noticeItem("running","Идёт переход","pending")),
+      noticeEvent(4,{type:"commandExecution",id:"cmd",status:"completed",payload:{ownerNotice:{text:"Не extension"}}}),
+    ]);
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.deepEqual(lines(),[]);
+    // A group's thread: the owner-chat bridge does not observe it, so its notice never reaches the owner's chat.
+    bindGroupTopic(f.store,{chatId:-1001000000001,topicId:8,threadId:"group-thr",
+      botId:2,botUsername:"fixture_bot",ownerId:OWNER_ID,ownerOnly:false,requireMention:false},"proj_group");
+    const groupEvents=[noticeEvent(5,noticeItem("route-group","Перешёл с Claude на Codex"))];
+    f.sdk.threads.events.list=async(a:any)=>a.threadId==="group-thr" ? groupEvents.filter(e=>e.seq>Number(a.afterSeq??0)) : [];
+    rewind();
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.deepEqual(lines(),[]);
+  } finally {f.cleanup();}
+});
