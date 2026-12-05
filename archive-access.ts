@@ -2,6 +2,7 @@ import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import type {Store} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import type {Archive} from "./archive";
+import {normalize} from "./archive";
 import {accessList,groupSettings,hasAccess,installKind,ownerMemoryChoiceKey,saveGroupSettings,setAccess} from "./rights";
 
 // Who may read what in the conversation archive. The calling conversation comes from the thread
@@ -309,4 +310,18 @@ export function searchCoverage(chats:{chat:number;type?:string;title?:string}[],
     `: ${where} этому разговору не видно. Отвечая «нет / не сделано / не поступало», скажи, где не видишь `+
     "(«в личке не вижу, видел только …»), и проверь следы дел: bb personal-assistant trace find.";
   return cov;
+}
+
+/**
+ * The places a search's coverage is counted over. A chat named by number: exactly that place, for anyone (the asker
+ * named it), so rights and «closed» are worked out for the same set. By title — only the owner gets the matching
+ * places; anyone else, with or without a title, the whole archive, so a search reveals no titles and no activity.
+ */
+export function coverageScope(chatsIn:(q:{from?:string;to?:string;timeZone?:string})=>{chat:number;type:string;title:string}[],
+  c:Conversation,query:{chat?:string;from?:string;to?:string;timeZone?:string}) {
+  const named=query.chat?.trim();
+  if (named!==undefined && /^-?\d+$/.test(named)) return chatsIn(query).filter(x=>x.chat===Number(named));
+  if (c.kind!=="owner") return chatsIn({});
+  const chats=chatsIn(query);
+  return named===undefined ? chats : chats.filter(x=>normalize(x.title??"").includes(normalize(named)));
 }

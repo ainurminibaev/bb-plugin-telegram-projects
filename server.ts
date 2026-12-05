@@ -13,8 +13,8 @@ import {sendParticipants,authorOfTurn,turnStartedByMessage,deleteLog,deleteRefus
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
-import {FILE_REMOVED,archiveQuery,normalize,openArchive,voiceTranscripts,type Archive} from "./archive";
-import {conversationOf,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats} from "./archive-access";
+import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
+import {conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats} from "./archive-access";
 import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
@@ -911,11 +911,7 @@ export default async function plugin(bb: BbPluginApi) {
       const messages=archive.find(bot,readable,query,zone);
       // Mycelium step 1: every search says where it looked and whether places are closed here — a chat named too.
       // The owner sees the closed places of this query; anyone else only that some exist (see searchCoverage).
-      let chats=archive.chatsIn(bot,conversation.kind==="owner" ? query : {},zone);
-      if (conversation.kind==="owner" && query.chat!==undefined) {
-        const named=query.chat.trim();
-        chats=chats.filter(x=>/^-?\d+$/.test(named) ? x.chat===Number(named) : normalize(x.title??"").includes(normalize(named)));
-      }
+      const chats=coverageScope((q:{from?:string;to?:string;timeZone?:string})=>archive.chatsIn(bot,q,zone),conversation,query);
       const coverage=searchCoverage(chats,readable,conversation,messages.length);
       return JSON.stringify({messages,coverage});
   }

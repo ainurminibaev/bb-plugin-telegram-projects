@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import {openArchive} from "../archive";
-import {searchCoverage} from "../archive-access";
+import {coverageScope,resolveReadableChats,searchCoverage} from "../archive-access";
 
 // Mycelium step 1 («не вижу ≠ нет»). Invented IDs only.
 const BOT=5, OWNER=7, TEAM=-1001, OTHER=-1002, ALICE=21, BOB=22;
@@ -62,4 +62,23 @@ test("everything readable: complete, no note",()=>{
   assert.equal(cov.complete,true);
   assert.equal(cov.note,undefined);
   assert.equal(cov.closed,undefined);
+});
+
+test("review 2 · a filter by chat counts coverage over the same places: every group open → complete both ways",async()=>{
+  // The reviewer's probe: a person's conversation, two groups in the archive, membership «member» for both.
+  const a=openArchive(new Database(":memory:") as any);
+  a.record(BOT,msg(TEAM,ALICE,"раз"));
+  a.record(BOT,msg(OTHER,ALICE,"два"));
+  const c={kind:"person" as const,subject:ALICE};
+  const chatsIn=(q:any)=>a.chatsIn(BOT,q,"UTC");
+  const store={get:()=>undefined,list:()=>[]} as any;
+  const lookup=async()=>({status:"member"});
+  // General search: rights for every candidate; filter by one group: rights resolved for that group only.
+  const all=await resolveReadableChats(store,a,BOT,OWNER,c,lookup);
+  const one=await resolveReadableChats(store,a,BOT,OWNER,c,lookup,undefined,[TEAM]);
+  assert.equal(searchCoverage(coverageScope(chatsIn,c,{}),all,c,1).complete,true);
+  assert.equal(searchCoverage(coverageScope(chatsIn,c,{chat:String(TEAM)}),one,c,1).complete,true);
+  // A closed chat named by number is still reported closed.
+  const shut=await resolveReadableChats(store,a,BOT,OWNER,c,async()=>({status:"left"}),undefined,[OTHER]);
+  assert.equal(searchCoverage(coverageScope(chatsIn,c,{chat:String(OTHER)}),shut,c,0).complete,false);
 });
