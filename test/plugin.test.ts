@@ -258,6 +258,17 @@ test("send --text-file reports every receipt and a later refusal for an ordinary
     const global=await read([]);
     assert.equal(global.coverage.complete,false);
     assert.ok(!JSON.stringify(global).includes("закрытый текст"));
+    // Review 3 · item 4: to anyone but the owner a chat named by number that is closed here and a number that does
+    // not exist give the same answer — coverage, note and exit code.
+    put.run("group:thread:person-thread",JSON.stringify("group:topic:84:0"));
+    put.run("group:topic:84:0",JSON.stringify({threadId:"person-thread",chatId:84,topicId:0,privateChat:true}));
+    const asPerson=(chat:string)=>harness.behavior.runCli(["search-history","--chat",chat],{threadId:"person-thread"} as any);
+    const closed=await asPerson("83"),missing=await asPerson("8585");
+    assert.equal(closed.exitCode,missing.exitCode);
+    assert.equal(closed.stderr,missing.stderr);
+    assert.ok(closed.stdout,closed.stderr);
+    assert.deepEqual(JSON.parse(closed.stdout!),JSON.parse(missing.stdout!));
+    assert.equal(JSON.parse(closed.stdout!).coverage.closed,undefined);
   } finally {
     globalThis.fetch=original;
     await harness.lifecycle.dispose();

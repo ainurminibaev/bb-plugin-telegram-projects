@@ -313,14 +313,20 @@ export function searchCoverage(chats:{chat:number;type?:string;title?:string}[],
 }
 
 /**
- * The places a search's coverage is counted over. A chat named by number: exactly that place, for anyone (the asker
- * named it), so rights and «closed» are worked out for the same set. By title — only the owner gets the matching
- * places; anyone else, with or without a title, the whole archive, so a search reveals no titles and no activity.
+ * The places a search's coverage is counted over. A chat named by number: exactly that place (the asker named it), so
+ * rights and «closed» are worked out for the same set; for anyone but the owner whether or not it exists. By title —
+ * only the owner gets the matching places; anyone else, with or without a title, the whole archive, so a search
+ * reveals no titles and no activity.
  */
 export function coverageScope(chatsIn:(q:{from?:string;to?:string;timeZone?:string})=>{chat:number;type:string;title:string}[],
   c:Conversation,query:{chat?:string;from?:string;to?:string;timeZone?:string}) {
   const named=query.chat?.trim();
-  if (named!==undefined && /^-?\d+$/.test(named)) return chatsIn(query).filter(x=>x.chat===Number(named));
+  if (named!==undefined && /^-?\d+$/.test(named)) {
+    // Anyone but the owner: the named place as it is, known or not — a closed chat and a number that does not exist
+    // answer alike (its rights decide), so a search tells no one which chats there are.
+    if (c.kind!=="owner") return [{chat:Number(named),type:"",title:""}];
+    return chatsIn(query).filter(x=>x.chat===Number(named));
+  }
   if (c.kind!=="owner") return chatsIn({});
   const chats=chatsIn(query);
   return named===undefined ? chats : chats.filter(x=>normalize(x.title??"").includes(normalize(named)));
