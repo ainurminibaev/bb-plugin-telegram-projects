@@ -280,3 +280,28 @@ export async function resolveReadableChats(
   );
   return (chat: number) => chat === c.subject || allowed.has(chat);
 }
+
+/**
+ * Mycelium step 1 («не вижу ≠ нет»): where a search looked and which places of the agent's memory are closed to this
+ * conversation. A search used to drop closed chats silently, and an empty answer read as «there was no answer».
+ * Closed places are given by kind and number only; their titles only to the owner's conversation (it may know whom
+ * the agent talks to). No text, no count of matches there — that is the second step (a marker «есть, здесь закрыто»).
+ */
+export type SearchCoverage={complete:boolean;searched:{groups:number;privates:number};
+  closed:{privates:number;groups:number;titles?:string[]};note?:string};
+
+export function searchCoverage(chats:{chat:number;type?:string;title?:string}[],readable:(chat:number)=>boolean,
+  c:Conversation,found:number):SearchCoverage {
+  const isGroup=(x:{chat:number})=>x.chat<0;
+  const open=chats.filter(x=>readable(x.chat)), shut=chats.filter(x=>!readable(x.chat));
+  const closed={privates:shut.filter(x=>!isGroup(x)).length,groups:shut.filter(isGroup).length} as SearchCoverage["closed"];
+  if (c.kind==="owner" && shut.length) closed.titles=shut.map(x=>(x.title||String(x.chat)).slice(0,64));
+  const where=[closed.privates ? `в личках (${closed.privates})` : "",closed.groups ? `в других группах (${closed.groups})` : ""]
+    .filter(Boolean).join(" и ");
+  const cov:SearchCoverage={complete:!shut.length,
+    searched:{groups:open.filter(isGroup).length,privates:open.filter(x=>!isGroup(x)).length},closed};
+  if (shut.length) cov.note=(found ? "Поиск неполный" : "Поиск неполный, пустой ответ не значит «нет»")+
+    `: ${where} этому разговору не видно. Отвечая «нет / не сделано / не поступало», скажи, где не видишь `+
+    "(«в личке не вижу, видел только …»), и проверь следы дел: bb personal-assistant trace find.";
+  return cov;
+}

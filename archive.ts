@@ -250,6 +250,16 @@ export function openArchive(db:Database) {
       const found=(words.length ? rows.filter(matches) : rows).slice(0,q.last ?? 30);
       return found.reverse().map(r=>toResult(r,false));
     },
+    /** Mycelium step 1: the chats of this bot with messages in the period of a query — for the coverage of a search
+     * (where it looked and where it could not). Numbers and titles only, never text. */
+    chatsIn(bot:number,q:Pick<ArchiveQuery,"from"|"to"|"timeZone">,defaultZone:string) {
+      const where=["bot=?"]; const args:unknown[]=[bot];
+      const zone=q.timeZone||defaultZone||"UTC";
+      if (q.from) {where.push("date>=?");args.push(localSeconds(q.from,zone,false));}
+      if (q.to) {where.push("date<=?");args.push(localSeconds(q.to,zone,true));}
+      return db.prepare(`SELECT chat, MAX(chat_type) AS type, MAX(chat_title) AS title FROM archive WHERE ${where.join(" AND ")} GROUP BY chat`)
+        .all(...args) as {chat:number;type:string;title:string}[];
+    },
     /** С81: one message by its number, as a search result; the agent reads the text of a message it was answered to. */
     message(bot:number,chat:number,message:number) {
       const r=db.prepare("SELECT * FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as any;
