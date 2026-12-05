@@ -13,7 +13,7 @@ import {sendParticipants,authorOfTurn,turnStartedByMessage,deleteLog,deleteRefus
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
-import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
+import {FILE_REMOVED,archiveQuery,normalize,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {conversationOf,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats} from "./archive-access";
 import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
@@ -907,10 +907,16 @@ export default async function plugin(bb: BbPluginApi) {
         return JSON.stringify({path,name,kind:f.file_kind,size:f.file_size});
       }
       const {file:_file,...query}=args;
-      const messages=archive.find(bot,readable,query,safeTimeZone(cfg.timeZone));
-      // Mycelium step 1: a search over all places (no chat named) says where it looked and what is closed here.
-      if (query.chat!==undefined) return JSON.stringify({messages});
-      const coverage=searchCoverage(archive.chatsIn(bot,query,safeTimeZone(cfg.timeZone)),readable,conversation,messages.length);
+      const zone=safeTimeZone(cfg.timeZone);
+      const messages=archive.find(bot,readable,query,zone);
+      // Mycelium step 1: every search says where it looked and whether places are closed here — a chat named too.
+      // The owner sees the closed places of this query; anyone else only that some exist (see searchCoverage).
+      let chats=archive.chatsIn(bot,conversation.kind==="owner" ? query : {},zone);
+      if (conversation.kind==="owner" && query.chat!==undefined) {
+        const named=query.chat.trim();
+        chats=chats.filter(x=>/^-?\d+$/.test(named) ? x.chat===Number(named) : normalize(x.title??"").includes(normalize(named)));
+      }
+      const coverage=searchCoverage(chats,readable,conversation,messages.length);
       return JSON.stringify({messages,coverage});
   }
   bb.agents.registerTool({

@@ -30,7 +30,7 @@ test("chatsIn lists the chats of a period by number and title, without text",()=
   for (const c of a.chatsIn(BOT,{},"UTC")) assert.deepEqual(Object.keys(c).sort(),["chat","title","type"]);
 });
 
-test("a group with separate memory: an empty search over closed places is incomplete, not «нет»",()=>{
+test("a group with separate memory: an empty search over closed places is incomplete, not «нет», without numbers",()=>{
   const a=fill();
   const readable=(chat:number)=>chat===TEAM;
   const messages=a.find(BOT,readable,{words:"сверен"},"UTC");
@@ -38,9 +38,9 @@ test("a group with separate memory: an empty search over closed places is incomp
   const cov=searchCoverage(a.chatsIn(BOT,{},"UTC"),readable,{kind:"group",chat:TEAM},messages.length);
   assert.equal(cov.complete,false);
   assert.deepEqual(cov.searched,{groups:1,privates:0});
-  assert.deepEqual(cov.closed,{privates:2,groups:1});
-  assert.match(cov.note!,/неполный.*не значит «нет».*в личках \(2\).*в других группах \(1\)/);
-  // No titles and no text of closed places outside the owner's conversation.
+  // Outside the owner's conversation: no counts and no titles of closed places — only that some exist.
+  assert.equal(cov.closed,undefined);
+  assert.match(cov.note!,/неполный.*не значит «нет».*в личках и других группах/);
   const json=JSON.stringify(cov);
   for (const secret of ["сверен","Склад","Лицо","Имя"]) assert.ok(!json.includes(secret),secret);
 });
@@ -61,5 +61,5 @@ test("everything readable: complete, no note",()=>{
   const cov=searchCoverage(a.chatsIn(BOT,{},"UTC"),()=>true,{kind:"owner"},1);
   assert.equal(cov.complete,true);
   assert.equal(cov.note,undefined);
-  assert.deepEqual(cov.closed,{privates:0,groups:0});
+  assert.equal(cov.closed,undefined);
 });

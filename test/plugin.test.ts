@@ -248,6 +248,16 @@ test("send --text-file reports every receipt and a later refusal for an ordinary
     assert.equal((await read(["--message","82:614"])).text,src);
     put.run("reply:quote:82:615",JSON.stringify({t:"Отрывок",original:src,at:Date.now()}));
     assert.equal((await read(["--message","82:615"])).text,src);
+    // Mycelium step 1: a search named to a chat closed to this conversation says so; it is not an empty «нет».
+    history.record(81,{message:{chat:{id:83,type:"private",first_name:"Лицо"},from:{id:83},message_id:7,date:2,text:"закрытый текст"}});
+    const scoped=await read(["--chat","83"]);
+    assert.deepEqual(scoped.messages,[]);
+    assert.equal(scoped.coverage.complete,false);
+    assert.equal(scoped.coverage.closed.privates,1);
+    assert.match(scoped.coverage.note,/пустой ответ не значит «нет»/);
+    const global=await read([]);
+    assert.equal(global.coverage.complete,false);
+    assert.ok(!JSON.stringify(global).includes("закрытый текст"));
   } finally {
     globalThis.fetch=original;
     await harness.lifecycle.dispose();

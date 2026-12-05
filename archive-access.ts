@@ -282,25 +282,30 @@ export async function resolveReadableChats(
 }
 
 /**
- * Mycelium step 1 («не вижу ≠ нет»): where a search looked and which places of the agent's memory are closed to this
+ * Mycelium step 1 («не вижу ≠ нет»): where a search looked and that places of the agent's memory are closed to this
  * conversation. A search used to drop closed chats silently, and an empty answer read as «there was no answer».
- * Closed places are given by kind and number only; their titles only to the owner's conversation (it may know whom
- * the agent talks to). No text, no count of matches there — that is the second step (a marker «есть, здесь закрыто»).
+ * The owner's conversation gets the closed places of the query's period and chat by kind, number and title. Any other
+ * conversation gets only that some places are closed — computed over the whole archive, not the query, so it learns
+ * nothing about who talked when or which chat titles exist. No text and no matches of closed places anywhere.
  */
 export type SearchCoverage={complete:boolean;searched:{groups:number;privates:number};
-  closed:{privates:number;groups:number;titles?:string[]};note?:string};
+  closed?:{privates:number;groups:number;titles:string[]};note?:string};
 
 export function searchCoverage(chats:{chat:number;type?:string;title?:string}[],readable:(chat:number)=>boolean,
   c:Conversation,found:number):SearchCoverage {
   const isGroup=(x:{chat:number})=>x.chat<0;
   const open=chats.filter(x=>readable(x.chat)), shut=chats.filter(x=>!readable(x.chat));
-  const closed={privates:shut.filter(x=>!isGroup(x)).length,groups:shut.filter(isGroup).length} as SearchCoverage["closed"];
-  if (c.kind==="owner" && shut.length) closed.titles=shut.map(x=>(x.title||String(x.chat)).slice(0,64));
-  const where=[closed.privates ? `в личках (${closed.privates})` : "",closed.groups ? `в других группах (${closed.groups})` : ""]
-    .filter(Boolean).join(" и ");
   const cov:SearchCoverage={complete:!shut.length,
-    searched:{groups:open.filter(isGroup).length,privates:open.filter(x=>!isGroup(x)).length},closed};
-  if (shut.length) cov.note=(found ? "Поиск неполный" : "Поиск неполный, пустой ответ не значит «нет»")+
+    searched:{groups:open.filter(isGroup).length,privates:open.filter(x=>!isGroup(x)).length}};
+  if (!shut.length) return cov;
+  let where="в личках и других группах";
+  if (c.kind==="owner") {
+    cov.closed={privates:shut.filter(x=>!isGroup(x)).length,groups:shut.filter(isGroup).length,
+      titles:shut.map(x=>(x.title||String(x.chat)).slice(0,64))};
+    where=[cov.closed.privates ? `в личках (${cov.closed.privates})` : "",cov.closed.groups ? `в других группах (${cov.closed.groups})` : ""]
+      .filter(Boolean).join(" и ");
+  }
+  cov.note=(found ? "Поиск неполный" : "Поиск неполный, пустой ответ не значит «нет»")+
     `: ${where} этому разговору не видно. Отвечая «нет / не сделано / не поступало», скажи, где не видишь `+
     "(«в личке не вижу, видел только …»), и проверь следы дел: bb personal-assistant trace find.";
   return cov;
