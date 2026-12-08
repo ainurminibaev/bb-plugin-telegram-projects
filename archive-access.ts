@@ -3,7 +3,7 @@ import type {Store} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import type {Archive} from "./archive";
 import {normalize} from "./archive";
-import {accessList,groupSettings,hasAccess,installKind,ownerMemoryChoiceKey,saveGroupSettings,setAccess} from "./rights";
+import {accessList,groupOnModeration,groupSettings,hasAccess,installKind,ownerMemoryChoiceKey,saveGroupSettings,setAccess} from "./rights";
 
 // Who may read what in the conversation archive. The calling conversation comes from the thread
 // BB reports for the tool call, never from the agent: a subthread belongs to the conversation of
@@ -170,15 +170,17 @@ export function movedConversationRefusal(moved:{chatId:number;topicId:number;thr
 }
 
 export function readableChats(store:Store,archive:Pick<Archive,"groupsOf">,bot:number,owner:number,c:Conversation) {
-  const shared=(chat:number)=>chat<0 && groupMemory(store,bot,chat)==="shared";
-  if (c.kind==="owner") return (chat:number)=>chat<0 || chat===owner;
+  const open=(chat:number)=>!groupOnModeration(store,bot,chat);
+  const asOwner=(chat:number)=>open(chat) && (chat<0 || chat===owner);
+  if (c.kind==="owner") return asOwner;
   if (c.kind==="group") {
-    if (groupMemory(store,bot,c.chat)==="separate") return (chat:number)=>chat===c.chat;
+    if (groupMemory(store,bot,c.chat)==="separate") return (chat:number)=>chat===c.chat && open(chat);
     // Shared memory: only the owner is there, so it reads like the owner's private chat.
-    return (chat:number)=>chat<0 || chat===owner;
+    return (chat:number)=>open(c.chat) && asOwner(chat);
   }
   const member=new Set(archive.groupsOf(bot,c.subject));
-  return (chat:number)=>chat===c.subject || shared(chat) || member.has(chat);
+  const shared=(chat:number)=>chat<0 && groupMemory(store,bot,chat)==="shared";
+  return (chat:number)=>open(chat) && (chat===c.subject || shared(chat) || member.has(chat));
 }
 
 export type ArchiveMemberLookup = (chat: number, person: number) => Promise<{ status: string; is_member?: boolean }>;
@@ -264,6 +266,7 @@ export async function resolveReadableChats(
   const allowed = new Set<number>();
   await Promise.all(
     [...candidates].map(async (chat) => {
+      if (groupOnModeration(store,bot,chat)) return;
       const cached = cache?.get(bot, chat, c.subject);
       if (cached !== undefined) {
         if (cached) allowed.add(chat);
@@ -279,7 +282,7 @@ export async function resolveReadableChats(
       }
     }),
   );
-  return (chat: number) => chat === c.subject || allowed.has(chat);
+  return (chat: number) => chat === c.subject || (allowed.has(chat) && !groupOnModeration(store,bot,chat));
 }
 
 /**

@@ -39,7 +39,7 @@ for (const topicId of [0,3]) test("permitted mention retrieves older context in 
   const p:GroupTopicPolicy={chatId:-100123,topicId,threadId:"t",ownerOnly:true,requireMention:true,ownerWithoutMention:false,includeTopicContext:true,searchableHistory:true,botId:1,botUsername:"bot"};
   store.put(`group:policy:-100123:${topicId}`,p);
   function send(id:number,text:string,edit=false){
-   acceptGroupUpdate(store,{update_id:edit?32:id,[edit?"edited_message":"message"]:{chat:{type:topicId?"supergroup":"group",id:p.chatId},message_id:id,...(topicId?{message_thread_id:topicId}:{}),from:{id:2},
+   acceptGroupUpdate(store,{update_id:edit?32:id,[edit?"edited_message":"message"]:{chat:{type:topicId?"supergroup":"group",id:p.chatId},message_id:id,...(topicId?{is_topic_message:true,message_thread_id:topicId}:{}),from:{id:2},
     date:Math.floor(Date.now()/1000),text,entities:text.startsWith("@bot")?[{type:"mention",offset:0,length:4}]:[]}},2,1);
   }
   send(1,"Смета Меркурий 3000");for(let id=2;id<=31;id++) send(id,"другой разговор");

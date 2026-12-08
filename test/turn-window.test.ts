@@ -18,7 +18,7 @@ function setup(sinceLast:boolean,chars?:number) {
   bindGroupTopic(store,policy,"group-project");
   let updateId=0;
   const post=(id:number,sender:number,text:string)=>acceptGroupUpdate(store,{update_id:++updateId,message:{message_id:id,
-    date:Math.floor(Date.now()/1000)+2,from:{id:sender},chat:{id:-1001,type:"supergroup"},message_thread_id:3,
+    date:Math.floor(Date.now()/1000)+2,from:{id:sender},chat:{id:-1001,type:"supergroup"},is_topic_message:true,message_thread_id:3,
     text,entities:text.startsWith("@bot")?[{type:"mention",offset:0,length:4}]:[]}},8,5);
   const sent:any[]=[];
   let fail=false;

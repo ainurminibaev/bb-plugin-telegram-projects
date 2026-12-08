@@ -36,11 +36,11 @@ function agent(bot: number, leadsByDefault?: boolean) {
 }
 const at = (topic: number, m: ReturnType<typeof msg>) => { (m.message as any).message_thread_id = topic; return m; };
 
-test("one agent, a second added: the one whose passport says «leads by default» answers in old and new topics, the other gets no turn", () => {
+test("with С55 opt-in, only the agent that leads by default hears the owner in old and new topics", () => {
   const first = agent(A, true), second = agent(B, false);
   for (const topic of [0, TOPIC, 99]) {   // 99 — a new topic
-    assert.equal(routeUpdate(at(topic, msg(OWNER, "Что по встрече?")), OWNER, undefined, first.policy(topic)).kind, "group", "first, " + topic);
-    assert.equal(routeUpdate(at(topic, msg(OWNER, "Что по встрече?")), OWNER, undefined, second.policy(topic)).kind, "ignore", "second, " + topic);
+    assert.equal(routeUpdate(at(topic, msg(OWNER, "Что по встрече?")), OWNER, undefined, { ...first.policy(topic), ownerWithoutMention: true }).kind, "group", "first, " + topic);
+    assert.equal(routeUpdate(at(topic, msg(OWNER, "Что по встрече?")), OWNER, undefined, { ...second.policy(topic), ownerWithoutMention: true }).kind, "ignore", "second, " + topic);
   }
   assert.equal(leadsChat(first.store as any, A, CHAT), true);
   assert.equal(leadsChat(second.store as any, B, CHAT), false);
@@ -50,13 +50,12 @@ test("one agent, a second added: the one whose passport says «leads by default�
   assert.deepEqual(called, ["ignore", "group"]);
 });
 
-test("no setting (an old installation, one agent): it leads, nothing changes", () => {
+test("a default leader without С55 opt-in does not hear the unaddressed owner", () => {
   const store = memoryStore();
   const policy = withTopicMode(store as any, base(A) as any, [A, B, C]);
   assert.equal(policy.leadMode, "lead");
   const owner = routeUpdate(msg(OWNER, "Что по задаче?"), OWNER, undefined, policy);
-  assert.equal(owner.kind, "group");
-  if (owner.kind === "group") { assert.equal(owner.ownerUnaddressed, true); assert.equal(owner.leaderUnaddressed, undefined); }
+  assert.equal(owner.kind, "ignore");
   assert.equal(topicNote(store as any, policy, [A, B, C], () => undefined, false), "", "no new lines in the turn");
 });
 
@@ -83,7 +82,10 @@ test("the owner changes the chat's leader in words: the same command at the chat
   assert.equal(noteColleagueLead(first.store as any, A, CHAT, 0, B, modeLine("lead", true), [A, B, C]), true);
   assert.equal(leadsChat(first.store as any, A, CHAT), false);
   assert.equal(leadsChat(second.store as any, B, CHAT), true);
-  assert.deepEqual([first, second].map(a => routeUpdate(msg(OWNER, "Что по встрече?"), OWNER, undefined, a.policy()).kind), ["ignore", "group"]);
+  const policies = [first, second].map(a => a.policy());
+  const routeOwner = (p: ReturnType<typeof first.policy>) => routeUpdate(msg(OWNER, "Что по встрече?"), OWNER, undefined, p).kind;
+  assert.deepEqual(policies.map(routeOwner), ["ignore", "ignore"], "changing the leader does not opt in to С55");
+  assert.deepEqual(policies.map(p => routeOwner({ ...p, ownerWithoutMention: true })), ["ignore", "group"]);
   assert.equal(modeLine("lead", true), "Веду этот чат: отвечаю здесь без отметки. Позвать коллегу — отметьте его.");
 });
 
@@ -116,7 +118,9 @@ test("the turn says who leads, which colleagues are here, and that a colleague c
   assert.match(note, /Другие агенты организации в этом чате: alpha_bot|@alpha_bot/);
   assert.match(note, /позвали разово/);
   const first = agent(A, true);
-  assert.match(topicNote(first.store as any, first.policy(), [A, B, C], () => undefined, false), /Ты ведёшь этот чат/);
+  const leaderNote = topicNote(first.store as any, first.policy(), [A, B, C], () => undefined, false);
+  assert.match(leaderNote, /Ты ведёшь этот чат/);
+  assert.doesNotMatch(leaderNote, /сообщение владельца без отметки — тебе/);
 });
 
 test("a new topic: the chat's leader picks it up as before, another agent at the first message addressed to it", () => {

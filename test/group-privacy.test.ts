@@ -41,7 +41,7 @@ function fixture(isolated:boolean,topicId:number) {
     from:{id:sender,first_name:sender===owner?"Михаил":"Денис"},text,...extra,
   }},owner,bot);
   const mention=[{type:"mention",offset:0,length:"@fixture_bot".length}];
-  const reply_to_message={chat,from:{id:bot},message_thread_id:topicId||undefined,message_id:8,text:"Какой вопрос?"};
+  const reply_to_message={chat,from:{id:bot},is_topic_message:!!topicId,message_thread_id:topicId||undefined,message_id:8,text:"Какой вопрос?"};
   const jobs=()=>store.list<{route:{text:string;threadId:string;examples?:unknown[]}}>("group:in:");
   return {owner,bot,participant,chat,post,mention,reply_to_message,jobs,policy,store,search,db};
 }
@@ -57,7 +57,7 @@ for (const topicId of [0,3]) for (const isolated of [false,true]) {
         chat:{id:f.owner,type:"private"},from:{id:f.owner}};
       assert.equal(routeUpdate({update_id:1,message:dm},f.owner).kind,"chat");
       f.store.put("chat:in:1",{input:dm});
-      f.post("выручка "+siblingMarker,f.owner,{message_thread_id:5});
+      f.post("выручка "+siblingMarker,f.owner,{message_thread_id:5,is_topic_message:true});
       f.post("выручка "+otherGroupMarker,f.owner,{chat:{...f.chat,id:-1008765432}});
       f.post("Другой, какая выручка?",f.participant,{chat:{...f.chat,id:-1008765432}});
       f.post("выручка обсуждалась раньше. Объявили только дату закрытия.",f.owner);

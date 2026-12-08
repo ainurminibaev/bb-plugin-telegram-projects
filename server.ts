@@ -3,19 +3,20 @@ import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
 import {ensureConversationProject,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
+import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn} from "./schedule-requester";
 import {deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
 import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy,inheritableForumTopic,forumDefaults,forumDefaultsKey,forumOptOutKey,forumAutoOffKey,forumAutoKey,reviveArchivedForumTopic,type ForumDefaults} from "./forum-defaults";
 import {handleDelegatedForumCommand} from "./forum-delegation";
 import {applyForumTopicChange,handleOwnerForumCommand,missingRightRefusal} from "./forum-commands";
 import {ReplyRoutes} from "./reply-routing";
-import {sendParticipants,authorOfTurn,turnStartedByMessage,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
+import {sendParticipants,authorOfTurn,starterOfTurn,turnStartedByMessage,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
-import {conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats} from "./archive-access";
-import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
+import {conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
+import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum} from "./media-album";
@@ -33,6 +34,8 @@ import {isolatedGroupInput,isolatedGroupResult,submitIsolatedGroup,isolatedLooku
 import {cleanInbox} from "./inbox-retention";
 import {allInboxes, inboxFor} from "./project-inbox";
 import {openTopicSearch,historyPrefix,topicPassages} from "./topic-search";
+import {confinedAttachment, downloadIntegrationAttachment, MAX_INTEGRATION_ATTACHMENT_BYTES, workspaceAttachment} from "./integration-attachment";
+import {resolveThreadCaller,sendIntegrationDm} from "./caller-identity";
 import { transcribeWithVoiceRouter } from "./voice-router";
 import {MAX_INCOMING_BYTES, maxRoutedDocumentBytes, openInboxDirs, safeTelegramFilename, saveLocalTelegramFile, setUploadLimit, telegramApiRoot as checkedApiRoot, uploadLimit } from "./telegram-files";
 import { agencyIntegration, agencyDeliverySchema, agencyCapabilitySchema, agencyReceiptSchema } from "./agency-integration";
@@ -62,9 +65,9 @@ import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupSettings, hasAccess, migrateLegacyRights, saveGroupSettings,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, saveGroupSettings,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, watchConsents } from "./consent";
-import { handleSetupUpdate, notifyGroupsAdded, welcomeScreen } from "./setup-screens";
+import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
 import {
   classifyThread,
@@ -235,6 +238,37 @@ export const rpcContract = defineRpcContract({
   conversationOf:{
     input:z.object({threadId:z.string().min(1).max(160)}).strict(),
     output:z.object({kind:z.enum(["owner","group","person"]),chatId:z.number(),topicId:z.number()}).nullable(),
+  },
+  // С128: trusted caller identity & DM link delivery for platform integrations.
+  // Plugin-to-plugin; not registered as an agent tool. Resolve the file under a trusted conversation source.
+  readIntegrationAttachment: {
+    input: z.union([
+      z.object({threadId:z.string().min(1),path:z.string().min(1).max(512)}).strict(),
+      z.object({threadId:z.string().min(1),archive:z.object({chat_id:z.number().int().safe(),message_id:z.number().int().safe().positive()}).strict()}).strict(),
+    ]),
+    output: z.object({name:z.string(),data:z.string()}),
+  },
+  resolveThreadCaller:{
+    input:z.object({threadId:z.string().min(1).max(160)}).strict(),
+    output:z.object({
+      threadId:z.string(),
+      rootThreadId:z.string(),
+      chatKind:z.enum(["owner","person","group"]),
+      chatId:z.number(),
+      topicId:z.number(),
+      telegramUserId:z.number().nullable(),
+      isOwner:z.boolean(),
+      isAdmin:z.boolean(),
+      hasBotAccess:z.boolean(),
+      installKind:z.enum(["assistant","employee"]),
+    }).nullable(),
+  },
+  sendIntegrationDm:{
+    input:z.object({
+      telegramUserId:z.number().int().positive().safe(),
+      text:z.string().min(1).max(4000),
+    }).strict(),
+    output:z.object({ok:z.boolean(),messageId:z.number().optional(),reason:z.string().optional()}),
   },
   // One-search (Stage 2): read-only archive lookup for the tool catalog; rights are enforced inside readArchive.
   searchArchive:{
@@ -612,8 +646,6 @@ export default async function plugin(bb: BbPluginApi) {
   bb.storage.migrate(db, [
     "CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
   ]);
-  let archive:Archive|undefined;
-  try { archive=openArchive(db); } catch { archive=undefined; }
   let history:ReturnType<typeof openTopicSearch>|undefined;
   try { history=openTopicSearch(db); } catch(error) {
     if (!String(error).includes("no such module: fts5")) throw error;
@@ -659,6 +691,8 @@ export default async function plugin(bb: BbPluginApi) {
       db.transaction(fn).immediate();
     },
   };
+  let archive:Archive|undefined;
+  try { archive=openArchive(db,(bot,chat)=>!groupOnModeration(store,bot,chat)); } catch { archive=undefined; }
   const lifetime = new AbortController();
   let bridge: ChatBridge | undefined;
   // С103: the organization's time zone (the bridge's timeZone setting; empty — Europe/Moscow) for «today».
@@ -808,6 +842,26 @@ export default async function plugin(bb: BbPluginApi) {
     } catch { return []; }
   };
   let consentTtlMs = 30 * 60_000;
+  const activateAddedGroup = async (
+    privateOwner: number,
+    privateBot: number,
+    info: { chat: number; title: string; date: number; inviterName: string; seesAll: boolean },
+    signal: AbortSignal,
+  ) => {
+    if (await bindConversation(privateOwner, privateBot, {
+      chatId: info.chat, topicId: 0, title: info.title, acceptAfterSecond: info.date || undefined,
+    }, signal).catch(() => false)) {
+      const policy = store.get<{ threadId?: string; revision?: string }>(`group:policy:${info.chat}:0`);
+      const s = activeGroupSettings(store, privateBot, info.chat) ?? defaultGroupSettings();
+      if (policy?.threadId && startAddedIntroduction(store, {
+        chatId: info.chat, threadId: policy.threadId, bot: privateBot, owner: privateOwner,
+        revision: policy.revision, title: info.title, botUsername: store.get<string>("bot:username"), reply: s.reply,
+        inviterName: info.inviterName, seesAll: info.seesAll,
+      })) {
+        store.put(`rights:${privateBot}:announced:${info.chat}`, Date.now());
+      }
+    }
+  };
   const setupContext = async (signal: AbortSignal) => {
     const cfg = await settings.get();
     return {
@@ -815,6 +869,14 @@ export default async function plugin(bb: BbPluginApi) {
       tg: (chat: number) => telegram(botToken, signal, 15_000, () => chat, apiRoot),
       zones: String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z: string) => z.trim()).filter(Boolean).slice(0, 30),
       role: String(cfg.employeeRole ?? "").trim().slice(0, 300),
+      onApproveGroup: async (pending: import("./setup-screens").PendingGroupApproval) => {
+        const o = ownerId(), b = botId();
+        if (!o || !b) return;
+        await activateAddedGroup(o, b, {
+          chat: pending.chat, title: pending.title, date: pending.date,
+          inviterName: pending.inviterName, seesAll: pending.seesAll,
+        }, signal);
+      },
     };
   };
   const consentContext = (signal: AbortSignal) => ({
@@ -2324,6 +2386,67 @@ export default async function plugin(bb: BbPluginApi) {
       if (found.kind==="person") return {kind:"person" as const,chatId:found.subject as number,topicId:0};
       return owner ? {kind:"owner" as const,chatId:owner,topicId:0} : null;
     },
+    readIntegrationAttachment: async (args) => {
+      const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(30_000)]);
+      // Safe details only: transport errors can include the Bot API URL or server file paths.
+      try {
+        const owner=ownerId(), bot=botId();
+        if (!owner || !bot || stateTransferBusy) throw Error("attachment_not_available");
+        const conversation=await conversationOf(store,bb.sdk.threads,args.threadId,signal);
+        if (!conversation) throw Error("attachment_not_available");
+        const cfg=await settings.get();
+        if ("path" in args) {
+          // A checkout can host multiple conversations. BB's storage location belongs to this exact caller thread.
+          const location=await bb.sdk.threads.storageLocation({threadId:args.threadId,signal});
+          if (!cfg.telegramFileHostId || !location.storageRootPath || location.hostId!==cfg.telegramFileHostId)
+            throw Error("attachment_not_available");
+          return await workspaceAttachment(location.storageRootPath,args.path);
+        }
+        if (!archive) throw Error("attachment_not_available");
+        const {chat_id:chat,message_id:message}=args.archive;
+        const readable=await resolveReadableChats(store,archive,bot,owner,conversation,
+          archiveMemberLookup(signal),undefined,[chat]);
+        if (!readable(chat)) throw Error("attachment_not_available");
+        const file=archive.file(bot,chat,message);
+        if (!file?.file_id || file.file_removed) throw Error("attachment_not_available");
+        if (file.file_size && file.file_size>MAX_INTEGRATION_ATTACHMENT_BYTES) throw Error("attachment_too_large");
+        const info=await telegram(botToken,signal,25_000,undefined,apiRoot)<{file_path?:string}>("getFile",{file_id:file.file_id});
+        if (!info.file_path) throw Error("attachment_not_available");
+        const root=checkedApiRoot(await apiRoot());
+        const name=safeTelegramFilename(file.file_name || info.file_path.split("/").at(-1) || "attachment");
+        if (root!=="https://api.telegram.org") {
+          if (!cfg.telegramLocalRoot) throw Error("attachment_not_available");
+          return {...await confinedAttachment(cfg.telegramLocalRoot,info.file_path),name};
+        }
+        const path=info.file_path.split("/").map(segment=>encodeURIComponent(segment)).join("/");
+        const response=await fetch(`${root}/file/bot${await botToken()}/${path}`,{signal,redirect:"error"});
+        return await downloadIntegrationAttachment(response,name);
+      } catch (error) {
+        throw Error(error instanceof Error && error.message==="attachment_too_large" ? "attachment_too_large" : "attachment_not_available");
+      }
+    },
+    resolveThreadCaller: async ({threadId})=>{
+      return resolveThreadCaller({
+        store,
+        threads: bb.sdk.threads,
+        threadId,
+        currentTurnId: async () => (await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal))?.id,
+        ownerId: ownerId(),
+        botId: botId(),
+        signal: lifetime.signal,
+      });
+    },
+    sendIntegrationDm: async ({telegramUserId,text})=>{
+      const owner=ownerId(), bot=botId();
+      if (!bridge || !owner || !bot || stateTransferBusy) return {ok:false,reason:"bridge_not_ready"};
+      const cfg=await settings.get();
+      if (!cfg.enabled || !cfg.chatEnabled) return {ok:false,reason:"bridge_off"};
+      return sendIntegrationDm({
+        store,botId:bot,ownerId:owner,
+        tgFor:chat=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot),
+        telegramUserId,text,
+      });
+    },
     searchArchive: async ({threadId,words,from,last,chat,message})=>{
       const json=await readArchive({
         ...(words!==undefined && {words}),
@@ -2670,6 +2793,10 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Check the bot's real Telegram rights in connected groups (С117, С114)",
         usage: "bb telegram-projects check-rights [--chat <id|title>] [--json]",
       },
+      {name:"bind-schedule", summary:"Bind this schedule to the verified requester of the current Telegram turn",
+        usage:"bb telegram-projects bind-schedule --automation <id>"},
+      {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
+        usage:"bb telegram-projects check-schedule-edit <id>"},
       {
         name: "sync",
         summary: "Sync now",
@@ -2697,7 +2824,7 @@ export default async function plugin(bb: BbPluginApi) {
         const caller=ctx.threadId ? await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal).catch(()=>undefined) : "local";
         return waiting.command(caller,argv);
       }
-      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
+      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
           (ctx.threadId && (await sharedGroupThreads(store,bb.sdk.threads,[ctx.threadId])).has(ctx.threadId))))
         return {exitCode: 1, stderr: "bridge_admin_command_unavailable_in_group"};
       if(argv[0]==="message"){
@@ -2917,6 +3044,42 @@ export default async function plugin(bb: BbPluginApi) {
           return {exitCode:1,stderr:String((error as Error).message)};
         }
       }
+      if (argv[0]==="check-schedule-edit") {
+        const denied={exitCode:1,stderr:"schedule_edit_requester_required"};
+        const owner=ownerId(),bot=botId(),{threadId}=ctx;
+        if (stateTransferBusy || !threadId || !owner || !bot || argv.length!==2 || !automationIdPattern.test(argv[1])) return denied;
+        const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
+        const caller=conversationOfThread(store,threadId);
+        if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return denied;
+        // Unlike binding and scheduled delivery, an edit is authorized by the recorded ID, not the current target.
+        const requester=scheduleRequesterForEdit(store,bot,argv[1]);
+        if (!requester || !turnStartedByMessage(store,threadId,started.id) || ownerId()!==owner || botId()!==bot || stateTransferBusy) return denied;
+        const people=sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
+        // Do not let a second participant borrow the original requester's authority in a mixed turn.
+        const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id)));
+        return allowed ? {exitCode:0} : denied;
+      }
+      if(argv[0]==="bind-schedule"){
+        // Д4: remember the verified Telegram requester of a schedule created during this turn (never accepts user ID from args).
+        const owner=ownerId(),bot=botId();
+        if (!ctx.threadId || !owner || !bot) return {exitCode:1,stderr:"run_from_a_conversation_thread"};
+        const automationId = argv.length===3 && argv[1]==="--automation" ? argv[2] :
+          argv.length===2 && argv[1].startsWith("--automation=") ? argv[1].slice("--automation=".length) : undefined;
+        if (!automationId) return {exitCode:2,stderr:"usage: bind-schedule --automation <id>"};
+        const started = await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal);
+        const caller = conversationOfThread(store,ctx.threadId);
+        if (!caller || !started || !turnStartedByMessage(store,ctx.threadId,started.id))
+          return {exitCode:1,stderr:"schedule_requires_current_telegram_request"};
+        const requester=starterOfTurn(store,ctx.threadId,started.id,caller.kind==="owner" ? owner : undefined);
+        const schedule=await automationInThread(bb.sdk,ctx.threadId,automationId,lifetime.signal);
+        if (!schedule || schedule.createdByThreadId !== ctx.threadId || schedule.createdAt < started.at)
+          return {exitCode:1,stderr:"schedule_must_be_created_in_this_turn_and_target_this_thread"};
+        if (started.id !== (await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal))?.id)
+          return {exitCode:1,stderr:"schedule_requires_current_telegram_request"};
+        const ok=recordScheduleRequester(store,bot,owner,ctx.threadId,requester,automationId);
+        return ok ? {exitCode:0,stdout:JSON.stringify({bound:true,automationId})}
+          : {exitCode:1,stderr:"schedule_requester_not_allowed"};
+      }
       if(argv[0]==="send"){
         // bb telegram-projects send (--chat C [--topic T] | --person P | --answer ASK) (--text T | --text-file F) [--file PATH] [--reply-to MESSAGE] [--ask]
         const owner=ownerId(),bot=botId();
@@ -2943,19 +3106,30 @@ export default async function plugin(bb: BbPluginApi) {
           // Who started the current turn of a group conversation: rights follow the author, not the place (С44).
           // The author of the message that started the current turn: not the thread's last writer, and none for a turn
           // begun from BB (a schedule, another thread, a subthread) — 0.9.77 review.
-          const started=(await bb.sdk.threads.events.list({threadId:ctx.threadId,order:"desc",limit:"1",types:["turn/started"],signal:lifetime.signal}))[0];
-          const author=authorOfTurn(store,ctx.threadId,started?.scope.kind==="turn" ? started.scope.turnId : undefined);
-          const turn=started?.scope.kind==="turn" ? started.scope.turnId : undefined;
+          const started=await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal);
+          const turn=started?.id;
+          const turnAuthor=authorOfTurn(store,ctx.threadId,turn);
+          const scheduled = started && !turnStartedByMessage(store,ctx.threadId,turn)
+            ? await automationStartingTurn(bb.sdk.threads.events,ctx.threadId,started,lifetime.signal) : undefined;
+          const scheduledTurn = scheduled !== undefined;
+          const automationId = scheduled?.id;
+          const schedule = automationId && await automationInThread(bb.sdk,ctx.threadId,automationId,lifetime.signal);
+          const author=turnAuthor ?? (schedule ? resolveScheduleRequester(store,bot,owner,caller,ctx.threadId,automationId) : undefined);
+          if (scheduledTurn && caller && author===undefined)
+            return {exitCode:1,stderr:"schedule_requester_not_allowed: расписание не привязано к доступному запросу этого разговора"};
           const forwarded=new ReplyRoutes(store).hasForwardedInput(ctx.threadId,turn);
           const ownMessage=caller?.kind==="owner" ? !forwarded :
-            turnStartedByMessage(store,ctx.threadId,turn);
+            (turnStartedByMessage(store,ctx.threadId,turn) || (scheduledTurn && author!==undefined));
           // A thread whose group conversation moved to another thread is told so in words, not left with an empty list.
           const moved=caller || !ctx.threadId ? undefined : await movedConversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
           if (moved && (opt.targets || !(opt.person && ["owner","владелец"].includes(opt.person.trim().toLowerCase()))))
             return {exitCode:1,stderr:movedConversationRefusal(moved,movedTitle(moved.chatId))};
-          const participants=sendParticipants(store,ctx.threadId,started?.scope.kind==="turn" ? started.scope.turnId : undefined);
+          const participants=scheduledTurn && author!==undefined ? [author] : sendParticipants(store,ctx.threadId,turn);
           const lookup=(chat:number,person:number)=>telegram(botToken,lifetime.signal,5_000,()=>chat,apiRoot)
             <{status:string;is_member?:boolean}>("getChatMember",{chat_id:chat,user_id:person});
+          if (scheduledTurn && caller?.kind==="group" && author!==undefined && author!==owner &&
+              !(await lookup(caller.chat,author).then(isActiveGroupMember).catch(()=>false)))
+            return {exitCode:1,stderr:"schedule_membership_unavailable: участие просящего в исходной группе не подтверждено"};
           if (opt.targets) return {exitCode:0,stdout:JSON.stringify(await sendTargets(store,bot,owner,caller,p=>archive?.groupsOf(bot,p) ?? [],author,ownMessage,lookup,participants))};
           let target:{chat:number;topic:number}; let curatorAsked=false;
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
@@ -2973,7 +3147,7 @@ export default async function plugin(bb: BbPluginApi) {
           else return {exitCode:2,stderr:"target_required: --chat, --topic, --person or --answer; see --targets"};
           const relayTo=opt.for ? findPerson(store,bot,opt.for) : undefined;
           // A question to the curator is allowed from any conversation, like one to the owner; his chat must be open.
-          const refusal=await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,author,ask,curatorAsked ? !forwarded : ownMessage,lookup,participants);
+          const refusal=await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,author,ask,curatorAsked ? !forwarded : ownMessage,lookup,participants,scheduledTurn);
           if (refusal) return {exitCode:1,stderr:refusal};
           if (caller?.kind==="person" && target.chat<0 && relayTo!==undefined && !archive?.groupsOf(bot,relayTo).includes(target.chat))
             return {exitCode:1,stderr:"relay_needs_addressee_in_this_group: укажи группу, в которой состоит адресат"};
@@ -3183,8 +3357,8 @@ export default async function plugin(bb: BbPluginApi) {
               waiting.mark(target.chat,target.topic,"ask",messageId);
               if (target.chat===owner && caller?.kind==="group") waiting.mark(caller.chat,caller.topic ?? 0,"ask",messageId);
             } else if (text && !opt.answer) {
-              const turn=caller?.kind==="group" && caller.chat===target.chat && caller.topic===target.topic && started?.scope.kind==="turn" ? started.scope.turnId : undefined;
-              waiting.delivered(target.chat,target.topic,messageId,text,ctx.threadId,turn);
+              const deliveredTurn=caller?.kind==="group" && caller.chat===target.chat && caller.topic===target.topic ? turn : undefined;
+              waiting.delivered(target.chat,target.topic,messageId,text,ctx.threadId,deliveredTurn);
             }
           }
           if (ownerAsk && remembered && messageId) rememberAskMessage(store,bot,messageId,remembered);
@@ -3743,6 +3917,11 @@ export default async function plugin(bb: BbPluginApi) {
         const cfg = await settings.get();
         store.put(accessModeKey, cfg.accessPermissionMode);
         store.put(installKindKey, cfg.installKind);
+        const configuredBot=botId();
+        if (configuredBot) {
+          if (cfg.installKind === "employee") preserveLegacyEmployeeGroups(store, configuredBot);
+          backfillGroupWorkingTools(store, configuredBot);
+        }
         store.put(agentBotsKey, String(cfg.agentBots ?? "").split(/[\s,]+/).map(Number).filter(n => Number.isSafeInteger(n) && n > 0));
         store.put("rights:agent-chain-limit", Math.max(1, Math.min(50, Number(cfg.agentChainLimit) || 12)));
         store.put(windowSinceLastKey, cfg.topicWindowSinceLast===true);
@@ -3870,25 +4049,29 @@ export default async function plugin(bb: BbPluginApi) {
               rememberMembership(store,botId()!,u);
               const me = await checkBot(tg,botId());
               store.put(privacyKey(me.id), !me.readsAllGroups);
-              if (ownerId()) await sendGroupVisibility();
-              // С113: added by the owner or a person with access — the employee's conversation of the group starts at once
-              // and the agent introduces itself there (instead of the bridge's own greeting).
+              // С113/Д1: file the moderation state before the generic membership notice can say "connected".
+              // An employee introduces itself in the group only after the owner confirms the settings.
               const ch=u.my_chat_member, joined=["member","administrator","creator"];
               if (cfg.chatEnabled && !legacyOperations && cfg.installKind==="employee" && privateOwner && privateBot &&
                   ["group","supergroup"].includes(ch.chat?.type) && ch.new_chat_member?.user?.id===privateBot &&
                   joined.includes(ch.new_chat_member?.status) && !joined.includes(ch.old_chat_member?.status) &&
                   Number.isSafeInteger(ch.from?.id) && (ch.from.id===privateOwner || hasAccess(store,privateBot,privateOwner,ch.from.id))) {
                 const chat=ch.chat.id as number, title=String(ch.chat.title ?? chat);
-                if (await bindConversation(privateOwner,privateBot,{chatId:chat,topicId:0,title,acceptAfterSecond:Number(ch.date)||undefined},signal).catch(()=>false)) {
-                  const policy=store.get<{threadId?:string;revision?:string}>(`group:policy:${chat}:0`);
-                  const s=activeGroupSettings(store,privateBot,chat) ?? defaultGroupSettings();
-                  if (policy?.threadId && startAddedIntroduction(store,{chatId:chat,threadId:policy.threadId,bot:privateBot,owner:privateOwner,
-                      revision:policy.revision,title,botUsername:store.get<string>("bot:username"),reply:s.reply,
-                      inviterName:[ch.from.first_name,ch.from.last_name].filter(Boolean).join(" ") || (ch.from.username ? "@"+ch.from.username : "участник"),
-                      seesAll:ch.new_chat_member.status!=="member" || me.readsAllGroups}))
-                    store.put(`rights:${privateBot}:announced:${chat}`,Date.now());
+                const inviterName=[ch.from.first_name,ch.from.last_name].filter(Boolean).join(" ") || (ch.from.username ? "@"+ch.from.username : "участник");
+                const seesAll=ch.new_chat_member.status!=="member" || me.readsAllGroups;
+                // Д1: owner adds -> Step 2 (confirm/change settings, intro after Утвердить/Готово);
+                // approved non-owner adds -> Step 1 (Одобрить/Отклонить) -> Step 2 -> intro after Утвердить/Готово.
+                if (ch.from.id===privateOwner) {
+                  await requestGroupSetup(await setupContext(signal),{
+                    chat,title,inviterId:ch.from.id,inviterName,date:Number(ch.date)||0,seesAll,
+                  }).catch(()=>{});
+                } else {
+                  await requestGroupApproval(await setupContext(signal),{
+                    chat,title,inviterId:ch.from.id,inviterName,date:Number(ch.date)||0,seesAll,
+                  }).catch(()=>{});
                 }
               }
+              if (ownerId()) await sendGroupVisibility();
             }
             // С54: the bridge-wide switch of the default topic pickup (stored so the pure checks see it).
             if (store.get(forumAutoKey)!==(cfg.autoTopics!==false)) store.put(forumAutoKey,cfg.autoTopics!==false);
@@ -3955,7 +4138,9 @@ export default async function plugin(bb: BbPluginApi) {
                 title:unbound.topicId ? `${unbound.title} · тема ${unbound.topicId}` : unbound.title,
                 acceptAfterSecond:unbound.date-1},signal).catch(()=>false);
             }
-            if (cfg.chatEnabled) void checkChatAgents(u,signal).catch(()=>{});   // in the background: no message waits
+            if (cfg.chatEnabled) {
+              void checkChatAgents(u,signal).catch(()=>{});   // in the background: no message waits
+            }
             if (cfg.chatEnabled && acceptGroupUpdate(store, u, ownerId(), botId(),true)) continue;
             const route = routeUpdate(u, ownerId(), store.get("pair:code"));
             if (route.kind === "pair") {

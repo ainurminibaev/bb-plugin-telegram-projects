@@ -24,6 +24,7 @@ const ALLOWED: Record<string, string> = {
   "owner-selection.ts": "selection screens — the bridge's own words",
   "setup-screens.ts": "group setup screens and the greeting — the bridge's own words",
   "action-buttons.ts": "С118 click mark (✓ Label — Name) appended to existing message while keeping inline buttons",
+  "caller-identity.ts": "С128 service DM delivery (one-time setup link) — plain service text, not agent Markdown",
 };
 const SEND = /\(\s*"(sendMessage|editMessageText|editMessageCaption|sendPhoto|sendDocument|sendVideo|sendMediaGroup)"\s*,/;
 

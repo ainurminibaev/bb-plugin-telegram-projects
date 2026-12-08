@@ -1,5 +1,6 @@
 import type { GroupTopicPolicy } from "./ingress";
 import type { Store } from "./model";
+import { privacyKey } from "./group-visibility";
 
 /**
  * Three layers of rights.
@@ -19,9 +20,12 @@ export type GroupSettings = {
   members: MembersMode;
   zones: string[];
   note: string;
+  /** Catalog and browser; until configured, follows the group's audience. */
+  workingTools?: boolean;
+  workingToolsCustomized?: boolean;
   /** Group memory: "shared" sees the other shared conversations, "separate" only this group. */
   memory?: "shared" | "separate";
-  /** С55: the owner reaches the agent here without a mention; on unless switched off. */
+  /** С55: the owner reaches the agent here without a mention only when explicitly enabled. */
   ownerNoMention?: boolean;
   /** С66: the group's name in thread titles; empty — its Telegram title. */
   shortName?: string;
@@ -42,6 +46,10 @@ export const agentChainLimitKey = "rights:agent-chain-limit";
 export const agentBots = (store: Store): number[] => store.get<number[]>(agentBotsKey) ?? [];
 /** "assistant": a personal assistant running with the owner's files; "employee": a digital employee. */
 export const installKindKey = "rights:install-kind";
+export const pendingGroupKey = (bot: number, chat: number) => `rights:${bot}:pending-group:${chat}`;
+// A pending, configuring or denied record is kept until final owner approval; legacy groups have none.
+export const groupOnModeration = (store: Pick<Store,"get">, bot: number, chat: number) =>
+  chat < 0 && store.get(pendingGroupKey(bot, chat)) !== undefined;
 export type InstallKind = "assistant" | "employee";
 export const installKind = (store: Store): InstallKind =>
   store.get<InstallKind>(installKindKey) === "employee" ? "employee" : "assistant";
@@ -54,10 +62,65 @@ export function openGroupLock(store: Store, _provider?: string): "assistant" | u
   return installKind(store) === "assistant" ? "assistant" : undefined;
 }
 
-/** An employee added to a group answers all its members, on mention or reply, until the group says otherwise. */
+/** Д2: new employee groups start as a passive listener: answers only people with access, on mention or reply. */
 export const defaultEmployeeGroupSettings = (): GroupSettings => ({
-  version: 0, who: "all", reply: "mention", members: "propose", zones: [], note: "",
+  version: 0, who: "access", reply: "mention", members: "silent", zones: [], note: "",
 });
+
+export const legacyEmployeeGroupsPreservedKey = (bot: number) => `rights:${bot}:legacy-employee-groups-preserved`;
+
+/**
+ * One-time backfill on update: older employee groups keep their effective settings, including
+ * groups only known by Telegram membership. Updating does not greet or re-notify any of them.
+ * Saved rights are untouched; groups awaiting approval are skipped.
+ */
+export function preserveLegacyEmployeeGroups(store: Store, bot: number): number[] {
+  if (installKind(store) !== "employee") return [];
+  const marker = legacyEmployeeGroupsPreservedKey(bot);
+  if (store.get(marker)) return [];
+  const chats = new Set<number>();
+  for (const row of store.list<{ chatId?: number; botId?: number; privateChat?: boolean; ownerTopic?: boolean }>("group:policy:")) {
+    const p = row.value;
+    if (p && p.botId === bot && Number.isSafeInteger(p.chatId) && p.chatId! < 0 && !p.privateChat && !p.ownerTopic) {
+      chats.add(p.chatId!);
+    }
+  }
+  for (const prefix of [`rights:${bot}:added:`, `rights:${bot}:announced:`]) {
+    for (const row of store.list(prefix)) {
+      const id = Number(row.key.slice(prefix.length));
+      if (Number.isSafeInteger(id) && id < 0) chats.add(id);
+    }
+  }
+  const memberships = new Map<number, {event: number; administrator: boolean}>();
+  for (const {value: group} of store.list<{chat: number; event: number; administrator: boolean}>(`visibility:${bot}:group:`)) {
+    if (!Number.isSafeInteger(group?.chat) || group.chat >= 0) continue;
+    chats.add(group.chat);
+    memberships.set(group.chat, group);
+  }
+  const written: number[] = [];
+  store.atomic(() => {
+    if (store.get(marker)) return;
+    const privacy = store.get<boolean>(privacyKey(bot));
+    const now = Date.now();
+    for (const chat of chats) {
+      if (groupOnModeration(store,bot,chat)) continue;
+      if (!groupSettings(store, bot, chat)) {
+        const legacy: GroupSettings = {version:1, who:"all", reply:"mention", members:"propose", zones:[], note:"", workingTools:false};
+        store.put(groupKey(bot, chat), legacy);
+        written.push(chat);
+      }
+      const announcement = `rights:${bot}:announced:${chat}`;
+      if (store.get(announcement) === undefined) store.put(announcement, now);
+      const membership = memberships.get(chat);
+      if (membership) {
+        const key = `rights:${bot}:added:${chat}`;
+        if (store.get(key) === undefined) store.put(key, JSON.stringify([membership.event, membership.administrator || privacy === false]));
+      }
+    }
+    store.put(marker, now);
+  });
+  return written;
+}
 
 /** Saved group settings, or the default for this kind of install. Private chats have none. */
 export function activeGroupSettings(store: Store, bot: number, chat: number): GroupSettings | undefined {
@@ -101,6 +164,22 @@ export function groupSettingsLog(store: Store, bot: number, chat: number) {
   return store.get<SettingsChange[]>(groupLogKey(bot, chat)) ?? [];
 }
 
+export function groupWorkingTools(settings: GroupSettings): boolean {
+  return settings.workingTools ?? settings.who === "access";
+}
+
+/** Persist defaults for groups which already have settings, without changing their other choices. */
+export function backfillGroupWorkingTools(store: Store, bot: number): void {
+  const marker = `rights:${bot}:working-tools-defaults-written`;
+  store.atomic(() => {
+    if (store.get(marker)) return;
+    for (const {key, value} of store.list<GroupSettings>(`rights:${bot}:group:`)) {
+      if (value && value.workingTools === undefined) store.put(key, {...value, workingTools: value.who === "access"});
+    }
+    store.put(marker, true);
+  });
+}
+
 export function saveGroupSettings(store: Store, bot: number, chat: number, change: Partial<Omit<GroupSettings, "version">>, by?: string) {
   const current = activeGroupSettings(store, bot, chat) ?? defaultGroupSettings();
   const next: GroupSettings = {
@@ -110,6 +189,8 @@ export function saveGroupSettings(store: Store, bot: number, chat: number, chang
     note: String(change.note ?? current.note).slice(0, 500),
     version: current.version + 1,
   };
+  if (typeof change.workingTools === "boolean") next.workingToolsCustomized = true;
+  if (next.workingToolsCustomized !== true) next.workingTools = next.who === "access";
   store.put(groupKey(bot, chat), next);
   const changes = Object.fromEntries(Object.keys(change).filter((k) => JSON.stringify((current as any)[k]) !== JSON.stringify((next as any)[k]))
     .map((k) => [k, [(current as any)[k], (next as any)[k]]]));
@@ -136,7 +217,6 @@ export function senderRole(store: Store, bot: number, owner: number | undefined,
 export function effectiveGroupPolicy(store: Store, policy: GroupTopicPolicy, owner: number): GroupTopicPolicy {
   if (policy.isolated || policy.ownerTopic || policy.ownerSharedProject || policy.privateChat) return policy;
   const s = activeGroupSettings(store, policy.botId, policy.chatId);
-  const ownerWithoutMention = s ? s.ownerNoMention !== false : policy.ownerWithoutMention;
   const access = [...new Set([owner, ...accessList(store, policy.botId).map((p) => p.id)])];
   const employee = installKind(store) === "employee";
   const open = s ? s.who === "all" && (employee || s.members !== "silent") && !openGroupLock(store) : false;
@@ -146,7 +226,7 @@ export function effectiveGroupPolicy(store: Store, policy: GroupTopicPolicy, own
     allowedSenderIds: open ? undefined : access,
     requireMention: s ? s.reply === "mention" : policy.requireMention,
     ...(agentBots(store).length && { agentBots: agentBots(store) }),
-    ...(ownerWithoutMention !== undefined && { ownerWithoutMention }),
+    ownerWithoutMention: s?.ownerNoMention === true,
   };
 }
 
@@ -181,7 +261,7 @@ export function authorStatus(store: Store, bot: number, owner: number, sender: n
 export function rulesNote(args: { title: string; settings?: GroupSettings; role: SenderRole; senderName: string; status?: AuthorStatus }) {
   const s = args.settings ?? defaultGroupSettings();
   const lines = [
-    `Правила группы «${args.title}»: обращаться к тебе могут ${WHO[s.who]}; отвечаешь ${REPLY[s.reply]}${s.reply === "mention" && s.ownerNoMention !== false ? " (владелец обращается и без отметки)" : ""}; остальным участникам ${MEMBERS[s.members]}.`,
+    `Правила группы «${args.title}»: обращаться к тебе могут ${WHO[s.who]}; отвечаешь ${REPLY[s.reply]}${s.reply === "mention" && s.ownerNoMention === true ? " (владелец обращается и без отметки)" : ""}; остальным участникам ${MEMBERS[s.members]}.`,
     s.zones.length
       ? `В этой группе можно рассказывать только о: ${s.zones.join(", ")}. Остальное здесь не обсуждай.`
       : "Темы для этой группы не отмечены: рассказывай только то, что относится к работе этой группы.",

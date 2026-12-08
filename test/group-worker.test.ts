@@ -23,7 +23,7 @@ test("worker delivers only its completed turn into the bound forum topic",async(
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  const events:any[]=[{type:"client/turn/requested",data:{requestId:"B",initiator:"agent",senderThreadId:"thr_sender"},
    seq:1,scope:{kind:"thread"}}];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
@@ -44,7 +44,7 @@ test("worker delivers only its completed turn into the bound forum topic",async(
  await tick();
  assert.equal(rows.has("group:in:5:8"),false);
  assert.equal(rows.get("group:receipt:5:8").state,"done");
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  assert.equal(rows.has("group:in:5:8"),false);
  await tick();
  assert.deepEqual(sent,[[-1001,{chat_id:-1001,message_thread_id:3,reply_parameters:{message_id:10,allow_sending_without_reply:false},text:"answer [лист](/макет\n• По просьбе Миры уточнили сроки)",parse_mode:"HTML",link_preview_options:{is_disabled:true}}]]);
@@ -71,7 +71,7 @@ test("a private project and another topic cannot claim the same group thread",()
  bindGroupTopic(store,{...policy,revision:"unused"},"group-project");
  assert.equal(rows.get("group:policy:-1001:3").revision,"one");
  const cutoff=rows.get("group:policy:-1001:3").acceptAfterSecond;
- const message={message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},reply_to_message:{from:{id:5}},message_thread_id:3,text:"Q"};
+ const message={message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},reply_to_message:{from:{id:5}},is_topic_message:true,message_thread_id:3,text:"Q"};
  for(const date of [undefined,cutoff-1,cutoff]) assert.equal(acceptGroupUpdate(store,{update_id:9,message:{...message,date}},7,5),false);
  assert.equal(acceptGroupUpdate(store,{update_id:9,message:{...message,date:cutoff+1}},7,5),true);
  store.del("group:policy:-1001:3");
@@ -88,7 +88,7 @@ test("pending group updates cross decimal boundaries in Telegram order",async()=
   store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",ownerOnly:true,requireMention:false});
-  for (const id of [99,100]) assert.ok(acceptGroupUpdate(store,{update_id:id,message:{message_id:id,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:String(id)}},7,5));
+  for (const id of [99,100]) assert.ok(acceptGroupUpdate(store,{update_id:id,message:{message_id:id,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:String(id)}},7,5));
   const sent:string[]=[];
   const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async()=>[]},send:async(q:any)=>{sent.push(q.input[0].text);}}};
   await processGroupInputs(store,sdk as any,7,5,()=>async()=>{throw Error("unexpected delivery");},new AbortController().signal);
@@ -106,7 +106,7 @@ test("topic context is passive, scoped, editable and usable only by selected cal
   let updateId=0;
   function post(id:number,sender:number,text:string,topic=3,edit=false) {
     return acceptGroupUpdate(store,{update_id:++updateId,[edit?"edited_message":"message"]:{message_id:id,
-      date:Math.floor(Date.now()/1000)+2,from:{id:sender},chat:{id:-1001,type:"supergroup"},message_thread_id:topic,
+      date:Math.floor(Date.now()/1000)+2,from:{id:sender},chat:{id:-1001,type:"supergroup"},is_topic_message:true,message_thread_id:topic,
       text,entities:text.startsWith("@bot")?[{type:"mention",offset:0,length:4}]:[]}},8,5);
   }
   assert.equal(post(1,9,"другая тема",4),false);
@@ -137,9 +137,9 @@ test("only an authorized voice reply is transcribed and queued with the chosen T
  store.put("group:thread:group","group:policy:-111:3");
  store.put("group:policy:-111:3",{chatId:-111,topicId:3,threadId:"group",botId:5,botUsername:"bot",
   ownerOnly:true,allowedSenderIds:[],requireMention:true,ownerWithoutMention:false,includeTopicContext:true,ownerId:8});
- const reply={message_id:12,message_thread_id:3,from:{id:5},chat,document:{file_name:"first.pdf"}};
+ const reply={message_id:12,is_topic_message:true,message_thread_id:3,from:{id:5},chat,document:{file_name:"first.pdf"}};
  function voice(id:number,user:number,target?:typeof reply) {
-  return acceptGroupUpdate(store,{update_id:id,message:{chat,date:20,message_id:id,message_thread_id:3,
+  return acceptGroupUpdate(store,{update_id:id,message:{chat,date:20,message_id:id,is_topic_message:true,message_thread_id:3,
    from:{id:user},reply_to_message:target,voice:{file_id:"audio",duration:3,file_size:30}}},8,5);
  }
  assert.equal(voice(20,9,reply),false);
@@ -167,7 +167,7 @@ test("a queued Telegram request cannot follow its thread into another group proj
     requireMention:false,ownerOnly:true,revision:"original"},"original-group");
   store.put("group:project:other-group",true);
   const update={update_id:42,message:{message_id:42,date:Math.floor(Date.now()/1000)+2,
-    chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"prepare a PDF"}};
+    chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"prepare a PDF"}};
   assert.ok(acceptGroupUpdate(store,update,7,5));
   const sdk={threads:{get:async()=>({id:"t",projectId:"other-group",visibility:"visible"})}};
   await processGroupInputs(store,sdk as any,7,5,()=>{throw Error("unexpected delivery");},new AbortController().signal);
@@ -229,7 +229,7 @@ test("an ordinary group turn that answers NO_REPLY stays silent in text, but the
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"через 5 минут проверь, только если срок прошёл"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"через 5 минут проверь, только если срок прошёл"}},7,5));
  const events:any[]=[];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
  send:async(q:any)=>{
@@ -340,8 +340,8 @@ test("addressed group messages preserve text, photo and opaque HTML with optiona
       source++;
       const attachment=ext==="html"?{document:{file_id:"h"+source,file_name:"нейтральный.html",mime_type:"text/html",file_size:data.length}}
         : ext==="png"?{photo:[{file_id:"p"+source,file_size:pixel.length}]}:{text:caption};
-      const message={chat,date:Math.floor(Date.now()/1000)+5,message_thread_id:3,message_id:source,from:{id:7},...attachment,
-        ...(caption && ext!=="text" && {caption}),reply_to_message:{chat,message_thread_id:3,message_id:10,from:{id:5}}};
+      const message={chat,date:Math.floor(Date.now()/1000)+5,is_topic_message:true,message_thread_id:3,message_id:source,from:{id:7},...attachment,
+        ...(caption && ext!=="text" && {caption}),reply_to_message:{chat,is_topic_message:true,message_thread_id:3,message_id:10,from:{id:5}}};
       const before=sent.length;
       answer=[caption ?? (ext==="html" ? "Прочитал файл." : undefined),ext==="png"?"[Фото]("+png+")":undefined].filter(Boolean).join("\n");
       assert.ok(acceptGroupUpdate(store,{update_id:source,message},7,5));
@@ -362,9 +362,9 @@ test("addressed group messages preserve text, photo and opaque HTML with optiona
       if (caption) assert.ok(currentInput.some(input=>input.text?.includes(caption)));
     }
     const n=sent.length;
-    const unauthorized={chat,date:Math.floor(Date.now()/1000)+5,message_thread_id:3,message_id:++source,from:{id:9},
+    const unauthorized={chat,date:Math.floor(Date.now()/1000)+5,is_topic_message:true,message_thread_id:3,message_id:++source,from:{id:9},
       document:{file_id:"wrong",file_name:"private.html",mime_type:"text/html"},
-      reply_to_message:{chat,message_thread_id:3,message_id:10,from:{id:5}}};
+      reply_to_message:{chat,is_topic_message:true,message_thread_id:3,message_id:10,from:{id:5}}};
     assert.equal(acceptGroupUpdate(store,{update_id:source,message:unauthorized},7,5),false);
     await tick();
     assert.equal(sent.length,n);
@@ -423,7 +423,7 @@ for (const kind of ["photo","document"] as const) test(`forum ${kind} album subm
         updateId:file.sourceUpdateId!,fileId:file.fileId,name:file.name,signal:native});
     });
     const message=(id:number,updateId:number)=>({update_id:updateId,message:{
-      date:Math.floor(now/1000),message_id:id,chat,message_thread_id:topic,from:{id:owner},
+      date:Math.floor(now/1000),message_id:id,chat,is_topic_message:true,message_thread_id:topic,from:{id:owner},
       media_group_id:"test-album",
       ...(kind==="photo"?{photo:[{file_id:id===22?"other":"repeat",width:20,height:20}]}:
         {document:{file_id:id===22?"other":"repeat",file_name:"same.txt",mime_type:"text/plain"}}),
@@ -434,7 +434,7 @@ for (const kind of ["photo","document"] as const) test(`forum ${kind} album subm
     now+=2700;
     assert.ok(acceptGroupUpdate(store,message(22,102),owner,bot));
     assert.ok(acceptGroupUpdate(store,{update_id:111,message:{date:Math.floor(now/1000),message_id:30,
-      chat,message_thread_id:topic,from:{id:owner},text:"Adjacent text"}},owner,bot));
+      chat,is_topic_message:true,message_thread_id:topic,from:{id:owner},text:"Adjacent text"}},owner,bot));
     now+=3000;
     await tick();await tick();await tick();
     assert.equal(dispatches.length,1);
@@ -490,13 +490,13 @@ test("a group message that arrives while the thread works joins the running turn
  const sent:any[]=[];
  const tick=()=>processGroupInputs(store,sdk as any,7,5,id=>async <T>(_m:string,p:any)=>{if(_m==="setMessageReaction")return {} as T;sent.push([p.reply_parameters?.message_id,p.text]);return {} as T},new AbortController().signal);
  if (starter==="person") {
-   assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"долгая задача"}},7,5));
+   assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"долгая задача"}},7,5));
    await tick();
  }
  event("client/turn/requested",{requestId:"B",initiator:"agent",senderThreadId:"thr_sender"},"r1");
  event("turn/input/accepted",{clientRequestId:"B"},"r1");
  status="active";
- assert.ok(acceptGroupUpdate(store,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"а сколько времени?"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"а сколько времени?"}},7,5));
  await tick(); await tick(); await tick();
  assert.equal(sends.at(-1).mode,"steer-if-active");
  assert.deepEqual(sent.sort(),starter==="person" ? [[10,"долгий ответ"],[11,"быстрый ответ"]] : [[11,"быстрый ответ"]]);
@@ -533,7 +533,7 @@ test("independent group inputs share a final only for the same author and topic"
    },new AbortController().signal);
    for (const [message,sender] of [[10,7],[11,secondSender]]) {
      assert.ok(acceptGroupUpdate(store,{update_id:message,message:{message_id:message,chat:{type:"supergroup",id:-1001},
-       from:{id:sender},message_thread_id:3,text:"@bot вопрос",entities:[{type:"mention",offset:0,length:4}]}},7,5));
+       from:{id:sender},is_topic_message:true,message_thread_id:3,text:"@bot вопрос",entities:[{type:"mention",offset:0,length:4}]}},7,5));
      await tick();
    }
    await tick();
@@ -575,7 +575,7 @@ test("С105: a message the bot already replied to is neither given again nor cal
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  let sends=0;
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible",status:"idle"}),
    events:{list:async()=>[]},send:async()=>{sends++;}}};
@@ -608,7 +608,7 @@ test("a message the thread never took up is given once more, then closed with an
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  let sends=0;
  // The thread accepts the message but never starts a turn for it, and stays idle.
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible",status:"idle"}),
@@ -680,7 +680,7 @@ test("0.9.66: the agent already wrote into this topic during the turn — the fi
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  const events:any[]=[];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
  send:async(q:any)=>{
@@ -817,7 +817,7 @@ test("a plugin veto requests only the finished result once and settles the origi
    },new AbortController().signal,undefined,undefined,undefined,false,undefined,undefined,undefined,undefined,undefined,undefined,
      ()=>delivered.map(()=>({message:20,replyTo:10})));
    assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},
-     from:{id:7},message_thread_id:3,text:"Как дела?"}},7,5));
+     from:{id:7},is_topic_message:true,message_thread_id:3,text:"Как дела?"}},7,5));
    await tick();
    assert.deepEqual(delivered,labelled ? [[10,"Проверяю"]] : []);
    await tick();
@@ -892,7 +892,7 @@ test("0.9.77: a message the agent wrote before working on is interim — not the
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"посчитай"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"посчитай"}},7,5));
  const events:any[]=[];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
  send:async(q:any)=>{
@@ -920,7 +920,7 @@ test("0.9.67: an interim message the agent sent («взял») never hides the t
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  const events:any[]=[];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
  send:async(q:any)=>{
@@ -949,7 +949,7 @@ test("0.9.70: the final answer is hidden only by an exact repeat sent in this ve
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  const events:any[]=[];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
  send:async(q:any)=>{
@@ -975,7 +975,7 @@ test("0.9.70: on the employee's pause a waiting message shows no «thinking» li
  store.put("group:project:group-project",true);
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},message_thread_id:3,text:"Q"}},7,5));
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Q"}},7,5));
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async()=>[]},send:async()=>{}}};
  const out:any[]=[];
  const tick=()=>processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{if(m!=="setMessageReaction")out.push([m,p]);return {message_id:99} as T},
@@ -1128,7 +1128,7 @@ test("0.9.77: «отвечаю сам» — a message nobody addressed gets no �
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:mode==="mention",ownerOnly:false});
  store.put("rights:5:access",[{id:9,name:"Анна"}]);
- const accepted=acceptGroupUpdate(store as any,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},message_thread_id:3,text,
+ const accepted=acceptGroupUpdate(store as any,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},is_topic_message:true,message_thread_id:3,text,
    ...(mode==="mention" && {entities:[{type:"mention",offset:0,length:4}]})}},7,5);
  assert.ok(accepted,mode);
  const events:any[]=[];
@@ -1183,7 +1183,7 @@ test("0.9.77 review: a person's message joining the owner's running turn marks t
  store.put("group:thread:t","group:policy:-1001:3");
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:true,ownerOnly:false});
  store.put("rights:5:access",[{id:9,name:"Анна"}]);
- assert.ok(acceptGroupUpdate(store as any,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},message_thread_id:3,
+ assert.ok(acceptGroupUpdate(store as any,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},is_topic_message:true,message_thread_id:3,
    text:"@bot напиши в группу Склад",entities:[{type:"mention",offset:0,length:4}]}},7,5));
  const events:any[]=[{type:"turn/started",data:{},seq:1,scope:{kind:"turn",turnId:"T-owner"}}];
  let markedBeforeSend:unknown;
@@ -1194,7 +1194,7 @@ test("0.9.77 review: a person's message joining the owner's running turn marks t
  assert.equal(markedBeforeSend,9);
  // A person with access joining after a stranger does not raise the turn back.
  rows.set("group:turn-mixed:t:T-owner",31);
- assert.ok(acceptGroupUpdate(store as any,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},message_thread_id:3,
+ assert.ok(acceptGroupUpdate(store as any,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},is_topic_message:true,message_thread_id:3,
    text:"@bot и ещё",entities:[{type:"mention",offset:0,length:4}]}},7,5));
  await processGroupInputs(store as any,sdk as any,7,5,()=>async <T>()=>({message_id:1} as T),new AbortController().signal);
  assert.equal(rows.get("group:turn-mixed:t:T-owner"),31,"the least trusted stays");

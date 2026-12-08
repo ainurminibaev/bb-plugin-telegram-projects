@@ -48,7 +48,7 @@ export type GroupTopicPolicy = {
   requireMention: boolean;
   /** С74: bots of known agents of the organization, taken like people. */
   agentBots?: number[];
-  /** С55: the owner's message reaches the agent without a mention (default on); the agent decides whether it is meant for it. */
+  /** С55: the owner's message reaches the agent without a mention only when opted in; the agent decides whether it is meant for it. */
   ownerWithoutMention?: boolean;
   addressName?: string;
   allowedSenderIds?: number[];
@@ -136,7 +136,7 @@ function originalPerson(message:any) {
 
 function sameTopicReply(message:any, policy:GroupTopicPolicy) {
   const reply=message.reply_to_message;
-  return reply?.chat?.id===policy.chatId && (reply.message_thread_id??0)===policy.topicId &&
+  return reply?.chat?.id===policy.chatId && messageTopic(reply)===policy.topicId &&
     Number.isSafeInteger(reply.message_id) && reply.message_id>0 && reply.message_id<message.message_id &&
     reply.message_id!==policy.topicId;
 }
@@ -177,10 +177,9 @@ function contextMediaForReply(store:Store, policy:GroupTopicPolicy, lines:TopicL
   return people.size===1 && files.length===1 ? {file:files[0]} : {ambiguous:true};
 }
 
-/** The topic of a group message: in a forum General is 0 (a reply there may carry a thread id that is no topic). */
+/** In groups, a thread ID without the topic flag belongs to a reply chain, not a bound topic. */
 export function messageTopic(m: any): number {
-  if (m?.chat?.is_forum === true) return m.is_topic_message === true ? (m.message_thread_id ?? 0) : 0;
-  return m?.message_thread_id ?? 0;
+  return m?.chat?.type === "private" || m?.is_topic_message === true ? (m.message_thread_id ?? 0) : 0;
 }
 
 export type Ingress =
@@ -245,7 +244,7 @@ export function routeUpdate(
     // Agents in chats: with another agent of the organization here, the owner's message without a mention goes only
     // to the topic's leader; an agent that leads by an explicit choice also hears people without a mention.
     const ownerUnaddressed=group.requireMention && !addressed && from.id===owner && group.leadMode!=="mention" &&
-      group.ownerWithoutMention!==false && !toSomeoneElse && !repliesToDifferentBot && !group.ownerSharedProject;
+      group.ownerWithoutMention===true && !toSomeoneElse && !repliesToDifferentBot && !group.ownerSharedProject;
     const leaderUnaddressed=group.requireMention && !addressed && !ownerUnaddressed && group.leadMode==="lead" &&
       group.leadExplicit===true && !from.is_bot && personForwardOrOwn(m) && !toSomeoneElse && !repliesToDifferentBot &&
       !group.ownerSharedProject;
@@ -260,7 +259,7 @@ export function routeUpdate(
     } : undefined;
     if (!useFastDecide && group.requireMention && !ownerUnaddressed && !leaderUnaddressed && (!addressed || repliesToDifferentBot)) return {kind: "ignore"};
     const reply = m.reply_to_message;
-    const sameTopic = reply?.chat?.id === group.chatId && (reply.message_thread_id ?? 0) === topicId;
+    const sameTopic = reply?.chat?.id === group.chatId && messageTopic(reply) === topicId;
     const repliedToMessage = sameTopic && reply.message_id !== topicId;
     // С81: only which message it answers — the number, chat and topic; the agent reads the text itself when it needs it.
     const target = repliedToMessage && Number.isSafeInteger(reply.message_id) ? {
@@ -516,7 +515,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
     // Retain Telegram's copy of an answered message for lookup if it predates the archive.
     if (Number.isSafeInteger(replyId)) {
       const quoted=String(message.reply_to_message?.text ?? message.reply_to_message?.caption ?? "").trim();
-      if (quoted && message.reply_to_message.chat?.id===chatId && (message.reply_to_message.message_thread_id??0)===topicId)
+      if (quoted && message.reply_to_message.chat?.id===chatId && messageTopic(message.reply_to_message)===topicId)
         store.put(`reply:quote:${chatId}:${replyId}`,{t:quoted,original:message.reply_to_message.text ?? message.reply_to_message.caption,at:Date.now()});
     }
     if (file && message.document?.mime_type==="application/pdf" && Number.isSafeInteger(replyId) &&
@@ -570,7 +569,9 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
         accepted=true;
         return;
       }
-      const standalone=file && !explicitlyAddressed && !message.caption?.trim();
+      // A file accepted by the С55 opt-in is an input, not a passive attachment for a possible future turn.
+      const standalone=file && !explicitlyAddressed && !message.caption?.trim() &&
+        !(route.kind==="group" && route.ownerUnaddressed);
       if (sourceAlbumKey && file) {
         const sender=message.from;
         if (!sender || sender.is_bot || message.sender_chat || message.business_connection_id ||
@@ -680,7 +681,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
     if (topicName) route.ownText ??= route.text;
     if (topicName) route.text="Название темы Telegram (справочные данные): "+JSON.stringify(topicName)+"\n"+route.text;
     const reply=message.reply_to_message;
-    if (reply?.from?.id===botId && reply.chat?.id===chatId && (reply.message_thread_id??0)===topicId) {
+    if (reply?.from?.id===botId && reply.chat?.id===chatId && messageTopic(reply)===topicId) {
       const pdf=store.get<{owner:number;threadId:string;path:string;sha256:string;fileId:string}>(
         `group:pdf:${botId}:${chatId}:${topicId}:${reply.message_id}`);
       if (pdf?.owner===owner && pdf.threadId===policy.threadId && pdf.fileId===reply.document?.file_id)
@@ -736,6 +737,8 @@ export function unboundAddressedGroupMessage(store: Store, update: any, botId: n
   if (m.from.is_bot && !agentBots(store).includes(m.from.id)) return;
   const topicId = m.is_topic_message ? (m.message_thread_id ?? 0) : 0;
   if (store.get(`group:policy:${m.chat.id}:${topicId}`)) return;
+  // Д1: a group waiting for owner approval or denied by the owner stays silent on mentions.
+  if (store.get(`rights:${botId}:pending-group:${m.chat.id}`)) return;
   const member = store.get<{title?: string}>(`visibility:${botId}:group:${m.chat.id}`);
   if (!member) return;
   const text = m.text ?? m.caption ?? "";

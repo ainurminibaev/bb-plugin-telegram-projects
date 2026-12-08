@@ -67,10 +67,11 @@ export function archiveRow(update:any):ArchiveRow|undefined {
   if (!text && !file) return;
   const markdown=entitiesToMarkdown(text,m.entities ?? m.caption_entities) ?? null;
   // A voice message is archived at once; its transcript is added when the bridge has it.
-  return {chat:m.chat.id,topic:m.is_topic_message ? (m.message_thread_id ?? 0) : 0,message:m.message_id,date:m.date,
+  const topic=m.is_topic_message === true ? (m.message_thread_id ?? 0) : 0;
+  return {chat:m.chat.id,topic,message:m.message_id,date:m.date,
     sender:Number.isSafeInteger(sender?.id) ? sender.id : 0,senderName:String(senderName).slice(0,128),
     chatType:String(m.chat.type ?? ""),chatTitle:String(m.chat.title ?? senderName ?? "").slice(0,128),
-    replyTo:Number.isSafeInteger(m.reply_to_message?.message_id) && m.reply_to_message.message_id!==m.message_thread_id ? m.reply_to_message.message_id : null,
+    replyTo:Number.isSafeInteger(m.reply_to_message?.message_id) && m.reply_to_message.message_id!==topic ? m.reply_to_message.message_id : null,
     album:typeof m.media_group_id==="string" ? m.media_group_id : null,
     fileId:file?.fileId??null,fileName:file?.fileName??null,fileKind:file?.fileKind??null,fileSize:file?.fileSize??null,text,markdown};
 }
@@ -134,7 +135,7 @@ function toResult(r:any,full:boolean) {
         link:String(r.chat).startsWith("-100") && r.message>0 ? `https://t.me/c/${String(r.chat).slice(4)}/${r.topic ? r.topic+"/" : ""}${r.message}` : undefined};
 }
 
-export function openArchive(db:Database) {
+export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boolean=()=>true) {
   db.exec(`CREATE TABLE IF NOT EXISTS archive(
       bot INTEGER NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, message INTEGER NOT NULL, date INTEGER NOT NULL,
       sender INTEGER NOT NULL, sender_name TEXT NOT NULL, chat_type TEXT NOT NULL, chat_title TEXT NOT NULL,
@@ -173,11 +174,13 @@ export function openArchive(db:Database) {
   return {
     record(bot:number,update:any) {
       const row=archiveRow(update);
-      if (row) upsert.run({bot,markdown:null,...row,search:searchText(row.text+" "+(row.fileName??""),row.senderName)});
+      if (!row || !mayRecord(bot,row.chat)) return;
+      upsert.run({bot,markdown:null,...row,search:searchText(row.text+" "+(row.fileName??""),row.senderName)});
       return row;
     },
     /** The bridge's transcript of a voice message: kept with the message and searchable. */
     transcript(bot:number,chat:number,message:number,transcript:string) {
+      if (!mayRecord(bot,chat)) return false;
       const row=db.prepare("SELECT text,file_name,sender_name FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as
         {text:string;file_name:string|null;sender_name:string}|undefined;
       if (!row) return false;
@@ -194,7 +197,7 @@ export function openArchive(db:Database) {
     reaction(bot:number,update:any) {
       const r=update?.message_reaction;
       const user=r?.user;
-      if (!r || !user || user.is_bot || !Number.isSafeInteger(r.chat?.id) || !Number.isSafeInteger(r.message_id)) return false;
+      if (!r || !user || user.is_bot || !Number.isSafeInteger(r.chat?.id) || !Number.isSafeInteger(r.message_id) || !mayRecord(bot,r.chat.id)) return false;
       const own=db.prepare("SELECT 1 FROM archive WHERE bot=? AND chat=? AND message=? AND sender=?").get(bot,r.chat.id,r.message_id,bot);
       if (!own) return false;
       const kinds=(Array.isArray(r.new_reaction) ? r.new_reaction : []).map((x:any)=>
@@ -322,7 +325,7 @@ export function openArchive(db:Database) {
       let added=0;
       db.transaction(()=>{
         for (const h of items) {
-          if (!h.text || !Number.isSafeInteger(h.id) || !Number.isSafeInteger(h.date)) continue;
+          if (!h.text || !Number.isSafeInteger(h.id) || !Number.isSafeInteger(h.date) || !mayRecord(bot,h.chat)) continue;
           if (exists.get(bot,h.chat,h.date,h.sender,h.text,-h.id)) continue;
           const type=String(h.chat).startsWith("-100") ? "supergroup" : h.chat<0 ? "group" : "private";
           added+=insert.run(bot,h.chat,h.topic,-h.id,h.date,h.sender,h.name.slice(0,128),type,(h.title ?? h.name).slice(0,128),

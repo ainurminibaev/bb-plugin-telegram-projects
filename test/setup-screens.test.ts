@@ -41,12 +41,15 @@ test("one group fits one screen: every button shows its current value and no IDs
 test("a tap saves at once and the screen shows the new value",async()=>{
   const h=harness();
   assert.equal(await h.say(OWNER,"Мои группы"),true);
-  assert.match(visibleText(h.last("sendMessage")),/Склад — отвечаю всем/);
+  assert.match(visibleText(h.last("sendMessage")),/Склад — отвечаю только своим/);
   await h.tap(OWNER,`rs:g:${CHAT}`);
   let screen=h.last("editMessageText");
+  assert.match(visibleText(screen),/Обращаются: только кто может поручать/);
+  await h.tap(OWNER,`rs:w:${CHAT}`);
+  assert.equal(groupSettings(h.store as any,BOT,CHAT)!.who,"all");
+  screen=h.last("editMessageText");
   assert.match(visibleText(screen),/Обращаются: все участники/);
   assert.match(screen.text,/Все участники группы могут мне поручать/);
-  assert.doesNotMatch(visibleText(screen),/Остальным:/);
   await h.tap(OWNER,`rs:w:${CHAT}`);
   assert.equal(groupSettings(h.store as any,BOT,CHAT)!.who,"access");
   screen=h.last("editMessageText");
@@ -66,13 +69,35 @@ test("a tap saves at once and the screen shows the new value",async()=>{
     assert.doesNotMatch(String(x.text),/-?100\d{6,}|версия/);
 });
 
+test("С55: «Поменять» switches the owner exception on and off for both install kinds", async () => {
+  const chat = -1021;
+  for (const kind of ["employee", "assistant"]) {
+    const h = harness();
+    h.store.put("rights:install-kind", kind);
+    const toggle = () => h.last("editMessageText").reply_markup.inline_keyboard.flat()
+      .find((button: { callback_data?: string }) => button.callback_data === `rs:co:${chat}`);
+    await h.tap(OWNER, `rs:cd:${chat}`);
+    const change = h.last("editMessageText").reply_markup.inline_keyboard[0][0];
+    assert.equal(change.text, "Поменять");
+    await h.tap(OWNER, change.callback_data);
+    assert.match(h.last("editMessageText").text, /по отметке или ответу на моё сообщение/);
+    assert.equal(toggle().text, "Владельцу без отметки: выкл");
+    await h.tap(OWNER, toggle().callback_data);
+    assert.equal(groupSettings(h.store, BOT, chat)?.ownerNoMention, true);
+    assert.equal(toggle().text, "Владельцу без отметки: вкл");
+    await h.tap(OWNER, toggle().callback_data);
+    assert.equal(groupSettings(h.store, BOT, chat)?.ownerNoMention, false);
+    assert.equal(toggle().text, "Владельцу без отметки: выкл");
+  }
+});
+
 test("a Codex employee may open its group to all members like any employee",async()=>{
   const h=harness("codex");
   await h.tap(OWNER,`rs:g:${CHAT}`);
   assert.doesNotMatch(h.last("editMessageText").text,new RegExp(CODEX_LOCK.slice(0,30)));
-  assert.match(visibleText(h.last("editMessageText")),/Обращаются: все участники/);
+  assert.match(visibleText(h.last("editMessageText")),/Обращаются: только кто может поручать/);
   await h.tap(OWNER,`rs:w:${CHAT}`);
-  assert.equal(groupSettings(h.store as any,BOT,CHAT)!.who,"access");
+  assert.equal(groupSettings(h.store as any,BOT,CHAT)!.who,"all");
 });
 
 test("only people with access who administer the group can open its settings",async()=>{
@@ -116,9 +141,9 @@ test("the owner is told once, in plain words, what happens if nothing is changed
   const notes=h.sent.filter(x=>x.method==="sendMessage");
   assert.equal(notes.length,1);
   assert.equal(notes[0].chat_id,OWNER,"the inviter cannot give tasks, so the owner is told");
-  assert.match(notes[0].text,/^Меня добавили в «Склад»\. Если ничего не менять: отвечаю всем участникам, когда меня отметят или ответят мне; память только этой группы\./);
+  assert.match(notes[0].text,/^Подключился к «Склад»: отвечаю только вам, когда меня отметят или ответят мне; память только этой группы\./);
   assert.match(notes[0].text,/сделайте меня администратором группы/);
-  assert.deepEqual(notes[0].reply_markup.inline_keyboard[0].map((b:any)=>b.text),["Изменить (3 вопроса)","Оставить так"]);
+  assert.deepEqual(notes[0].reply_markup.inline_keyboard[0].map((b:any)=>b.text),["Поменять"]);
 });
 
 test("the welcome tells the owner what to do next",()=>{

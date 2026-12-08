@@ -34,3 +34,23 @@ test("a basic group turned into a supergroup keeps its thread, settings and save
     text:"@bot привет",entities:[{type:"mention",offset:0,length:4}]}};
   assert.equal(acceptGroupUpdate(store as any,u,OWNER,BOT),true,"the owner is answered in the General topic");
 });
+
+test("a group remains under moderation when upgraded, and the original approval still works", async () => {
+  const {groupOnModeration,pendingGroupKey}=await import("../rights");
+  const {handleSetupUpdate}=await import("../setup-screens");
+  const store=memoryStore() as unknown as import("../model").Store;
+  const oldChat=-901,newChat=-100902;
+  store.put(pendingGroupKey(BOT,oldChat),{chat:oldChat,title:"Fixture",inviterId:OWNER,inviterName:"Owner",
+    date:1,seesAll:true,status:"configuring"});
+  migrateGroupChat(store,BOT,oldChat,newChat);
+  assert.equal(groupOnModeration(store,BOT,newChat),true);
+  const confirmed:number[]=[];
+  await handleSetupUpdate({store,bot:BOT,owner:OWNER,zones:[],role:"",
+    tg:()=> (async()=>true) as import("../model").Telegram,
+    onApproveGroup:async ({chat})=>{confirmed.push(chat);}},
+    {callback_query:{id:"fixture",data:`rs:cf:${oldChat}`,from:{id:OWNER},
+      message:{message_id:1,chat:{id:OWNER,type:"private"}}}});
+  assert.deepEqual(confirmed,[newChat]);
+  assert.equal(groupOnModeration(store,BOT,newChat),false);
+  assert.equal(groupOnModeration(store,BOT,oldChat),true,"delayed updates with the old ID are not archived");
+});

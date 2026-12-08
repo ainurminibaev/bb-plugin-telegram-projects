@@ -1,5 +1,6 @@
 import type {Store} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
+import {pendingGroupKey} from "./rights";
 
 // A basic Telegram group becomes a supergroup with a new chat ID, for example when topics are
 // turned on. The bridge moves the group to the new ID: bindings and their threads, group settings
@@ -56,6 +57,9 @@ export function migrateGroupChat(store:Store,bot:number,from:number,to:number) {
     store.del(`group:context:${from}:0`);
     const settings=store.get(`rights:${bot}:group:${from}`);
     if (settings!==undefined && store.get(`rights:${bot}:group:${to}`)===undefined) store.put(`rights:${bot}:group:${to}`,settings);
+    const pending=store.get<Record<string,unknown>>(pendingGroupKey(bot,from));
+    if (pending && !store.get(pendingGroupKey(bot,to))) store.put(pendingGroupKey(bot,to),{...pending,chat:to});
+    // Keep the old record too: delayed updates addressed to the old ID must not enter the archive.
     // The same people, the same group: never an automatic announcement after a move.
     if (store.get(`rights:${bot}:announced:${to}`)===undefined) store.put(`rights:${bot}:announced:${to}`,"migrated");
     store.put(`group:migrated:${from}`,to);

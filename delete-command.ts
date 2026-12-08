@@ -30,24 +30,29 @@ export function deleteLog(store:Store,bot:number,entry:{thread:string;chat:numbe
  * Whose word the current turn carries: only a turn a Telegram message started (the owner's message or his «да»
  * answer) has an author; a turn begun from BB (a task, a schedule, another thread) has none.
  */
-export function authorOfTurn(store:Store,threadId:string,turnId:string|undefined,ownerChatOwner?:number) {
+export function starterOfTurn(store:Store,threadId:string,turnId:string|undefined,ownerChatOwner?:number) {
   const routes=new ReplyRoutes(store);
   const route=turnId ? routes.destination(threadId,turnId) : undefined;
   if (route?.kind!=="telegram" || routes.hasForwardedInput(threadId,turnId)) return undefined;
-  // The author of the very message that started this turn — a later message joining it (the owner writing while a
-  // guest's turn runs) never lends its author to the turn (0.9.77 review).
   const updateId=(route as {updateId?:number}).updateId;
-  const author=(updateId!==undefined ? store.get<number>(turnAuthorKey(threadId,updateId)) : undefined) ?? ownerChatOwner;
+  return (updateId!==undefined ? store.get<number>(turnAuthorKey(threadId,updateId)) : undefined) ?? ownerChatOwner;
+}
+
+export function authorOfTurn(store:Store,threadId:string,turnId:string|undefined,ownerChatOwner?:number) {
+  const author=starterOfTurn(store,threadId,turnId,ownerChatOwner);
+  if (author===undefined || !turnId) return undefined;
   // Someone else's message joined this turn: the turn's rights are the least trusted of those in it (С112).
-  const joined=store.get<number>(turnMixedKey(threadId,turnId!));
+  const joined=store.get<number>(turnMixedKey(threadId,turnId));
   return joined!==undefined && joined!==author ? joined : author;
 }
 export const turnParticipantsKey=(thread:string,turn:string)=>`group:turn-participants:${thread}:${turn}`;
-export function sendParticipants(store:Store,thread:string,turn:string|undefined) {
+export function sendParticipants(store:Store,thread:string,turn:string|undefined,ownerChatOwner?:number) {
   if (!turn) return [];
   const route=new ReplyRoutes(store).destination(thread,turn);
   if (route?.kind!=="telegram" || !("updateId" in route) || typeof route.updateId!=="number") return [];
-  const first=store.get<number>(turnAuthorKey(thread,route.updateId));
+  // The owner's private bridge route does not record a group author; the addressed private chat identifies them.
+  const first=store.get<number>(turnAuthorKey(thread,route.updateId)) ??
+    (route.chatId===ownerChatOwner ? ownerChatOwner : undefined);
   if (first===undefined) return [];
   const mixed=store.get<number>(turnMixedKey(thread,turn));
   return [...new Set([first,...store.get<number[]>(turnParticipantsKey(thread,turn)) ?? [],...(mixed===undefined ? [] : [mixed])])];

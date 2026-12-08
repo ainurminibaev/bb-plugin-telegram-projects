@@ -2,11 +2,12 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { GroupTopicPolicy } from "./ingress";
 import { groupMemory } from "./archive-access";
 import { privacyKey } from "./group-visibility";
+import { currentGroup } from "./group-migration";
 import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
 import {
-  accessList, activeGroupSettings, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess,
-  type GroupSettings, type MembersMode,
+  accessList, activeGroupSettings, installKind, defaultGroupSettings, groupSettings, groupWorkingTools, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess,
+  pendingGroupKey, type GroupSettings, type MembersMode,
 } from "./rights";
 
 /**
@@ -15,6 +16,18 @@ import {
  */
 type Membership = { chat: number; title: string; administrator: boolean; inviter?: number; event: number };
 type Button = { text: string; callback_data?: string; url?: string };
+export type PendingGroupApproval = {
+  chat: number;
+  title: string;
+  inviterId: number;
+  inviterName: string;
+  date: number;
+  seesAll: boolean;
+  status: "pending" | "configuring" | "denied";
+};
+
+export {pendingGroupKey} from "./rights";
+
 export type SetupContext = {
   store: Store;
   sdk?: Pick<BbPluginApi["sdk"], "threads">;
@@ -26,6 +39,8 @@ export type SetupContext = {
   zones: string[];
   /** One line of the employee's role; empty for a personal assistant. */
   role: string;
+  /** Д1: invoked when the owner approves a group where an approved user added the bot. */
+  onApproveGroup?: (pending: PendingGroupApproval) => Promise<void>;
 };
 
 const memberships = (store: Store, bot: number) =>
@@ -37,6 +52,7 @@ const WHO_LINE = { access: "только те, кто может мне пору
 const WHO_BUTTON = { access: "Обращаются: только кто может поручать", all: "Обращаются: все участники" } as const;
 const REPLY_LINE = { mention: "когда меня отметили или ответили мне", auto: "сам, когда это уместно" } as const;
 const REPLY_BUTTON = { mention: "Отвечаю: когда отметили", auto: "Отвечаю: сам, когда уместно" } as const;
+const ownerNoMentionButton = (s: GroupSettings) => `Владельцу без отметки: ${s.ownerNoMention === true ? "вкл" : "выкл"}`;
 const MEMBERS_LINE: Record<MembersMode, string> = { silent: "не отвечаю", read: "отвечаю и смотрю данные", propose: "отвечаю, смотрю данные и предлагаю действия" };
 const MEMBERS_BUTTON: Record<MembersMode, string> = { silent: "Остальным: не отвечаю", read: "Остальным: отвечаю и смотрю данные", propose: "Остальным: ещё предлагаю действия" };
 const MEMBERS_HINT: Record<MembersMode, string> = {
@@ -117,7 +133,7 @@ export function groupScreen(title: string, chat: number, s: GroupSettings, lock?
     `Группа «${title}»`,
     "Ко мне обращаются: " + WHO_LINE[who],
     "Отвечаю: " + REPLY_LINE[s.reply],
-    ...(s.reply === "mention" ? ["Владельцу: " + (s.ownerNoMention === false ? "тоже только по отметке" : "отвечаю и без отметки, когда реплика мне")] : []),
+    ...(s.reply === "mention" ? ["Владельцу: " + (s.ownerNoMention === true ? "отвечаю и без отметки, когда реплика мне" : "по отметке или ответу на моё сообщение, как всем")] : []),
     membersAreAccess ? "Все участники группы могут мне поручать." : "Остальным участникам: " + (who === "access" ? "не отвечаю, пока ко мне обращаются только те, кто может поручать" : MEMBERS_LINE[s.members]),
     ...(who === "all" && !membersAreAccess ? [MEMBERS_HINT[s.members]] : []),
     "Можно рассказывать: " + (s.zones.length ? s.zones.join(", ") : "всё, что относится к работе группы"),
@@ -128,7 +144,7 @@ export function groupScreen(title: string, chat: number, s: GroupSettings, lock?
   const rows: Button[][] = [
     [{ text: lock ? WHO_BUTTON.access + " 🔒" : WHO_BUTTON[s.who], callback_data: `rs:w:${chat}` }],
     [{ text: REPLY_BUTTON[s.reply], callback_data: `rs:r:${chat}` }],
-    ...(s.reply === "mention" ? [[{ text: s.ownerNoMention === false ? "Владелец: только по отметке" : "Владелец: и без отметки", callback_data: `rs:o:${chat}` }]] : []),
+    ...(s.reply === "mention" ? [[{ text: ownerNoMentionButton(s), callback_data: `rs:o:${chat}` }]] : []),
     ...(who === "all" && !membersAreAccess ? [[{ text: MEMBERS_BUTTON[s.members], callback_data: `rs:m:${chat}` }]] : []),
     [{ text: "Что можно рассказывать ›", callback_data: `rs:z:${chat}` }],
     [{ text: "✏️ Заметка", callback_data: `rs:n:${chat}` }],
@@ -157,30 +173,156 @@ export function noteScreen(chat: number) {
   };
 }
 
-/** Screen 3: to whoever added the bot if they can give it tasks, otherwise to the owner. */
+/** Short plain-Russian group choice line used on Step 2 and the final summary card. */
+export function shortGroupChoice(s: GroupSettings, locked?: "assistant") {
+  const who = s.who === "all" && !locked ? "отвечаю всем" : "отвечаю допущенным";
+  const reply = s.reply === "mention" ? "по отметке" : "по смыслу";
+  return `${who}, ${reply}${s.reply === "mention" && s.ownerNoMention === true ? "; владельцу можно без отметки" : ""}`;
+}
+
+/** Step 2 card: confirm current group settings or open toggles. */
+export function groupConfirmScreen(title: string, chat: number, s: GroupSettings, locked?: "assistant") {
+  return {
+    text: `Настройки группы «${title}»: ${shortGroupChoice(s, locked)}`,
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "Утвердить", callback_data: `rs:cf:${chat}` },
+        { text: "Поменять", callback_data: `rs:ce:${chat}` },
+      ]],
+    },
+  };
+}
+
+/** Final summary line after confirmation/reconfiguration; «Поменять» returns to the toggles later. */
+export function groupDoneScreen(title: string, chat: number, s: GroupSettings, locked?: "assistant") {
+  return {
+    text: `Группа «${title}»: ${shortGroupChoice(s, locked)}.`,
+    reply_markup: { inline_keyboard: [[{ text: "Поменять", callback_data: `rs:ce:${chat}` }]] },
+  };
+}
+
+/** Compact single-screen group toggles, reusable later from «Поменять». */
+export function compactGroupScreen(
+  _ctx: Pick<SetupContext, "store" | "bot">,
+  title: string,
+  chat: number,
+  s: GroupSettings,
+  opts: { locked?: "assistant" } = {},
+) {
+  const whoOpen = s.who === "all" && !opts.locked;
+  const whoLabel = whoOpen ? "все участники" : "только допущенные";
+  const replyLabel = s.reply === "mention" ? "по отметке или ответу на моё сообщение" : "по смыслу";
+  const rows: Button[][] = [];
+  if (!opts.locked) {
+    rows.push([{ text: whoOpen ? "Кто: все → допущенные" : "Кто: допущенные → все", callback_data: `rs:cw:${chat}` }]);
+  }
+  rows.push([{ text: s.reply === "mention" ? "Когда: по отметке → по смыслу" : "Когда: по смыслу → по отметке", callback_data: `rs:cr:${chat}` }]);
+  if (s.reply === "mention") rows.push([{ text: ownerNoMentionButton(s), callback_data: `rs:co:${chat}` }]);
+  const toolsLabel = groupWorkingTools(s) ? "вкл" : "выкл";
+  rows.push([{ text: `Рабочие инструменты: ${toolsLabel}`, callback_data: `rs:ct:${chat}` }]);
+  rows.push([{ text: "Готово", callback_data: `rs:cd:${chat}` }]);
+  return {
+    text: [`Группа «${title}»`, `• Кто обращается: ${whoLabel}`, `• Когда отвечаю: ${replyLabel}`,
+      `• Рабочие инструменты (каталог и браузер): ${toolsLabel}`].join("\n"),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function initNewGroupSettings(ctx: Pick<SetupContext, "store" | "bot">, chat: number): GroupSettings {
+  const existing = groupSettings(ctx.store, ctx.bot, chat);
+  if (existing) return existing;
+  const d = activeGroupSettings(ctx.store, ctx.bot, chat) ?? defaultGroupSettings();
+  if (installKind(ctx.store) === "employee") {
+    return saveGroupSettings(ctx.store, ctx.bot, chat, { who: d.who, reply: d.reply, members: d.members }, "мост при добавлении в группу");
+  }
+  return d;
+}
+
+/** Д1 Step 1: an approved person (not the owner) added the bot — ask owner [Одобрить] [Отклонить]. */
+export async function requestGroupApproval(
+  ctx: SetupContext,
+  pending: Omit<PendingGroupApproval, "status">,
+): Promise<boolean> {
+  const key = pendingGroupKey(ctx.bot, pending.chat);
+  const existing = ctx.store.get<PendingGroupApproval>(key);
+  if (existing && existing.status !== "denied" && existing.inviterId === pending.inviterId && existing.date === pending.date) {
+    return false;
+  }
+  initNewGroupSettings(ctx, pending.chat);
+  const record: PendingGroupApproval = { ...pending, status: "pending" };
+  ctx.store.put(key, record);
+  await ctx.tg(ctx.owner)("sendMessage", {
+    chat_id: ctx.owner,
+    text: `${pending.inviterName} добавил меня в группу «${pending.title}»`,
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "Одобрить", callback_data: `rs:ga:${pending.chat}` },
+        { text: "Отклонить", callback_data: `rs:gd:${pending.chat}` },
+      ]],
+    },
+  });
+  if (pending.inviterId !== ctx.owner) {
+    await ctx.tg(pending.inviterId)("sendMessage", {
+      chat_id: pending.inviterId,
+      text: "Я на модерации у владельца, подключусь после одобрения. Если что — пишите.",
+    }).catch(() => {});
+  }
+  return true;
+}
+
+/** Step 2 directly when the owner themselves adds the bot: confirm settings or change toggles before group intro. */
+export async function requestGroupSetup(
+  ctx: SetupContext,
+  pending: Omit<PendingGroupApproval, "status">,
+): Promise<boolean> {
+  const key = pendingGroupKey(ctx.bot, pending.chat);
+  const existing = ctx.store.get<PendingGroupApproval>(key);
+  if (existing?.status === "configuring" && existing.date === pending.date) {
+    return false;
+  }
+  const s = initNewGroupSettings(ctx, pending.chat);
+  const record: PendingGroupApproval = { ...pending, status: "configuring" };
+  ctx.store.put(key, record);
+  const lock = openGroupLock(ctx.store);
+  await ctx.tg(ctx.owner)("sendMessage", {
+    chat_id: ctx.owner,
+    ...groupConfirmScreen(pending.title, pending.chat, s, lock),
+  });
+  return true;
+}
+
+function markGroupAddedNotified(ctx: Pick<SetupContext, "store" | "bot">, chat: number) {
+  const g = membership(ctx.store, ctx.bot, chat);
+  if (!g) return;
+  const privacy = ctx.store.get<boolean>(privacyKey(ctx.bot));
+  const visible = g.administrator || privacy === false;
+  ctx.store.put(`rights:${ctx.bot}:added:${chat}`, JSON.stringify([g.event, visible]));
+}
+
+/** Screen 3: compact card when the bot joins a group (pending-approval groups are skipped until owner approves). */
 export async function notifyGroupsAdded(ctx: SetupContext) {
   const privacy = ctx.store.get<boolean>(privacyKey(ctx.bot));
   for (const g of memberships(ctx.store, ctx.bot)) {
+    if (ctx.store.get<PendingGroupApproval>(pendingGroupKey(ctx.bot, g.chat))) continue;
     const key = `rights:${ctx.bot}:added:${g.chat}`;
     const visible = g.administrator || privacy === false;
     const signature = JSON.stringify([g.event, visible]);
     if (ctx.store.get(key) === signature) continue;
     const rights = await checkBotGroupRights(ctx.tg(g.chat), ctx.bot, ctx.botUsername, g.chat, { title: g.title });
     const recipient = g.inviter && hasAccess(ctx.store, ctx.bot, ctx.owner, g.inviter) ? g.inviter : ctx.owner;
-    let s = activeGroupSettings(ctx.store, ctx.bot, g.chat) ?? defaultGroupSettings();
+    let s = initNewGroupSettings(ctx, g.chat);
     if (!s.memory) {
       // Only the owner and the bot: one memory with everything else. Other people: this group's own memory.
       const count = await ctx.tg(g.chat)<number>("getChatMemberCount", { chat_id: g.chat }).catch(() => undefined);
       s = saveGroupSettings(ctx.store, ctx.bot, g.chat, { memory: typeof count === "number" && count <= 2 ? "shared" : "separate" }, "мост при добавлении в группу");
     }
-    const lines = [`Меня добавили в «${g.title}». Если ничего не менять: ${summaryLine(ctx, s)}.`];
+    const lines = [`Подключился к «${g.title}»: ${summaryLine(ctx, s)}.`];
     if (!visible)
       lines.push("Чтобы я видел обсуждение, а не только обращения ко мне, сделайте меня администратором группы.");
     if (!rights.ok && !rights.error && rights.hint) lines.push(rights.hint);
     try {
       await ctx.tg(recipient)("sendMessage", { chat_id: recipient, text: lines.join("\n"), reply_markup: { inline_keyboard: [[
-        { text: "Изменить (3 вопроса)", callback_data: "rs:s1:" + g.chat },
-        { text: "Оставить так", callback_data: "rs:k" },
+        { text: "Поменять", callback_data: "rs:ce:" + g.chat },
       ]] } });
       ctx.store.put(key, signature);
     } catch { continue; /* retried on the next pass */ }
@@ -362,14 +504,74 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
     await answer();
     return true;
   }
-  const chat = Number(arg);
-  if (!Number.isSafeInteger(chat) || !(await canManageGroup(ctx, user, chat))) {
+  // Д1 Step 1: owner approves (moves to Step 2 settings confirmation) or denies a pending group.
+  if (action === "ga" || action === "gd") {
+    if (user !== ctx.owner) {
+      await answer("Это решает только владелец.", true);
+      return true;
+    }
+    const targetChat = currentGroup(ctx.store, Number(arg));
+    const key = pendingGroupKey(ctx.bot, targetChat);
+    const pending = ctx.store.get<PendingGroupApproval>(key);
+    if (!Number.isSafeInteger(targetChat) || !pending || pending.status !== "pending") {
+      await answer("Запрос уже обработан.");
+      return true;
+    }
+    if (action === "ga") {
+      ctx.store.put(key, { ...pending, status: "configuring" } satisfies PendingGroupApproval);
+      const saved = activeGroupSettings(ctx.store, ctx.bot, targetChat) ?? defaultGroupSettings();
+      const lock = openGroupLock(ctx.store);
+      await show(groupConfirmScreen(pending.title, targetChat, saved, lock));
+      await answer("Одобрено");
+      return true;
+    }
+    ctx.store.put(key, { ...pending, status: "denied" } satisfies PendingGroupApproval);
+    await show({ text: `Отклонено: в группе «${pending.title}» не работаю.` });
+    if (pending.inviterId > 0 && pending.inviterId !== ctx.owner) {
+      await ctx.tg(pending.inviterId)("sendMessage", {
+        chat_id: pending.inviterId,
+        text: `Владелец отклонил подключение к группе «${pending.title}».`,
+      }).catch(() => {});
+    }
+    await answer("Отклонено");
+    return true;
+  }
+  const chat = currentGroup(ctx.store, Number(arg));
+  const pendingRec = Number.isSafeInteger(chat) ? ctx.store.get<PendingGroupApproval>(pendingGroupKey(ctx.bot, chat)) : undefined;
+  const isConfiguringOwner = Boolean(pendingRec?.status === "configuring" && user === ctx.owner);
+  if (!Number.isSafeInteger(chat) || (!isConfiguringOwner && !(await canManageGroup(ctx, user, chat)))) {
     await answer("Эту группу настраивают её администраторы из тех, кто может мне поручать.", true);
     return true;
   }
-  const title = membership(ctx.store, ctx.bot, chat)?.title ?? "группа";
+  const title = membership(ctx.store, ctx.bot, chat)?.title ?? pendingRec?.title ?? "группа";
   const lock = openGroupLock(ctx.store, await providerOf(ctx, chat));
   let s = activeGroupSettings(ctx.store, ctx.bot, chat) ?? defaultGroupSettings();
+  if (action === "cf" || action === "ce" || action === "cw" || action === "cr" || action === "co" || action === "ct" || action === "cd") {
+    ctx.store.del(awaitKey);
+    if (action === "cf" || action === "cd") {
+      if (isConfiguringOwner && pendingRec) {
+        ctx.store.del(pendingGroupKey(ctx.bot, chat));
+        markGroupAddedNotified(ctx, chat);
+        await ctx.onApproveGroup?.(pendingRec);
+      }
+      await show(groupDoneScreen(title, chat, s, lock));
+      await answer(action === "cf" ? "Утверждено" : "Сохранено");
+      return true;
+    }
+    if (action === "cw") {
+      if (lock) { await answer(lockText(lock), true); return true; }
+      s = saveGroupSettings(ctx.store, ctx.bot, chat, { who: s.who === "access" ? "all" : "access" });
+    } else if (action === "cr") {
+      s = saveGroupSettings(ctx.store, ctx.bot, chat, { reply: s.reply === "mention" ? "auto" : "mention" });
+    } else if (action === "co" && s.reply === "mention") {
+      s = saveGroupSettings(ctx.store, ctx.bot, chat, { ownerNoMention: s.ownerNoMention !== true });
+    } else if (action === "ct") {
+      s = saveGroupSettings(ctx.store, ctx.bot, chat, { workingTools: !groupWorkingTools(s) });
+    }
+    await show(compactGroupScreen(ctx, title, chat, s, { locked: lock }));
+    await answer();
+    return true;
+  }
   if (action === "s1") {
     ctx.store.del(awaitKey);
     await show(setupStep(ctx, 1, title, chat));
@@ -408,7 +610,7 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
     }
     s = saveGroupSettings(ctx.store, ctx.bot, chat, { who: s.who === "access" ? "all" : "access" });
   } else if (action === "r") s = saveGroupSettings(ctx.store, ctx.bot, chat, { reply: s.reply === "mention" ? "auto" : "mention" });
-  else if (action === "o") s = saveGroupSettings(ctx.store, ctx.bot, chat, { ownerNoMention: s.ownerNoMention === false });
+  else if (action === "o" && s.reply === "mention") s = saveGroupSettings(ctx.store, ctx.bot, chat, { ownerNoMention: s.ownerNoMention !== true });
   else if (action === "m") s = saveGroupSettings(ctx.store, ctx.bot, chat, { members: NEXT_MEMBERS[s.members] });
   else if (action === "zt") {
     const zone = ctx.zones[Number(extra)];

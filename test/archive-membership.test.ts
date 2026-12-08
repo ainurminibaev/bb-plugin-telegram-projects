@@ -172,3 +172,21 @@ test("archive-membership: owner and group conversations do not call getChatMembe
   assert.equal(groupRead(GROUP_B), false);
   assert.equal(calls, 0);
 });
+
+test("archive membership cannot open a group before approval, even with cached membership", async () => {
+  const store=memStore();
+  const archive={groupsOf:()=>[GROUP_A,GROUP_B]};
+  const cache=createMembershipCache();
+  cache.set(BOT,GROUP_A,ALICE,true);
+  const read=()=>resolveReadableChats(store as any,archive,BOT,OWNER,{kind:"person",subject:ALICE},
+    async()=>({status:"member"}),cache,[GROUP_A,GROUP_B]);
+  const key=`rights:${BOT}:pending-group:${GROUP_A}`;
+  for (const status of ["pending","configuring","denied"]) {
+    store.put(key,{chat:GROUP_A,status});
+    const readable=await read();
+    assert.equal(readable(GROUP_A),false,status);
+    assert.equal(readable(GROUP_B),true);
+  }
+  store.del(key);
+  assert.equal((await read())(GROUP_A),true);
+});

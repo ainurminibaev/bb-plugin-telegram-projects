@@ -100,8 +100,49 @@ const reachable=(store:Store,bot:number,owner:number,person:number)=>
 /** Undefined when allowed, otherwise the reason. */
 type MembershipLookup=(chat:number,person:number)=>Promise<{status:string;is_member?:boolean}>;
 
+export const scheduleRequesterKey = (bot: number, threadId: string, automationId: string) =>
+  `schedule:req:${bot}:${threadId}:${automationId}`;
+
+/** Д4: only the verified requester's first binding may be written; same requester retry is idempotent. */
+export function recordScheduleRequester(
+  store: Store, bot: number, owner: number, threadId: string, requesterId: number | undefined, automationId: string,
+): boolean {
+  if (!threadId || !automationId || !requesterId || !Number.isSafeInteger(requesterId) || requesterId <= 0) return false;
+  if (requesterId !== owner && !hasAccess(store, bot, owner, requesterId)) return false;
+  const key = scheduleRequesterKey(bot, threadId, automationId);
+  let accepted = false;
+  store.atomic(() => {
+    const previous = store.get<number>(key);
+    if (previous !== undefined) {
+      accepted = previous === requesterId;
+      return;
+    }
+    store.put(key, requesterId);
+    accepted = true;
+  });
+  return accepted;
+}
+
+/** Schedule IDs stay the same when BB moves a target thread; moving must not drop edit protection. */
+export function scheduleRequesterForEdit(store: Store, bot: number, automationId: string): number | undefined {
+  const bindings=store.list<number>(`schedule:req:${bot}:`).filter(({key})=>key.endsWith(`:${automationId}`));
+  const requester=bindings[0]?.value;
+  return Number.isSafeInteger(requester) && requester>0 && bindings.every(({value})=>value===requester) ? requester : undefined;
+}
+
+export function resolveScheduleRequester(
+  store: Store, bot: number, owner: number, caller: Conversation | undefined, threadId: string, automationId?: string,
+): number | undefined {
+  if (!caller || !automationId) return undefined;
+  if (caller.kind === "owner") return owner;
+  const bound = store.get<number>(scheduleRequesterKey(bot, threadId, automationId));
+  if (!bound || !Number.isSafeInteger(bound) || bound <= 0) return undefined;
+  if (caller.kind === "person" && bound !== caller.subject) return undefined;
+  return hasAccess(store, bot, owner, bound) ? bound : undefined;
+}
+
 export async function sendRefusal(store:Store,bot:number,owner:number,caller:Conversation|undefined,target:SendTarget,
-  groupsOf:(person:number)=>number[],askId?:string,author?:number,ask?:boolean,ownMessage=true,lookup?:MembershipLookup,participants?:number[]):Promise<string|undefined> {
+  groupsOf:(person:number)=>number[],askId?:string,author?:number,ask?:boolean,ownMessage=true,lookup?:MembershipLookup,participants?:number[],scheduled=false):Promise<string|undefined> {
   // П28: an ordinary thread of this BB writes to the owner only (a group or a person stays a Telegram conversation's business).
   if (!caller) return target.chat===owner && !askId ? undefined : "send_only_from_a_telegram_conversation: an ordinary thread writes only to the owner (--person owner)";
   if (askId) {
@@ -145,7 +186,18 @@ export async function sendRefusal(store:Store,bot:number,owner:number,caller:Con
   // From a group a person's private chat is written only on the owner's own request (С44): the author decides, not the place.
   // From a group: on the owner's request («спишись с X») any approved person, even one who has not written there yet;
   // a person may ask to be written to privately themselves. Anyone else is answered in the group with a mention.
-  if (caller.kind==="group" && (author===owner || author===target.chat)) return;
+  // Д4: on a scheduled run from a group to the requester's DM, re-verify bot access and live group membership.
+  if (caller.kind==="group" && author===owner) return;
+  if (caller.kind==="group" && author===target.chat) {
+    if (!scheduled) return;
+    if (!hasAccess(store,bot,owner,author)) return "schedule_requester_lost_access: доступ к боту отозван";
+    const member=await lookup?.(caller.chat,author).catch(()=>undefined);
+    if (member && (["member","administrator","creator"].includes(member.status) ||
+        (member.status==="restricted" && member.is_member===true))) return;
+    if (member && (["left","kicked"].includes(member.status) || (member.status==="restricted" && member.is_member===false)))
+      return "schedule_requester_left_group: участник вышел из группы, доставка в личку остановлена";
+    return "schedule_membership_check_failed: не удалось проверить участие в группе";
+  }
   if (caller.kind==="group" && groupsOf(target.chat).includes(caller.chat))
     return "person_only_on_the_owners_request_from_a_group: answer in this group and mention them";
   if (caller.kind==="person" && caller.subject===target.chat) return;

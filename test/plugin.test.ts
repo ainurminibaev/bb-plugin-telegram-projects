@@ -281,7 +281,7 @@ test("С112: send checks the requester again after listing targets and delivers 
   const ctx={threadId} as any;
   const bot=81,owner=82,author=83,origin=-10083,target=-10084;
   const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,botToken:"81:fiction"},
-    sdk:{threads:{get:async()=>({title:"Макет"}),events:{list:async()=>[{scope:{kind:"turn",turnId:"turn"}}]}}} as any});
+    sdk:{threads:{get:async()=>({title:"Макет"}),events:{list:async()=>[{type:"turn/started",scope:{kind:"turn",turnId:"turn"},seq:2,createdAt:100}]}}} as any});
   const previous=globalThis.fetch;
   const sent:string[]=[];
   let status="member";
@@ -330,4 +330,161 @@ test("С112: send checks the requester again after listing targets and delivers 
     assert.match(denied.stderr!,/group_not_allowed_from_forward/);
     assert.deepEqual(sent,["Макет готов"]);
   } finally {globalThis.fetch=previous;await harness.lifecycle.dispose();}
+});
+
+test("Д4: group CLI binds its current Telegram request and a BB-started schedule uses only that binding", async () => {
+  const threadId="thr_schedule_demo", projectId="proj_demo", bot=201, owner=101, author=102, origin=-902;
+  const scope={kind:"turn",turnId:"turn_person"};
+  const events:any[]=[{type:"turn/started",scope,seq:3,createdAt:100}];
+  let target=threadId;
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,botToken:"201:fixture"},
+    sdk:{threads:{get:async()=>({projectId,title:"Demo"}),events:{list:async ({types,order,limit,afterSeq,beforeSeq}:any)=>events
+      .filter(e=>types.includes(e.type) && (afterSeq===undefined || e.seq>Number(afterSeq)) &&
+        (beforeSeq===undefined || e.seq<Number(beforeSeq))).sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}},
+    plugins:{callRpc:async()=>({id:"auto_demo",projectId,createdAt:105,createdByThreadId:threadId,
+      execution:{mode:"agent",targetThreadId:target}})}}} as any);
+  const prior=globalThis.fetch;
+  try {
+    await plugin(bb);
+    const write=bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put=(key:string,value:unknown)=>write.run(key,JSON.stringify(value));
+    put("bot:id",bot); put("owner:id",owner);
+    put(`rights:${bot}:access`,[{id:author,name:"Demo"}]);
+    put(`group:thread:${threadId}`,`group:policy:${origin}:0`);
+    put(`group:policy:${origin}:0`,{chatId:origin,topicId:0,threadId,botId:bot});
+    put(`employee:private:access:${bot}:${owner}:${author}`,{state:"approved"});
+    put(`reply:turn:${JSON.stringify([threadId,"turn_person"])}`,{requestIds:["request_demo"]});
+    put(`reply:request:${JSON.stringify([threadId,"request_demo"])}`,{kind:"telegram",chatId:origin,topicId:0,updateId:1});
+    put(`group:turn-author:${threadId}:1`,author);
+    const ctx={threadId,projectId} as any;
+    const bind=()=>harness.behavior.runCli(["bind-schedule","--automation","auto_demo"],ctx);
+    target="thr_elsewhere";
+    assert.match((await bind()).stderr!,/target_this_thread/);
+    target=threadId;
+    const bound=await bind();
+    assert.equal(bound.exitCode,0,bound.stderr);
+    const task={kind:"turn",turnId:"turn_schedule"};
+    events.push({seq:4,scope,type:"turn/completed"},
+      {seq:5,type:"client/turn/requested",data:{requestId:"req_schedule",originPluginId:"automations",
+        input:[{type:"text",text:"[bb automation due:auto_demo]\n\nReport"}]}},
+      {seq:6,scope:task,type:"turn/started",createdAt:200},
+      {seq:7,scope:task,type:"turn/input/accepted",data:{clientRequestId:"req_schedule"}});
+    assert.match((await bind()).stderr!,/schedule_requires_current_telegram_request/);
+    let status="member";
+    const sent:string[]=[];
+    globalThis.fetch=async (url,init)=>{
+      const body=JSON.parse(String(init?.body));
+      if (String(url).endsWith("/getChatMember")) {
+        assert.deepEqual([body.chat_id,body.user_id],[origin,author]);
+        return Response.json({ok:true,result:{status}});
+      }
+      assert.ok(String(url).endsWith("/sendMessage"));
+      assert.equal(body.chat_id,author);
+      sent.push(body.text);
+      return Response.json({ok:true,result:{chat:{id:author},message_id:4,text:body.text}});
+    };
+    const send=()=>harness.behavior.runCli(["send","--person",String(author),"--text","Пример отчёта"],ctx);
+    status="left";
+    assert.match((await send()).stderr!,/schedule_membership_unavailable/);
+    status="member";
+    const first=await send();
+    const delivered=first.stderr?.includes("first_today_hold") ? await send() : first;
+    assert.equal(delivered.exitCode,0,delivered.stderr);
+    assert.deepEqual(sent,["Пример отчёта"]);
+  } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
+});
+
+test("integration attachment reads outputs of the calling thread, not its shared checkout", async () => {
+  const {mkdtemp, mkdir, writeFile, rm}=await import("node:fs/promises");
+  const {join}=await import("node:path");
+  const {tmpdir}=await import("node:os");
+  const root=await mkdtemp(join(tmpdir(),"telegram-output-fixture-"));
+  const shared=join(root,"shared"), own=join(root,"thr_fixture"), other=join(root,"thr_other");
+  for (const [dir, data] of [[shared,"shared fixture"],[own,"current fixture"],[other,"other fixture"]]) {
+    await mkdir(join(dir,"outputs"),{recursive:true});
+    await writeFile(join(dir,"outputs","report.txt"),data);
+  }
+  let storageHost="host_fixture";
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,telegramFileHostId:"host_fixture"},
+    sdk:{threads:{get:async()=>({environmentId:"env_shared"}),storageLocation:async({threadId}:any)=>({
+      hostId:storageHost,storageRootPath:join(root,threadId),
+    })},environments:{get:async()=>({hostId:"host_fixture",path:shared})}}} as any);
+  try {
+    await plugin(bb);
+    const put=bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    put.run("bot:id","201"); put.run("owner:id","101");
+    put.run("group:thread:thr_fixture",JSON.stringify("group:policy:-902:0"));
+    put.run("group:policy:-902:0",JSON.stringify({chatId:-902,topicId:0,threadId:"thr_fixture",botId:201}));
+    const read=(path:string)=>harness.behavior.callRpc("readIntegrationAttachment",{threadId:"thr_fixture",path});
+    const file=await read("outputs/report.txt") as {name:string;data:string};
+    assert.equal(file.name,"report.txt");
+    assert.equal(Buffer.from(file.data,"base64").toString(),"current fixture");
+    await assert.rejects(read(join(shared,"outputs","report.txt")),/attachment_not_available/);
+    await assert.rejects(read(join(other,"outputs","report.txt")),/attachment_not_available/);
+    storageHost="host_elsewhere";
+    await assert.rejects(read("outputs/report.txt"),/attachment_not_available/);
+  } finally {await harness.lifecycle.dispose(); await rm(root,{recursive:true,force:true});}
+});
+
+test("archive writer does not retain messages while a group is under moderation", async () => {
+  const {sentMessages}=await import("../adapters");
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false}});
+  const observe=sentMessages.observe;
+  try {
+    await plugin(bb);
+    const db=bb.storage.database();
+    const put=db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    put.run("bot:id","201");
+    const chat=-902, key=`rights:201:pending-group:${chat}`;
+    const add=(id:number)=>sentMessages.observe?.({message_id:id,date:1,chat:{id:chat,type:"supergroup"},from:{id:201},text:"Fixture"});
+    for (const [index,status] of ["pending","configuring","denied"].entries()) {
+      put.run(key,JSON.stringify({chat,status}));
+      add(index+1);
+    }
+    db.prepare("DELETE FROM state WHERE key=?").run(key);
+    add(4);
+    assert.deepEqual(db.prepare("SELECT message FROM archive WHERE chat=? ORDER BY message").all(chat),[{message:4}]);
+  } finally {sentMessages.observe=observe;await harness.lifecycle.dispose();}
+});
+
+test("bound schedule edit permission follows the recorded requester, not the current target", async () => {
+  const origin="thr_group_fixture", peerDm="thr_peer_fixture", requesterDm="thr_requester_fixture", ownerDm="thr_owner_fixture";
+  const projectId="proj_fixture", bot=201, owner=101, requester=102, peer=103, chat=-902;
+  const turnId="turn_fixture", automationId="auto_fixture";
+  let active=true;
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false},
+    sdk:{threads:{events:{list:async()=>active ? [{type:"turn/started",scope:{kind:"turn",turnId},createdAt:100}]:[]}},
+      plugins:{callRpc:async()=>{throw Error("edit authorization must not look up the current target");}}}} as any);
+  try {
+    await plugin(bb);
+    const write=bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put=(key:string,value:unknown)=>write.run(key,JSON.stringify(value));
+    put("bot:id",bot); put("owner:id",owner);
+    put(`rights:${bot}:access`,[{id:requester,name:"A"},{id:peer,name:"B"}]);
+    put(`schedule:req:${bot}:${origin}:${automationId}`,requester);
+    for (const [threadId, chatId, privateChat] of [[origin,chat,false],[peerDm,peer,true],[requesterDm,requester,true]] as const) {
+      const key=`group:policy:${chatId}:0`;
+      put(`group:thread:${threadId}`,key);
+      put(key,{threadId,chatId,topicId:0,botId:bot,privateChat});
+    }
+    put("chat:binding:0",{threadId:ownerDm});
+    for (const [threadId,chatId] of [[origin,chat],[peerDm,peer],[requesterDm,requester],[ownerDm,owner]] as const) {
+      put(`reply:turn:${JSON.stringify([threadId,turnId])}`,{requestIds:["req_fixture"]});
+      put(`reply:request:${JSON.stringify([threadId,"req_fixture"])}`,{kind:"telegram",chatId,topicId:0,updateId:1});
+    }
+    const check=async (threadId:string)=> (await harness.behavior.runCli(["check-schedule-edit",automationId],{threadId,projectId} as any)).exitCode;
+    for (const [author,expected] of [[peer,1],[requester,0],[owner,0]]) {
+      put(`group:turn-author:${origin}:1`,author);
+      assert.equal(await check(origin),expected);
+    }
+    put(`group:turn-author:${peerDm}:1`,peer);
+    put(`group:turn-author:${requesterDm}:1`,requester);
+    assert.equal(await check(peerDm),1,"a different participant does not acquire edit rights in their private chat");
+    assert.equal(await check(requesterDm),0,"the requester can authorize the bound ID from a verified DM");
+    assert.equal(await check(ownerDm),0,"the verified private owner route authorizes the bound ID");
+    put(`group:turn-participants:${origin}:${turnId}`,[peer]);
+    assert.equal(await check(origin),1,"a mixed turn cannot use the owner's authority");
+    active=false;
+    assert.equal(await check(requesterDm),1,"no active Telegram request");
+  } finally {await harness.lifecycle.dispose();}
 });

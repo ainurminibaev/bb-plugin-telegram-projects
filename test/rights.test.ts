@@ -20,23 +20,23 @@ function boundStore(){
   store.put("rights:install-kind","employee");
   return store;
 }
-const message=(id:number,from:number,text:string)=>({update_id:id,message:{message_id:100+id,chat:{type:"supergroup",id:CHAT},from:{id:from,first_name:from===STRANGER?"Лена":"Олег"},message_thread_id:TOPIC,text}});
+const message=(id:number,from:number,text:string)=>({update_id:id,message:{message_id:100+id,chat:{type:"supergroup",id:CHAT},from:{id:from,first_name:from===STRANGER?"Лена":"Олег"},is_topic_message:true,message_thread_id:TOPIC,text}});
 
-test("an employee group is open to all its members by default, whatever the agent",()=>{
+test("Д2: a new employee group starts passive (who=access) and may be opened to all members",()=>{
   const store=memoryStore();
   store.put("rights:install-kind","employee");
   setAccess(store as any,BOT,[{id:LENA,name:"Лена"}]);
   assert.equal(senderRole(store as any,BOT,OWNER,CHAT,OWNER),"access");
   assert.equal(senderRole(store as any,BOT,OWNER,CHAT,LENA),"access");
-  // Membership in the group is the permission there, on Codex as well.
-  assert.equal(senderRole(store as any,BOT,OWNER,CHAT,STRANGER),"access");
-  assert.equal(senderRole(store as any,BOT,OWNER,CHAT,STRANGER,"codex"),"access");
-  // A group may close itself to people with access only.
-  saveGroupSettings(store as any,BOT,CHAT,{who:"access"});
+  // By default a new employee group answers only people with access (passive listener).
+  assert.equal(senderRole(store as any,BOT,OWNER,CHAT,STRANGER),"none");
   assert.equal(senderRole(store as any,BOT,OWNER,CHAT,STRANGER,"codex"),"none");
+  // A group opened explicitly to all members answers everyone, on Codex as well.
+  saveGroupSettings(store as any,BOT,CHAT,{who:"all"});
+  assert.equal(senderRole(store as any,BOT,OWNER,CHAT,STRANGER,"codex"),"access");
   assert.equal(senderRole(store as any,BOT,OWNER,CHAT,LENA,"codex"),"access");
-  // Another group keeps its own defaults; a private chat needs personal access.
-  assert.equal(senderRole(store as any,BOT,OWNER,-1002,STRANGER),"access");
+  // Another group keeps its passive default; a private chat needs personal access.
+  assert.equal(senderRole(store as any,BOT,OWNER,-1002,STRANGER),"none");
   assert.equal(senderRole(store as any,BOT,OWNER,STRANGER,STRANGER),"none");
   assert.equal(senderRole(store as any,BOT,OWNER,LENA,LENA),"access");
 });
@@ -59,7 +59,7 @@ test("a note never changes who may call the bot",()=>{
 
 test("any member of an employee group may ask within the group, with the group rules as text",async()=>{
   const store=boundStore();
-  saveGroupSettings(store as any,BOT,CHAT,{reply:"auto",zones:["Сроки задач"],note:"здесь кладовщики"});
+  saveGroupSettings(store as any,BOT,CHAT,{who:"all",reply:"auto",zones:["Сроки задач"],note:"здесь кладовщики"});
   store.put(accessModeKey,"full");
   assert.ok(acceptGroupUpdate(store as any,message(1,STRANGER,"поменяй срок TASK-7"),OWNER,BOT));
   const sends:any[]=[];

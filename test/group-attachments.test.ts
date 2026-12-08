@@ -8,7 +8,7 @@ import {processGroupInputs} from "../group-worker";
 
 const pixel=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9WQAAAAASUVORK5CYII=","base64");
 const expectedImage={type:"image" as const,url:"data:image/png;base64,"+pixel.toString("base64")};
-const chat={type:"supergroup",id:-1001};
+const chat={type:"supergroup",id:-1001,is_forum:true};
 const now=Math.floor(Date.now()/1000);
 const owner=7, sender=12, bot=5, topic=0;
 const photo=[{file_id:"synthetic",file_size:pixel.length}];
@@ -108,12 +108,12 @@ test("ambiguous participant photos request a precise reply without downloading m
 test("passive photos respect time, context, source and binding boundaries",async()=>{
   const cases=[
     {extra:{date:now-601}},
-    {extra:{reply_to_message:{...fixture().botReply,message_thread_id:4}}},
+    {extra:{reply_to_message:{...fixture().botReply,message_thread_id:4,is_topic_message:true}}},
     {extra:{reply_to_message:{...fixture().botReply,from:{id:20,is_bot:true}}}},
     {extra:{forward_origin:{type:"user"}}},
     {extra:{sender_chat:chat}},
     {extra:{chat:{...chat,id:-1002}}},
-    {extra:{message_thread_id:4}},
+    {extra:{message_thread_id:4,is_topic_message:true}},
     {extra:{},reset:true},
     {extra:{},context:false},
     {extra:{},differentParticipant:true},
@@ -130,7 +130,7 @@ test("passive photos respect time, context, source and binding boundaries",async
 });
 
 test("explicit replies do not grant rights or pull cross-scope, forwarded or pre-binding media",async()=>{
-  for (const extra of [{message_thread_id:4},{chat:{...chat,id:-1002}},
+  for (const extra of [{message_thread_id:4,is_topic_message:true},{chat:{...chat,id:-1002}},
     {from:{id:5,is_bot:true}},{date:now-8000},{forward_origin:{type:"user"}},{sender_chat:chat}]) {
     const f=fixture();
     const reply={chat,message_id:90,date:now,from:member,photo,...extra};

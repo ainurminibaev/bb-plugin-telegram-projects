@@ -17,6 +17,7 @@ const msg=(id:number,text:string,extra:any={})=>({update_id:id,message:{message_
 test("a topic of a group the employee is in is bound on its first mention and the mention is answered",()=>{
   const store=memoryStore();
   store.put("rights:install-kind","employee");
+  saveGroupSettings(store as any,BOT,CHAT,{who:"all"});
   store.put(`visibility:${BOT}:group:${CHAT}`,{chat:CHAT,title:"Склад",administrator:true,event:1});
   const u=msg(1,"@acmebot привет");
   const unbound=unboundAddressedGroupMessage(store as any,u,BOT,"acmebot");
@@ -49,8 +50,9 @@ test("an employee announces once in a group open to all members",async()=>{
   const store=memoryStore(); store.put("rights:install-kind","employee");
   const sent:any[]=[];
   const ctx={store:store as any,bot:BOT,owner:OWNER,botUsername:"acmebot",tg:(chat:number)=>(async(m:string,p:any)=>{sent.push({chat,...p});return {};}) as any} as any;
-  await announceInGroup(ctx,CHAT,defaultEmployeeGroupSettings());
-  await announceInGroup(ctx,CHAT,defaultEmployeeGroupSettings());
+  const openAll={...defaultEmployeeGroupSettings(),who:"all" as const};
+  await announceInGroup(ctx,CHAT,openAll);
+  await announceInGroup(ctx,CHAT,openAll);
   assert.equal(sent.length,1);
   assert.equal(sent[0].chat,CHAT);
   assert.match(sent[0].text,/отвечаю здесь всем участникам: отметьте @acmebot/);
@@ -60,7 +62,7 @@ test("an employee announces once in a group open to all members",async()=>{
   assert.equal(sent.length,1,"a closed group gets no announcement");
   // С113: privacy mode on and no admin rights — a plain mention never reaches the bot; the greeting says how to reach it.
   store.put(`visibility:${BOT}:privacy`,true);
-  await announceInGroup(ctx,-1010,defaultEmployeeGroupSettings());
+  await announceInGroup(ctx,-1010,openAll);
   assert.match(sent[1].text,/ответьте на это моё сообщение или напишите \/ask@acmebot/);
   assert.doesNotMatch(sent[1].text,/отметьте/);
 });

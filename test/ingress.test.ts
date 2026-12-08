@@ -160,7 +160,7 @@ test("group policy binds a specific chat and topic and keeps the real sender", (
     for (const sender of [10,11]) for (const chat of [-10011,-10022]) for (const topic of [2,3])
       for (const kind of ["plain","mention","reply","other","command"]) {
         const text = kind === "mention" ? "О @TeSt_Bot" : kind === "command" ? "/ask@test_bot" : kind === "other" ? "@another" : "hello";
-        const msg = {message_id:8, chat:{type:"supergroup", id:chat}, from:{id:sender}, text, message_thread_id:topic,
+        const msg = {message_id:8, chat:{type:"supergroup", id:chat}, from:{id:sender}, text, is_topic_message:true,message_thread_id:topic,
           entities:kind === "command" ? [{type:"bot_command",offset:0,length:text.length}] : [{type:"mention",offset:kind==="mention"?2:0,length:9}],
           reply_to_message:kind === "reply" ? {from:{id:70}} : undefined};
         const result=route({update_id:9,message:msg},10,undefined,{...policy,ownerOnly,requireMention});
@@ -184,7 +184,7 @@ test("accepted group input keeps its first binding and offset on replay", () => 
   const store = {get:<T>(k:string)=>rows.get(k) as T, put:(k:string,v:unknown)=>{rows.set(k,v)},
     atomic:(fn:()=>void)=>fn(), del:(k:string)=>{rows.delete(k)}, list:()=>[]};
   const policy={chatId:-1001,topicId:3,botId:55,botUsername:"test_bot",ownerOnly:true,requireMention:false,threadId:"thread-A"};
-  const update={update_id:10,message:{message_id:8,chat:{id:-1001,type:"supergroup"},from:{id:123},message_thread_id:3,text:"hello"}};
+  const update={update_id:10,message:{message_id:8,chat:{id:-1001,type:"supergroup"},from:{id:123},is_topic_message:true,message_thread_id:3,text:"hello"}};
   assert.equal(acceptGroupUpdate(store,update,123,55),false);
   store.put("group:policy:-1001:3",policy);
   assert.equal(acceptGroupUpdate(store,update,123,56),false);
@@ -207,7 +207,7 @@ test("only a PDF reply tied to this task, sender and binding satisfies its remin
   store.put("group:policy:-1001:3",policy);
   store.put("group:task-message:55:-1001:3:12","task");
   store.put("group:origin:task",{owner:123,sender:123,revision:"v1"});
-  const message={message_id:20,chat:{id:-1001,type:"supergroup"},from:{id:123},message_thread_id:3,
+  const message={message_id:20,chat:{id:-1001,type:"supergroup"},from:{id:123},is_topic_message:true,message_thread_id:3,
     reply_to_message:{message_id:12},document:{file_id:"fixture",mime_type:"application/pdf",file_name:"report.pdf"}};
   for (const [i,payload] of [{...message,from:{id:999}},{...message,message_thread_id:4},
       {...message,reply_to_message:{message_id:13}},message].entries()) {
@@ -221,10 +221,10 @@ test("a forum root supplies no reply content to a command", () => {
   const policy = {chatId:forum.id,topicId:3,threadId:"t",ownerOnly:true,
     allowedSenderIds:[7],requireMention:true,botId:8,botUsername:"bot"};
   const command = "/ask@bot title";
-  const message = {message_thread_id:3,message_id:4,chat:forum,from:{id:7},text:command,
+  const message = {is_topic_message:true,message_thread_id:3,message_id:4,chat:forum,from:{id:7},text:command,
     entities:[{type:"bot_command",offset:0,length:8}]};
   for (const replyId of [3,2]) {
-    const reply_to_message = {chat:forum,message_thread_id:3,message_id:replyId,text:"quoted"};
+    const reply_to_message = {chat:forum,is_topic_message:true,message_thread_id:3,message_id:replyId,text:"quoted"};
     const result = route({update_id:9,message:{...message,reply_to_message}},9,undefined,policy);
     assert.equal(result.kind,"group");
     if (result.kind === "group") {
