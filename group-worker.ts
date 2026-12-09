@@ -143,6 +143,7 @@ type Job = {
   interim?:true;
   acked?:true; stage?:Stage; stageShown?:true; guest?:boolean;
   agentLine?:string; step?:string; startedAt?:number; progressAt?:number; progressText?:string;
+  voiceFeedback?:true; voiceEchoId?:number;
 };
 /** A file with the agent's formatted caption; if Telegram rejects the formatting — the same caption as plain words. */
 async function sendCaptioned(tg:Telegram,payload:(html:boolean)=>{method:string;body:Record<string,unknown>},formatted:boolean):Promise<any> {
@@ -164,39 +165,46 @@ export const groupTaskNote = (taskId:string) =>
   "Файл для отправки в этот чат клади в outputs/" + taskId.slice(0,8) + "/ — оттуда он уходит и ссылкой в ответе, и командой send --file; " +
   "старый файл (сделанный раньше) сначала скопируй в эту папку.";
 
+export function validateGroupTopicBinding(store: Store, policy: GroupTopicPolicy, projectId: string) {
+  const {chatId,topicId,threadId}=policy;
+  const key=`group:policy:${chatId}:${topicId}`;
+  const privateBindings=store.list<{projectId:string;threadId?:string}>("chat:binding:");
+  // A personal assistant keeps the owner's private project out of groups. An employee is one
+  // zone of trust: its private chat and groups share one folder, one memory and one set of rules.
+  const employee=store.get<string>("rights:install-kind")==="employee";
+  const previous=store.get<GroupTopicPolicy>(key);
+  if (policy.ownerTopicManagerProjectId && (policy.ownerSharedProject || policy.topicId<2 || !policy.ownerId))
+    throw Error("work_forum_binding_required");
+  if (policy.ownerSharedProject || policy.ownerTopicManagerProjectId) {
+    const otherTopics=store.list<GroupTopicPolicy>(`group:policy:${chatId}:`)
+      .filter(({key:stored})=>stored!==key);
+    if (otherTopics.some(({value})=>policy.ownerSharedProject ? !!value.ownerTopicManagerProjectId : !!value.ownerSharedProject))
+      throw Error("forum_mode_conflict");
+  }
+  if (policy.ownerSharedProject) {
+    if (!isSharedOwnerPolicy(policy) || employee || store.get("group:project:"+projectId) ||
+        (previous && !previous.ownerSharedProject) ||
+        (store.get("group:thread:"+threadId) && !store.get(sharedGroupThreadKey(threadId))))
+      throw Error("private_owner_forum_binding_required");
+  } else if (previous?.ownerSharedProject || store.get(sharedGroupThreadKey(threadId)) ||
+      store.get(sharedGroupScopeKey(chatId,topicId)) || store.get("group:shared-project:"+projectId)) {
+    throw Error("shared_owner_thread_cannot_change_audience");
+  }
+  if (privateBindings.some(({value})=>value.threadId===threadId) || store.get("chat:thread-project:"+threadId) ||
+      store.list<{threadId?:string}>("reply:watch:").some(({value})=>value.threadId===threadId) ||
+      (!policy.ownerSharedProject && !employee && (privateBindings.some(({value})=>value.projectId===projectId) ||
+        store.list<string>("chat:thread-project:").some(row=>row.value===projectId) || store.get("private:project:"+projectId))))
+    throw Error("private_thread_or_project");
+  const claim=store.get<string>("group:thread:"+threadId);
+  if (claim && claim!==key) throw Error("thread_belongs_to_other_topic");
+  return previous;
+}
+
 export function bindGroupTopic(store: Store, policy: GroupTopicPolicy, projectId: string) {
   const {chatId,topicId,threadId}=policy;
   const key=`group:policy:${chatId}:${topicId}`;
   store.atomic(()=>{
-    const privateBindings=store.list<{projectId:string;threadId?:string}>("chat:binding:");
-    // A personal assistant keeps the owner's private project out of groups. An employee is one
-    // zone of trust: its private chat and groups share one folder, one memory and one set of rules.
-    const employee=store.get<string>("rights:install-kind")==="employee";
-    const previous=store.get<GroupTopicPolicy>(key);
-    if (policy.ownerTopicManagerProjectId && (policy.ownerSharedProject || policy.topicId<2 || !policy.ownerId))
-      throw Error("work_forum_binding_required");
-    if (policy.ownerSharedProject || policy.ownerTopicManagerProjectId) {
-      const otherTopics=store.list<GroupTopicPolicy>(`group:policy:${chatId}:`)
-        .filter(({key:stored})=>stored!==key);
-      if (otherTopics.some(({value})=>policy.ownerSharedProject ? !!value.ownerTopicManagerProjectId : !!value.ownerSharedProject))
-        throw Error("forum_mode_conflict");
-    }
-    if (policy.ownerSharedProject) {
-      if (!isSharedOwnerPolicy(policy) || employee || store.get("group:project:"+projectId) ||
-          (previous && !previous.ownerSharedProject) ||
-          (store.get("group:thread:"+threadId) && !store.get(sharedGroupThreadKey(threadId))))
-        throw Error("private_owner_forum_binding_required");
-    } else if (previous?.ownerSharedProject || store.get(sharedGroupThreadKey(threadId)) ||
-        store.get(sharedGroupScopeKey(chatId,topicId)) || store.get("group:shared-project:"+projectId)) {
-      throw Error("shared_owner_thread_cannot_change_audience");
-    }
-    if (privateBindings.some(({value})=>value.threadId===threadId) || store.get("chat:thread-project:"+threadId) ||
-        store.list<{threadId?:string}>("reply:watch:").some(({value})=>value.threadId===threadId) ||
-        (!policy.ownerSharedProject && !employee && (privateBindings.some(({value})=>value.projectId===projectId) ||
-          store.list<string>("chat:thread-project:").some(row=>row.value===projectId) || store.get("private:project:"+projectId))))
-      throw Error("private_thread_or_project");
-    const claim=store.get<string>("group:thread:"+threadId);
-    if (claim && claim!==key) throw Error("thread_belongs_to_other_topic");
+    const previous=validateGroupTopicBinding(store,policy,projectId);
     if (policy.ownerSharedProject) {
       store.put(sharedGroupThreadKey(threadId),true);
       store.put(sharedGroupScopeKey(chatId,topicId),true);
@@ -311,7 +319,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       // Only a real Telegram message can be answered already: what the bridge itself gives (a deferred task, a
       // subthread's result — a synthetic update) carries the original message's number and must still run.
       if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
-      return botMessagesAfter(r.chatId,r.topicId,r.messageId).some(m=>m.replyTo===r.messageId);
+      const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
+      return botMessagesAfter(r.chatId,r.topicId,r.messageId).some(m=>m.replyTo===r.messageId &&
+        m.message!==job?.voiceEchoId && !(job?.voiceFeedback && m.message===job.progressId));
     } catch {return false;}
   };
   const routes=new ReplyRoutes(store);
@@ -599,7 +609,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const binding = store.get<GroupTopicPolicy>(topicKey);
       return allowed() && thread.id === r.threadId && !thread.archivedAt && !thread.deletedAt &&
         thread.visibility === "visible" && !!thread.projectId &&
-        !!binding && (!binding.ownerSharedProject || !thread.parentThreadId) &&
+        !!binding && (!binding.ownerSharedProject || !thread.parentThreadId || binding.conversationBoundTopic) &&
         groupThreadMatches(store,binding,thread.projectId);
     };
     // 0.9.83: unaddressed message in a group with fast-decision enabled — decide via quick decision service before ack or model turn.
@@ -679,20 +689,26 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     // С46: one live status message: the agent's first line and the current step; guests see the step only.
     const updateProgress=async()=>{
       // A message nobody addressed to the agent shows nothing while it works: its answer (if any) is the only sign.
-      if (!visibleProgress || policy.ownerSharedProject || r.ownerUnaddressed || r.leaderUnaddressed || r.quietAck || r.updateId<=0 || job.progressId===null) return;
-      const text=progressText({agentLine:job.agentLine,step:job.step,guest:job.guest,startedAt:job.startedAt ?? Date.now()});
+      if ((!job.voiceFeedback && (!visibleProgress || policy.ownerSharedProject || r.ownerUnaddressed ||
+          r.leaderUnaddressed || r.quietAck)) || r.updateId<=0 || job.progressId===null) return;
+      const text=progressText({agentLine:job.agentLine,step:job.step,guest:job.guest,
+        startedAt:job.startedAt ?? Date.now(),...(job.voiceFeedback && {quietMs:0})});
       if (!text || text===job.progressText || Date.now()-(job.progressAt ?? 0)<5000) return;
       try {
-        const tg=transport(r.chatId);
-        if (job.progressId) await tg("editMessageText",{chat_id:r.chatId,message_id:job.progressId,text});
-        else {
-          // A lost Telegram acknowledgement must not create a second status on restart.
-          job.progressId=null; store.put(key,job);
-          const sent=await tg("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
-            reply_parameters:{message_id:r.messageId},text,disable_notification:true});
-          if (Number.isSafeInteger(sent?.message_id)) job.progressId=sent.message_id;
-        }
-        job.progressText=text; job.progressAt=Date.now(); store.put(key,job);
+        if (job.voiceFeedback && await checkSafeToSend()!=="ok") return;
+        const end=beginTopicSend(store,botId,r.chatId,r.topicId);
+        try {
+          const tg=transport(r.chatId);
+          if (job.progressId) await tg("editMessageText",{chat_id:r.chatId,message_id:job.progressId,text});
+          else {
+            // A lost Telegram acknowledgement must not create a second status on restart.
+            job.progressId=null; store.put(key,job);
+            const sent=await tg("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
+              reply_parameters:{message_id:r.messageId},text,disable_notification:true});
+            if (Number.isSafeInteger(sent?.message_id)) job.progressId=sent.message_id;
+          }
+          job.progressText=text; job.progressAt=Date.now(); store.put(key,job);
+        } finally { end(); }
       } catch { /* A status failure must not stop the actual reply. */ }
     };
     const finalUnavailable="Не удалось получить итог по вашему сообщению.";
@@ -736,6 +752,24 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             ()=>!!store.get(reactionKey),[],signal).catch(()=>{});
         }
         delete r.voice;
+        // С129: private conversations keep their own feedback; a group echo is always a reply to this voice.
+        if (!policy.privateChat && r.updateId>0 && r.messageId>0 && !answered(r)) {
+          job.voiceFeedback=true;
+          // Persist before the Telegram call: an uncertain receipt must not replay the echo.
+          store.put(key,job);
+          try {
+            if (await checkSafeToSend()==="ok") {
+              const end=beginTopicSend(store,botId,r.chatId,r.topicId);
+              try {
+                const body="🎙 Распознано:\n"+transcript;
+                const text=body.length<=4096 ? body : body.slice(0,4095).replace(/[\uD800-\uDBFF]$/u,"")+"…";
+                const sent=await transport(r.chatId)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
+                  reply_parameters:{message_id:r.messageId},text,disable_notification:true});
+                if (Number.isSafeInteger(sent?.message_id)) {job.voiceEchoId=sent.message_id;store.put(key,job);}
+              } finally { end(); }
+            }
+          } catch { /* An echo failure must not stop the actual reply. */ }
+        }
       } catch {
         if (signal.aborted) return;
         job.answer = "Голосовое не удалось распознать. Пришлите правки текстом в ответ на исходное сообщение.";
@@ -961,6 +995,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         input:[{type:"text",text:r.text,mentions:[]},...localInputs,...metadata,{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
           ...(rulesInForce ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInForce,mentions:[]}] : []),
           ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : [])]});
+      if (job.voiceFeedback) await updateProgress();
       if (changedRules) store.put(rulesVersionKey,rulesVersion);
       markHanded(store,r.threadId,r.windowUpTo);
     }

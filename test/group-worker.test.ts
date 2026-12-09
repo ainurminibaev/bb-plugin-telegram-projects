@@ -1467,3 +1467,43 @@ test("0.9.80: transient verifyOwnerForum error on part 2 of a multipart message 
   assert.match(String(sent[1].text), /ЧАСТЬ2/);
   assert.equal(store.get<any>("group:receipt:5:105")?.state, "done");
 });
+
+for (const [topic,shared,privateChat] of [[22,true,false],[0,false,false],[0,false,true]] as const) test(`voice echo and status stay in the group route (${topic},${shared},${privateChat})`,async()=>{
+ const storeRows=new Map<string,any>(), calls:{method:string;p:any}[]=[], events:any[]=[];
+ const store={get:<T>(k:string)=>structuredClone(storeRows.get(k)) as T,put:(k:string,v:unknown)=>{storeRows.set(k,structuredClone(v));},
+   del:(k:string)=>{storeRows.delete(k);},list:<T>(prefix:string)=>[...storeRows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:structuredClone(v) as T})),atomic:(fn:()=>void)=>fn()};
+ const chat=privateChat ? 7 : -1001, owner=privateChat ? 9 : 7, bot=5;
+ if (privateChat) {store.put('rights:install-kind','employee');store.put('rights:access:5',[{id:7,name:'Fixture'}]);}
+ bindGroupTopic(store,{chatId:chat,topicId:topic,threadId:'t',botId:bot,botUsername:'bot',ownerId:owner,
+   requireMention:!privateChat,ownerOnly:shared,revision:'rev',...(shared && {ownerSharedProject:true}),...(privateChat && {privateChat:true})},'project');
+ const route={kind:'group',chatId:chat,topicId:topic,threadId:'t',senderId:7,messageId:16,updateId:31,text:'',voice:{fileId:'fixture',size:10,duration:4,mime:'audio/ogg'}};
+ store.put('group:in:5:31',{state:'pending',route,revision:'rev',ownerId:owner});
+ let submitted=0;
+ const sdk={threads:{get:async()=>({id:'t',projectId:'project',visibility:'visible'}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},send:async(q:any)=>{
+   assert.match(q.input[0].text,/Слова проверки/);submitted++;
+   const event=(type:string,data:any)=>events.push({type,data,seq:events.length+1,scope:{kind:'turn',turnId:'voice'}});
+   event('client/turn/requested',{requestId:'v',originPluginId:'telegram-projects',input:q.input});
+   event('turn/input/accepted',{clientRequestId:'v'});
+ }}};
+ const tick=()=>processGroupInputs(store,sdk as never,owner,bot,()=>async <T>(method:string,p:any)=>{
+   if(method==='sendMessage' || method==='deleteMessage') calls.push({method,p});
+   return {message_id:100+calls.length} as T;
+ },new AbortController().signal,async()=> 'Слова проверки',undefined,undefined,false,async()=>true,undefined,undefined,undefined,
+ undefined,undefined,()=>calls.flatMap(({method,p},i)=>method==='sendMessage' ? [{message:101+i,replyTo:p.reply_parameters?.message_id}] : []));
+ await tick(); await tick(); await tick();
+ if(privateChat) {assert.equal(calls.length,0);return;}
+ assert.equal(submitted,1,'an archived echo is not the final answer');
+ assert.equal(calls.length,2);
+ assert.equal(calls[0].p.text,'🎙 Распознано:\nСлова проверки');
+ assert.match(calls[1].p.text,/^⏳ /);
+ for(const {p} of calls) {
+   assert.equal(p.chat_id,chat);assert.equal(p.message_thread_id,topic||undefined);
+   assert.equal(p.reply_parameters.message_id,16);assert.equal(p.disable_notification,true);
+ }
+ events.push({type:'item/completed',data:{item:{type:'agentMessage',text:'Итог'}},seq:3,scope:{kind:'turn',turnId:'voice'}},
+   {type:'turn/completed',data:{status:'completed'},seq:4,scope:{kind:'turn',turnId:'voice'}});
+ await tick(); await tick();
+ assert.equal(calls.filter(r=>r.p.text?.startsWith('🎙')).length,1);
+ assert.equal(calls.filter(r=>r.p.text==='Итог').length,1);
+ assert.deepEqual(calls.at(-1),{method:'deleteMessage',p:{chat_id:chat,message_id:102}});
+});

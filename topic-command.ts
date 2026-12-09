@@ -5,8 +5,8 @@ import type {Conversation} from "./archive-access";
 // - the owner's conversation: any group the bot is in;
 // - a group: its own topics; deleting stays with the owner;
 // - a person's private chat: nothing.
-export type TopicAction="create"|"rename"|"close"|"reopen"|"delete";
-export const TOPIC_ACTIONS:TopicAction[]=["create","rename","close","reopen","delete"];
+export type TopicAction="create"|"bind"|"rename"|"close"|"reopen"|"delete";
+export const TOPIC_ACTIONS:TopicAction[]=["create","bind","rename","close","reopen","delete"];
 
 /** Undefined when allowed, otherwise the reason. */
 export function topicRefusal(caller:Conversation|undefined,action:TopicAction,chat:number):string|undefined {

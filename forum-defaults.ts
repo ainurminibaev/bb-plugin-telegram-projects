@@ -142,7 +142,7 @@ export async function reviveArchivedForumTopic(store:Store,d:ForumDeps&{signal:A
   if (!policy?.ownerSharedProject || policy.ownerId!==d.owner || policy.botId!==d.bot || !policy.projectId ||
       isTopicPaused(store,d.bot,topic.chat,topic.topic)) return false;
   const old=await d.threads.get({threadId:policy.threadId,signal:d.signal}).catch(()=>undefined);
-  if (!old || !old.archivedAt || old.deletedAt || !old.environmentId || old.projectId!==policy.projectId || old.parentThreadId)
+  if (!old || !old.archivedAt || old.deletedAt || !old.environmentId || old.projectId!==policy.projectId || (old.parentThreadId && !policy.conversationBoundTopic))
     return false;
   const journal=`group:forum-revive:${d.bot}:${topic.chat}:${topic.topic}`;
   if (store.get(journal)) return false;

@@ -208,9 +208,10 @@ export async function deliverGroupResults(store:Store,sdk:BbPluginApi["sdk"],
         let thread;
         try { thread=await sdk.threads.get({threadId,signal}); }
         catch { return "unavailable"; }
+        const live=store.get<GroupTopicPolicy>(policyKey);
         if (thread.id!==threadId || thread.projectId!==projectId || thread.visibility!=="visible" ||
             thread.archivedAt || thread.deletedAt ||
-            (store.get<GroupTopicPolicy>(policyKey)?.ownerSharedProject && thread.parentThreadId)) return "revoked";
+            (live?.ownerSharedProject && !live.conversationBoundTopic && thread.parentThreadId)) return "revoked";
       }
       return "active";
     };

@@ -11,3 +11,8 @@ test("who may manage forum topics follows the calling conversation",()=>{
   assert.match(topicRefusal({kind:"person",subject:21},"close",-1001)!,/private_chat/);
   assert.match(topicRefusal(undefined,"close",-1001)!,/only_from/);
 });
+
+test("bind keeps topic management in the group's own chat",()=>{
+  assert.equal(topicRefusal({kind:"group",chat:-1001},"bind",-1001),undefined);
+  assert.match(topicRefusal({kind:"group",chat:-1002},"bind",-1001)!,/another_group/);
+});

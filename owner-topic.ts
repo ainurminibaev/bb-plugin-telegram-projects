@@ -14,6 +14,7 @@ import { sourcesVisible } from "./source-access";
 export const ownerTopicInput = z.object({
   confirm: z.literal(true),
   title: z.string().trim().min(1).max(128).refine(text => !/[\x00-\x1f]/.test(text)),
+  threadId: z.string().regex(/^thr_[a-zA-Z0-9_-]+$/).optional(),
   text: z.string().trim().min(1).max(4096).optional(),
 }).strict();
 
@@ -37,6 +38,7 @@ type Dependencies = {
   store:Store; sdk:BbPluginApi["sdk"];
   identity:()=>Promise<{owner:number; bot:number}>;
   transport:(chatId:number, signal:AbortSignal)=>Telegram;
+  routeTopic?:(args:{chatId:number;title:string;callerThreadId:string;threadId:string;signal:AbortSignal})=>Promise<{topicId:number;threadId:string}>;
   provePrivate?:(threadId:string,routeToken:string,owner:number)=>Promise<{key:string;text:string}>;
 };
 export type TopicSource={chatId:number;topicId:number;key:string;text?:string;shared?:true;work?:true;
@@ -200,6 +202,24 @@ export function ownerTopicTool(d: Dependencies) {
     if (args.text!==undefined && (!ownerMessage.includes(args.text) || stripTelegramMarkers(args.text)!==args.text))
       throw Error("explicit_owner_message_required");
     const text = args.text ?? defaultFirstMessage;
+    // Slash commands are direct owner actions with no calling agent. Leave their provisioning path intact.
+    if (!confirmedCommand && d.routeTopic) {
+      await currentSource();
+      await proveTurn();
+      if (args.threadId && args.threadId!==threadId && !ownerMessage.includes(args.threadId))
+        throw Error("explicit_owner_thread_required");
+      const target=args.threadId ?? threadId;
+      const routed=await d.routeTopic({chatId,title:args.title,callerThreadId:threadId,threadId:target,signal});
+      return {...routed,url:`https://t.me/c/${privateChat}/${routed.topicId}`,
+        ...(args.text!==undefined && {messageId:await (async()=>{
+          const sent=await sendAgentText<any>(d.transport(chatId,signal),"sendMessage",{chat_id:chatId,
+            message_thread_id:routed.topicId,disable_notification:true,link_preview_options:{is_disabled:true}},text);
+          if (sent?.chat?.id!==chatId || sent.message_thread_id!==routed.topicId || !Number.isSafeInteger(sent.message_id))
+            throw Error("owner_topic_post_unconfirmed");
+          return sent.message_id as number;
+        })()})};
+    }
+
     const key = "group:owner-topic:"+JSON.stringify([bot,chatId,args.title.normalize("NFC").toLowerCase()]);
     const digest = createHash("sha256").update(JSON.stringify([args.title,text])).digest("hex");
     if (inFlight.has(key)) throw Error("owner_topic_in_progress");

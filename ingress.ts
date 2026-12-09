@@ -44,6 +44,8 @@ export type GroupTopicPolicy = {
   ownerOnly: boolean;
   ownerTopic?: true;
   ownerSharedProject?: true;
+  /** C130: explicitly routed after checking the owner and shared forum, including an existing child. */
+  conversationBoundTopic?: true;
   ownerTopicManagerProjectId?: string;
   requireMention: boolean;
   /** С74: bots of known agents of the organization, taken like people. */

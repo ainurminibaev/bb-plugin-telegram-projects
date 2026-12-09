@@ -255,23 +255,15 @@ When the owner, in a group topic request, asks the employee to check something l
 
 When bindGroupTopic returns a visibility warning, show it to the owner. With Telegram group privacy enabled, a normal member bot may receive addressed commands and replies but miss plain mentions. The owner can grant bot admin status just in the intended group, without optional moderation permissions. This gives the bot visibility of ordinary messages there; the topic's sender and invocation rules still apply.
 
-## Create an owner-only forum topic from a group request
+## Продолжить работу этого разговора в теме Telegram (С130)
 
-Use `telegram_create_owner_topic` in an existing bound forum thread when the
-paired owner explicitly asks to create a topic in that same private supergroup
-and supplies its title in their own text. Pass `confirm: true` and the title.
-Pass `text` only if the owner supplied the exact first message. Otherwise
-the bridge posts its fixed confirmation without moving other context. The
-Telegram chat and BB project come from the current accepted group task. It checks Telegram topic
-permissions, creates a separate BB thread and binds it with owner-only input
-and no mention requirement. The existing group permissions stay in place.
+Одна тема — один разговор BB. Не создавай пустой разговор для темы, если уже есть тот, где идёт работа:
 
-Return the Telegram link from a confirmed receipt. When the tool reports an
-unconfirmed creation, thread allocation or first post, report that phase to
-the owner. Do not attempt another create/post by name or through other tools.
-The bridge keeps the operation receipt across reloads. The title and any explicit
-first message must come from a direct text request. Isolated group executors
-cannot use the tool until the server can verify their current group task.
+- Владелец говорит «давай работать в Telegram» в этом разговоре BB, или другой агент передал просьбу из хода владельца: `bb telegram-projects topic create --chat <форум> --name <название>` привязывает тему к **этому** разговору.
+- Владелец поручил вести работу в подтреде: подтред запускает ту же команду **у себя**, а не просит координатора пересылать сообщения. Если у текущего разговора уже есть тема или личка Telegram, заведи подтред: второй адрес на тот же разговор не привязывается.
+- Если тема уже существует: `bb telegram-projects topic bind --chat <форум> --topic <имя или номер>` привязывает её к текущему разговору. Из подтверждённого хода владельца можно указать `--thread <thr_…>` для create или bind. Перенос уже связанной темы — только по слову владельца. Старый разговор сохраняет историю, но больше не получает новые сообщения темы. Тему нельзя переносить между зонами доступа.
+
+В Telegram-группе инструмент `telegram_create_owner_topic`, а в личке владельца `telegram_create_private_forum_topic` (с текущим route token) принимают явное поручение владельца с точным названием. Передай `confirm: true`; `threadId` — только если владелец явно указал ID другого разговора. Из уже привязанного разговора удобнее поручить создание подтреду. Текст первого сообщения передавай только если владелец дал точный текст. Верни ссылку из подтверждённой операции. При неясном результате проверь тему в Telegram и не повторяй создание или отправку вслепую. Закончили — закрой тему через `topic close`, затем архивируй свой рабочий подтред по правилам BB.
 
 ## The bot's own message elsewhere (С105)
 

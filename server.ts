@@ -2,6 +2,7 @@ import {homedir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
 import {ensureConversationProject,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
+import {topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
 import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn} from "./schedule-requester";
 import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
@@ -1054,6 +1055,19 @@ export default async function plugin(bb: BbPluginApi) {
       return JSON.stringify(receipt);
     },
   });
+  const routeTopic=topicRouter(store);
+  async function changeTopicRoute(owner:number,bot:number,signal:AbortSignal,r:Parameters<typeof routeTopic>[1]) {
+    const cfg=await settings.get();
+    const current=()=>!!bridge && owner===ownerId() && bot===botId() && !stateTransferBusy;
+    if (!current() || !cfg.enabled || !cfg.chatEnabled || groupOnModeration(store,bot,r.chat)) throw Error("forum_topic_unavailable");
+    activeTelegramWrites++;
+    try {
+      const result=await routeTopic({threads:bb.sdk.threads,bot,owner,signal,current,
+        tg:telegram(botToken,signal,30_000,()=>r.chat,apiRoot),isolated:(chat,topic)=>!!groupExecutor(chat,topic)},r);
+      if (result.changed) chatWake?.();
+      return result;
+    } finally {activeTelegramWrites--;}
+  }
   const createOwnerTopic = ownerTopicTool({
     store,sdk:bb.sdk,
     async identity() {
@@ -1064,6 +1078,13 @@ export default async function plugin(bb: BbPluginApi) {
       return {owner,bot};
     },
     transport: (chatId,signal) => telegram(botToken,AbortSignal.any([signal,lifetime.signal]),15000,()=>chatId,apiRoot),
+    routeTopic:async ({chatId,title,callerThreadId,threadId,signal})=>{
+      const owner=ownerId(),bot=botId();
+      if (!owner || !bot) throw Error("bot_unavailable");
+      const result=await changeTopicRoute(owner,bot,AbortSignal.any([signal,lifetime.signal]),{action:"create",chat:chatId,
+        name:title,callerId:callerThreadId,threadId,ownerWord:true,ownerOnly:true});
+      return {topicId:result.topic,threadId:result.threadId};
+    },
     provePrivate:async (threadId,token,owner)=>{
       if (!bridge) throw Error("bot_unavailable");
       return bridge.proveOwnerForumRequest(threadId,token,owner);
@@ -1169,7 +1190,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.agents.registerTool({
     name:"telegram_create_owner_topic",
-    description:"Create a topic in the same connected Telegram forum and post its first message. In a work forum, connecting an executor is a separate administrative step. Use only if the paired owner explicitly requested a new topic in this current group task and gave its title. Copy the title from their request. Supply text only if the owner specified the exact first message; otherwise the bridge posts a fixed confirmation. A confirmed receipt may be repeated; do not retry an unconfirmed mutation or send the first message through another tool.",
+    description:"Create a topic in this connected Telegram forum on this BB conversation (or threadId explicitly named by the owner). If this conversation already has a Telegram topic or DM, use a subthread, not a second topic. Use only if the paired owner explicitly requested a new topic in this current group task and gave its title. Copy the title from their request. Supply text only if the owner specified the exact first message. Do not retry an unconfirmed mutation.",
     parameters:ownerTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
@@ -1179,7 +1200,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name:"telegram_create_private_forum_topic",
-    description:"From a current direct Telegram request by the paired owner, create a topic in a configured owner forum or a work forum delegated to this project. If several forums are available, the owner must explicitly give the exact forum name or a private forum link, and the forum argument must copy it. If selection is required or ambiguous, ask which forum and wait for the owner's answer. Use only for an explicit instruction to create a topic. Copy the exact topic title and any exact first message. Otherwise a fixed confirmation is used. Pass the current Telegram route token.",
+    description:"From a current direct Telegram request by the paired owner, create a topic for an existing BB conversation in a configured forum. This direct conversation already has Telegram: pass the owner-named threadId or use a subthread to create on itself. If several forums are available, the owner must explicitly give the exact forum name or a private forum link, and the forum argument must copy it. If selection is required or ambiguous, ask which forum and wait for the owner's answer. Use only for an explicit instruction to create a topic. Copy the exact topic title and any exact first message. Pass the current Telegram route token.",
     parameters:ownerPrivateTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
@@ -2865,7 +2886,7 @@ export default async function plugin(bb: BbPluginApi) {
         if ((action as string)==="pin" || (action as string)==="unpin")
           return {exitCode:1,stderr:"topic_pin_not_available_to_bots: Telegram не даёт боту закрепить саму тему — это может только человек (владелец закрепит сам). "+
             "Ближайшее: закрепи в General сообщение со ссылкой на тему — bb telegram-projects message pin --message N --chat <группа>"};
-        if (!TOPIC_ACTIONS.includes(action)) return {exitCode:2,stderr:"usage: topic create|rename|close|reopen|delete"};
+        if (!TOPIC_ACTIONS.includes(action)) return {exitCode:2,stderr:"usage: topic create|bind|rename|close|reopen|delete"};
         const opt:Record<string,string>={};
         const rest=argv.slice(2);
         for (let i=0;i<rest.length;i++) {
@@ -2876,39 +2897,33 @@ export default async function plugin(bb: BbPluginApi) {
         let rightsChat:number|undefined;
         try {
           const caller=await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
-          const group=opt.chat ? findGroup(store,bot,opt.chat) : undefined;
+          const group=opt.chat ? findGroup(store,bot,opt.chat) : caller?.kind==="group" ? caller.chat : undefined;
           const target=action==="create" ? (group!==undefined ? {chat:group,topic:0} : undefined) :
             opt.topic ? findTopic(store,bot,group,opt.topic) : undefined;
           if (!target) return {exitCode:2,stderr:action==="create" ? "group_required: --chat" : "topic_required: --topic"};
           rightsChat=target.chat;
+          const tg=telegram(botToken,lifetime.signal,30_000,()=>target.chat,apiRoot);
+          if (action==="create" || action==="bind") {
+            const ownerWord=await topicOwnerWord(store,bb.sdk.threads.events,ctx.threadId,owner,lifetime.signal);
+            const threadId=opt.thread ?? ctx.threadId;
+            if (!/^thr_[a-zA-Z0-9_-]+$/.test(threadId)) return {exitCode:2,stderr:"invalid_thread_id"};
+            const common={caller,callerId:ctx.threadId,threadId,ownerWord,chat:target.chat};
+            const name=(opt.name ?? "").trim().slice(0,128);
+            if (action==="create" && !name) return {exitCode:2,stderr:"name_required: --name"};
+            const result=await changeTopicRoute(owner,bot,lifetime.signal,action==="create" ? {...common,action,name} : {...common,action,topic:target.topic});
+            const url=/^-100[1-9]\d*$/.test(String(target.chat)) ? `https://t.me/c/${String(target.chat).slice(4)}/${result.topic}` : undefined;
+            if (action==="create" && opt.text) {
+              try {await sendFormattedText(tg,{chatId:target.chat,topicId:result.topic,markdown:opt.text});}
+              catch {return {exitCode:1,stderr:`topic_created_but_first_message_unconfirmed: ${url ?? result.topic}`};}
+            }
+            return {exitCode:0,stdout:JSON.stringify({[action==="create" ? "created" : "bound"]:true,
+              ...result,...(action==="create" && {name,conversation:true}),url})};
+          }
           const refusal=topicRefusal(caller,action,target.chat);
           if (refusal) return {exitCode:1,stderr:refusal};
-          const tg=telegram(botToken,lifetime.signal,30_000,()=>target.chat,apiRoot);
-          if (action==="create" || action==="rename") {
+          if (action==="rename") {
             const name=(opt.name ?? "").trim().slice(0,128);
             if (!name) return {exitCode:2,stderr:"name_required: --name"};
-            if (action==="create") {
-              const made=await tg<{message_thread_id:number}>("createForumTopic",{chat_id:target.chat,name});
-              const topicId=made.message_thread_id, now=Math.floor(Date.now()/1000);
-              rememberForumName(store,bot,target.chat,topicId,name,store.get<number>("ingress:offset") ?? 0,true,now);
-              // The bot gets no update about its own topic: the topic gets its conversation here, as one the owner made (С54).
-              const owner=ownerId();
-              let conversation=false;
-              if (owner) {
-                try {
-                  await inheritForumTopic(owner,bot,lifetime.signal,{update_id:store.get<number>("ingress:offset") ?? 0,message:{message_id:topicId,
-                    message_thread_id:topicId,is_topic_message:true,date:now,from:{id:bot,is_bot:true},
-                    chat:{id:target.chat,type:"supergroup",is_forum:true},forum_topic_created:{name}}});
-                  if (!store.get(`group:policy:${target.chat}:${topicId}`) && (await settings.get()).installKind==="employee") {
-                    const title=store.get<{title?:string}>(`visibility:${bot}:group:${target.chat}`)?.title ?? "группа";
-                    await bindConversation(owner,bot,{chatId:target.chat,topicId,title:`${title} · ${name}`},lifetime.signal);
-                  }
-                } catch (error) { bb.log.warn("Telegram topic conversation deferred: "+String((error as Error)?.message ?? error)); }
-                conversation=!!store.get(`group:policy:${target.chat}:${topicId}`);
-              }
-              if (opt.text) await sendFormattedText(tg,{chatId:target.chat,topicId,markdown:opt.text});
-              return {exitCode:0,stdout:JSON.stringify({created:true,topic:topicId,name,conversation})};
-            }
             if (await tg("editForumTopic",{chat_id:target.chat,message_thread_id:target.topic,name})!==true) throw Error("rename_unconfirmed");
             rememberForumName(store,bot,target.chat,target.topic,name,store.get<number>("ingress:offset") ?? 0);
             return {exitCode:0,stdout:JSON.stringify({renamed:true,topic:target.topic,name})};
@@ -2916,7 +2931,7 @@ export default async function plugin(bb: BbPluginApi) {
           const result=await applyForumTopicChange(store,bot,target.chat,target.topic,action,tg);
           return {exitCode:0,stdout:JSON.stringify({done:true,action,topic:target.topic,result})};
         } catch (error) {
-          if (error instanceof TelegramFailure && error.code==="telegram_rights") {
+          if ((error instanceof TelegramFailure && error.code==="telegram_rights") || (error as Error).message==="bot_requires_can_manage_topics") {
             const title=(rightsChat!==undefined ? store.get<{title?:string}>(`visibility:${bot}:group:${rightsChat}`)?.title : undefined) ?? opt.chat ?? "эта группа";
             return {exitCode:1,stderr:missingRightRefusal(action,title)};
           }
