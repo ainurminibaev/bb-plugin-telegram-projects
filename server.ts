@@ -4,6 +4,7 @@ import {ensureConversationProject,moveConversation,ownFolderProject,restoreConve
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
 import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn} from "./schedule-requester";
+import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
 import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy,inheritableForumTopic,forumDefaults,forumDefaultsKey,forumOptOutKey,forumAutoOffKey,forumAutoKey,reviveArchivedForumTopic,type ForumDefaults} from "./forum-defaults";
@@ -16,7 +17,7 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from 
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
-import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
+import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum} from "./media-album";
@@ -3078,7 +3079,7 @@ export default async function plugin(bb: BbPluginApi) {
           return {exitCode:1,stderr:"schedule_requires_current_telegram_request"};
         const ok=recordScheduleRequester(store,bot,owner,ctx.threadId,requester,automationId);
         return ok ? {exitCode:0,stdout:JSON.stringify({bound:true,automationId})}
-          : {exitCode:1,stderr:"schedule_requester_not_allowed"};
+          : {exitCode:1,stderr:scheduleRequesterRefusal};
       }
       if(argv[0]==="send"){
         // bb telegram-projects send (--chat C [--topic T] | --person P | --answer ASK) (--text T | --text-file F) [--file PATH] [--reply-to MESSAGE] [--ask]
@@ -3115,8 +3116,12 @@ export default async function plugin(bb: BbPluginApi) {
           const automationId = scheduled?.id;
           const schedule = automationId && await automationInThread(bb.sdk,ctx.threadId,automationId,lifetime.signal);
           const author=turnAuthor ?? (schedule ? resolveScheduleRequester(store,bot,owner,caller,ctx.threadId,automationId) : undefined);
-          if (scheduledTurn && caller && author===undefined)
-            return {exitCode:1,stderr:"schedule_requester_not_allowed: расписание не привязано к доступному запросу этого разговора"};
+          const legacyChat=scheduledTurn && author===undefined && schedule && !stateTransferBusy && botId()===bot && ownerId()===owner
+            ? legacyScheduleChat(store,bot,owner,caller,ctx.threadId,schedule) : undefined;
+          if (scheduledTurn && caller && author===undefined && legacyChat===undefined)
+            return {exitCode:1,stderr:scheduleRequesterRefusal};
+          if (legacyChat!==undefined && (opt.person || opt.answer))
+            return {exitCode:1,stderr:scheduleRequesterRefusal};
           const forwarded=new ReplyRoutes(store).hasForwardedInput(ctx.threadId,turn);
           const ownMessage=caller?.kind==="owner" ? !forwarded :
             (turnStartedByMessage(store,ctx.threadId,turn) || (scheduledTurn && author!==undefined));
@@ -3130,6 +3135,9 @@ export default async function plugin(bb: BbPluginApi) {
           if (scheduledTurn && caller?.kind==="group" && author!==undefined && author!==owner &&
               !(await lookup(caller.chat,author).then(isActiveGroupMember).catch(()=>false)))
             return {exitCode:1,stderr:"schedule_membership_unavailable: участие просящего в исходной группе не подтверждено"};
+          if (opt.targets && legacyChat!==undefined) return {exitCode:0,stdout:JSON.stringify({people:[],groups:[{
+            chat:legacyChat,title:movedTitle(legacyChat) ?? String(legacyChat),topics:groupTopics(store,bot,legacyChat),
+          }]})};
           if (opt.targets) return {exitCode:0,stdout:JSON.stringify(await sendTargets(store,bot,owner,caller,p=>archive?.groupsOf(bot,p) ?? [],author,ownMessage,lookup,participants))};
           let target:{chat:number;topic:number}; let curatorAsked=false;
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
@@ -3145,6 +3153,8 @@ export default async function plugin(bb: BbPluginApi) {
           else if (opt.chat) { const chat=findGroup(store,bot,opt.chat); target=opt.topic ? findTopic(store,bot,chat,opt.topic) : {chat,topic:0}; }
           else if (opt.topic) target=findTopic(store,bot,undefined,opt.topic);
           else return {exitCode:2,stderr:"target_required: --chat, --topic, --person or --answer; see --targets"};
+          if (legacyChat!==undefined && !legacyScheduleTargetAllowed(legacyChat,target,opt.answer))
+            return {exitCode:1,stderr:scheduleRequesterRefusal};
           const relayTo=opt.for ? findPerson(store,bot,opt.for) : undefined;
           // A question to the curator is allowed from any conversation, like one to the owner; his chat must be open.
           const refusal=await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,author,ask,curatorAsked ? !forwarded : ownMessage,lookup,participants,scheduledTurn);
@@ -3888,6 +3898,26 @@ export default async function plugin(bb: BbPluginApi) {
         if (cfg.enabled && cfg.chatEnabled && botId() && ownerId() && !stateTransferBusy)
           await watchConsents(consentContext(signal)).catch(() => {});
         await pause(4000);
+      }
+    },
+  });
+  bb.background.service("legacy-group-schedules", {
+    async start(signal) {
+      while (!signal.aborted) {
+        const cfg=await settings.get();
+        const bot=botId(),owner=ownerId();
+        if (cfg.enabled && cfg.chatEnabled && bot && owner && !stateTransferBusy && !store.get(legacyScheduleMigrationKey(bot,owner))) {
+          await migrateLegacyGroupSchedules(store,bb.sdk,bot,owner,()=>!stateTransferBusy && botId()===bot && ownerId()===owner,
+            AbortSignal.any([signal,AbortSignal.timeout(30_000)])).catch(error=>{
+            if (!signal.aborted) console.warn("[telegram-projects] legacy group schedules: migration will retry",error?.message);
+          });
+        }
+        await new Promise<void>(resolve=>{
+          if (signal.aborted) return resolve();
+          const timer=setTimeout(done,15_000);
+          function done() {clearTimeout(timer);signal.removeEventListener("abort",done);resolve();}
+          signal.addEventListener("abort",done,{once:true});
+        });
       }
     },
   });

@@ -45,7 +45,7 @@ export async function automationStartingTurn(events: EventApi, threadId: string,
   return undefined;
 }
 
-const scheduleRecord = z.object({
+export const agentScheduleRecord = z.object({
   id:z.string(), projectId:z.string(), createdByThreadId:z.string().nullable(), createdAt:z.number(),
   execution:z.object({mode:z.literal("agent"), targetThreadId:z.string()}),
 });
@@ -58,7 +58,7 @@ export async function automationInThread(sdk: Pick<BbPluginApi["sdk"],"threads"|
     const thread = await sdk.threads.get({threadId, signal});
     if (!thread.projectId) return undefined;
     const schedule = await sdk.plugins.callRpc({pluginId:"automations", method:"automations_get",
-      input:{projectId:thread.projectId, automationId}, outputSchema:scheduleRecord, signal});
+      input:{projectId:thread.projectId, automationId}, outputSchema:agentScheduleRecord, signal});
     return schedule.id === automationId && schedule.projectId === thread.projectId && schedule.execution.targetThreadId === threadId
       ? schedule : undefined;
   } catch { return undefined; }
