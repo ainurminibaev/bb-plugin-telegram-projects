@@ -180,10 +180,6 @@ test("send --text-file reports every receipt and a later refusal for an ordinary
     // A scheduled turn in the owner's private conversation sends into a different group's topic.
     put.run("chat:binding:0",JSON.stringify({threadId:"scheduled-owner-thread"}));
     const fromOwner=()=>harness.behavior.runCli(["send","--chat","-10082","--topic","7","--text-file",path],{threadId:"scheduled-owner-thread"} as any);
-    sent.length=0;
-    const hold=await fromOwner();
-    assert.match(hold.stderr!,/first_today_hold/);
-    assert.equal(sent.length,0);
     for(const mode of ["html","fallback","short-receipt"]){
       sent.length=0; scenario=mode;
       const result=await fromOwner();
@@ -294,7 +290,8 @@ test("С112: send checks the requester again after listing targets and delivers 
     assert.ok(String(url).endsWith("/sendMessage"));
     assert.equal(body.chat_id,target);
     sent.push(body.text);
-    return Response.json({ok:true,result:{chat:{id:target},message_id:51,text:body.text}});
+    return Response.json({ok:true,result:{chat:{id:target},message_id:50+sent.length,text:body.text,
+      date:Math.floor(Date.now()/1000),from:{id:bot}}});
   };
   try {
     await plugin(bb);
@@ -316,9 +313,20 @@ test("С112: send checks the requester again after listing targets and delivers 
     assert.equal(JSON.parse(hidden.stdout!).groups.some((g:any)=>g.chat===target),false);
     assert.match((await send()).stderr!,/его нет в этой группе/);
     status="member";
-    const first=await send();
-    const result=first.stderr?.includes("first_today_hold") ? await send() : first;
+    const result=await send();
     assert.equal(result.exitCode,0,result.stderr);
+    const first=JSON.parse(result.stdout!);
+    assert.equal(first.sent,true);
+    assert.equal(first.messageId,51);
+    assert.equal(first.firstToday,true);
+    assert.match(first.localTime,/^\d{2}:\d{2}$/);
+    assert.match(first.todayNote,/ещё не писал/);
+    assert.deepEqual(sent,["Макет готов"]);
+    const second=await harness.behavior.runCli(["send","--chat",String(target),"--text","Протокол готов"],ctx);
+    assert.equal(second.exitCode,0,second.stderr);
+    const receipt=JSON.parse(second.stdout!);
+    assert.equal(receipt.firstToday,false);
+    assert.match(receipt.todayNote,/уже писал/);
     put("group:turn-mixed:sample-member:turn",99);
     assert.match((await send()).stderr!,/group_not_allowed/);
     const ownerThread="private-owner";
@@ -328,7 +336,7 @@ test("С112: send checks the requester again after listing targets and delivers 
     const denied=await harness.behavior.runCli(["send","--chat",String(target),"--text","Пересланная просьба"],{threadId:ownerThread} as any);
     assert.equal(denied.exitCode,1);
     assert.match(denied.stderr!,/group_not_allowed_from_forward/);
-    assert.deepEqual(sent,["Макет готов"]);
+    assert.deepEqual(sent,["Макет готов","Протокол готов"]);
   } finally {globalThis.fetch=previous;await harness.lifecycle.dispose();}
 });
 
@@ -387,8 +395,7 @@ test("Д4: group CLI binds its current Telegram request and a BB-started schedul
     status="left";
     assert.match((await send()).stderr!,/schedule_membership_unavailable/);
     status="member";
-    const first=await send();
-    const delivered=first.stderr?.includes("first_today_hold") ? await send() : first;
+    const delivered=await send();
     assert.equal(delivered.exitCode,0,delivered.stderr);
     assert.deepEqual(sent,["Пример отчёта"]);
   } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}

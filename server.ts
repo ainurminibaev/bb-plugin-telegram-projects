@@ -43,7 +43,7 @@ import {MAX_INCOMING_BYTES, maxRoutedDocumentBytes, openInboxDirs, safeTelegramF
 import { agencyIntegration, agencyDeliverySchema, agencyCapabilitySchema, agencyReceiptSchema } from "./agency-integration";
 import { translate } from "./locale";
 import {markdownLinks} from "./entities-markdown";
-import { FIRST_TODAY_HINT, holdFirstToday, today, todayLine } from "./today";
+import { today, todayLine } from "./today";
 import {
   preferencesSchema,
   diagnosisSchema,
@@ -3223,16 +3223,8 @@ export default async function plugin(bb: BbPluginApi) {
             const from=asked?.type==="client/turn/requested" && asked.data.senderThreadId ? await conversationOf(store,bb.sdk.threads,asked.data.senderThreadId,lifetime.signal) : undefined;
             if (from?.kind==="group") { handedBy={chat:from.chat,topic:from.topic ?? 0}; target={chat:from.chat,topic:from.topic ?? 0}; }
           }
-          // С103: whether the bot had written there today, taken before this message goes out. The first message of the day
-          // into another place waits once (before any question is recorded and before the owner-report pace is counted), so the agent can greet in that chat's style.
+          // С103: report whether the bot had written before this send; greeting is an agent rule, not a delivery check.
           const day=archive ? today(archive.lastSent(bot,target.chat,target.topic),Date.now(),orgTimeZone || String((await settings.get()).timeZone ?? "")) : undefined;
-          const ownPlace=caller && (caller.kind==="owner" ? target.chat===owner :
-            caller.kind==="person" ? target.chat===caller.subject : target.chat===caller.chat && (caller.topic ?? 0)===target.topic);
-          const plain=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8").catch(()=>"") : opt.text ?? "";
-          // Only an agent's conversation greets: a script or a schedule without one is never held (0.9.77). A hold is not a
-          // success: a non-zero code and the reason in words, so no caller takes it for «sent».
-          if (day && caller && !ownPlace && !opt.answer && plain.trim() && holdFirstToday(store,`${target.chat}:${target.topic}`,day))
-            return {exitCode:1,stderr:`first_today_hold: сегодня бот здесь ещё не писал — сообщение НЕ отправлено (${day.localTime}). `+FIRST_TODAY_HINT};
           // П28: an ordinary thread of this BB writes to the owner: who it is, the text as sent.
           if (!caller && (target.chat===owner || handedBy) && !opt.answer && (opt.text || opt["text-file"])) {
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
@@ -3428,7 +3420,7 @@ export default async function plugin(bb: BbPluginApi) {
           const note=mismatches.length ? mismatches.map(m=>m.note).join(". ")+". Не повторяй отправку автоматически."
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
           return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(note && {note}),...(remembered && {ask:remembered}),
-            ...(day && {firstToday:day.firstToday,localTime:day.localTime})})};
+            ...(day && {firstToday:day.firstToday,localTime:day.localTime,todayNote:`До этой отправки: ${todayLine(day)}`})})};
         } catch (error) { return {exitCode:1,stderr:String((error as Error).message)}; }
       }
       if(argv[0]==="check-rights"){

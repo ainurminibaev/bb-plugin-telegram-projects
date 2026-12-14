@@ -283,11 +283,10 @@ Telegram gives reactions only while the bot is an administrator there.
 
 ## First message of the day (С103)
 
-The turn note says whether you have written in this chat today and the local time. `send` into another chat answers
-with `firstToday` and `localTime`; the first message of the day there waits once: the command fails with
-`first_today_hold: …` (nothing was sent): add a greeting for the time of day in that chat's style if the text has
-none and send again — the next send there goes as it is. A send not made from a conversation (a script, a schedule)
-is never held.
+Use the turn note to tell whether you have written in this chat today and what the local time is. When you write
+first in a chat that day, greet for the time of day in that chat's style; do not greet again or add a greeting to a
+reply in an ongoing conversation. `send` into another chat sends immediately and reports `firstToday`, `localTime`
+and `todayNote` for the destination **before** the send. This is informational; do not resend to add a greeting.
 
 ## Pinning (С108)
 
