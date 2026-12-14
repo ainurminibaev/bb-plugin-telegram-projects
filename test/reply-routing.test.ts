@@ -320,3 +320,14 @@ test("0.9.76: a stale route marker says what to do and that it is not for the pe
     /^Error: route_token_does_not_match_current_request: .*из последнего сообщения.*человеку не пиши/);
   assert.match(DISCLOSURE, /ошибки и служебные ответы команд \(bb …, вызовов моста\) не пересказывай/);
 });
+
+
+test("platform conversation refresh has no Telegram recipient even if a Telegram request was already registered", () => {
+  const {routes}=fixture();
+  routes.record("thread","older-tg-request",tg);
+  routes.requested("thread",{requestId:"refresh",originPluginId:"personal-assistant",input:[
+    {type:"text",visibility:"agent-only",text:"[platform conversation refresh: probe]"},
+  ]});
+  routes.accept("thread","refresh-turn","refresh");
+  assert.deepEqual(routes.destination("thread","refresh-turn"),{kind:"bb"});
+});

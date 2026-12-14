@@ -227,9 +227,28 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
         if (/^\d+$/.test(q.author.trim())) {where.push("a.sender=?");args.push(Number(q.author.trim()));}
         // SQLite lower() is ASCII only: names are compared after normalization below.
       }
-      if (q.chat) {
-        if (/^-?\d+$/.test(q.chat.trim())) {where.push("a.chat=?");args.push(Number(q.chat.trim()));}
-
+      const requested=q.chat?.trim() ?? "";
+      if (/^-?\d+$/.test(requested)) {
+        const chat=Number(requested);
+        if (!chats(chat)) return [];
+        where.push("a.chat=?");args.push(chat);
+      } else {
+        // Apply access and explicit title selection in SQL before ORDER BY/LIMIT. Otherwise a
+        // busy closed chat can hide every real match in a slower place. Pass IDs as JSON rather
+        // than generating a bind parameter for each chat (SQLite has a variable limit).
+        const title=normalize(requested);
+        if (title) {
+          const places=db.prepare("SELECT DISTINCT chat,chat_title FROM archive WHERE bot=?").all(bot) as {chat:number;chat_title:string}[];
+          const allowed=places.filter(p=>chats(p.chat) && normalize(p.chat_title).includes(title));
+          if (!allowed.length) return [];
+          where.push("(a.chat,a.chat_title) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))");
+          args.push(JSON.stringify(allowed.map(p=>[p.chat,p.chat_title])));
+        } else {
+          const places=db.prepare("SELECT DISTINCT chat FROM archive WHERE bot=?").all(bot) as {chat:number}[];
+          const allowed=places.map(p=>p.chat).filter(chats);
+          if (!allowed.length) return [];
+          where.push("a.chat IN (SELECT value FROM json_each(?))");args.push(JSON.stringify(allowed));
+        }
       }
       const words=normalize(q.words??"").split(" ").filter(Boolean);
       const grams=[...new Set(words.flatMap(w=>[w,cyrToLat(w),latToCyr(w)]).flatMap(trigrams))];
@@ -242,9 +261,7 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
         for (const w of words) {sql+=" AND a.search LIKE ?";args.push("%"+w+"%");}
       }
       const rows=(db.prepare(sql+" ORDER BY a.date DESC, a.message DESC LIMIT 5000").all(...args) as any[])
-        .filter(r=>chats(r.chat))
-        .filter(r=>!q.author || /^\d+$/.test(q.author.trim()) || normalize(r.sender_name).includes(normalize(q.author)))
-        .filter(r=>!q.chat || /^-?\d+$/.test(q.chat.trim()) || normalize(r.chat_title).includes(normalize(q.chat)));
+        .filter(r=>!q.author || /^\d+$/.test(q.author.trim()) || normalize(r.sender_name).includes(normalize(q.author)));
       // Each word must match with most of its trigrams in one of the spellings: tolerant to a typo or two.
       const matches=(r:any)=>words.every(w=>{
         if (w.length<3) return r.search.includes(w);

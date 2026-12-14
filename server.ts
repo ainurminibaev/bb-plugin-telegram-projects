@@ -17,7 +17,7 @@ import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
-import {conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
+import {archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
@@ -732,7 +732,8 @@ export default async function plugin(bb: BbPluginApi) {
     })();
   };
   const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1]) => {
-    if (ctx.originPluginId === "telegram-projects") return;
+    if (ctx.originPluginId === "telegram-projects" || (ctx.originPluginId === "personal-assistant" &&
+        ctx.input.blocks.some(b=>b.type==="text" && b.visibility==="agent-only" && b.text.startsWith("[platform conversation refresh: ")))) return;
     const threadId = ctx.thread.id;
     const labels = recentPromiseLabels(store, threadId);
     if (!labels.length) return;
@@ -920,9 +921,10 @@ export default async function plugin(bb: BbPluginApi) {
         const moved=await movedConversationOf(store,bb.sdk.threads,threadId,signal);
         throw Error(moved ? movedConversationRefusal(moved,movedTitle(moved.chatId)) : "telegram_conversation_required");
       }
+      const {query,whereSearched}=archiveSearchScope(args,conversation);
       const singleChat=args.message ? (args.message.chat ?? (conversation.kind==="group" ? conversation.chat : conversation.kind==="person" ? conversation.subject : owner))
         : args.file ? args.file.chat
-        : typeof args.chat==="string" && /^-?\d+$/.test(args.chat.trim()) ? Number(args.chat.trim()) : undefined;
+        : typeof query.chat==="string" && /^-?\d+$/.test(query.chat.trim()) ? Number(query.chat.trim()) : undefined;
       const readable=await resolveReadableChats(store,archive,bot,owner,conversation,
         archiveMemberLookup(signal),archiveMemberCache,singleChat!==undefined ? [singleChat] : undefined);
       const cfg=await settings.get();
@@ -970,21 +972,20 @@ export default async function plugin(bb: BbPluginApi) {
         await chmod(path,0o640);
         return JSON.stringify({path,name,kind:f.file_kind,size:f.file_size});
       }
-      const {file:_file,...query}=args;
       const zone=safeTimeZone(cfg.timeZone);
       const messages=archive.find(bot,readable,query,zone);
       // Mycelium step 1: every search says where it looked and whether places are closed here — a chat named too.
       // The owner sees the closed places of this query; anyone else only that some exist (see searchCoverage).
       const chats=coverageScope((q:{from?:string;to?:string;timeZone?:string})=>archive.chatsIn(bot,q,zone),conversation,query);
       const coverage=searchCoverage(chats,readable,conversation,messages.length);
-      return JSON.stringify({messages,coverage});
+      return JSON.stringify({messages,coverage,...(whereSearched && {whereSearched})});
   }
   bb.agents.registerTool({
     name:"telegram_conversation_archive",
     description:"Read the saved Telegram conversation: earlier messages of this chat and its topics, and of the other chats this conversation may see. "+
       "Use it whenever someone refers to something said or sent earlier (\"as we discussed\", \"the file from this morning\", \"in the other topic\"), instead of asking to resend. "+
       "Search by words (case, «ё», small typos and Latin/Cyrillic spelling do not matter), by author, by period with a time zone, the last N messages, or files only; then download a file by chat and message. "+
-      "Other people's private chats are never returned.",
+      "In a non-owner private conversation, omitting chat searches only that private conversation; name another chat to search it when allowed. Other people's private chats are never returned.",
     parameters:archiveToolInput,
     async execute(args,{threadId,signal}) { return readArchive(args,threadId,signal); },
   });
@@ -2178,6 +2179,33 @@ export default async function plugin(bb: BbPluginApi) {
     validateIsolatedPurpose(store,project,privateThread);
     return project;
   }
+  // Archive text never goes to an agent-callable RPC or CLI. Only the server-side platform may bootstrap a thread.
+  const refreshCaller = async (ctx:{experimental_caller?:{kind:string;pluginId?:string}}) => {
+    if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
+      throw Error("personal_assistant_plugin_required");
+    const cfg=await settings.get(), bot=botId(), owner=ownerId();
+    if (!cfg.enabled || !cfg.chatEnabled || !bot || !owner || !archive || stateTransferBusy)
+      throw Error("conversation_archive_unavailable");
+    return {bot,owner,archive};
+  };
+  bb.rpc.register(defineRpcContract({
+    refreshConversationArchive: {
+      input:z.object({threadId:z.string().min(1),projectId:z.string().min(1)}).strict(),
+      output:z.object({scope:z.string(),rows:z.array(z.object({date:z.string(),speaker:z.string(),text:z.string()}))}).nullable(),
+    },
+  }), {
+    refreshConversationArchive: async ({threadId,projectId},ctx) => {
+      const {bot,owner,archive}=await refreshCaller(ctx);
+      const scope=archiveRefreshScope(store,bot,owner,threadId,projectId);
+      if (!scope) return null;
+      const rows=archive.find(bot,chat=>chat===scope.chat,{chat:String(scope.chat),topic:scope.topic,last:20},"UTC")
+        .flatMap(row=>{
+          const text=(row.transcript || row.text).trim();
+          return text ? [{date:row.date,speaker:row.authorId===bot ? "assistant" : (row.author || "participant").slice(0,100),text:text.slice(0,1000)}] : [];
+        });
+      return {scope:createHash("sha256").update(JSON.stringify([bot,scope.chat,scope.topic,scope.revision])).digest("hex"),rows};
+    },
+  }, {experimental_discoverable:false});
   bb.rpc.register(rpcContract, {
     sendToOwner: async ({ text, source }) => {
       const owner = ownerId(), bot = botId();

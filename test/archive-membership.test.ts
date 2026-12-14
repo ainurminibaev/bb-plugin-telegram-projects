@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { openArchive } from "../archive";
 import {
+  archiveRefreshScope,
+  archiveSearchScope,
   createMembershipCache,
   isActiveGroupMember,
   resolveReadableChats,
@@ -189,4 +191,53 @@ test("archive membership cannot open a group before approval, even with cached m
   }
   store.del(key);
   assert.equal((await read())(GROUP_A),true);
+});
+
+
+test("non-owner DM defaults to itself; owner and explicit group scope stay unchanged", async () => {
+  const store=memStore();
+  const archive=openArchive(new Database(":memory:") as any);
+  archive.record(BOT,mkMsg(OWNER,10,OWNER,"Owner","owner DM"));
+  archive.record(BOT,mkMsg(ALICE,20,ALICE,"Alice","guest DM"));
+  archive.record(BOT,mkMsg(GROUP_A,30,ALICE,"Alice","newer group"));
+  store.put(`visibility:${BOT}:group:${GROUP_A}`,{chat:GROUP_A,title:"Alpha Group"});
+  const dm={kind:"person",subject:ALICE} as const;
+  const {query,whereSearched}=archiveSearchScope({last:1},dm);
+  const readable=await resolveReadableChats(store,archive,BOT,OWNER,dm,async()=>assert.fail("must not check groups for default DM search"),undefined,[Number(query.chat)]);
+  assert.deepEqual(archive.find(BOT,readable,query,"UTC").map(row=>row.chat),[ALICE]);
+  assert.match(whereSearched!,/^Где искал: только в этой личке/);
+  const owner={kind:"owner"} as const;
+  assert.deepEqual(archiveSearchScope({last:1},owner),{query:{last:1}});
+  const ownerReadable=await resolveReadableChats(store,archive,BOT,OWNER,owner);
+  assert.deepEqual(archive.find(BOT,ownerReadable,archiveSearchScope({last:1},owner).query,"UTC").map(row=>row.chat),[GROUP_A]);
+  for(const chat of [String(GROUP_A),"Alpha Group","*"]){
+    const explicit=archiveSearchScope({last:1,chat},dm);
+    const member=await resolveReadableChats(store,archive,BOT,OWNER,dm,async()=>({status:"member"}),undefined,chat===String(GROUP_A)?[GROUP_A]:undefined);
+    assert.deepEqual(archive.find(BOT,member,explicit.query,"UTC").map(row=>row.chat),[GROUP_A]);
+    assert.equal(explicit.query.chat,chat);
+  }
+  const denied=await resolveReadableChats(store,archive,BOT,OWNER,dm,async()=>({status:"left"}),undefined,[GROUP_A]);
+  assert.deepEqual(archive.find(BOT,denied,{chat:String(GROUP_A)},"UTC"),[]);
+  assert.deepEqual(archive.find(BOT,denied,{chat:String(GROUP_B)},"UTC"),[]);
+  assert.deepEqual(archiveSearchScope({last:1},{kind:"group",chat:GROUP_A}).query,{last:1});
+});
+
+test("refresh requires a direct binding of this bot, project and topic; no inheritance or revoked DM", () => {
+  const store=memStore();
+  store.put("chat:binding:0",{threadId:"owner",projectId:"project",revision:"r0"});
+  store.put("chat:binding:10",{threadId:"forum",projectId:"other",revision:"r0"});
+  assert.deepEqual(archiveRefreshScope(store,BOT,OWNER,"owner","project"),{chat:OWNER,topic:0,revision:"r0"});
+  assert.equal(archiveRefreshScope(store,BOT,OWNER,"forum","other"),undefined);
+  assert.equal(archiveRefreshScope(store,BOT,OWNER,"child","project"),undefined);
+  assert.equal(archiveRefreshScope(store,BOT,OWNER,"owner","other"),undefined);
+  const policy={threadId:"group",projectId:"project",botId:BOT,ownerId:OWNER,chatId:GROUP_A,topicId:15,revision:"r1"};
+  store.put("group:thread:group",`group:policy:${GROUP_A}:15`);
+  store.put(`group:policy:${GROUP_A}:15`,policy);
+  assert.deepEqual(archiveRefreshScope(store,BOT,OWNER,"group","project"),{chat:GROUP_A,topic:15,revision:"r1"});
+  assert.equal(archiveRefreshScope(store,BOT,OWNER+1,"group","project"),undefined);
+  store.put("conversation:closed:group",true);
+  assert.equal(archiveRefreshScope(store,BOT,OWNER,"group","project"),undefined);
+  store.put("group:thread:guest",`group:policy:${ALICE}:0`);
+  store.put(`group:policy:${ALICE}:0`,{...policy,threadId:"guest",chatId:ALICE,topicId:0,privateChat:true});
+  assert.equal(archiveRefreshScope(store,BOT,OWNER,"guest","project"),undefined);
 });

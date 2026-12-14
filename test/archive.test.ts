@@ -38,6 +38,20 @@ test("search ignores case, «ё», small typos and the alphabet",()=>{
   assert.ok(searchText("x","Алиса").includes("alisa"));
 });
 
+test("scope and title are filtered by SQLite before the 5000-row search limit",()=>{
+  const db=new Database(":memory:"); const a=openArchive(db as any);
+  a.record(BOT,msg(ALICE,ALICE,"Алиса","маячок в личке",{date:1_795_299_998}));
+  a.record(BOT,msg(TEAM,ALICE,"Алиса","маячок в команде",{date:1_795_299_999}));
+  db.transaction(()=>{
+    for(let i=0;i<5001;i++) a.record(BOT,msg(OTHER,BOB,"Боб","маячок в другом месте"));
+  })();
+  assert.deepEqual(a.find(BOT,chat=>chat===ALICE,{words:"маячок",last:1},"UTC").map(r=>r.chat),[ALICE]);
+  assert.deepEqual(a.find(BOT,()=>true,{chat:"КОМАНДА",words:"маячок",last:1},"UTC").map(r=>r.chat),[TEAM]);
+  assert.deepEqual(a.find(BOT,chat=>chat!==TEAM,{chat:"команда",words:"маячок"},"UTC"),[]);
+  assert.deepEqual(a.find(BOT,chat=>chat===ALICE,{chat:String(ALICE),last:1},"UTC").map(r=>r.chat),[ALICE]);
+  db.close();
+});
+
 test("a period is read in the given time zone",()=>{
   assert.equal(localSeconds("2026-11-22T09:00","Europe/Moscow",false),Date.UTC(2026,10,22,6,0)/1000);
   assert.equal(localSeconds("2026-11-22","Europe/Moscow",true),Date.UTC(2026,10,22,20,59,59)/1000);

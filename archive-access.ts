@@ -1,8 +1,9 @@
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import type {Store} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
-import type {Archive} from "./archive";
+import type {Archive,ArchiveQuery} from "./archive";
 import {normalize} from "./archive";
+import {isTopicPaused} from "./topic-lifecycle";
 import {accessList,groupOnModeration,groupSettings,hasAccess,installKind,ownerMemoryChoiceKey,saveGroupSettings,setAccess} from "./rights";
 
 // Who may read what in the conversation archive. The calling conversation comes from the thread
@@ -15,6 +16,16 @@ import {accessList,groupOnModeration,groupSettings,hasAccess,installKind,ownerMe
 // - A person's private chat reads itself, the shared groups and the groups that person writes in.
 
 export type Conversation={kind:"owner"}|{kind:"group";chat:number;topic?:number}|{kind:"person";subject:number};
+/** Employee guest DMs default to their own chat. The owner's cross-chat search is unchanged. */
+export function archiveSearchScope(query:ArchiveQuery, conversation:Conversation) {
+  const named=query.chat?.trim();
+  if (conversation.kind==="person" && !named)
+    return {query:{...query,chat:String(conversation.subject)},whereSearched:"Где искал: только в этой личке. Для поиска по группе укажи её название или ID."};
+  if (conversation.kind==="owner") return {query};
+  const place=named && named!=="*" ? "в указанном чате, если он доступен этому разговору" : "в чатах, доступных этому разговору";
+  return {query,whereSearched:`Где искал: ${place}.`};
+}
+
 export type GroupMemory="shared"|"separate";
 
 /** The group's memory setting, or the default: a personal assistant's groups share, an employee's are separate. */
@@ -137,6 +148,20 @@ export async function conversationOf(store:Store,threads:Pick<BbPluginApi["sdk"]
     current=thread.parentThreadId ?? undefined;
   }
   return undefined;
+}
+
+/** Exact, current binding for platform maintenance. Never inherit a parent's archive or another topic. */
+export function archiveRefreshScope(store:Store,bot:number,owner:number,threadId:string,projectId:string) {
+  const dm=store.get<{threadId?:string;projectId?:string;revision?:string}>("chat:binding:0");
+  if (store.get("conversation:closed:"+threadId)) return;
+  if (dm?.threadId===threadId && dm.projectId===projectId) return {chat:owner,topic:0,revision:dm.revision};
+  const scope=store.get<string>("group:thread:"+threadId);
+  const p=scope ? store.get<GroupTopicPolicy>(scope) : undefined;
+  if (!p || p.threadId!==threadId || p.projectId!==projectId || p.botId!==bot ||
+      (p.ownerId!==undefined && p.ownerId!==owner) || scope!==`group:policy:${p.chatId}:${p.topicId}`) return;
+  if (p.privateChat ? p.topicId!==0 || p.chatId<=0 || !hasAccess(store,bot,owner,p.chatId)
+      : p.chatId>=0 || groupOnModeration(store,bot,p.chatId) || isTopicPaused(store,bot,p.chatId,p.topicId)) return;
+  return {chat:p.chatId,topic:p.topicId,revision:p.revision};
 }
 
 /**
