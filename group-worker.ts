@@ -8,10 +8,12 @@ import {awaitProjectProposal} from "./owner-selection";
 import {NO_REPLY} from "./group-result";
 import {sourcesVisible} from "./source-access";
 import {randomUUID} from "node:crypto";
+import {statSync} from "node:fs";
+import {realpath} from "node:fs/promises";
 import {groupExecutor} from "./isolated-client";
 import {historyPrefix,topicPassages} from "./topic-search";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
-import {cleanAssistantText,localArtifacts,renderTelegramParts} from "./telegram-ux";
+import {absoluteArtifactLinks,cleanAssistantText,localArtifacts,renderTelegramParts} from "./telegram-ux";
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedArtifactKind,routedCaption} from "./routed-message";
@@ -1153,6 +1155,12 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         return env.path;
       };
       let text=stripTelegramMarkers(job.answer!);
+      // A link relative to the thread's folder (outputs/<task>/…, as the task note says) is that folder's file: it is
+      // resolved there, never sent on as a bare local path (19.12: a picture reached the topic as its file name only).
+      if (!executor && localArtifacts(text,{relative:true}).some(link=>link.relative)) {
+        const root=await outputRoot().then(path=>realpath(path)).catch(()=>"");
+        if (root) text=absoluteArtifactLinks(text,root,path=>{try {return statSync(path).isFile();} catch {return false;}});
+      }
       // Files are forbidden here but text is not: the answer goes as text, its attachments named as not sent.
       if (job.noFiles) for (const link of localArtifacts(text)) text=text.replace(link.markdown,(link.label ? link.label+" " : "")+"(вложение не отправлено: нет права на файлы)");
       // A link to a file not of this conversation is not attached: the agent is told where to copy it and sends it

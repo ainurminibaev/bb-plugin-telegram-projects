@@ -1,4 +1,5 @@
 import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
+import {existsSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {saveLocalTelegramFile} from "../telegram-files";
@@ -1506,4 +1507,54 @@ for (const [topic,shared,privateChat] of [[22,true,false],[0,false,false],[0,fal
  assert.equal(calls.filter(r=>r.p.text?.startsWith('🎙')).length,1);
  assert.equal(calls.filter(r=>r.p.text==='Итог').length,1);
  assert.deepEqual(calls.at(-1),{method:'deleteMessage',p:{chat_id:chat,message_id:102}});
+});
+
+// 19.12: the agent named its picture relative to its folder, as the task note says (outputs/<task>/…); the bridge
+// passed the link on as text and the picture never reached the topic.
+test("a group answer linking outputs/<task>/picture.png relative to the thread's folder attaches the picture",async()=>{
+  const rows=new Map<string,unknown>();
+  const store={get:<T>(key:string)=>rows.get(key) as T|undefined,put:(key:string,value:unknown)=>{rows.set(key,value);},
+    del:(key:string)=>{rows.delete(key);},atomic:(fn:()=>void)=>fn(),
+    list:<T>(prefix:string)=>[...rows].filter(([key])=>key.startsWith(prefix)).map(([key,value])=>({key,value:value as T}))};
+  bindGroupTopic(store,{chatId:-1001,topicId:0,threadId:"t",botId:5,botUsername:"bot",
+    requireMention:false,ownerOnly:true,revision:"original"},"group-project");
+  const directory=await mkdtemp(join(tmpdir(),"group-relative-"));
+  try {
+    await mkdir(join(directory,"outputs","1a2b3c4d"),{recursive:true});
+    await writeFile(join(directory,"outputs","1a2b3c4d","island.png"),pixel);
+    const route={kind:"group",chatId:-1001,topicId:0,threadId:"t",senderId:7,updateId:44,messageId:9};
+    const told:string[]=[];
+    const sdk={threads:{get:async()=>({id:"t",projectId:"group-project",visibility:"visible",environmentId:"env"}),
+      send:async(q:any)=>{told.push(q.input[0].text);}},
+      environments:{get:async()=>({hostId:"host",path:directory})}};
+    const asked:string[]=[];
+    // The conversation may attach only its own task's folder — and is asked about the absolute path.
+    const mayAttach=async(_thread:string,_route:unknown,path:string)=>{asked.push(path);
+      return path.startsWith(directory+"/outputs/1a2b3c4d/") && existsSync(path);};
+    const run=async(answer:string,updateId:number)=>{
+      store.put("group:in:5:"+updateId,{route:{...route,updateId},ownerId:7,revision:"original",state:"ready",taskId:"1a2b3c4d-0000-4000-8000-000000000000",answer});
+      const sent:{method:string;payload:Record<string,unknown>}[]=[];
+      const tick=()=>processGroupInputs(store,sdk as never,7,5,()=>async <T>(method:string,payload:Record<string,unknown>)=>{
+        if(method==="setMessageReaction")return {} as T;
+        sent.push({method,payload});
+        return {message_id:600+sent.length,photo:[{file_id:"image"}]} as T;
+      },new AbortController().signal,undefined,"host",undefined,false,undefined,undefined,undefined,undefined,mayAttach);
+      await tick();await tick();
+      return sent;
+    };
+    const sent=await run("[Плакат](outputs/1a2b3c4d/island.png)\n\nПодпись к картинке",44);
+    assert.ok(sent.some(row=>row.method==="sendPhoto"),"the picture itself goes to the topic");
+    const photo=sent.find(row=>row.method==="sendPhoto")!;
+    assert.deepEqual(Buffer.from(await (photo.payload.photo as Blob).arrayBuffer()),pixel);
+    assert.deepEqual(asked,[join(directory,"outputs","1a2b3c4d","island.png")]);
+    for (const row of sent) assert.doesNotMatch(String(row.payload.text ?? row.payload.caption ?? ""),/outputs\//,"no bare local path");
+    assert.deepEqual(told,[]);
+    // A picture under outputs/ that is not there is not lost silently: the agent is told, the people see no path.
+    const missing=await run("Вот плакат: [Плакат](outputs/1a2b3c4d/missing.png)",45);
+    assert.ok(!missing.some(row=>row.method==="sendPhoto"));
+    for (const row of missing) assert.doesNotMatch(String(row.payload.text ?? ""),/outputs\//);
+    assert.equal(told.length,1);
+    assert.match(told[0],/\[Мост Telegram\] Файл\(ы\) из ответа не ушли/);
+    assert.match(told[0],/missing\.png/);
+  } finally { await rm(directory,{recursive:true,force:true}); }
 });

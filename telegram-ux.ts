@@ -72,6 +72,25 @@ export function localArtifacts(text: string, options: {relative?: boolean} = {})
   return found;
 }
 
+/**
+ * A group's answer may name its file relative to the thread's folder — `outputs/<task>/picture.png`, the very folder
+ * the bridge's task note gives the agent. Such a link is rewritten to the absolute path inside `root`, so it is
+ * attached (or refused aloud) like an absolute one, never left in the message as a bare local path. A relative link
+ * to a file that is not there stays text, as before — unless it is under outputs/, where the agent meant a file to
+ * send: then it is resolved anyway and its absence is reported to the agent instead of being lost silently.
+ */
+export function absoluteArtifactLinks(text: string, root: string, isFile: (path: string) => boolean): string {
+  const base = root.replace(/\/+$/, "");
+  for (const link of localArtifacts(text, {relative: true})) {
+    if (!link.relative) continue;
+    const path = base + "/" + link.path.replace(/^\.\//, "");
+    if (!link.path.replace(/^\.\//, "").startsWith("outputs/") && !isFile(path)) continue;
+    const bang = link.markdown.startsWith("!") ? "!" : "";
+    text = text.replace(link.markdown, `${bang}[${link.label}](<${path}>${link.asDocument ? ' "telegram:document"' : ""})`);
+  }
+  return text;
+}
+
 /** Split rendered HTML, preserving complete entities, links and balanced tags. */
 export function renderTelegramParts(markdown: string): string[] {
   // An anchor whose address alone exceeds a message cannot be reopened there.

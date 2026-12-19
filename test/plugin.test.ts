@@ -495,3 +495,65 @@ test("bound schedule edit permission follows the recorded requester, not the cur
     assert.equal(await check(requesterDm),1,"no active Telegram request");
   } finally {await harness.lifecycle.dispose();}
 });
+
+// 19.12: a group's agent sent `--file outputs/<task>/picture.png` from its own folder; the bridge looked for the path
+// in its own working directory and refused the file as «not from this conversation», twice, naming a stale folder.
+test("send --file takes a relative path from the agent's folder, and the refusal names the current task's folder",async()=>{
+  const {mkdtemp,mkdir,writeFile,rm,utimes}=await import("node:fs/promises");
+  const {join}=await import("node:path");
+  const {tmpdir}=await import("node:os");
+  const root=await mkdtemp(join(tmpdir(),"telegram-relative-send-"));
+  const threadId="thr_group_fixture",bot=81,owner=82,author=83,chat=-10083;
+  const pixel=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9WQAAAAASUVORK5CYII=","base64");
+  await mkdir(join(root,"outputs","5e6f7a8b"),{recursive:true});
+  await writeFile(join(root,"outputs","5e6f7a8b","island.png"),pixel);
+  // Made before this turn and not of any task of this conversation.
+  await mkdir(join(root,"outputs","other"),{recursive:true});
+  await writeFile(join(root,"outputs","other","old.png"),pixel);
+  await utimes(join(root,"outputs","other","old.png"),new Date(1000),new Date(1000));
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,botToken:"81:fiction"},
+    sdk:{threads:{get:async()=>({title:"Пример",environmentId:"env_fixture"}),
+      events:{list:async()=>[{type:"turn/started",scope:{kind:"turn",turnId:"turn"},seq:2,createdAt:Date.now()+60_000}]}},
+      environments:{get:async()=>({hostId:"host_fixture",path:root})}} as any});
+  const previous=globalThis.fetch;
+  const sent:string[]=[];
+  globalThis.fetch=async(url)=>{
+    const method=String(url).split("/").at(-1)!;
+    if (method==="getChatMember") return Response.json({ok:true,result:{status:"member"}});
+    sent.push(method);
+    return Response.json({ok:true,result:{chat:{id:chat},message_id:560+sent.length,date:Math.floor(Date.now()/1000),
+      from:{id:bot},photo:[{file_id:"image"}]}});
+  };
+  try {
+    await plugin(bb);
+    const write=bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put=(key:string,value:unknown)=>write.run(key,JSON.stringify(value));
+    put("bot:id",bot); put("owner:id",owner);
+    put("rights:81:access",[{id:author,name:"Мира"}]);
+    put("group:thread:"+threadId,"group:policy:-10083:0");
+    put("group:policy:-10083:0",{chatId:chat,topicId:0,threadId,botId:bot});
+    put("visibility:81:group:-10083",{chat,title:"Пример"});
+    put('reply:turn:["thr_group_fixture","turn"]',{requestIds:["request"]});
+    put('reply:request:["thr_group_fixture","request"]',{kind:"telegram",chatId:chat,topicId:0,updateId:10});
+    put("group:turn-author:thr_group_fixture:10",author);
+    put("group:origin:5e6f7a8b-0000-4000-8000-000000000000",{threadId});
+    // A message of November left «submitted» and the one of this turn.
+    const route={kind:"group",chatId:chat,topicId:0,threadId};
+    put("group:in:81:1",{route,taskId:"9c0d1e2f-0000-4000-8000-000000000000",state:"submitted",submittedAt:1000});
+    put("group:in:81:2",{route,taskId:"5e6f7a8b-0000-4000-8000-000000000000",state:"submitted",submittedAt:Date.now()});
+    const send=(file:string,ctx:Record<string,unknown>,...extra:string[])=>harness.behavior.runCli(
+      ["send","--chat",String(chat),"--text","Плакат","--file",file,...extra],{threadId,...ctx} as any);
+    const fromFolder=await send("outputs/5e6f7a8b/island.png",{cwd:root});
+    assert.equal(fromFolder.exitCode,0,fromFolder.stderr);
+    assert.equal(JSON.parse(fromFolder.stdout!).sent,true);
+    // A CLI that does not report its folder: the thread's own folder.
+    const fromThread=await send("outputs/5e6f7a8b/island.png",{},"--again");
+    assert.equal(fromThread.exitCode,0,fromThread.stderr);
+    assert.deepEqual(sent,["sendPhoto","sendPhoto"]);
+    const foreign=await send("outputs/other/old.png",{cwd:root});
+    assert.equal(foreign.exitCode,1);
+    assert.match(foreign.stderr!,/file_outside_this_conversation/);
+    assert.match(foreign.stderr!,/outputs\/5e6f7a8b\//,"the folder of the current message, not of a stale one");
+    assert.equal(sent.length,2);
+  } finally {globalThis.fetch=previous;await harness.lifecycle.dispose();await rm(root,{recursive:true,force:true});}
+});

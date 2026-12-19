@@ -93,7 +93,7 @@ import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from
 import {interactionOpen,codexAsyncQuestions} from "./codex-async-question";
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { createHash, randomInt } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -1364,12 +1364,24 @@ export default async function plugin(bb: BbPluginApi) {
   }
   /** Where this conversation's file should go to be sent: the current task's folder, or outputs/ during this turn. */
   async function sendableDir(threadId:string) {
+    const base=((await threadFolder(threadId)) ?? "")+"/outputs/";
+    // The latest message of this thread still in work: an older one left «submitted» must not name a stale folder.
+    const job=store.list<{route?:{threadId?:string};taskId?:string;state?:string;submittedAt?:number}>("group:in:").map(r=>r.value)
+      .filter(j=>j.route?.threadId===threadId && j.taskId && j.state==="submitted")
+      .sort((a,b)=>(b.submittedAt ?? 0)-(a.submittedAt ?? 0))[0];
+    return job?.taskId ? base+job.taskId.slice(0,8)+"/" : base+" (новый файл, созданный в этом ходе)";
+  }
+  async function threadFolder(threadId:string) {
     const thread=await bb.sdk.threads.get({threadId}).catch(()=>undefined) as {environmentId?:string|null}|undefined;
     const env=thread?.environmentId ? await bb.sdk.environments.get({environmentId:thread.environmentId}).catch(()=>undefined) as {path?:string}|undefined : undefined;
-    const base=(env?.path ?? "")+"/outputs/";
-    const job=store.list<{route?:{threadId?:string};taskId?:string;state?:string}>("group:in:").map(r=>r.value)
-      .find(j=>j.route?.threadId===threadId && j.taskId && j.state==="submitted");
-    return job?.taskId ? base+job.taskId.slice(0,8)+"/" : base+" (новый файл, созданный в этом ходе)";
+    return env?.path || undefined;
+  }
+  /** A relative path given to a command is the agent's: resolved in the folder the command ran from (or the thread's
+   * folder), never in the bridge's own working directory, where `outputs/<task>/x.png` was refused as foreign (19.12). */
+  async function agentPath(path:string,cwd:string|undefined,threadId:string) {
+    if (isAbsolute(path)) return path;
+    const base=cwd && isAbsolute(cwd) ? cwd : await threadFolder(threadId);
+    return base ? resolve(base,path) : path;
   }
   async function turnRulesOf(projectId:string) {
     return bb.sdk.plugins.callRpc({pluginId:"personal-assistant",method:"turnRules",input:{projectId},
@@ -3146,6 +3158,9 @@ export default async function plugin(bb: BbPluginApi) {
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
+        for (let i=0;i<files.length;i++) files[i]=await agentPath(files[i],ctx.cwd,ctx.threadId);
+        if (opt.file) opt.file=files[0] ?? await agentPath(opt.file,ctx.cwd,ctx.threadId);
+        if (opt["text-file"] && opt["text-file"]!=="-") opt["text-file"]=await agentPath(opt["text-file"],ctx.cwd,ctx.threadId);
         try {
           const caller=await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
           // Who started the current turn of a group conversation: rights follow the author, not the place (С44).
