@@ -35,6 +35,8 @@ import {voiceHeader,acknowledge,reactByMeaning,react,SERVICE_REACTIONS,stepLabel
 type GroupInput = Extract<Ingress,{kind:"group"}>;
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
 export const LOST_SUBMIT_MS=15*60_000;
+/** A message lost longer ago than this is closed silently, with a line in the log: nobody is told about it in the chat. */
+export const LOST_OLD_MS=24*3600_000;
 /** The agent's own message into its conversation's chat during a turn (send): the final answer is then not repeated. */
 /** С113: once a day per chat, the curator (or, unreachable, the owner) learns that the agent cannot answer in a chat and why. */
 export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{chatId:number;senderName?:string},code:string,
@@ -129,6 +131,8 @@ type Job = {
   replyTo?:number;
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
+  /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
+  turnEndedAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   fastDecideState?:"waiting"|"pass"|"drop"; fastDecideWaitUntil?:number;
   pdfIndex?:number; failedPdfs?:string[];
@@ -330,6 +334,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
       return botMessagesAfter(r.chatId,r.topicId,r.messageId).some(m=>m.replyTo===r.messageId &&
         m.message!==job?.voiceEchoId && !(job?.voiceFeedback && m.message===job.progressId));
+    } catch {return false;}
+  };
+  // The bot replied to this message with something other than its own live «⏳» line.
+  const answeredBeyond=(r:{chatId:number;topicId:number;messageId:number;updateId:number},progressId?:number|null)=>{
+    try {
+      if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
+      return botMessagesAfter(r.chatId,r.topicId,r.messageId).some(m=>m.replyTo===r.messageId && m.message!==progressId);
     } catch {return false;}
   };
   const routes=new ReplyRoutes(store);
@@ -557,11 +568,11 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     const r=job.route;
     if (isTopicPaused(store,botId,r.chatId,r.topicId)) continue;
     let sourceDenied=false;
-    const finish=(state:"done"|"revoked"|"sending", sentId?:number)=>{
+    const finish=(state:"done"|"revoked"|"sending", sentId?:number, closed?:"lost_old")=>{
       store.atomic(()=>{
         const receiptKey=`group:receipt:${botId}:${r.updateId}`;
         // An interrupted Telegram send requires the original payload for reconciliation.
-        store.put(receiptKey,state==="sending"?job:{state,...(sourceDenied && {reason:"source_unavailable"}),chatId:r.chatId,topicId:r.topicId,
+        store.put(receiptKey,state==="sending"?job:{state,...(sourceDenied && {reason:"source_unavailable"}),...(closed && {reason:closed}),chatId:r.chatId,topicId:r.topicId,
           messageId:r.messageId,threadId:r.threadId,turnId:job.turnId,sentId,...(job.albumSent && {albumMessageIds:job.albumSent})});
         if (job.progressId) store.put(`group:cleanup:${botId}:${r.updateId}`,{chatId:r.chatId,messageId:job.progressId});
         store.del(`group:examples:${botId}:${r.updateId}`);
@@ -1113,6 +1124,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               job.state="ready";
             }
           }
+          // Its own turn ended, but another message that joined the turn took the final: this one is closed below once
+          // the thread has been quiet a while (19.12: such a message stayed «in work» for three weeks).
+          else if (job.state==="submitted" && !label && e.type==="turn/completed" && job.turnId===turn)
+            job.turnEndedAt=e.createdAt ?? Date.now();
         }
         job.cursor=e.seq; if (e.seq>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,e.seq);
         if (job.state!=="submitted") break;
@@ -1121,11 +1136,28 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (job.retryAfterPlugin && job.state==="submitted" && events.length<100 && Date.now()-(job.submittedAt ?? 0)>LOST_SUBMIT_MS) {
         job.answer=finalUnavailable; job.stage="failed"; job.state="ready";
       }
-      if (!job.retryAfterPlugin && job.state==="submitted" && !job.turnId && Date.now()-(job.submittedAt ?? 0)>LOST_SUBMIT_MS) {
+      // A message never taken up, or whose turn ended with no answer of its own (its final went to another message of
+      // the same turn), is closed once the thread has been quiet a while: never left «in work» for good.
+      const quietSince=Math.max(job.submittedAt ?? 0,job.turnEndedAt ?? 0);
+      if (!job.retryAfterPlugin && job.state==="submitted" && events.length<100 && (!job.turnId || !job.busyLabel) &&
+          Date.now()-quietSince>LOST_SUBMIT_MS) {
         const t=await sdk.threads.get({threadId:r.threadId,signal}).catch(()=>undefined);
-        if (t && (t as {status?:string}).status!=="active") {
-          if (answered(r)) {job.answer=NO_REPLY; job.state="ready";}
-          else if (!job.resubmitted) {job.resubmitted=true; job.busyOnce=true; job.resendLost=true; delete job.busyLabel; delete job.submittedAt; job.state="pending";}
+        // On the employee's pause the thread is quiet by design: nothing is lost, nothing is closed.
+        if (t && (t as {status?:string}).status!=="active" && !await isPaused()) {
+          // A day and more: closed silently with a line in the log — nobody is written to about an old message.
+          if (Date.now()-(job.submittedAt ?? 0)>LOST_OLD_MS) {
+            console.warn(`group message closed without its own answer: chat=${r.chatId} topic=${r.topicId} message=${r.messageId} `+
+              `thread=${r.threadId} given=${new Date(job.submittedAt ?? 0).toISOString()} replied=${answered(r)}; older than a day, nothing said in the chat`);
+            delete job.progressId;   // its old «⏳» line stays as it is: the chat is not touched
+            finish("done",undefined,"lost_old");
+            continue;
+          }
+          // The bot's own «⏳» line under the message is not an answer to it.
+          if (job.turnId ? answeredBeyond(r,job.progressId) : answered(r)) {job.answer=NO_REPLY; job.state="ready";}
+          else if (!job.resubmitted) {
+            job.resubmitted=true; job.busyOnce=true; job.resendLost=true; delete job.busyLabel; delete job.submittedAt;
+            delete job.turnId; delete job.turnEndedAt; delete job.answer; delete job.interim; delete job.started; job.state="pending";
+          }
           else {job.answer="Это сообщение у меня потерялось и осталось без ответа — повторите его, пожалуйста."; job.stage="failed"; job.state="ready";}
         }
       }
