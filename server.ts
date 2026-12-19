@@ -3857,7 +3857,8 @@ export default async function plugin(bb: BbPluginApi) {
                     agentZones:String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z:string)=>z.trim()).filter(Boolean).slice(0,20),
                     recentTopicText:(chatId,topicId,before)=>archive && botId() ? archive.recentTopicText(botId()!,chatId,topicId,before,6) : [],
                     anyAgentWroteAfter:(chatId,topicId,messageId)=>archive && botId() ? archive.anySenderWroteAfter(botId()!,chatId,topicId,messageId,[botId()!,...agentBots(store)]) : false,
-                  });
+                  },
+                  line=>bb.log.warn("Telegram Projects: "+line));
                 const scheduleFull=!feedUp || Date.now()-lastScheduleFull>=60_000;
                 if (store.waiting && (scheduleFull || scheduleDirty.size)) void observeWaiting(signal).catch(()=>{});
                 if (scheduleFull) lastScheduleFull=Date.now();

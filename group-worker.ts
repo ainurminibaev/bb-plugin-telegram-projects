@@ -323,7 +323,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     recentTopicText?:(chatId:number,topicId:number,before:number)=>string[];
     anyAgentWroteAfter?:(chatId:number,topicId:number,messageId:number)=>boolean;
     nonLeaderWaitMs?:number;
-  }) {
+  },
+  /** A line for the plugin's log (bb.log in the service); the console when none is given. */
+  logLine:(line:string)=>void=line=>console.warn(line)) {
   // С105 (narrow, until the incoming ledger): answered — the bot replied to this very message. Any other later message
   // of the bot proves nothing: several messages may wait, and an answer to one is not an answer to another.
   const answered=(r:{chatId:number;topicId:number;messageId:number;updateId:number})=>{
@@ -1146,7 +1148,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (t && (t as {status?:string}).status!=="active" && !await isPaused()) {
           // A day and more: closed silently with a line in the log — nobody is written to about an old message.
           if (Date.now()-(job.submittedAt ?? 0)>LOST_OLD_MS) {
-            console.warn(`group message closed without its own answer: chat=${r.chatId} topic=${r.topicId} message=${r.messageId} `+
+            logLine(`group message closed without its own answer: chat=${r.chatId} topic=${r.topicId} message=${r.messageId} `+
               `thread=${r.threadId} given=${new Date(job.submittedAt ?? 0).toISOString()} replied=${answered(r)}; older than a day, nothing said in the chat`);
             delete job.progressId;   // its old «⏳» line stays as it is: the chat is not touched
             finish("done",undefined,"lost_old");

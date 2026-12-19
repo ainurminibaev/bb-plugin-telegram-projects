@@ -102,13 +102,12 @@ test("a message given more than a day ago whose turn is long over is closed sile
     const submissions:any[]=[], sent:any[]=[], warned:string[]=[];
     const sdk={threads:{get:async()=>({id:"t",projectId:"p",visibility:"visible",status:"idle"}),
       events:{list:async(q:any)=>later.filter(e=>e.seq>Number(q.afterSeq??0))},send:async(q:any)=>{submissions.push(q);}}};
-    const warn=console.warn; console.warn=(line:string)=>{warned.push(String(line));};
-    try {
-      for (let i=0;i<3;i++) await processGroupInputs(store as any,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{
-        if (m!=="setMessageReaction") sent.push([m,p]);
-        return {message_id:300} as T;
-      },new AbortController().signal,undefined,undefined,undefined,false,undefined,undefined,undefined,undefined,undefined,undefined,()=>[]);
-    } finally {console.warn=warn;}
+    // The line goes to the plugin's log (bb.log in the service), not to the console nobody reads.
+    for (let i=0;i<3;i++) await processGroupInputs(store as any,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{
+      if (m!=="setMessageReaction") sent.push([m,p]);
+      return {message_id:300} as T;
+    },new AbortController().signal,undefined,undefined,undefined,false,undefined,undefined,undefined,undefined,undefined,undefined,()=>[],
+    undefined,line=>{warned.push(line);});
     assert.equal(rows.get("group:in:5:8"),undefined,"closed");
     assert.deepEqual(rows.get("group:receipt:5:8")?.state,"done");
     assert.equal(rows.get("group:receipt:5:8")?.reason,"lost_old");
