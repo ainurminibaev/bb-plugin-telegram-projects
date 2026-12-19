@@ -1189,7 +1189,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.agents.registerTool({
     name:"telegram_create_owner_topic",
-    description:"Create a topic in this connected Telegram forum on this BB conversation (or another threadId). Allowed when the current turn was started by the paired owner's own message (text, voice or an answer such as «да» to your question); refused for turns of other people, schedules and forwarded-only messages. If this conversation already has a Telegram topic or DM, use a subthread, not a second topic. You choose the title: the owner's name for it, or your own and say how you named it. Supply text only for a first message worth posting. Do not retry an unconfirmed mutation.",
+    description:"Create a topic in this connected Telegram forum, from this topic's conversation. A conversation has one topic: pass threadId of a subthread you spawned for the new topic (bb thread spawn --parent-self), or of another conversation the owner named. Allowed when the current turn was started by the paired owner's own message here (text, voice or an answer such as «да» to your question); refused for turns of other people and forwarded-only messages. You choose the title: the owner's name for it, or your own and say how you named it. Supply text only for a first message worth posting. Do not retry an unconfirmed mutation.",
     parameters:ownerTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
@@ -1199,7 +1199,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name:"telegram_create_private_forum_topic",
-    description:"Create a topic for a BB conversation in the owner's forum, from a turn started by the paired owner's own direct Telegram message (text, voice or an answer such as «да» to your question). This direct conversation already has Telegram: pass threadId of a subthread or let the tool use a subthread. With one available forum it is chosen automatically; with several, pass forum as the exact forum name or a private forum link — the error lists the names. You choose the title: the owner's name for it, or your own and say how you named it. Pass the current Telegram route token.",
+    description:"Create a topic for a BB conversation in the owner's forum, from the owner's own conversation with the bot or its subthreads: any turn there counts (text, voice, «да» to your question, a voice turn from BB, a schedule) except one brought only by a forwarded message. That conversation already has Telegram, so pass threadId of a subthread spawned for the new topic (bb thread spawn --parent-self). With one available forum it is chosen automatically; with several, pass forum as the exact forum name or a private forum link — the error lists the names. You choose the title: the owner's name for it, or your own and say how you named it. routeToken keys a retry of the same creation: the current Telegram route token, or a new UUID when the turn has none (a schedule, a voice turn from BB).",
     parameters:ownerPrivateTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
