@@ -5,7 +5,7 @@ import {bindGroupTopic} from "../group-worker";
 import {acceptGroupUpdate} from "../ingress";
 import {TelegramFailure,type Store,type Telegram} from "../model";
 import {PROMISE_NOTE_MARKER} from "../promise-labels";
-import {topicOwnerWord,topicRouter} from "../topic-routing";
+import {topicAuthority,topicOwnerWord,topicRouter} from "../topic-routing";
 
 function fixture(shared=false) {
   const rows=new Map<string,any>(), calls:string[]=[];
@@ -105,4 +105,33 @@ test("owner authority comes from accepted native requests and authenticated dele
   byThread.set("thr_dest",next({initiator:"agent",senderThreadId:"thr_owner"},20));
   byThread.get("thr_owner")!.unshift({type:"turn/completed",scope,createdAt:19});
   assert.equal(await allowed("thr_dest"),false);
+});
+
+test("one door: the owner's conversation and its subthreads act for the owner; guests, other threads and forwards do not",async()=>{
+  const {store,deps}=fixture();
+  store.put("chat:binding:0",{topicId:0,threadId:"thr_dm",projectId:"project"});
+  bindGroupTopic(store,{chatId:77,topicId:0,threadId:"thr_guest",botId:deps.bot,botUsername:"bot",ownerId:deps.owner,
+    requireMention:false,privateChat:true,revision:"guest"} as never,"guests");
+  const scope={kind:"turn",turnId:"turn"};
+  // A turn this test does not prove by a Telegram message: a schedule, voice in BB, an agent's own initiative.
+  const turn=(d:Record<string,unknown>)=>[
+    {type:"turn/input/accepted",data:{clientRequestId:"req"},scope,createdAt:3},
+    {type:"turn/started",scope,createdAt:2},
+    {type:"client/turn/requested",data:{requestId:"req",...d},createdAt:1},
+  ];
+  const byThread=new Map<string,any[]>([
+    ["thr_dm",turn({initiator:"agent"})],                                   // a schedule in the owner's conversation
+    ["thr_sub",turn({initiator:"agent"})],                                  // its subthread
+    ["thr_guest",turn({initiator:"user",originPluginId:"telegram-projects"})],
+    ["thr_other",turn({initiator:"agent"})],                                // a thread that is no conversation
+  ]);
+  const events={list:async({threadId}:any)=>byThread.get(threadId) ?? []} as never;
+  const threads={get:async({threadId}:any)=>({id:threadId,parentThreadId:threadId==="thr_sub" ? "thr_dm" : undefined})} as never;
+  const may=(threadId:string)=>topicAuthority(store,threads,events,threadId,deps.owner,deps.signal);
+  assert.equal(await may("thr_dm"),true,"a schedule or voice from BB in the owner's conversation");
+  assert.equal(await may("thr_sub"),true,"a subthread of the owner's conversation");
+  assert.equal(await may("thr_guest"),false,"a guest conversation");
+  assert.equal(await may("thr_other"),false,"a thread outside any conversation without the owner's word");
+  store.put("reply:turn-forwarded:"+JSON.stringify(["thr_dm","turn"]),true);
+  assert.equal(await may("thr_dm"),false,"a turn brought by a forward only");
 });

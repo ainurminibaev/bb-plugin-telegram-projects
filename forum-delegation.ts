@@ -118,7 +118,7 @@ export async function handleDelegatedForumCommand(d:Dependencies,update:any) {
       const args=ownerTopicInput.parse({confirm:true,title:parts[0],...(parts[2] && {text:parts[2]})});
       const result=await d.create(args,{projectId:source.ownerTopicManagerProjectId??source.projectId,
         threadId:source.threadId,signal:d.signal},{chatId:chat,topicId:group?fromTopic:0,
-        key:receipt,text:[args.title,args.text].filter(Boolean).join("\n"),shared,work,current,prove:current});
+        key:receipt,shared,work,current,prove:current});
       message="Тема создана. "+result.url+(result.requiresBinding?" Бот начнёт принимать задачи после привязки исполнителя.":"");
     } else {
       message=await applyForumTopicChange(store,bot,chat,topic!,action,transport(chat));

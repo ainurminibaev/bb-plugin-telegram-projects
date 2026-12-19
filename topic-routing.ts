@@ -1,6 +1,6 @@
 import {randomUUID} from "node:crypto";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
-import {conversationOfThread,type Conversation} from "./archive-access";
+import {conversationOf,conversationOfThread,type Conversation} from "./archive-access";
 import {authorOfTurn,turnStartedByMessage} from "./delete-command";
 import {forumDefaults,forumName,forumOptOutKey,inheritedForumPolicy,rememberForumName} from "./forum-defaults";
 import {bindGroupTopic,validateGroupTopicBinding} from "./group-worker";
@@ -61,6 +61,20 @@ export async function topicOwnerWord(store:Store,events:Events,threadId:string,o
     return initiator==="agent" && !originPluginId && !!senderThreadId && await prove(senderThreadId,request.createdAt,seen);
   }
   return prove(threadId,Date.now(),new Set());
+}
+
+/** One door for creating a topic (owner, 19.12): the owner's own conversation and its subthreads act for the owner,
+ * whoever started the turn (voice from BB, a schedule), except a turn brought by a forward only; anywhere else the turn
+ * must be started by the owner's own message ({@link topicOwnerWord}). */
+export async function topicAuthority(store:Store,threads:Pick<BbPluginApi["sdk"]["threads"],"get">,events:Events,
+  threadId:string,owner:number,signal:AbortSignal) {
+  if ((await conversationOf(store,threads,threadId,signal))?.kind==="owner") {
+    const rows=await events.list({threadId,order:"desc",limit:"20",signal,types:["turn/started","turn/completed"]});
+    const start=rows.find(e=>e.type==="turn/started" || e.type==="turn/completed");
+    const turn=start?.type==="turn/started" && start.scope.kind==="turn" ? start.scope.turnId : undefined;
+    return !new ReplyRoutes(store).hasForwardedInput(threadId,turn);
+  }
+  return topicOwnerWord(store,events,threadId,owner,signal);
 }
 
 type Request={caller?:Conversation;callerId:string;threadId:string;ownerWord:boolean;chat:number} &

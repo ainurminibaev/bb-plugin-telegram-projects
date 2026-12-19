@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { acceptGroupUpdate } from "../ingress";
 import { bindGroupTopic, processGroupInputs } from "../group-worker";
-import { ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "../owner-topic";
+import { chooseOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "../owner-topic";
 import { saveGroupSettings, setAccess } from "../rights";
 import { TelegramFailure, type Store } from "../model";
 
@@ -98,8 +98,8 @@ async function fixture(message = `Создай тему ${title} и напиши
     await new Promise(resolve=>setImmediate(resolve));
     await processGroupInputs(store,sdk as never,owner,bot,transport,scope.signal,transcribe);
   }
-  const makeTool=(provePrivate?:Parameters<typeof ownerTopicTool>[0]["provePrivate"])=>
-    ownerTopicTool({store,sdk:sdk as never,identity:async()=>({owner,bot}),transport,provePrivate});
+  const makeTool=(ownerWord?:Parameters<typeof ownerTopicTool>[0]["ownerWord"])=>
+    ownerTopicTool({store,sdk:sdk as never,identity:async()=>({owner,bot}),transport,ownerWord});
   const mutations=()=>calls.filter(c=>["createForumTopic","spawn","sendMessage"].includes(c.method));
   return {store,start,config,record,makeTool,mutations,forums,workForums};
 }
@@ -133,7 +133,6 @@ test("a proven owner request creates a topic, binds a separate thread and posts 
 
 test("a title-only request posts the fixed confirmation without copying context",async()=>{
   const f=await fixture(`Создай тему ${title}, давай туда. Другой контекст не переносить.`);
-  await assert.rejects(f.makeTool()(explicit,scope),/explicit_owner_message_required/);
   const args={confirm:true as const,title};
   await f.makeTool()(args,scope);
   assert.equal(f.mutations()[2].payload.text,"Тема создана. Продолжим здесь.");
@@ -207,12 +206,13 @@ test("a revoked bot grant before the first post leaves a confirmed binding witho
 test("a proven private Telegram request binds a clean topic thread and posts the exact first message once",async()=>{
   const f=await fixture(undefined,owner,{},true);
   const args=ownerPrivateTopicInput.parse({...explicit,routeToken:"5c8a898d-4b04-42f7-afe8-5a6bda456331"});
-  const sourceText=`Создай тему «${title}» и напиши туда «${text}»`;
-  const create=f.makeTool(async(thread,token,user)=>{
-    assert.deepEqual([thread,token,user],[scope.threadId,args.routeToken,owner]);
-    return {key:"private:"+token,text:sourceText};
+  const create=f.makeTool(async(thread,user)=>{
+    assert.deepEqual([thread,user],[scope.threadId,owner]);
+    return true;
   });
-  await assert.rejects(create({...args,text:"A different first message"},scope),/explicit_owner_message_required/);
+  // Not the owner's turn (a guest, a schedule, a forward): refused before any write.
+  await assert.rejects(f.makeTool(async()=>false)(args,scope),/current_owner_request_required/);
+  await assert.rejects(f.makeTool()(args,scope),/current_owner_request_required/);
   f.config.audience=3;
   await assert.rejects(create(args,scope),/private_owner_forum_required/);
   assert.deepEqual(f.mutations(),[]);
@@ -226,30 +226,25 @@ test("a proven private Telegram request binds a clean topic thread and posts the
   assert.equal(f.mutations()[2].payload.message_thread_id,22);
 });
 
-test("private owner request chooses an explicitly named forum and same named topics in two forums stay independent",async()=>{
+test("one forum is chosen by itself; among several the agent's choice is taken if it names one of them",async()=>{
   const f=await fixture(undefined,owner,{},true);
+  const create=f.makeTool(async()=>true);
+  const args={confirm:true as const,title,routeToken:"5c8a898d-4b04-42f7-afe8-5a6bda456331"};
+  const only=await create(args,scope);
+  assert.equal(only.url,"https://t.me/c/4242/22/23");
   const other=-1009898;
   f.forums.set(other,"Второй форум");
   bindGroupTopic(f.store,{chatId:other,topicId:3,threadId:"other-source",botId:bot,botUsername:"fixture_bot",
     requireMention:true,ownerOnly:true,ownerSharedProject:true,ownerId:owner,revision:"other-revision"},"team");
-  let original=`Создай тему «${title}» в «Первый форум».`;
-  const create=f.makeTool(async(_id,token)=>({key:"private:"+token,text:original}));
-  const args={confirm:true as const,title,routeToken:"5c8a898d-4b04-42f7-afe8-5a6bda456331"};
-  await assert.rejects(create(args,scope),/explicit_private_forum_selection_required/);
-  await assert.rejects(create({...args,forum:"Второй форум"},scope),/explicit_private_forum_selection_required/);
-  assert.equal(f.mutations().length,0);
-  f.forums.set(other,"Первый форум");
-  await assert.rejects(create({...args,forum:"Первый форум"},scope),/private_forum_selection_unavailable/);
-  assert.equal(f.mutations().length,0);
-  f.forums.set(other,"Второй форум");
-  const a=await create({...args,forum:"Первый форум"},scope);
-  const link="https://t.me/c/9898/3";
-  original=`Создай тему «${title}» в форуме ${link}.`;
-  const b=await create({...args,forum:link,routeToken:"3139d265-e1de-4a77-ae95-f295edbecf20"},scope);
-  assert.equal(a.url,"https://t.me/c/4242/22/23");
-  assert.equal(b.url,"https://t.me/c/9898/22/23");
-  assert.notEqual(a.threadId,b.threadId);
-  assert.deepEqual(f.mutations().filter(m=>m.method==="sendMessage").map(m=>m.payload.chat_id),[chatId,other]);
+  const next={...args,title:"Другая",routeToken:"3139d265-e1de-4a77-ae95-f295edbecf20"};
+  await assert.rejects(create(next,scope),/explicit_private_forum_selection_required.*«Первый форум».*«Второй форум»/);
+  await assert.rejects(create({...next,forum:"Третий форум"},scope),/private_forum_selection_unavailable/);
+  const before=f.mutations().length;
+  const chosen=await create({...next,forum:"второй форум"},scope);
+  assert.equal(chosen.url,"https://t.me/c/9898/22/23");
+  const forums=new Map([[chatId,{} as never],[other,{} as never]]);
+  assert.equal(await chooseOwnerForum(forums,"https://t.me/c/4242/3",()=>{throw Error("no lookup for a link");}),chatId);
+  assert.deepEqual(f.mutations().slice(before).filter(m=>m.method==="createForumTopic").map(m=>m.payload.chat_id),[other]);
 });
 
 test("a request originating inside a forum always creates its topic in that forum",async()=>{
@@ -270,7 +265,7 @@ test("a work forum explicitly delegated to the owner project can be chosen in DM
   bindGroupTopic(f.store,{chatId:workChat,topicId:3,threadId:"worker",botId:bot,botUsername:"fixture_bot",
     requireMention:true,ownerOnly:false,isolated:true,ownerId:owner,ownerTopicManagerProjectId:"team",revision:"work-rev"},"isolated-project");
   const args={...explicit,routeToken:"5c8a898d-4b04-42f7-afe8-5a6bda456331"};
-  const create=f.makeTool(async(_id,token)=>({key:"private:"+token,text:`Создай тему «${title}» в «Рабочий форум». ${text}`}));
+  const create=f.makeTool(async()=>true);
   await assert.rejects(create(args,scope),/explicit_private_forum_selection_required/);
   const receipt=await create({...args,forum:"Рабочий форум"},scope);
   assert.deepEqual(receipt,{topicId:22,requiresBinding:true,messageId:23,url:"https://t.me/c/9898/22/23"});
@@ -302,16 +297,23 @@ test("the owner's own voice in the group creates the topic as typed text does; a
   const own=await fixture("",owner,voice,false,false,said);
   const job=own.store.get<any>(`group:in:${bot}:8`);
   assert.equal(job.state,"submitted");
-  assert.equal(job.route.ownerTopicText,await said());
   const receipt=await own.makeTool()(explicit,scope);
   assert.equal(receipt.topicId,22);
   assert.deepEqual(own.mutations().filter(c=>c.method==="createForumTopic").map(c=>c.payload),[{chat_id:chatId,name:title}]);
   const forwarded=await fixture("",owner,{...voice,forward_origin:{type:"user",sender_user:{id:8},date:1}},false,false,said);
-  assert.equal(forwarded.store.get<any>(`group:in:${bot}:8`)?.route.ownerTopicText,undefined);
   await assert.rejects(forwarded.makeTool()(explicit,scope),/explicit_owner_title_required|current_owner_group_request_required/);
   assert.equal(forwarded.mutations().filter(c=>c.method==="createForumTopic").length,0);
   // Another person with access to the group: the voice is ordinary group work, never the owner's request.
   const foreign=await fixture("",9,voice,false,false,said);
   await assert.rejects(foreign.makeTool()(explicit,scope),/current_owner_group_request_required/);
   assert.equal(foreign.mutations().filter(c=>c.method==="createForumTopic").length,0);
+});
+
+test("in a group the topic tool asks the same door as `topic create`: a turn not started by the owner is refused",async()=>{
+  const f=await fixture();
+  await assert.rejects(f.makeTool(async()=>false)(explicit,scope),/current_owner_request_required/);
+  assert.deepEqual(f.mutations(),[]);
+  const agentWords=await f.makeTool(async()=>true)({confirm:true,title:"Название агента",text:"Начнём здесь."},scope);
+  assert.equal(agentWords.topicId,22);
+  assert.deepEqual(f.mutations()[0].payload,{chat_id:chatId,name:"Название агента"});
 });

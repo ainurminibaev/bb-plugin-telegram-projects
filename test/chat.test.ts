@@ -2838,7 +2838,7 @@ test("Codex async forms reach the owner from the root, worker and nested worker"
   } finally {f.cleanup();}
 });
 
-test("private chat and menu still work alongside shared forum roots and prove only the current original owner request",async()=>{
+test("private chat and menu still work alongside shared forum roots",async()=>{
   const f=fixture();
   try {
     const projectId="proj_one";
@@ -2855,26 +2855,6 @@ test("private chat and menu still work alongside shared forum roots and prove on
     await f.bridge.handle(f.input("/chats"));
     const inspect=f.store.list<any>("chat:button:").filter(({value})=>value.kind==="inspect");
     assert.deepEqual(inspect.map(({value})=>value.arg),["thr_one"]);
-    const text="Создай тему Приёмка и напиши туда Начинаем.";
-    const dm=routeUpdate({update_id:900,message:{message_id:900,chat:{id:OWNER_ID,type:"private"},
-      from:{id:OWNER_ID},message_thread_id:100,text}},OWNER_ID);
-    assert.equal(dm.kind,"chat");
-    if (dm.kind!=="chat") throw Error("private ingress rejected");
-    await f.bridge.handle(dm.input);
-    const [,send]=f.calls.find(([kind])=>kind==="send");
-    assert.equal(send.threadId,"thr_one");
-    const token=send.input[1].text.match(/bb-telegram-reply-route:([a-f0-9-]+)/)[1];
-    const request={type:"client/turn/requested",seq:1,data:{originPluginId:"telegram-projects",requestId:"req",input:send.input}};
-    const accepted={type:"turn/input/accepted",seq:2,data:{clientRequestId:"req"},scope:{kind:"turn",turnId:"turn"}};
-    const events:any[]=[accepted,request];
-    f.sdk.threads.events.list=async(options:any)=>events.filter(e=>!options.types || options.types.includes(e.type));
-    assert.deepEqual(await f.bridge.proveOwnerForumRequest("thr_one",token,OWNER_ID),{key:"private:"+token,text});
-    events.unshift({type:"turn/completed",seq:3,scope:accepted.scope,data:{status:"completed"}});
-    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",token,OWNER_ID),/current_owner_request_required/);
-    events.shift();
-    const forged=new ReplyRoutes(f.store).ingress("thr_one",{kind:"telegram",chatId:OWNER_ID,topicId:100,updateId:88});
-    const forgedToken=forged.text.match(/bb-telegram-reply-route:([a-f0-9-]+)/)![1];
-    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",forgedToken,OWNER_ID),/original_owner_text_required/);
   } finally {f.cleanup();}
 });
 
@@ -3251,73 +3231,6 @@ test("an existing busy reply from 0.9.44 prevents replay under a new event seque
     await f.bridge.observe(); await f.bridge.flush();
     assert.equal(f.sent.some(x=>x.text?.includes("Duplicate response")),false);
     assert.equal(f.store.list("chat:out:event:paired:").length,1);
-  } finally {f.cleanup();}
-});
-
-test("a configured private thread captures only original owner input for group publication",async()=>{
-  const f=fixture(undefined,undefined,0,(thread,owner)=>thread==="thr_one" && owner===OWNER_ID);
-  try {
-    f.store.put("chat:binding:100",{topicId:100,projectId:"proj_one",threadId:"thr_one",revision:"private",ready:true,cursor:0});
-    const original=(id:number,extra:Record<string,unknown>={})=>routeUpdate({update_id:id,message:{
-      message_id:id,chat:{id:OWNER_ID,type:"private"},from:{id:OWNER_ID},message_thread_id:100,
-      text:"Предложи ответ в рабочей группе.",...extra,
-    }},OWNER_ID);
-    const handle=async(route:ReturnType<typeof original>)=>{
-      assert.equal(route.kind,"chat");
-      if (route.kind!=="chat") throw Error("private ingress rejected");
-      await f.bridge.handle(route.input);
-      const [,send]=f.calls.findLast(([kind])=>kind==="send")!;
-      const token=send.input[1].text.match(/bb-telegram-reply-route:([a-f0-9-]+)/)[1];
-      const request={type:"client/turn/requested",seq:1,data:{originPluginId:"telegram-projects",requestId:"req",input:send.input}};
-      const accepted={type:"turn/input/accepted",seq:2,data:{clientRequestId:"req"},scope:{kind:"turn",turnId:"turn"}};
-      f.sdk.threads.events.list=async(options:any)=>[accepted,request].filter(e=>!options.types || options.types.includes(e.type));
-      return token;
-    };
-    const token=await handle(original(120));
-    const proof=await f.bridge.proveOwnerForumRequest("thr_one",token,OWNER_ID);
-    assert.equal(proof.text,"Предложи ответ в рабочей группе.");
-    const forwarded=await handle(original(121,{forward_origin:{type:"user",sender_user:{id:8},date:1}}));
-    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",forwarded,OWNER_ID),/original_owner_text_required/);
-  } finally {f.cleanup();}
-});
-
-test("the owner's own voice proves the owner's request as typed text does; a forwarded voice does not",async()=>{
-  const said="Создай тему Проба и позови туда Анну";
-  // As in the assistant: the private project is the shared project of the owner's own forum.
-  const f=fixture(undefined,async()=>said);
-  try {
-    f.store.put("chat:binding:100",{topicId:100,projectId:"proj_one",threadId:"thr_one",revision:"private",ready:true,cursor:0});
-    bindGroupTopic(f.store,{chatId:-1009876543,topicId:8,threadId:"forum-root",
-      botId:2,botUsername:"fixture_bot",ownerId:OWNER_ID,ownerOnly:true,ownerSharedProject:true,requireMention:false},"proj_one");
-    f.sdk.threads.experimental_listAncestors=async({threadIds}:any)=>({threads:threadIds.map((id:string)=>({threadId:id,ancestorIds:[]}))});
-    f.sdk.threads.list=async()=>[f.thread,{...f.thread,id:"forum-root"}];
-    const voice=(id:number,extra:Record<string,unknown>={})=>routeUpdate({update_id:id,message:{
-      message_id:id,chat:{id:OWNER_ID,type:"private"},from:{id:OWNER_ID},message_thread_id:100,
-      voice:{file_id:"voice-"+id,mime_type:"audio/ogg",file_size:1000,duration:4},...extra,
-    }},OWNER_ID);
-    const handle=async(route:ReturnType<typeof voice>)=>{
-      assert.equal(route.kind,"chat");
-      if (route.kind!=="chat") throw Error("private ingress rejected");
-      await f.bridge.handle(route.input);
-      const [,send]=f.calls.findLast(([kind])=>kind==="send")!;
-      const token=send.input.at(-1).text.match(/bb-telegram-reply-route:([a-f0-9-]+)/)[1];
-      const request={type:"client/turn/requested",seq:1,data:{originPluginId:"telegram-projects",requestId:"req",input:send.input}};
-      const accepted={type:"turn/input/accepted",seq:2,data:{clientRequestId:"req"},scope:{kind:"turn",turnId:"turn"}};
-      f.sdk.threads.events.list=async(options:any)=>[accepted,request].filter(e=>!options.types || options.types.includes(e.type));
-      return token;
-    };
-    const own=voice(130);
-    assert.equal(own.kind==="chat" && own.input.originalVoice,true);
-    const proof=await f.bridge.proveOwnerForumRequest("thr_one",await handle(own),OWNER_ID);
-    assert.ok(proof.text.includes(said),proof.text);
-    const forwarded=voice(131,{forward_origin:{type:"user",sender_user:{id:8},date:1}});
-    assert.equal(forwarded.kind==="chat" && forwarded.input.originalVoice,undefined);
-    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",await handle(forwarded),OWNER_ID),/original_owner_text_required/);
-    const reply=voice(132,{reply_to_message:{message_id:5,chat:{id:OWNER_ID},message_thread_id:100,text:"Старое"}});
-    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",await handle(reply),OWNER_ID),/original_owner_text_required/);
-    // Another person's voice in the bot's private chat never reaches the owner's conversation at all.
-    assert.equal(routeUpdate({update_id:133,message:{message_id:133,chat:{id:77,type:"private"},from:{id:77},
-      voice:{file_id:"voice-other",duration:4}}},OWNER_ID).kind,"ignore");
   } finally {f.cleanup();}
 });
 

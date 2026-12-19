@@ -72,8 +72,6 @@ export const inputSchema = z.object({
     isBot: z.boolean().optional(),
     date: z.number().int().optional(),
   }).optional(),
-  originalText: z.literal(true).optional(),
-  originalVoice: z.literal(true).optional(),
   callback: z.string().max(64).optional(),
   replyTo: z.number().int().optional(),
   replyExcerpt: z.string().max(16000).optional(),
@@ -640,28 +638,6 @@ export class ChatBridge {
         row.route.chatId!==owner || this.binding(row.route.topicId)?.threadId!==threadId)
       throw Error("owner_request_required");
     await this.validateDelegationParent(threadId,token);
-  }
-  async proveOwnerForumRequest(threadId:string,routeToken:string,owner:number) {
-    const row=this.s.get<{originalDigest?:string;route?:ReplyRoute}>("reply:ingress:"+routeToken);
-    if (!row?.originalDigest || this.routes.cancelled(row.route)) throw Error("original_owner_text_required");
-    const events=await this.d.sdk.threads.events.list({threadId,order:"desc",limit:"30",signal:this.d.signal,
-      types:["client/turn/requested","turn/input/accepted","turn/completed"]});
-    const accepted=events.find(e=>e.type==="turn/input/accepted");
-    const request=events.find(e=>e.type==="client/turn/requested");
-    if (accepted?.scope.kind!=="turn" || request?.type!=="client/turn/requested" ||
-        request.data.originPluginId!=="telegram-projects" || request.data.retryOfRequestId ||
-        request.data.requestId!==accepted.data.clientRequestId) throw Error("current_owner_request_required");
-    const turnId=accepted.scope.turnId;
-    if (events.some(e=>e.seq>accepted.seq && e.type==="turn/completed" &&
-        e.scope.kind==="turn" && e.scope.turnId===turnId) ||
-        events.filter(e=>e.type==="turn/input/accepted" && e.scope.kind==="turn" && e.scope.turnId===turnId).length!==1)
-      throw Error("current_owner_request_required");
-    const original=request.data.input?.[0];
-    if (original?.type!=="text" || original.visibility ||
-        createHash("sha256").update(original.text).digest("hex")!==row.originalDigest)
-      throw Error("original_owner_text_required");
-    await this.validateOwnerAction(threadId,routeToken,owner);
-    return {key:"private:"+routeToken,text:original.text};
   }
   private async validateDelegationParent(threadId: string, token: string) {
     const events = await this.d.sdk.threads.events.list({threadId,order:"desc",limit:"1",
@@ -2229,14 +2205,6 @@ export class ChatBridge {
     const forwardedOnly=messages.some(p=>p.forwarded) && !messages.some(p=>!p.forwarded && p.text?.trim());
     const ownRoute={kind:"telegram" as const,chatId:input.chatId,topicId:input.topicId,updateId:input.updateId,
       messageId:input.messageId,...(forwardedOnly && {forwardedOnly:true as const})};
-    const originalDigest=(this.s.get("group:shared-project:"+b.projectId) ||
-      this.s.get("group:topic-manager-project:"+b.projectId) ||
-      (b.threadId && input.chatId===this.d.owner() &&
-       this.d.captureOwnerGroupPost?.(b.threadId,input.chatId))) && (!parts || parts.length===1) &&
-      // The owner's own words: typed text as is, or the transcript of the owner's own voice (Telegram vouches for both).
-      (input.voice ? input.originalVoice : input.originalText && text.trim()===input.text?.trim()) &&
-      !input.forwarded && !input.attachment && !input.replyTo
-      ? createHash("sha256").update(text.trim()).digest("hex") : undefined;
     // Questions to the owner from other conversations (С43): the owner's turn knows them and returns the answer.
     const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo)].filter(Boolean).join("\n") : "";
     if (ownerAsks) text=text+"\n\n"+ownerAsks;
@@ -2263,8 +2231,8 @@ export class ChatBridge {
       this.watchInput(b);
       const followUp = input.albumId ? undefined : await this.forwardFollowUp(b, parts ?? [input]);
       const busy = thread.status === "active" && !followUp;
-      const metadata = busy ? this.routes.busyIngress(b.threadId, ownRoute, originalDigest) :
-        [this.routes.ingress(b.threadId, followUp?.route ?? ownRoute, undefined, undefined, followUp ? undefined : originalDigest)];
+      const metadata = busy ? this.routes.busyIngress(b.threadId, ownRoute) :
+        [this.routes.ingress(b.threadId, followUp?.route ?? ownRoute)];
       if (followUp && !busy) this.routes.markFollowUp(metadata[0]);
       if (albumChanged(this.s,input.albumKey)) return;
       let rulesVersion: string | undefined;
@@ -2327,9 +2295,7 @@ export class ChatBridge {
         });
         prompt = "[cli-agents-selection:" + selection.token + "]\n" + text;
       }
-      const marker = this.routes.ingress(null,
-        ownRoute,
-        undefined,undefined,prompt===text ? originalDigest : undefined);
+      const marker = this.routes.ingress(null, ownRoute);
       if (albumChanged(this.s,input.albumKey)) return;
       const t = await this.d.sdk.threads.spawn({
         projectId: b.projectId,

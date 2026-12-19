@@ -39,9 +39,10 @@ type Dependencies = {
   identity:()=>Promise<{owner:number; bot:number}>;
   transport:(chatId:number, signal:AbortSignal)=>Telegram;
   routeTopic?:(args:{chatId:number;title:string;callerThreadId:string;threadId:string;signal:AbortSignal})=>Promise<{topicId:number;threadId:string}>;
-  provePrivate?:(threadId:string,routeToken:string,owner:number)=>Promise<{key:string;text:string}>;
+  /** One door for every topic action (as `topic create`): the current turn was started by the owner's own message. */
+  ownerWord?:(threadId:string,owner:number,signal:AbortSignal)=>Promise<boolean>;
 };
-export type TopicSource={chatId:number;topicId:number;key:string;text?:string;shared?:true;work?:true;
+export type TopicSource={chatId:number;topicId:number;key:string;shared?:true;work?:true;
   current:()=>Promise<void>;prove:()=>Promise<void>};
 
 async function groupSource(d:Dependencies,scope:OwnerForumScope,owner:number,bot:number):Promise<TopicSource> {
@@ -49,7 +50,7 @@ async function groupSource(d:Dependencies,scope:OwnerForumScope,owner:number,bot
   const {threadId,projectId,signal}=scope;
   const candidates = store.list<SubmittedJob>(`group:in:${bot}:`).map(row=>row.value)
     .filter(job => job.state==="submitted" && job.ownerId===owner &&
-      job.route.senderId===owner && job.route.threadId===threadId && job.route.updateId>0 && job.taskId);
+      job.route.senderId===owner && !job.route.forwarded && job.route.threadId===threadId && job.route.updateId>0 && job.taskId);
   if (candidates.length !== 1) throw Error("current_owner_group_request_required");
   const [job] = candidates;
   const {route} = job;
@@ -94,7 +95,7 @@ async function groupSource(d:Dependencies,scope:OwnerForumScope,owner:number,bot
     if (events.some(e=>e.type==="turn/completed" && e.scope.kind==="turn" && e.scope.turnId===turnId && e.seq>accepted.seq))
       throw Error("current_owner_group_request_required");
   };
-  return {chatId,topicId:origin.topicId,key:job.taskId!,text:route.ownerTopicText,
+  return {chatId,topicId:origin.topicId,key:job.taskId!,
     shared:sourceIsShared,work,current:currentSource,prove:proveTurn};
 }
 
@@ -111,29 +112,20 @@ export function eligibleOwnerForums(store:Store,owner:number,bot:number,projectI
 const normalizeForum=(text:string)=>text.normalize("NFC").toLowerCase();
 
 export async function chooseOwnerForum(forums:Map<number,GroupTopicPolicy>,forum:string|undefined,
-  transport:(id:number)=>Telegram,originalText?:string) {
-  if (!forum) {
-    if (forums.size!==1) throw Error("explicit_private_forum_selection_required");
-    return [...forums.keys()][0];
-  }
-  const supplied=normalizeForum(forum);
-  const ref=/^https:\/\/t\.me\/c\/([1-9]\d*)(?:\/[1-9]\d*){0,2}\/?$/.exec(forum);
-  if (ref) {
-    const selected=Number("-100"+ref[1]);
-    if (forums.has(selected)) return selected;
-    throw Error("private_forum_selection_unavailable");
-  }
-  const chats=await Promise.all([...forums.keys()].map(async id=>{
+  transport:(id:number)=>Telegram) {
+  if (!forum && forums.size===1) return [...forums.keys()][0];
+  const ref=forum ? /^https:\/\/t\.me\/c\/([1-9]\d*)(?:\/[1-9]\d*){0,2}\/?$/.exec(forum) : null;
+  if (ref && forums.has(Number("-100"+ref[1]))) return Number("-100"+ref[1]);
+  const chats=(await Promise.all([...forums.keys()].map(async id=>{
     const chat=await transport(id)<{id:number;title?:string}>("getChat",{chat_id:id});
-    return chat.id===id && chat.title ? {id,title:normalizeForum(chat.title)} : undefined;
-  }));
-  const matches=chats.filter(chat=>chat?.title===supplied);
-  const cited=originalText===undefined ? "" : normalizeForum(originalText);
-  const quoted=cited.includes("«"+supplied+"»") || cited.includes('"'+supplied+'"');
-  if (matches.length!==1 || (!quoted && chats.some(chat=>chat && chat.title!==supplied &&
-      chat.title.includes(supplied) && cited.includes(chat.title))))
-    throw Error("private_forum_selection_unavailable");
-  return matches[0]!.id;
+    return chat.id===id && chat.title ? {id,title:chat.title} : undefined;
+  }))).filter((chat):chat is {id:number;title:string}=>!!chat);
+  const names=chats.map(chat=>"«"+chat.title+"»").join(", ");
+  // The agent chooses among the forums this bot can use; the bridge only checks that the choice is one of them.
+  if (!forum) throw Error("explicit_private_forum_selection_required: несколько форумов, передай forum — одно из названий: "+names);
+  const matches=chats.filter(chat=>normalizeForum(chat.title)===normalizeForum(forum));
+  if (matches.length!==1) throw Error("private_forum_selection_unavailable: доступны форумы "+names);
+  return matches[0].id;
 }
 
 export async function checkOwnerForum(tg:Telegram,chatId:number,owner:number,bot:number,
@@ -159,20 +151,19 @@ export async function checkOwnerForum(tg:Telegram,chatId:number,owner:number,bot
 }
 
 async function privateSource(d:Dependencies,scope:OwnerForumScope,owner:number,bot:number,token:string,forum?:string):Promise<TopicSource> {
-  if (!d.provePrivate) throw Error("current_owner_request_required");
   const {threadId,projectId,signal}=scope;
-  const proof=()=>d.provePrivate!(threadId,token,owner);
+  const proof=async()=>{
+    if (!d.ownerWord || !await d.ownerWord(threadId,owner,signal)) throw Error("current_owner_request_required");
+  };
+  await proof();
   const originals=()=>eligibleOwnerForums(d.store,owner,bot,projectId);
-  const original=await proof();
-  if (forum && !normalizeForum(original.text).includes(normalizeForum(forum)))
-    throw Error("explicit_private_forum_selection_required");
-  const choose=()=>chooseOwnerForum(originals(),forum,id=>d.transport(id,signal),original.text);
+  const choose=()=>chooseOwnerForum(originals(),forum,id=>d.transport(id,signal));
   const chatId=await choose();
   const selected=originals().get(chatId);
   if (!selected) throw Error("private_owner_forum_changed");
   const shared=selected.ownerSharedProject;
   const work=shared ? undefined : true;
-  return {chatId,topicId:0,key:original.key,text:original.text,shared,work,
+  return {chatId,topicId:0,key:"private:"+token,shared,work,
     current:async()=>{
       signal.throwIfAborted();
       const identity=await d.identity();
@@ -181,10 +172,7 @@ async function privateSource(d:Dependencies,scope:OwnerForumScope,owner:number,b
       const current=originals().get(chatId);
       if (!current || current.ownerSharedProject!==shared) throw Error("private_owner_forum_changed");
     },
-    prove:async()=>{
-      const live=await proof();
-      if (live.key!==original.key || live.text!==original.text) throw Error("current_owner_request_required");
-    },
+    prove:proof,
   };
 }
 
@@ -195,19 +183,18 @@ export function ownerTopicTool(d: Dependencies) {
     const {owner,bot} = await d.identity();
     const {threadId, projectId, signal} = scope;
     const source=confirmedCommand ?? (args.routeToken ? await privateSource(d,scope,owner,bot,args.routeToken,args.forum) : await groupSource(d,scope,owner,bot));
-    const {chatId,shared:sourceIsShared,work,current:currentSource,prove:proveTurn,text:ownerMessage}=source;
+    const {chatId,shared:sourceIsShared,work,current:currentSource,prove:proveTurn}=source;
+    // The owner's request is the turn itself (one door, as `topic create`); the title and text are the agent's words.
+    if (!confirmedCommand && d.ownerWord && !await d.ownerWord(threadId,owner,signal)) throw Error("current_owner_request_required");
     const privateChat = /^-100([1-9]\d*)$/.exec(String(chatId))?.[1];
-    if (!privateChat || !ownerMessage?.includes(args.title) || stripTelegramMarkers(args.title)!==args.title)
-      throw Error("explicit_owner_title_required");
-    if (args.text!==undefined && (!ownerMessage.includes(args.text) || stripTelegramMarkers(args.text)!==args.text))
-      throw Error("explicit_owner_message_required");
+    if (!privateChat) throw Error("closed_forum_supergroup_required");
+    if (stripTelegramMarkers(args.title)!==args.title) throw Error("invalid_topic_title");
+    if (args.text!==undefined && stripTelegramMarkers(args.text)!==args.text) throw Error("invalid_topic_message");
     const text = args.text ?? defaultFirstMessage;
     // Slash commands are direct owner actions with no calling agent. Leave their provisioning path intact.
     if (!confirmedCommand && d.routeTopic) {
       await currentSource();
       await proveTurn();
-      if (args.threadId && args.threadId!==threadId && !ownerMessage.includes(args.threadId))
-        throw Error("explicit_owner_thread_required");
       const target=args.threadId ?? threadId;
       const routed=await d.routeTopic({chatId,title:args.title,callerThreadId:threadId,threadId:target,signal});
       return {...routed,url:`https://t.me/c/${privateChat}/${routed.topicId}`,

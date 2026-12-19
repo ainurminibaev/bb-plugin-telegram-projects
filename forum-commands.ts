@@ -118,7 +118,7 @@ export async function handleOwnerForumCommand(d:Dependencies,update:any) {
     if (action==="create") {
       const prove=async()=>{current();};
       const created=await d.create({confirm:true,title:title!,text},{...binding,signal:d.signal},
-        {chatId,topicId:0,key:id,text:[title,text].filter(Boolean).join("\n"),
+        {chatId,topicId:0,key:id,
           shared,work,current:prove,prove});
       result="Тема создана. "+created.url+(created.requiresBinding?" Для ответов бота нужна привязка исполнителя.":"");
     } else {

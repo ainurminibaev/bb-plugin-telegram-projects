@@ -754,8 +754,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         }
         r.text += "\n" + voiceHeader(r.voice.duration,"Голосовое обращение") + transcript;
         r.voiceText = voiceHeader(r.voice.duration,"Голосовое обращение") + transcript;
-        // The owner's own voice is the owner's words, as typed text is (a forward or another person's voice is not).
-        if (r.ownerVoice && r.senderId===job.ownerId) r.ownerTopicText = [r.ownerTopicText, transcript].filter(Boolean).join("\n");
         voiceTranscripts.observe?.(r.chatId, r.messageId, transcript);
         if (job.acked && r.updateId>0) {
           const set=reactions?.();

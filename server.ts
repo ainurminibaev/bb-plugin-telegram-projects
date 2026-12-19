@@ -2,7 +2,7 @@ import {homedir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
 import {ensureConversationProject,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
-import {topicOwnerWord,topicRouter} from "./topic-routing";
+import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
 import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn} from "./schedule-requester";
 import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
@@ -1086,10 +1086,8 @@ export default async function plugin(bb: BbPluginApi) {
         name:title,callerId:callerThreadId,threadId,ownerWord:true,ownerOnly:true});
       return {topicId:result.topic,threadId:result.threadId};
     },
-    provePrivate:async (threadId,token,owner)=>{
-      if (!bridge) throw Error("bot_unavailable");
-      return bridge.proveOwnerForumRequest(threadId,token,owner);
-    },
+    ownerWord:(threadId,owner,signal)=>topicAuthority(store,bb.sdk.threads,bb.sdk.threads.events,threadId,owner,
+      AbortSignal.any([signal,lifetime.signal])),
   });
   const forumCheck=(owner:number,bot:number,signal:AbortSignal)=>(chatId:number)=>
     checkOwnerForum(telegram(botToken,signal,15_000,()=>chatId,apiRoot),chatId,owner,bot,{shared:true}).then(()=>{});
@@ -1191,7 +1189,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.agents.registerTool({
     name:"telegram_create_owner_topic",
-    description:"Create a topic in this connected Telegram forum on this BB conversation (or threadId explicitly named by the owner). If this conversation already has a Telegram topic or DM, use a subthread, not a second topic. Use only if the paired owner explicitly requested a new topic in this current group task and gave its title. Copy the title from their request. Supply text only if the owner specified the exact first message. Do not retry an unconfirmed mutation.",
+    description:"Create a topic in this connected Telegram forum on this BB conversation (or another threadId). Allowed when the current turn was started by the paired owner's own message (text, voice or an answer such as «да» to your question); refused for turns of other people, schedules and forwarded-only messages. If this conversation already has a Telegram topic or DM, use a subthread, not a second topic. You choose the title: the owner's name for it, or your own and say how you named it. Supply text only for a first message worth posting. Do not retry an unconfirmed mutation.",
     parameters:ownerTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
@@ -1201,7 +1199,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name:"telegram_create_private_forum_topic",
-    description:"From a current direct Telegram request by the paired owner, create a topic for an existing BB conversation in a configured forum. This direct conversation already has Telegram: pass the owner-named threadId or use a subthread to create on itself. If several forums are available, the owner must explicitly give the exact forum name or a private forum link, and the forum argument must copy it. If selection is required or ambiguous, ask which forum and wait for the owner's answer. Use only for an explicit instruction to create a topic. Copy the exact topic title and any exact first message. Pass the current Telegram route token.",
+    description:"Create a topic for a BB conversation in the owner's forum, from a turn started by the paired owner's own direct Telegram message (text, voice or an answer such as «да» to your question). This direct conversation already has Telegram: pass threadId of a subthread or let the tool use a subthread. With one available forum it is chosen automatically; with several, pass forum as the exact forum name or a private forum link — the error lists the names. You choose the title: the owner's name for it, or your own and say how you named it. Pass the current Telegram route token.",
     parameters:ownerPrivateTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
@@ -2932,7 +2930,10 @@ export default async function plugin(bb: BbPluginApi) {
           rightsChat=target.chat;
           const tg=telegram(botToken,lifetime.signal,30_000,()=>target.chat,apiRoot);
           if (action==="create" || action==="bind") {
-            const ownerWord=await topicOwnerWord(store,bb.sdk.threads.events,ctx.threadId,owner,lifetime.signal);
+            // One door with the topic tools: creating from the owner's own conversation needs no further proof.
+            const ownerWord=action==="create" ?
+              await topicAuthority(store,bb.sdk.threads,bb.sdk.threads.events,ctx.threadId,owner,lifetime.signal) :
+              await topicOwnerWord(store,bb.sdk.threads.events,ctx.threadId,owner,lifetime.signal);
             const threadId=opt.thread ?? ctx.threadId;
             if (!/^thr_[a-zA-Z0-9_-]+$/.test(threadId)) return {exitCode:2,stderr:"invalid_thread_id"};
             const common={caller,callerId:ctx.threadId,threadId,ownerWord,chat:target.chat};
