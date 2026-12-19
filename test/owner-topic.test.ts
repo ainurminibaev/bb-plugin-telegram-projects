@@ -15,7 +15,7 @@ const scope = {threadId:"source",projectId:"team",signal:new AbortController().s
 const explicit = {confirm:true as const,title,text};
 
 async function fixture(message = `Создай тему ${title} и напиши туда ${text}`, sender = owner,
-  extra: Record<string,unknown> = {}, shared=false,work=false) {
+  extra: Record<string,unknown> = {}, shared=false,work=false, transcribe?:()=>Promise<string>) {
   const rows = new Map<string,unknown>();
   const store:Store = {
     get:<T>(key:string)=>structuredClone(rows.get(key)) as T|undefined,
@@ -92,7 +92,12 @@ async function fixture(message = `Создай тему ${title} и напиши
     }
     throw Error("unexpected "+method);
   };
-  await processGroupInputs(store,sdk as never,owner,bot,transport,scope.signal);
+  await processGroupInputs(store,sdk as never,owner,bot,transport,scope.signal,transcribe);
+  // A voice is transcribed in the background and submitted on a later pass.
+  for (let pass=0; transcribe && pass<20 && store.list<any>(`group:in:${bot}:`).some(r=>r.value.state==="pending"); pass++) {
+    await new Promise(resolve=>setImmediate(resolve));
+    await processGroupInputs(store,sdk as never,owner,bot,transport,scope.signal,transcribe);
+  }
   const makeTool=(provePrivate?:Parameters<typeof ownerTopicTool>[0]["provePrivate"])=>
     ownerTopicTool({store,sdk:sdk as never,identity:async()=>({owner,bot}),transport,provePrivate});
   const mutations=()=>calls.filter(c=>["createForumTopic","spawn","sendMessage"].includes(c.method));
@@ -289,4 +294,24 @@ test("delegated work still requires current Telegram topic management rights",as
   f.config.ownerMayManage=false;
   await assert.rejects(f.makeTool()(explicit,scope),/forum_owner_rights_required/);
   assert.deepEqual(f.mutations(),[]);
+});
+
+test("the owner's own voice in the group creates the topic as typed text does; a forwarded or another person's voice does not",async()=>{
+  const said=async()=>`Создай тему ${title} и напиши туда ${text}`;
+  const voice={text:undefined,voice:{file_id:"voice-file",mime_type:"audio/ogg",file_size:1000,duration:4}};
+  const own=await fixture("",owner,voice,false,false,said);
+  const job=own.store.get<any>(`group:in:${bot}:8`);
+  assert.equal(job.state,"submitted");
+  assert.equal(job.route.ownerTopicText,await said());
+  const receipt=await own.makeTool()(explicit,scope);
+  assert.equal(receipt.topicId,22);
+  assert.deepEqual(own.mutations().filter(c=>c.method==="createForumTopic").map(c=>c.payload),[{chat_id:chatId,name:title}]);
+  const forwarded=await fixture("",owner,{...voice,forward_origin:{type:"user",sender_user:{id:8},date:1}},false,false,said);
+  assert.equal(forwarded.store.get<any>(`group:in:${bot}:8`)?.route.ownerTopicText,undefined);
+  await assert.rejects(forwarded.makeTool()(explicit,scope),/explicit_owner_title_required|current_owner_group_request_required/);
+  assert.equal(forwarded.mutations().filter(c=>c.method==="createForumTopic").length,0);
+  // Another person with access to the group: the voice is ordinary group work, never the owner's request.
+  const foreign=await fixture("",9,voice,false,false,said);
+  await assert.rejects(foreign.makeTool()(explicit,scope),/current_owner_group_request_required/);
+  assert.equal(foreign.mutations().filter(c=>c.method==="createForumTopic").length,0);
 });

@@ -73,6 +73,7 @@ export const inputSchema = z.object({
     date: z.number().int().optional(),
   }).optional(),
   originalText: z.literal(true).optional(),
+  originalVoice: z.literal(true).optional(),
   callback: z.string().max(64).optional(),
   replyTo: z.number().int().optional(),
   replyExcerpt: z.string().max(16000).optional(),
@@ -2231,8 +2232,10 @@ export class ChatBridge {
     const originalDigest=(this.s.get("group:shared-project:"+b.projectId) ||
       this.s.get("group:topic-manager-project:"+b.projectId) ||
       (b.threadId && input.chatId===this.d.owner() &&
-       this.d.captureOwnerGroupPost?.(b.threadId,input.chatId))) && input.originalText && (!parts || parts.length===1) && text.trim()===input.text?.trim() &&
-      !input.forwarded && !input.attachment && !input.voice && !input.replyTo
+       this.d.captureOwnerGroupPost?.(b.threadId,input.chatId))) && (!parts || parts.length===1) &&
+      // The owner's own words: typed text as is, or the transcript of the owner's own voice (Telegram vouches for both).
+      (input.voice ? input.originalVoice : input.originalText && text.trim()===input.text?.trim()) &&
+      !input.forwarded && !input.attachment && !input.replyTo
       ? createHash("sha256").update(text.trim()).digest("hex") : undefined;
     // Questions to the owner from other conversations (С43): the owner's turn knows them and returns the answer.
     const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo)].filter(Boolean).join("\n") : "";

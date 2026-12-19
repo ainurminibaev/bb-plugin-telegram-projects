@@ -3281,6 +3281,41 @@ test("a configured private thread captures only original owner input for group p
   } finally {f.cleanup();}
 });
 
+test("the owner's own voice proves the owner's request as typed text does; a forwarded voice does not",async()=>{
+  const said="Создай тему Проба и позови туда Анну";
+  const f=fixture(undefined,async()=>said,0,(thread,owner)=>thread==="thr_one" && owner===OWNER_ID);
+  try {
+    f.store.put("chat:binding:100",{topicId:100,projectId:"proj_one",threadId:"thr_one",revision:"private",ready:true,cursor:0});
+    const voice=(id:number,extra:Record<string,unknown>={})=>routeUpdate({update_id:id,message:{
+      message_id:id,chat:{id:OWNER_ID,type:"private"},from:{id:OWNER_ID},message_thread_id:100,
+      voice:{file_id:"voice-"+id,mime_type:"audio/ogg",file_size:1000,duration:4},...extra,
+    }},OWNER_ID);
+    const handle=async(route:ReturnType<typeof voice>)=>{
+      assert.equal(route.kind,"chat");
+      if (route.kind!=="chat") throw Error("private ingress rejected");
+      await f.bridge.handle(route.input);
+      const [,send]=f.calls.findLast(([kind])=>kind==="send")!;
+      const token=send.input.at(-1).text.match(/bb-telegram-reply-route:([a-f0-9-]+)/)[1];
+      const request={type:"client/turn/requested",seq:1,data:{originPluginId:"telegram-projects",requestId:"req",input:send.input}};
+      const accepted={type:"turn/input/accepted",seq:2,data:{clientRequestId:"req"},scope:{kind:"turn",turnId:"turn"}};
+      f.sdk.threads.events.list=async(options:any)=>[accepted,request].filter(e=>!options.types || options.types.includes(e.type));
+      return token;
+    };
+    const own=voice(130);
+    assert.equal(own.kind==="chat" && own.input.originalVoice,true);
+    const proof=await f.bridge.proveOwnerForumRequest("thr_one",await handle(own),OWNER_ID);
+    assert.ok(proof.text.includes(said),proof.text);
+    const forwarded=voice(131,{forward_origin:{type:"user",sender_user:{id:8},date:1}});
+    assert.equal(forwarded.kind==="chat" && forwarded.input.originalVoice,undefined);
+    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",await handle(forwarded),OWNER_ID),/original_owner_text_required/);
+    const reply=voice(132,{reply_to_message:{message_id:5,chat:{id:OWNER_ID},message_thread_id:100,text:"Старое"}});
+    await assert.rejects(f.bridge.proveOwnerForumRequest("thr_one",await handle(reply),OWNER_ID),/original_owner_text_required/);
+    // Another person's voice in the bot's private chat never reaches the owner's conversation at all.
+    assert.equal(routeUpdate({update_id:133,message:{message_id:133,chat:{id:77,type:"private"},from:{id:77},
+      voice:{file_id:"voice-other",duration:4}}},OWNER_ID).kind,"ignore");
+  } finally {f.cleanup();}
+});
+
 for (const busy of [false,true]) for (const kind of ["photo","document"] as const) {
   test(`paired ${kind} album in ${busy?"busy":"ordinary"} turn has three ordered positions and one addressed result`,async t=>{
     let now=Date.now();
