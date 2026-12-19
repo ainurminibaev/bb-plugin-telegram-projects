@@ -3283,9 +3283,14 @@ test("a configured private thread captures only original owner input for group p
 
 test("the owner's own voice proves the owner's request as typed text does; a forwarded voice does not",async()=>{
   const said="Создай тему Проба и позови туда Анну";
-  const f=fixture(undefined,async()=>said,0,(thread,owner)=>thread==="thr_one" && owner===OWNER_ID);
+  // As in the assistant: the private project is the shared project of the owner's own forum.
+  const f=fixture(undefined,async()=>said);
   try {
     f.store.put("chat:binding:100",{topicId:100,projectId:"proj_one",threadId:"thr_one",revision:"private",ready:true,cursor:0});
+    bindGroupTopic(f.store,{chatId:-1009876543,topicId:8,threadId:"forum-root",
+      botId:2,botUsername:"fixture_bot",ownerId:OWNER_ID,ownerOnly:true,ownerSharedProject:true,requireMention:false},"proj_one");
+    f.sdk.threads.experimental_listAncestors=async({threadIds}:any)=>({threads:threadIds.map((id:string)=>({threadId:id,ancestorIds:[]}))});
+    f.sdk.threads.list=async()=>[f.thread,{...f.thread,id:"forum-root"}];
     const voice=(id:number,extra:Record<string,unknown>={})=>routeUpdate({update_id:id,message:{
       message_id:id,chat:{id:OWNER_ID,type:"private"},from:{id:OWNER_ID},message_thread_id:100,
       voice:{file_id:"voice-"+id,mime_type:"audio/ogg",file_size:1000,duration:4},...extra,
