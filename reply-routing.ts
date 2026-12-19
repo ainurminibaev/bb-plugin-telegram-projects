@@ -31,12 +31,30 @@ export function splitChildResultClaims(text: string) {
 
 // Telegram accepts both plain text and formatted replies. Keep the exact
 // claim parser above separate: display-only variants cannot acknowledge work.
-/** The answer enclosed for one message that arrived while work was running, or undefined. */
-export function busyAnswerText(text: string, label: string) {
-  const m = /^\[telegram-answer:([a-f0-9]{8}|[a-f0-9-]{36})\][ \t]*\r?\n([\s\S]+?)\r?\n\[\/telegram-answer\]$/.exec(text.trim());
-  return m && m[1] === label && !/\[\/?telegram-answer[\]:]/.test(m[2]) ? m[2].trim() : undefined;
+export type BusyAnswer = {label: string; body: string};
+const busyBlock = /\[telegram-answer:([a-f0-9]{8}|[a-f0-9-]{36})\][ \t]*(?:\r?\n)?((?:(?!\[\/?telegram-answer[\]:])[\s\S])*?)(?:\r?\n)?[ \t]*\[\/telegram-answer\]/g;
+const strayBusyMarker = /\[\/?telegram-answer(?::[a-f0-9-]+)?\]/g;
+/** One agent message may hold answers to messages that joined the turn and the turn's own answer, in any order
+ * (Claude Code gives all text after the last tool as one message). Every closed block
+ * [telegram-answer:L]…[/telegram-answer] is the answer to the message labelled L; the text outside the blocks,
+ * without stray markers, is the ordinary answer of the turn. An unclosed or broken block loses nothing: its
+ * text stays in `rest` — a lost answer is worse than a double one. */
+export function splitBusyAnswers(text: string): {answers: BusyAnswer[]; rest: string} {
+  const answers: BusyAnswer[] = [];
+  // A message with no marker at all is left exactly as written.
+  if (!/\[\/?telegram-answer/.test(text)) return {answers, rest: text};
+  const outside = text.replace(busyBlock, (_, label: string, body: string) => {
+    if (body.trim()) answers.push({label, body: body.trim()});
+    return "\n";
+  });
+  const rest = outside.replace(strayBusyMarker, "").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+  return {answers, rest};
 }
-export const isBusyAnswer = (text: string) => text.trim().startsWith("[telegram-answer:");
+/** The answer enclosed for one message that arrived while work was running, wherever it stands, or undefined. */
+export function busyAnswerText(text: string, label: string) {
+  const bodies = splitBusyAnswers(text).answers.filter(a => a.label === label).map(a => a.body);
+  return bodies.length ? bodies.join("\n\n") : undefined;
+}
 
 export function stripTelegramMarkers(text: string) {
   return text.replace(/^[ \t]*(?:<!--[ \t]*bb-telegram-child-result:[\w-]+:[\w-]+[ \t]*-->|bb-telegram-child-result:[\w-]+:[\w-]+|\[bb-telegram-reply-route:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\])[ \t]*(?:\r?\n|$)/gm, "");
@@ -105,12 +123,13 @@ export class ReplyRoutes {
   busyIngress(threadId: string, route: Extract<ReplyRoute, {kind: "telegram"}>, digest?: string, sender?: string) {
     const {token,label}=this.labelledIngress(threadId,route,digest);
     return [routeMarker(token,true), {type: "text" as const, visibility: "agent-only" as const, mentions: [],
-      text: (sender ? "This Telegram message from " + sender + " in the group arrived while work was running. Answer it promptly in a separate public assistant message. "
-        : "This private Telegram message arrived while work was running. Answer the owner's message promptly in a separate public assistant message. ") +
-        "Start that message with this line exactly: [telegram-answer:" + label + "]. On the following lines write only the answer intended for this message. " +
-        "End it with [/telegram-answer] on a line of its own. The bridge sends the enclosed answer only if the selector matches exactly. " +
-        "Copy only the selector shown for this message. Never guess or reuse another message's selector. " +
-        "Continue the ongoing work in a separate message."}];
+      text: (sender ? "This Telegram message from " + sender + " in the group arrived while work was running. Answer it promptly. "
+        : "This private Telegram message arrived while work was running. Answer the owner's message promptly. ") +
+        "Enclose the answer intended for this message in a block: a line exactly [telegram-answer:" + label + "], then the answer, " +
+        "then [/telegram-answer] on a line of its own. The block may stand in a message of its own, or at the start or end of your " +
+        "other answer: the bridge sends the enclosed text as the reply to this message, and everything outside the block as the answer " +
+        "to the ongoing task. The enclosed answer goes only if the selector matches exactly. " +
+        "Copy only the selector shown for this message. Never guess or reuse another message's selector."}];
   }
   private markerId(input: readonly {type: string; text?: string; visibility?: string}[]) {
     const ids = input.flatMap(block => {

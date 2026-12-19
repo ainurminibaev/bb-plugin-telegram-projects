@@ -10,7 +10,7 @@ import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedCaption} from "./routed-message";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, openQuestionsNote } from "./codex-async-question";
-import { splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, type ReplyRoute } from "./reply-routing";
+import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
 import { TelegramHandoff, type HandoffJob } from "./handoff";
@@ -3248,59 +3248,58 @@ export class ChatBridge {
               this.s.put(OWNER_NOTICE_KEY + id, {itemId: notice.id, threadId: b.threadId, topicId: b.topicId, owner,
                 source: notice.kind, text: notice.text, state: "pending", attempts: 0, createdAt: Date.now()} satisfies OwnerNoticeRow);
           }
+          let ownText: string | undefined;
           if (event.scope.kind === "turn" && event.type === "item/completed" &&
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
-            const text = event.data.item.text.trim();
             const interimKey = "chat:candidate-interim:" + b.revision + ":" + event.scope.turnId;
             if (this.s.get(interimKey)) {
               this.s.del("chat:candidate:" + b.revision + ":" + event.scope.turnId);
               this.s.del(interimKey);
             }
-            if (text.startsWith("[telegram-answer:")) {
-              const reply = /^\[telegram-answer:([a-f0-9]{8}|[a-f0-9-]{36})\][ \t]*(?:\r?\n)?([\s\S]+?)(?:\r?\n)?\[\/telegram-answer\]$/.exec(text);
-              const route = reply && this.routes.busyAnswer(b.threadId, event.scope.turnId, reply[1]);
-              const promiseEntry = !route && reply && this.d.owner() && !/\[\/?telegram-answer[\]:]/.test(reply[2])
-                ? resolvePromiseLabel(this.s, b.threadId, reply[1], {
-                    chatId: this.d.owner()!, topicId: b.topicId, botId: 0,
-                    ownerId: this.d.owner()!, kind: "owner",
-                  })
-                : undefined;
-              if (promiseEntry && event.seq > (promiseEntry.afterSeq ?? 0) && hasAssistantReply(reply![2]) &&
-                  normalizePromiseWords(reply![2]) !== promiseEntry.lastDeliveredWords) {
-                const pRoute = {kind:"telegram" as const, chatId:promiseEntry.chatId, topicId:promiseEntry.topicId,
-                  updateId:promiseEntry.updateId, messageId:promiseEntry.messageId};
-                if (!this.routes.cancelled(pRoute)) {
-                  markPromiseDelivered(this.s, b.threadId, reply![1], reply![2].trim());
-                  const prefix="event:"+b.revision+":";
-                  this.enqueue(b.topicId, reply![2].trim(), undefined, prefix+"promise:"+reply![1]+":"+event.seq,
-                    false, undefined, pRoute);
-                }
-                b.cursor = event.seq;
-                continue;
-              }
-              if (route && route.chatId === this.d.owner() && route.topicId === b.topicId &&
-                  !/\[\/?telegram-answer[\]:]/.test(reply[2])) {
-                if (this.observeNativeBusyResult(b,event.scope.turnId,reply[1],reply[2].trim(),event.seq,
-                    completed.has(event.scope.turnId))) {
-                  b.cursor = event.seq;
+            // Answers to messages that joined the turn and promised answers come in blocks, alone or in one message
+            // with the turn's own answer: each block goes to its message, the text outside them is the turn's candidate.
+            const {answers, rest} = splitBusyAnswers(event.data.item.text);
+            if (rest !== event.data.item.text) {
+              const turnId = event.scope.turnId;
+              const prefix = "event:" + b.revision + ":";
+              for (const reply of answers) {
+                const route = this.routes.busyAnswer(b.threadId, turnId, reply.label);
+                const promiseEntry = !route && this.d.owner()
+                  ? resolvePromiseLabel(this.s, b.threadId, reply.label, {
+                      chatId: this.d.owner()!, topicId: b.topicId, botId: 0,
+                      ownerId: this.d.owner()!, kind: "owner",
+                    })
+                  : undefined;
+                if (promiseEntry) {
+                  if (event.seq > (promiseEntry.afterSeq ?? 0) && hasAssistantReply(reply.body) &&
+                      normalizePromiseWords(reply.body) !== promiseEntry.lastDeliveredWords) {
+                    const pRoute = {kind:"telegram" as const, chatId:promiseEntry.chatId, topicId:promiseEntry.topicId,
+                      updateId:promiseEntry.updateId, messageId:promiseEntry.messageId};
+                    if (!this.routes.cancelled(pRoute)) {
+                      markPromiseDelivered(this.s, b.threadId, reply.label, reply.body);
+                      this.enqueue(b.topicId, reply.body, undefined, prefix+"promise:"+reply.label+":"+event.seq,
+                        false, undefined, pRoute);
+                    }
+                  }
                   continue;
                 }
-                if (!hasAssistantReply(reply[2])) {
-                  b.cursor = event.seq;
-                  continue;
-                }
-                const prefix="event:"+b.revision+":";
+                if (!route || route.chatId !== this.d.owner() || route.topicId !== b.topicId) continue;
+                if (this.observeNativeBusyResult(b,turnId,reply.label,reply.body,event.seq,completed.has(turnId))) continue;
+                if (!hasAssistantReply(reply.body)) continue;
                 const alreadyQueued=this.s.list<Outbox>("chat:out:"+prefix+"busy:").some(({value})=>{
                   const previous=value.taskRoute;
                   return previous?.kind==="telegram" && previous.chatId===route.chatId &&
                     previous.topicId===route.topicId && previous.updateId===route.updateId;
                 });
                 if (!alreadyQueued)
-                  this.enqueue(b.topicId,reply[2].trim(),undefined,prefix+"busy-request:"+reply[1],
+                  this.enqueue(b.topicId,reply.body,undefined,prefix+"busy-request:"+reply.label,
                     false,undefined,route);
               }
-              b.cursor = event.seq;
-              continue;
+              if (!stripTelegramMarkers(rest).trim()) {
+                b.cursor = event.seq;
+                continue;
+              }
+              ownText = rest;
             }
           }
           if (event.scope.kind !== "turn" || !this.canDeliver(b, event.scope.turnId)) {
@@ -3366,7 +3365,7 @@ export class ChatBridge {
             event.scope.kind === "turn"
           ) {
             // agentMessage is public assistant output, never a reasoning item.
-            const text = event.data.item.text;
+            const text = ownText ?? event.data.item.text;
             b.activity = hasAssistantReply(text) ? cleanAssistantText(splitChildResultClaims(text).body).slice(0, 600) : undefined;
             const candidate = b.revision + ":" + event.scope.turnId;
             this.s.atomic(() => {

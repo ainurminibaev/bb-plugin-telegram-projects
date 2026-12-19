@@ -3911,3 +3911,45 @@ test("0.9.86: no owner line from a group's thread", async () => {
     assert.deepEqual(lines(),[]);
   } finally {f.cleanup();}
 });
+
+// A message joining a running private turn is answered in a labelled block; the agent often puts that block and the
+// turn's own answer into one message. Both answers reach the owner, each as a reply to its own message.
+for (const [name, final, expectA, expectB] of [
+  ["5.1.1 block first, then the turn's answer", (l:string) => `[telegram-answer:${l}]\nответ B\n[/telegram-answer]\n\nответ A`, "ответ A", "ответ B"],
+  ["5.1.2 block at the end", (l:string) => `ответ A\n\n[telegram-answer:${l}]\nответ B\n[/telegram-answer]`, "ответ A", "ответ B"],
+  ["5.1.4 block and NO_REPLY", (l:string) => `[telegram-answer:${l}]\nответ B\n[/telegram-answer]\nNO_REPLY`, null, "ответ B"],
+  ["5.1.5 unclosed block", (l:string) => `[telegram-answer:${l}]\nответ B\n\nответ A`, "ответ B\n\nответ A", null],
+] as const) test("private chat, mixed busy answer: " + name, async () => {
+  const f = fixture();
+  try {
+    const start = f.input("Что на фото?");
+    await f.bridge.handle(start);
+    const scope = {kind:"turn", turnId:"long-turn"};
+    f.acceptTelegramTurn(scope.turnId);
+    f.thread.status = "active";
+    const question = f.input("Что спросить, если непонятно?");
+    await f.bridge.handle(question);
+    const send = f.calls.filter(c => c[0] === "send").at(-1)[1];
+    assert.equal(send.mode, "steer-if-active");
+    const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(send.input.at(-1).text)![1];
+    f.thread.status = "idle";
+    f.setEvents([
+      {seq:1, type:"client/turn/requested", scope:{kind:"thread"}, data:{requestId:"owner-question", originPluginId:"telegram-projects", input:send.input}},
+      {seq:2, type:"turn/input/accepted", scope, data:{clientRequestId:"owner-question"}},
+      {seq:3, type:"item/completed", scope, data:{item:{type:"agentMessage", text:"Смотрю скриншоты."}}},
+      {seq:4, type:"item/started", scope, data:{item:{type:"commandExecution", command:"ls"}}},
+      {seq:5, type:"item/completed", scope, data:{item:{type:"agentMessage", text:final(label)}}},
+      {seq:6, type:"turn/completed", scope, data:{status:"completed"}},
+    ]);
+    await f.bridge.observe(); await f.bridge.flush(); await f.bridge.observe(); await f.bridge.flush();
+    const texts = f.sent.filter(x => x.method === "sendMessage").map(x => x.text as string);
+    assert.ok(!texts.some(t => /telegram-answer/.test(t)), "no marker reaches the chat");
+    assert.ok(!texts.includes("Смотрю скриншоты."), "the interim line is not the answer");
+    if (expectB) {
+      assert.equal(texts.filter(t => t === expectB).length, 1);
+      assert.equal(f.sent.find(x => x.text === expectB)?.reply_parameters?.message_id, question.messageId);
+    }
+    if (expectA) assert.equal(texts.filter(t => t === expectA).length, 1, "the turn's own answer goes once");
+    else assert.ok(!texts.some(t => t.includes("ответ A")), "A stays silent");
+  } finally { f.cleanup(); }
+});

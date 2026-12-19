@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Store } from "./model";
+import { splitBusyAnswers, type BusyAnswer } from "./reply-routing";
 
 export const PROMISE_LABEL_TTL_MS = 24 * 3600_000;
 export const MAX_RECENT_LABELS = 5;
@@ -42,11 +43,15 @@ export function normalizePromiseWords(text: string): string {
   return text.replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-export function extractPromiseAnswer(text: string): { label: string; body: string } | undefined {
-  const m = /^\[telegram-answer:([a-f0-9]{8}|[a-f0-9-]{36})\][ \t]*(?:\r?\n)?([\s\S]+?)(?:\r?\n)?\[\/telegram-answer\]$/.exec(text.trim());
-  if (!m || /\[\/?telegram-answer[\]:]/.test(m[2])) return undefined;
-  const body = m[2].trim();
-  return body ? { label: m[1], body } : undefined;
+/** Every promised answer in one agent message: blocks may share the message with other text (see splitBusyAnswers). */
+export function extractPromiseAnswers(text: string): BusyAnswer[] {
+  return splitBusyAnswers(text).answers;
+}
+
+/** The answer of a message that is one block and nothing else. */
+export function extractPromiseAnswer(text: string): BusyAnswer | undefined {
+  const {answers, rest} = splitBusyAnswers(text);
+  return answers.length === 1 && !rest ? answers[0] : undefined;
 }
 
 function cleanExcerpt(text: string, max = 120): string {

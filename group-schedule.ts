@@ -2,7 +2,7 @@ import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import type {Store,Telegram} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
-import {ReplyRoutes,stripTelegramMarkers,isBusyAnswer} from "./reply-routing";
+import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText} from "./outbound-message";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
@@ -48,8 +48,11 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
         const turnId=e.scope.turnId;
         if (e.type==="turn/input/accepted" && runs[e.data.clientRequestId]) runs[e.data.clientRequestId].turnId=turnId;
         const run=byTurn(turnId);
-        if (run && e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId &&
-            !isBusyAnswer(e.data.item.text)) run[1].text=e.data.item.text;
+        // Promised answers in blocks go by their labels; the text outside them is the run's own result.
+        if (run && e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
+          const {rest}=splitBusyAnswers(e.data.item.text);
+          if (rest===e.data.item.text || stripTelegramMarkers(rest).trim()) run[1].text=rest;
+        }
         if (run && e.type==="turn/completed") {
           delete runs[run[0]];
           const text=stripTelegramMarkers(run[1].text ?? "").trim();

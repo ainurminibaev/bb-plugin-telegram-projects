@@ -15,8 +15,8 @@ import {cleanAssistantText,localArtifacts,renderTelegramParts} from "./telegram-
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedArtifactKind,routedCaption} from "./routed-message";
-import {ReplyRoutes, routeMarker, busyAnswerText, isBusyAnswer, stripTelegramMarkers} from "./reply-routing";
-import {extractPromiseAnswer, markPromiseDelivered, normalizePromiseWords, promiseWatchKey, recordPromiseLabel, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
+import {ReplyRoutes, routeMarker, busyAnswerText, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
+import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promiseWatchKey, recordPromiseLabel, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
 import {turnMessageKey} from "./owner-ask";
@@ -136,6 +136,8 @@ type Job = {
   cursor?:number; turnId?:string; answer?:string; part?:number;
   /** Sent into a running turn: the selector of its separate answer; busyOnce — the plain retry is under way. */
   busyLabel?:string; busyOnce?:true;
+  /** The message goes again because its answer did not reach the person: the agent is told so. */
+  resendLost?:true;
   /** A previous labelled reply is not a receipt for the final displaced by a plugin. */
   retryAfterPlugin?:true;
   /** С45/С46: the visible sign and the live status of this message. */
@@ -158,6 +160,10 @@ type TurnWatch={threadId:string;turn:string;afterSeq:number;route:GroupInput;own
   /** 0.9.79: the label of the message this watch follows and the last labelled answer already given to it. */
   label?:string; labelled?:string};
 const GROUP_TOOL_ITEMS=new Set(["commandExecution","mcpToolCall","toolCall","fileChange","webSearch"]);
+/** Said with a message sent again because the answer to it did not reach the person, so the agent does not take its
+ * earlier answer for delivered and stay silent. */
+export const RESEND_LOST_NOTE="Это сообщение передаётся повторно: ответ на него до человека не дошёл. Если ты уже отвечал на него, "+
+  "тот ответ не доставлен — ответь на него заново обычным итогом.";
 
 // Keep thread ownership after disconnect: history may already contain group messages.
 export const groupTaskNote = (taskId:string) =>
@@ -444,8 +450,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (e.type==="client/turn/requested") routes.requested(w.threadId,e.data);
       if (e.scope?.kind!=="turn" || e.scope.turnId!==w.turn) continue;
       if (e.type==="turn/input/accepted") await acceptRequest(w.threadId,w.turn,e.data.clientRequestId,e.seq);
-      if (e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId &&
-          !isBusyAnswer(e.data.item.text)) w.final=e.data.item.text;
+      // The text outside answer blocks is the turn's own answer, also when it shares the message with a block.
+      const rest=e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId ?
+        splitBusyAnswers(e.data.item.text).rest : "";
+      if (rest) w.final=rest;
       // 0.9.79: another answer with the same label in this turn («прочитаю и пришлю», then the result) goes too, as a
       // reply to the same message; only a word-for-word repeat of the last one is dropped.
       const again=w.label && e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId ?
@@ -511,8 +519,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const prevSeq=store.get<number>("group:last-seq:"+w.threadId) ?? 0;
       if (e.seq>prevSeq) store.put("group:last-seq:"+w.threadId,e.seq);
       if (e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId) {
-        const ans=extractPromiseAnswer(String(e.data.item.text ?? ""));
-        if (ans) {
+        for (const ans of extractPromiseAnswers(String(e.data.item.text ?? ""))) {
+          // An answer to a message that joined a running turn is sent by that message's own task, still waiting for it.
+          if (store.list<Job>(`group:in:${botId}:`).some(({value:j})=>j.busyLabel===ans.label && j.state==="submitted")) continue;
           const entry=resolvePromiseLabel(store,w.threadId,ans.label,{
             chatId:policy.chatId,topicId:policy.topicId,botId,ownerId:owner,kind:"group",
           });
@@ -994,7 +1003,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       await sdk.threads.send({threadId:r.threadId,mode:busy ? "steer-if-active" : "queue-if-active",permissionMode,
         input:[{type:"text",text:r.text,mentions:[]},...localInputs,...metadata,{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
           ...(rulesInForce ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInForce,mentions:[]}] : []),
-          ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : [])]});
+          ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : []),
+          ...(job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:RESEND_LOST_NOTE,mentions:[]}] : [])]});
       if (job.voiceFeedback) await updateProgress();
       if (changedRules) store.put(rulesVersionKey,rulesVersion);
       markHanded(store,r.threadId,r.windowUpTo);
@@ -1036,6 +1046,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             // This message joined a running turn: its answer is the enclosed one.
             const enclosed=e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId ?
               busyAnswerText(e.data.item.text,label) : undefined;
+            // The same message may carry the turn's own answer outside the block: the watch keeps it as the final.
+            const outside=enclosed && e.type==="item/completed" && e.data.item.type==="agentMessage" ? splitBusyAnswers(e.data.item.text).rest : "";
             if (enclosed) {
               markPromiseDelivered(store,r.threadId,label,enclosed);
               job.turnId=turn; job.answer=enclosed; job.state="ready";
@@ -1044,13 +1056,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // only when the turn is this message's (checked again when the turn ends).
               store.put(`group:turn-watch:${botId}:${r.threadId}:${turn}`,{threadId:r.threadId,turn,afterSeq:e.seq,
                 route:r,ownerId:job.ownerId,revision:job.revision,at:Date.now(),labelAt:e.createdAt,taskId:job.taskId,replyTo:job.replyTo,
-                label,labelled:enclosed} satisfies TurnWatch);
+                label,labelled:enclosed,...(stripTelegramMarkers(outside).trim() && {final:outside})} satisfies TurnWatch);
             }
             else if (e.type==="turn/completed" && !ownsFinal) {
               // The turn ended without that answer: send the message again, in turn order — unless the bot has already
               // replied to it (С105): then it is answered and not given twice.
               if (answered(r)) {job.turnId=turn; job.answer=NO_REPLY; job.state="ready";}
-              else {job.busyOnce=true; delete job.busyLabel; job.state="pending";}
+              else {job.busyOnce=true; job.resendLost=true; delete job.busyLabel; job.state="pending";}
             }
           }
           if (job.state==="submitted" && ownsFinal) {
@@ -1062,12 +1074,16 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             }
             if (e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
               const text=e.data.item.text;
-              if (!job.agentLine && (r.updateId<=0 || isBusyAnswer(text) || !await pluginJoined(r.threadId,turn,e.seq)))
+              const {answers,rest}=splitBusyAnswers(text);
+              if (!job.agentLine && (r.updateId<=0 || answers.length>0 || !await pluginJoined(r.threadId,turn,e.seq)))
                 job.agentLine=firstLine(stripTelegramMarkers(text).replace(/\[\/?telegram-answer(?::[a-f0-9-]+)?\]/g,"").trim()) || undefined;
-              // Answers to other messages that joined this turn are not this message's answer.
+              // Answers to other messages that joined this turn are not this message's answer; the text outside their
+              // blocks is, wherever the blocks stand (a block and the answer often come as one message). A message of
+              // blocks only leaves the answer as it was.
               const own=label ? busyAnswerText(text,label) : undefined;
+              const mine=own ?? (rest===text ? text : stripTelegramMarkers(rest).trim() ? rest : undefined);
               if (job.interim) {delete job.answer; delete job.interim;}
-              if (own || !isBusyAnswer(text)) {job.turnId=turn; job.answer=own ?? text;}
+              if (mine) {job.turnId=turn; job.answer=mine;}
             }
             if (e.type==="turn/completed") {
               const wrote=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(r.threadId));
@@ -1084,7 +1100,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               const repeated=here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final));
               if (e.data.status!=="completed") {job.answer="Не получилось сделать — повторите или уточните, пожалуйста."; job.stage="failed";}
               else if (repeated) job.answer=NO_REPLY;
-              else if (job.turnId!==turn || !job.answer?.trim()) job.answer=NO_REPLY;   // С79: no service line; the reaction stays
+              // С79: no service line; the reaction stays. Silence only when the agent gave this message nothing: its
+              // text outside other messages' answer blocks is taken above, so a mixed message never ends here.
+              else if (job.turnId!==turn || !job.answer?.trim()) job.answer=NO_REPLY;
               else if (r.updateId>0 && job.answer.trim()!==NO_REPLY && await pluginJoined(r.threadId,turn,e.seq)) {
                 store.put(key,{...requestFinal(job),progressId:job.progressId});
                 continue jobs;
@@ -1105,7 +1123,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         const t=await sdk.threads.get({threadId:r.threadId,signal}).catch(()=>undefined);
         if (t && (t as {status?:string}).status!=="active") {
           if (answered(r)) {job.answer=NO_REPLY; job.state="ready";}
-          else if (!job.resubmitted) {job.resubmitted=true; job.busyOnce=true; delete job.busyLabel; delete job.submittedAt; job.state="pending";}
+          else if (!job.resubmitted) {job.resubmitted=true; job.busyOnce=true; job.resendLost=true; delete job.busyLabel; delete job.submittedAt; job.state="pending";}
           else {job.answer="Это сообщение у меня потерялось и осталось без ответа — повторите его, пожалуйста."; job.stage="failed"; job.state="ready";}
         }
       }
