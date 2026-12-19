@@ -69,10 +69,23 @@ export async function topicOwnerWord(store:Store,events:Events,threadId:string,o
 export async function topicAuthority(store:Store,threads:Pick<BbPluginApi["sdk"]["threads"],"get">,events:Events,
   threadId:string,owner:number,signal:AbortSignal) {
   if ((await conversationOf(store,threads,threadId,signal))?.kind==="owner") {
-    const rows=await events.list({threadId,order:"desc",limit:"20",signal,types:["turn/started","turn/completed"]});
-    const start=rows.find(e=>e.type==="turn/started" || e.type==="turn/completed");
-    const turn=start?.type==="turn/started" && start.scope.kind==="turn" ? start.scope.turnId : undefined;
-    return !new ReplyRoutes(store).hasForwardedInput(threadId,turn);
+    // Nor a turn handed down from one: a subthread started by a forwarded-only turn has no more authority than it.
+    const routes=new ReplyRoutes(store);
+    const notForwarded=async (thread:string,before:number,seen:Set<string>):Promise<boolean>=>{
+      if (seen.has(thread) || seen.size>=4) return false;
+      seen.add(thread);
+      const rows=(await events.list({threadId:thread,order:"desc",limit:"100",signal,
+        types:["client/turn/requested","turn/started","turn/completed","turn/input/accepted"]})).filter(e=>e.createdAt<=before);
+      const start=rows.find(e=>e.type==="turn/started" || e.type==="turn/completed");
+      const turn=start?.type==="turn/started" && start.scope.kind==="turn" ? start.scope.turnId : undefined;
+      if (routes.hasForwardedInput(thread,turn)) return false;
+      const first=rows.filter(e=>e.type==="turn/input/accepted" && e.scope.kind==="turn" && e.scope.turnId===turn).at(-1);
+      const request=first?.type==="turn/input/accepted" ?
+        rows.find(e=>e.type==="client/turn/requested" && e.data.requestId===first.data.clientRequestId) : undefined;
+      const from=request?.type==="client/turn/requested" && request.data.initiator==="agent" ? request.data.senderThreadId : undefined;
+      return from ? notForwarded(from,request!.createdAt,seen) : true;
+    };
+    return notForwarded(threadId,Date.now(),new Set());
   }
   return topicOwnerWord(store,events,threadId,owner,signal);
 }

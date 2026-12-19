@@ -134,4 +134,9 @@ test("one door: the owner's conversation and its subthreads act for the owner; g
   assert.equal(await may("thr_other"),false,"a thread outside any conversation without the owner's word");
   store.put("reply:turn-forwarded:"+JSON.stringify(["thr_dm","turn"]),true);
   assert.equal(await may("thr_dm"),false,"a turn brought by a forward only");
+  // A subthread the agent started from that forwarded turn inherits no more than it.
+  byThread.set("thr_sub",turn({initiator:"agent",senderThreadId:"thr_dm"}).map(e=>({...e,createdAt:e.createdAt+10})));
+  assert.equal(await may("thr_sub"),false,"a subthread handed a forwarded-only turn");
+  store.del("reply:turn-forwarded:"+JSON.stringify(["thr_dm","turn"]));
+  assert.equal(await may("thr_sub"),true,"the same subthread handed an ordinary turn of the owner's conversation");
 });
