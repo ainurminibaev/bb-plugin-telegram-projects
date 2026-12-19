@@ -317,3 +317,18 @@ test("in a group the topic tool asks the same door as `topic create`: a turn not
   assert.equal(agentWords.topicId,22);
   assert.deepEqual(f.mutations()[0].payload,{chat_id:chatId,name:"Название агента"});
 });
+
+test("a topic thread keeps earlier requests: the running turn's own request is taken, not a refusal for several",async()=>{
+  const f=await fixture();
+  const job=f.store.get<any>(`group:in:${bot}:8`);
+  // An earlier owner request in the same topic, finished but still on record as submitted.
+  f.store.put(`group:in:${bot}:7`,{...job,taskId:"past-task",route:{...job.route,updateId:7,messageId:17}});
+  f.store.put("group:origin:past-task",{...f.store.get<any>("group:origin:"+job.taskId),messageId:17});
+  const receipt=await f.makeTool()(explicit,scope);
+  assert.equal(receipt.topicId,22);
+  // Once that turn has ended, no request is current.
+  const ended=await fixture();
+  ended.record("turn/completed",{status:"completed"});
+  await assert.rejects(ended.makeTool()(explicit,scope),/current_owner_group_request_required/);
+  assert.deepEqual(ended.mutations(),[]);
+});

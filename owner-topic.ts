@@ -48,9 +48,26 @@ export type TopicSource={chatId:number;topicId:number;key:string;shared?:true;wo
 async function groupSource(d:Dependencies,scope:OwnerForumScope,owner:number,bot:number):Promise<TopicSource> {
   const {store,sdk}=d;
   const {threadId,projectId,signal}=scope;
+  // A finished task keeps its submitted record, so a topic thread holds one per past request. The running turn's
+  // accepted input names its own task; that one is the request.
+  const turnInput = async () => {
+    const events = await sdk.threads.events.list({threadId,signal,order:"desc",limit:"30",
+      types:["client/turn/requested","turn/input/accepted","turn/completed"]});
+    const accepted = events.find(e=>e.type==="turn/input/accepted");
+    if (accepted?.type!=="turn/input/accepted" || accepted.scope.kind!=="turn") throw Error("current_owner_group_request_required");
+    const turnId = accepted.scope.turnId;
+    if (events.some(e=>e.type==="turn/completed" && e.scope.kind==="turn" && e.scope.turnId===turnId && e.seq>accepted.seq))
+      throw Error("current_owner_group_request_required");
+    const request = events.find(e => e.type==="client/turn/requested" && e.data.requestId===accepted.data.clientRequestId);
+    if (request?.type!=="client/turn/requested" || request.data.originPluginId!=="telegram-projects")
+      throw Error("current_owner_group_request_required");
+    return (request.data.input ?? []).flatMap(item=>item.type==="text" && item.visibility==="agent-only" ? [item.text] : []);
+  };
+  const notes = await turnInput();
   const candidates = store.list<SubmittedJob>(`group:in:${bot}:`).map(row=>row.value)
     .filter(job => job.state==="submitted" && job.ownerId===owner &&
-      job.route.senderId===owner && !job.route.forwarded && job.route.threadId===threadId && job.route.updateId>0 && job.taskId);
+      job.route.senderId===owner && !job.route.forwarded && job.route.threadId===threadId && job.route.updateId>0 &&
+      job.taskId && notes.includes(groupTaskNote(job.taskId)));
   if (candidates.length !== 1) throw Error("current_owner_group_request_required");
   const [job] = candidates;
   const {route} = job;
@@ -80,20 +97,8 @@ async function groupSource(d:Dependencies,scope:OwnerForumScope,owner:number,bot
     signal.throwIfAborted();
   };
   const proveTurn = async () => {
-    // The native tool context has a thread ID. The native input log proves
-    // that the submitted job is the accepted input still running there.
-    const events = await sdk.threads.events.list({threadId,signal,order:"desc",limit:"30",
-      types:["client/turn/requested","turn/input/accepted","turn/completed"]});
-    const accepted = events.find(e=>e.type==="turn/input/accepted");
-    if (accepted?.scope.kind!=="turn") throw Error("current_owner_group_request_required");
-    const request = events.find(e => e.type==="client/turn/requested" && e.data.requestId===accepted.data.clientRequestId);
-    if (request?.type!=="client/turn/requested" || request.data.originPluginId!=="telegram-projects" ||
-        !request.data.input?.some(item=>item.type==="text" && item.visibility==="agent-only" &&
-          item.text===groupTaskNote(job.taskId!)))
-      throw Error("current_owner_group_request_required");
-    const turnId = accepted.scope.turnId;
-    if (events.some(e=>e.type==="turn/completed" && e.scope.kind==="turn" && e.scope.turnId===turnId && e.seq>accepted.seq))
-      throw Error("current_owner_group_request_required");
+    // Still the same running turn with this task's input.
+    if (!(await turnInput()).includes(groupTaskNote(job.taskId!))) throw Error("current_owner_group_request_required");
   };
   return {chatId,topicId:origin.topicId,key:job.taskId!,
     shared:sourceIsShared,work,current:currentSource,prove:proveTurn};
