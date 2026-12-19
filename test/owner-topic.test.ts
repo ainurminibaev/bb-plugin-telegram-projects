@@ -244,6 +244,8 @@ test("one forum is chosen by itself; among several the agent's choice is taken i
   assert.equal(chosen.url,"https://t.me/c/9898/22/23");
   const forums=new Map([[chatId,{} as never],[other,{} as never]]);
   assert.equal(await chooseOwnerForum(forums,"https://t.me/c/4242/3",()=>{throw Error("no lookup for a link");}),chatId);
+  // No owner forum at all is said as such, not as a choice among an empty list.
+  await assert.rejects(chooseOwnerForum(new Map(),undefined,()=>{throw Error("no lookup");}),/private_owner_forum_unavailable/);
   assert.deepEqual(f.mutations().slice(before).filter(m=>m.method==="createForumTopic").map(m=>m.payload.chat_id),[other]);
 });
 

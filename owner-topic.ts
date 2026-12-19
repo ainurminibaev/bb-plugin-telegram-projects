@@ -118,6 +118,8 @@ const normalizeForum=(text:string)=>text.normalize("NFC").toLowerCase();
 
 export async function chooseOwnerForum(forums:Map<number,GroupTopicPolicy>,forum:string|undefined,
   transport:(id:number)=>Telegram) {
+  if (!forums.size) throw Error("private_owner_forum_unavailable: у этого разговора нет форума владельца; тему в подключённой "+
+    "группе создаёт bb telegram-projects topic create --chat <группа из send --targets>");
   if (!forum && forums.size===1) return [...forums.keys()][0];
   const ref=forum ? /^https:\/\/t\.me\/c\/([1-9]\d*)(?:\/[1-9]\d*){0,2}\/?$/.exec(forum) : null;
   if (ref && forums.has(Number("-100"+ref[1]))) return Number("-100"+ref[1]);
