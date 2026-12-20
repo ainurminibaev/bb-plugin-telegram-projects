@@ -72,7 +72,8 @@ test("С58: a new topic gets a fitting standard icon; a person's icon, no servic
   const calls: [string, Record<string, unknown>][] = [];
   const stickers = [{ emoji: "💰", custom_emoji_id: "money" }, { emoji: "🛠", custom_emoji_id: "tools" }, { emoji: "📅", custom_emoji_id: "cal" }];
   const tg = async (m: string, b: Record<string, unknown>) => { calls.push([m, b]); return m === "getForumTopicIconStickers" ? stickers : true; };
-  const choose = async (_input: string, _i: string, choices: { value: string }[]) => choices.find(c => c.value === "tools")?.value;
+  // The emoji is the choice; its custom_emoji_id goes to Telegram.
+  const choose = async (_input: string, _i: string, choices: { value: string }[]) => choices.find(c => c.value === "🛠")?.value;
   assert.equal(await chooseTopicIcon(tg, -1, 40, "Ремонт CRM", undefined, choose), "tools");
   assert.deepEqual(calls.at(-1), ["editForumTopic", { chat_id: -1, message_thread_id: 40, icon_custom_emoji_id: "tools" }]);
   calls.length = 0;
@@ -81,4 +82,25 @@ test("С58: a new topic gets a fitting standard icon; a person's icon, no servic
   assert.deepEqual(calls, []);
   const noRight = async (m: string) => { if (m === "editForumTopic") throw Error("not enough rights"); return stickers; };
   assert.equal(await chooseTopicIcon(noRight as never, -1, 43, "Финансы", undefined, choose), undefined);   // silently
+});
+
+import { reactionPrompt, gist, REACTION_TEXT_CHARS, DEFAULT_REACTION_OPTIONS, decideRequest } from "../turn-feedback";
+import { waitingInput } from "../waiting-mark";
+
+test("decide input stays short: the gist of a long message, no list of meanings twice", () => {
+  const long = "начало сообщения " + "слово ".repeat(2000) + "конец сообщения";
+  const prompt = reactionPrompt(long, DEFAULT_REACTION_OPTIONS);
+  assert.ok(prompt.length < REACTION_TEXT_CHARS + 120, String(prompt.length));
+  assert.match(prompt, /начало сообщения/);
+  assert.match(prompt, /конец сообщения/);
+  assert.ok(!prompt.includes("договорились"));   // the meanings go only with the choices
+  assert.equal(decideRequest(prompt, DEFAULT_REACTION_OPTIONS).questions[0].choices.length, DEFAULT_REACTION_OPTIONS.length);
+  assert.equal(gist("коротко", 400), "коротко");
+});
+
+test("decide input of «waits for the owner» keeps the end of the reply", () => {
+  const input = waitingInput(["a".repeat(1000), "b".repeat(1000), "c".repeat(1000)], "отчёт ".repeat(500) + "Согласуете?");
+  assert.ok(input.length <= 2 * 151 + 701 + 2, String(input.length));
+  assert.match(input, /Согласуете\?$/);
+  assert.ok(!input.includes("a"));
 });

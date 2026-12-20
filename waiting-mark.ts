@@ -22,6 +22,12 @@ type Change={version:1;botId:number;chatId:number;topicId:number;name:string;wai
 const key=(bot:number,chat:number,topic:number)=>`waiting:topic:${bot}:${chat}:${topic}`;
 const exclusions=(bot:number,chat:number)=>`waiting:excluded:${bot}:${chat}`;
 
+/** The decide input of «does the reply wait for the owner»: its end decides (a question is at the end), plus a little before. */
+export function waitingInput(recent:string[],reply:string) {
+  const clip=(s:string,n:number)=>{const t=s.replace(/\s+/g," ").trim();return t.length>n ? "…"+t.slice(-n) : t;};
+  return [...recent.slice(-2).map(r=>clip(r,150)),clip(reply,700)].filter(Boolean).join("\n");
+}
+
 export async function checkReplyWaitsOwner(input:string,choose:ReturnType<typeof decideChoice>) {
   try {return await choose(input,"Ждёт ли последнее сообщение ответа, решения или подтверждения владельца?",
     [{value:"yes",description:"Ждёт ответа"},{value:"no",description:"Отчёт или справка без вопроса"}])==="yes";}
@@ -166,7 +172,7 @@ export class WaitingMarks {
       if (!clean.trim()) return;
       const recent=this.recent?.(bot,chat,topic,id) ??
         this.store.get<{text:string}[]>(`group:context:${chat}:${topic}`)?.map(r=>r.text) ?? [];
-      const input=[...recent.slice(-3).map(r=>r.slice(-250)),clean.slice(-2000)].join("\n").slice(-2000);
+      const input=waitingInput(recent,clean);
       if (await checkReplyWaitsOwner(input,this.choose ?? decideChoice(this.config()!.decideCommand || "vallis-decide",5000)) && current())
         this.mark(chat,topic,"reply",id);
     }).catch(()=>{});

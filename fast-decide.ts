@@ -96,19 +96,21 @@ export function buildFastDecidePrompt(ctx: FastDecideContext): string {
       : `Ведущий темы: ${ctx.leaderName ? clip(ctx.leaderName, 60) : "другой агент или не назначен"} (этот агент — не ведущий)`,
   );
   lines.push(`Агент: ${clip(ctx.agentName || "агент", 60)}`);
-  if (ctx.agentRole.trim()) lines.push(`Роль агента: ${clip(ctx.agentRole, 300)}`);
-  if (ctx.agentZones.length) lines.push(`Зоны агента: ${ctx.agentZones.map(z => clip(z, 60)).join(", ").slice(0, 300)}`);
+  if (ctx.agentRole.trim()) lines.push(`Роль агента: ${clip(ctx.agentRole, 240)}`);
+  if (ctx.agentZones.length) lines.push(`Зоны агента: ${ctx.agentZones.map(z => clip(z, 60)).join(", ").slice(0, 240)}`);
   if (ctx.recentMessages.length) {
     lines.push("Недавние сообщения темы:");
-    for (const m of ctx.recentMessages.slice(-6)) {
-      const c = clip(m, 220);
+    for (const m of ctx.recentMessages.slice(-4)) {
+      const c = clip(m, 140);
       if (c) lines.push(`- ${c}`);
     }
   }
   lines.push(`Автор сообщения: ${clip(ctx.senderName || ctx.senderKind, 80)} (${ctx.senderKind})`);
   lines.push(`Отметки в сообщении: ${ctx.mentions.length ? ctx.mentions.join(", ") : "нет"}`);
-  lines.push(`Сообщение: ${clip(ctx.messageText, 800)}`);
-  return lines.join("\n").slice(0, 3200);
+  lines.push(`Сообщение: ${clip(ctx.messageText, 500)}`);
+  // The decide service is paid by input tokens: the parts above keep the whole prompt within about 2,400 characters,
+  // so the message at the end is never cut.
+  return lines.join("\n").slice(0, 2400);
 }
 
 /**

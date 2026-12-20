@@ -53,12 +53,27 @@ export function parseReactionOptions(setting?: string): ReactionOption[] {
   return parsed.length >= 2 ? parsed : DEFAULT_REACTION_OPTIONS;
 }
 
-export function reactionPrompt(text: string, options: ReactionOption[], earlier: string[] = []): string {
+/**
+ * The decide service is paid by input tokens (the organization's budget is small): a reaction needs the gist of the
+ * message, not all of it. The choices already carry the meanings, so the prompt does not list them again.
+ */
+export const REACTION_TEXT_CHARS = 400;
+export const REACTION_EARLIER = { count: 2, chars: 120 };
+
+/** The start of a long text and its last words — enough for its tone; whitespace collapsed. */
+export function gist(text: string, chars: number): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  if (t.length <= chars) return t;
+  const tail = Math.floor(chars / 4);
+  return t.slice(0, chars - tail - 3).trimEnd() + " … " + t.slice(-tail).trimStart();
+}
+
+export function reactionPrompt(text: string, _options: ReactionOption[], earlier: string[] = []): string {
   return [
-    "Выбери одну реакцию-значок на сообщение в рабочем чате Telegram. Ответь только одним значком из списка, без слов.",
-    "Варианты: " + options.map(o => `${o.emoji} ${o.meaning}`).join(" | "),
-    ...(earlier.length ? ["Предыдущие реплики: " + earlier.map(e => "«" + e.slice(0, 300) + "»").join(" ")] : []),
-    "Сообщение: «" + text.slice(0, 1500) + "»",
+    "Сообщение в рабочем чате Telegram; выбери к нему одну реакцию.",
+    ...(earlier.length ? ["Перед ним: " + earlier.slice(-REACTION_EARLIER.count)
+      .map(e => "«" + gist(e, REACTION_EARLIER.chars) + "»").join(" ")] : []),
+    "Сообщение: «" + gist(text, REACTION_TEXT_CHARS) + "»",
   ].join("\n");
 }
 
@@ -210,11 +225,14 @@ export async function chooseTopicIcon(tg: Tg, chatId: number, topicId: number, n
   if (existingIcon || !choose || !name.trim()) return undefined;
   try {
     const stickers = await tg("getForumTopicIconStickers", {}) as IconSticker[];
-    const choices = (Array.isArray(stickers) ? stickers : []).filter(s => s.custom_emoji_id && s.emoji)
-      .slice(0, 255).map(s => ({ value: s.custom_emoji_id!, description: s.emoji! }));
-    if (choices.length < 2) return undefined;
-    const icon = await choose("Название темы: «" + name.slice(0, 128) + "»",
-      "Выбери значок темы, который лучше всего подходит к её названию.", choices, signal);
+    // The emoji itself is the choice (one or two tokens); its long custom_emoji_id is looked up here, not sent.
+    const ids = new Map<string, string>();
+    for (const s of Array.isArray(stickers) ? stickers : [])
+      if (s.custom_emoji_id && s.emoji && !ids.has(s.emoji) && ids.size < 255) ids.set(s.emoji, s.custom_emoji_id);
+    if (ids.size < 2) return undefined;
+    const emoji = await choose("Название темы: «" + name.slice(0, 128) + "»",
+      "Выбери значок темы, который лучше всего подходит к её названию.", [...ids.keys()].map(value => ({ value })), signal);
+    const icon = emoji && ids.get(emoji);
     if (!icon) return undefined;
     await tg("editForumTopic", { chat_id: chatId, message_thread_id: topicId, icon_custom_emoji_id: icon });
     return icon;
