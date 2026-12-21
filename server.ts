@@ -1,3 +1,4 @@
+import { newThreadEnvironment } from "./thread-environment";
 import {homedir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
 import {ensureConversationProject,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
@@ -554,6 +555,9 @@ export default async function plugin(bb: BbPluginApi) {
     },
     employeeProject: {
       type: "string", label: "Проект сотрудника: к нему личка владельца привязывается сама, когда владелец привязывает бота (пусто — выбор через /project)", default: "",
+    },
+    newThreadsInCheckout: {
+      type: "boolean", label: "New threads (/new, a new group) open in the project's own folder, not in a worktree (С135: an employee whose folder is inside the organization's repository)", default: false,
     },
     conversationFoldersRoot: {
       type: "string", label: "Own folder for each group and person's chat (С76; empty: they share the owner's folder)", default: "",
@@ -1531,7 +1535,9 @@ export default async function plugin(bb: BbPluginApi) {
         visibility:"visible",permissionMode:"accept-edits",
         input:[{type:"text",visibility:"agent-only",mentions:[],
           text:"This thread is the Telegram conversation «"+c.title+"». Wait for a request. Reply with NO_REPLY, without using tools."}],
-        environment:own || !source ? {type:"project-default"} : {type:"reuse",environmentId:source.environmentId!},
+        environment:own || !source
+          ? await newThreadEnvironment(bb.sdk.projects,projectId,!own && (await settings.get()).newThreadsInCheckout===true)
+          : {type:"reuse",environmentId:source.environmentId!},
         ...(source?.providerId && {providerId:source.providerId})});
       if (!thread.id || thread.projectId!==projectId) return false;
       threadId=thread.id;
@@ -3780,6 +3786,7 @@ export default async function plugin(bb: BbPluginApi) {
       let currentUrl = "";
       let language: "ru" | "en" = "ru";
       let employeeProjectSetting = "";
+      let newThreadsInCheckout = false;
       let ownerNoticeSources: string[] = [];
       let bbMentions: BbMentionsSetting = "auto";
       let typing:(()=>Promise<void>)|undefined;
@@ -3828,6 +3835,7 @@ export default async function plugin(bb: BbPluginApi) {
             try { setUploadLimit(cfg.telegramApiRoot); } catch { /* invalid setting: cloud limit stays */ }
             bbMentions = cfg.bbMentions as BbMentionsSetting;
             employeeProjectSetting = String(cfg.employeeProject ?? "").trim();
+            newThreadsInCheckout = cfg.newThreadsInCheckout === true;
             ownerNoticeSources = String(cfg.ownerNoticeSources ?? "").split(",").map(x => x.trim()).filter(Boolean);
             orgTimeZone = String(cfg.timeZone ?? "").trim();
             if (!bridge) {
@@ -3854,6 +3862,7 @@ export default async function plugin(bb: BbPluginApi) {
                 language: () => language,
                 bbMentions: () => bbMentionsOn(store, bbMentions),
                 employeeProject: () => employeeProjectSetting || undefined,
+                newThreadsInCheckout: () => newThreadsInCheckout,
                 ownerNoticeSources: () => ownerNoticeSources,
                 log: line => bb.log.info("Telegram Projects: " + line),
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),

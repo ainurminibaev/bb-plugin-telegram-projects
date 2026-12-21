@@ -1,3 +1,4 @@
+import { newThreadEnvironment } from "./thread-environment";
 import { markPromiseDelivered, normalizePromiseWords, recordPromiseLabel, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
@@ -327,6 +328,8 @@ export class ChatBridge {
       bbMentions?: () => boolean;
       /** С102: an employee's project; the owner's chat with no binding goes there by itself. */
       employeeProject?: () => string | undefined;
+      /** С135: new threads open in the project's own folder (its checkout), not in a worktree. */
+      newThreadsInCheckout?: () => boolean;
       /** 0.9.86: виды элементов ленты (или плагины), которым разрешено «уведомление владельцу»; пусто — выключено. */
       ownerNoticeSources?: () => readonly string[];
       /** Строка в журнал моста. */
@@ -1488,7 +1491,8 @@ export class ChatBridge {
   }
   private async environment(b: Binding): Promise<CreateThreadEnvironmentArgs> {
     if (!b.folderId) {
-      if (!b.hostId) return { type: "project-default" };
+      if (!b.hostId)
+        return newThreadEnvironment(this.d.sdk.projects, b.projectId, this.d.newThreadsInCheckout?.() === true);
       const host = await this.d.sdk.hosts.get({ hostId: b.hostId });
       if (host.status !== "connected") throw Error("host_offline");
       const p = await this.d.sdk.projects.get({ projectId: b.projectId });
