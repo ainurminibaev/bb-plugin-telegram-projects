@@ -120,11 +120,12 @@ test("a served group with no data access value gets one card with the three valu
   group(-902, "Поставщики", { workingTools: true });
   group(-903, "Уже выбрано", { data: "chat", workingTools: false });
   group(-904, "Не привязана", { workingTools: true }, false);
+  group(-905, "Как было", { workingTools: false, dataAsBefore: true });
   const sent: any[] = [];
   const tg = () => (async (method: string, p: any) => { sent.push({ method, ...p }); return { message_id: sent.length }; }) as any;
   const ctx = { store: store as any, bot: BOT, owner: OWNER, botUsername: "helper_bot", tg, zones: [], role: "Помощник", sdk: {} as any };
   await askMissingDataAccess(ctx as any);
-  assert.deepEqual(sent.map((m) => m.text.match(/«(.+?)»/)?.[1]).sort(), ["Поставщики", "Руководители"], "only served groups without a value");
+  assert.deepEqual(sent.map((m) => m.text.match(/«(.+?)»/)?.[1]).sort(), ["Поставщики", "Руководители"], "only served groups without a value and not kept «as before»");
   assert.ok(sent.every((m) => m.chat_id === OWNER));
   assert.deepEqual(sent.find((m) => m.text.includes("Руководители")).reply_markup.inline_keyboard.slice(0, 3).map((r: any) => r[0].callback_data), ["rs:cy:-901:i", "rs:cy:-901:s", "rs:cy:-901:c"]);
   await askMissingDataAccess(ctx as any);
