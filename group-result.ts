@@ -316,7 +316,7 @@ export function startAgentFollowUp(store:Store,origin:GroupOrigin,taskId:string,
  * task: no message to reply to, and a send of its own here counts as the introduction.
  */
 export function startAddedIntroduction(store:Store,a:{chatId:number;threadId:string;bot:number;owner:number;revision?:string;
-  title:string;inviterName:string;botUsername?:string;reply:"mention"|"auto";seesAll:boolean}) {
+  title:string;inviterName:string;botUsername?:string;reply:"mention"|"auto";seesAll:boolean;mode?:"work"|"general"}) {
   const key=`group:introduced:${a.bot}:${a.chatId}`;
   if (store.get(key)) return false;
   const name=a.botUsername ? "@"+a.botUsername : "бот";
@@ -324,7 +324,10 @@ export function startAddedIntroduction(store:Store,a:{chatId:number;threadId:str
     ? `ты видишь здесь только ответы на свои сообщения и команды /ask@${a.botUsername ?? "бот"} — простую отметку и обращение по имени ты не видишь; скажи людям отвечать на твоё сообщение`
     : a.reply==="mention" ? `отметить ${name} или ответить на твоё сообщение` : "просто написать в группу по делу";
   const text=[`[Мост Telegram] Тебя добавили в группу «${a.title}»; добавил: ${a.inviterName}.`,
-    `Представься здесь одним коротким сообщением: кто ты, чем помогаешь, как к тебе обращаться (${how}), кто твой куратор, если он у тебя есть.`,
+    a.mode==="general"
+      // С113: «общий вид» (e.g. a chat with suppliers) — who you are, without the list of what you can do.
+      ? `Представься здесь одним-двумя предложениями: кто ты и чья ты помощница или помощник, как к тебе обращаться (${how}). Без перечня навыков, возможностей и внутренних дел.`
+      : `Представься здесь одним коротким сообщением: кто ты, чем помогаешь, как к тебе обращаться (${how}), кто твой куратор, если он у тебя есть.`,
     "Без вопросов к людям и без инструментов; ответ этого хода и есть сообщение в группу."].join("\n");
   store.atomic(()=>{
     const updateId=syntheticUpdateId(store);

@@ -23,6 +23,7 @@ import {
 import { canInvokeGroup, unboundAddressedGroupMessage } from "../ingress";
 import { recordScheduleRequester, resolveScheduleRequester, sendRefusal } from "../send-command";
 import type { Store, Telegram } from "../model";
+import { introModeKey } from "../group-presentation";
 
 function memoryStore(): Store {
   const data = new Map<string, unknown>();
@@ -189,8 +190,9 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
         sent.push({ chat, method, params: params ?? {} });
         return { message_id: sent.length };
       }) as Telegram,
-    onApproveGroup: async (p) => { approved.push(p); },
+    onApproveGroup: async (p, mode) => { approved.push(p); modes.push(mode); },
   };
+  const modes: (string | undefined)[] = [];
 
   // 1. Alice adds bot to CHAT_OK -> Step 1: [Одобрить] [Отклонить]; notifyGroupsAdded skips it; mention does not auto-bind.
   await requestGroupApproval(ctx, { chat: CHAT_OK, title: "Склад", inviterId: ALICE, inviterName: "Алексей", date: 100, seesAll: true });
@@ -222,20 +224,22 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
   });
   assert.equal(approved.length, 0);
 
-  // 3. Owner clicks Одобрить -> moves to Step 2 ([Утвердить] [Поменять]); group STILL NOT introduced yet!
+  // 3. Owner clicks Одобрить -> moves to Step 2 ([Рабочий чат] [Общий вид] / [Поменять настройки]); group STILL NOT introduced yet!
   await handleSetupUpdate(ctx, {
     callback_query: {
       id: "cq_ok", data: `rs:ga:${CHAT_OK}`, from: { id: OWNER },
       message: { message_id: 1, chat: { id: OWNER, type: "private" } },
     },
   });
-  assert.equal(approved.length, 0, "group intro must wait until Утвердить or Готово");
+  assert.equal(approved.length, 0, "group intro must wait until the owner chooses how I introduce myself");
   assert.equal(store.get<PendingGroupApproval>(pendingGroupKey(BOT, CHAT_OK))?.status, "configuring");
   const step2Edit = sent.filter((s) => s.method === "editMessageText").at(-1)!;
-  assert.equal(step2Edit.params.text, "Настройки группы «Склад»: отвечаю допущенным, по отметке");
-  assert.deepEqual(((step2Edit.params.reply_markup as any).inline_keyboard[0] as any[]).map((b) => b.text), ["Утвердить", "Поменять"]);
+  assert.match(String(step2Edit.params.text), /^Настройки группы «Склад»: отвечаю допущенным, по отметке\.\n\nКак мне представиться в группе\?/);
+  assert.deepEqual(((step2Edit.params.reply_markup as any).inline_keyboard as any[][]).map((r) => r.map((b) => b.text)),
+    [["Рабочий чат", "Общий вид"], ["Поменять настройки"]]);
 
-  // 4. Owner clicks Поменять -> toggles reply to auto -> clicks Готово -> group is bound/introduced + final summary has [Поменять].
+  // 4. Owner clicks Поменять -> toggles reply to auto -> Готово returns to the choice -> «Общий вид» binds/introduces
+  // the group in the short mode + final summary has [Поменять].
   await handleSetupUpdate(ctx, {
     callback_query: {
       id: "cq_edit", data: `rs:ce:${CHAT_OK}`, from: { id: OWNER },
@@ -254,7 +258,17 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
       message: { message_id: 1, chat: { id: OWNER, type: "private" } },
     },
   });
+  assert.equal(approved.length, 0, "Готово during the first setup returns to the choice of introduction");
+  assert.match(String(sent.filter((s) => s.method === "editMessageText").at(-1)!.params.text), /по смыслу\.\n\nКак мне представиться/);
+  await handleSetupUpdate(ctx, {
+    callback_query: {
+      id: "cq_general", data: `rs:cf:${CHAT_OK}:g`, from: { id: OWNER },
+      message: { message_id: 1, chat: { id: OWNER, type: "private" } },
+    },
+  });
   assert.equal(approved.length, 1);
+  assert.deepEqual(modes, ["general"]);
+  assert.equal(store.get(introModeKey(BOT, CHAT_OK)), "general");
   assert.equal(approved[0].chat, CHAT_OK);
   assert.equal(store.get(pendingGroupKey(BOT, CHAT_OK)), undefined);
   const doneEdit = sent.filter((s) => s.method === "editMessageText").at(-1)!;
@@ -276,20 +290,21 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
   });
   assert.equal(approved.length, 1, "reconfiguring later must not re-announce in the group");
 
-  // 6. Owner themselves adds bot to CHAT_OWN -> starts directly at Step 2 ([Утвердить] [Поменять]), introduces on Утвердить.
+  // 6. Owner themselves adds bot to CHAT_OWN -> starts directly at Step 2, introduces on «Рабочий чат».
   const CHAT_OWN = -100603;
   await requestGroupSetup(ctx, { chat: CHAT_OWN, title: "Офис", inviterId: OWNER, inviterName: "Владелец", date: 102, seesAll: true });
   const ownMsg = sent.filter((s) => s.method === "sendMessage").at(-1)!;
-  assert.equal(ownMsg.params.text, "Настройки группы «Офис»: отвечаю допущенным, по отметке");
-  assert.deepEqual(((ownMsg.params.reply_markup as any).inline_keyboard[0] as any[]).map((b) => b.text), ["Утвердить", "Поменять"]);
-  assert.equal(approved.length, 1, "not introduced before Утвердить");
+  assert.match(String(ownMsg.params.text), /^Настройки группы «Офис»: отвечаю допущенным, по отметке\./);
+  assert.deepEqual(((ownMsg.params.reply_markup as any).inline_keyboard[0] as any[]).map((b) => b.callback_data), [`rs:cf:${CHAT_OWN}:w`, `rs:cf:${CHAT_OWN}:g`]);
+  assert.equal(approved.length, 1, "not introduced before the choice");
   await handleSetupUpdate(ctx, {
     callback_query: {
-      id: "cq_cf", data: `rs:cf:${CHAT_OWN}`, from: { id: OWNER },
+      id: "cq_cf", data: `rs:cf:${CHAT_OWN}:w`, from: { id: OWNER },
       message: { message_id: 3, chat: { id: OWNER, type: "private" } },
     },
   });
   assert.equal(approved.length, 2);
+  assert.deepEqual(modes, ["general", "work"]);
   assert.equal(approved[1].chat, CHAT_OWN);
 
   // 7. CHAT_NO denied by owner -> stays blocked on mentions and inviter gets one DM line.

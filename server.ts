@@ -86,6 +86,7 @@ import {
   type Events,
 } from "./events";
 import {WaitingMarks,type WaitingConfig} from "./waiting-mark";
+import {acceptWhatICanCallback,sendPresentation,type IntroMode} from "./group-presentation";
 import {acceptActionButtonCallback,buildActionKeyboard,newActionButtonToken,parseActionButtons,rememberActionButtons} from "./action-buttons";
 import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,promiseWatchKey,recentPromiseLabels,type PromiseWatch} from "./promise-labels";
 import {fastDecideEnabledKey} from "./fast-decide";
@@ -445,6 +446,11 @@ export default async function plugin(bb: BbPluginApi) {
     curators:{type:"string",label:"Кураторы этого агента (Telegram ID через запятую): вместе с владельцем назначают его ведущим темы",default:""},
     isolatedFileHost:{type:"string",label:"Машина с рабочими файлами группового исполнителя",default:""},
     agencyEnabled: {type:"boolean",label:"Уведомления из Агентства",default:false},
+    presentationDir: {
+      type: "string",
+      label: "Папка представления сотрудника: intro-work.md, intro-general.md, what-i-can.pdf (пусто — представляется своими словами)",
+      default: "",
+    },
     employeeRole: {
       type: "string",
       label: "Одна строка о роли сотрудника для приветствия (пусто — личный помощник)",
@@ -850,16 +856,31 @@ export default async function plugin(bb: BbPluginApi) {
     privateBot: number,
     info: { chat: number; title: string; date: number; inviterName: string; seesAll: boolean },
     signal: AbortSignal,
+    mode?: IntroMode,
   ) => {
     if (await bindConversation(privateOwner, privateBot, {
       chatId: info.chat, topicId: 0, title: info.title, acceptAfterSecond: info.date || undefined,
     }, signal).catch(() => false)) {
       const policy = store.get<{ threadId?: string; revision?: string }>(`group:policy:${info.chat}:0`);
       const s = activeGroupSettings(store, privateBot, info.chat) ?? defaultGroupSettings();
+      // С113: the employee's own introduction for the chosen mode goes as is, with «Что я умею»; without it — its own words.
+      const introKey = `group:introduced:${privateBot}:${info.chat}`;
+      if (mode && policy?.threadId && !store.get(introKey)) {
+        const cfg = await settings.get();
+        const sent = await sendPresentation(telegram(botToken, signal, 30_000, () => info.chat, apiRoot), {
+          chatId: info.chat, dir: String(cfg.presentationDir ?? ""), mode, seesAll: info.seesAll, reply: s.reply,
+          botUsername: store.get<string>("bot:username"),
+        }).catch(() => undefined);
+        if (sent?.length) {
+          store.put(introKey, Date.now());
+          store.put(`rights:${privateBot}:announced:${info.chat}`, Date.now());
+          return;
+        }
+      }
       if (policy?.threadId && startAddedIntroduction(store, {
         chatId: info.chat, threadId: policy.threadId, bot: privateBot, owner: privateOwner,
         revision: policy.revision, title: info.title, botUsername: store.get<string>("bot:username"), reply: s.reply,
-        inviterName: info.inviterName, seesAll: info.seesAll,
+        inviterName: info.inviterName, seesAll: info.seesAll, mode,
       })) {
         store.put(`rights:${privateBot}:announced:${info.chat}`, Date.now());
       }
@@ -872,13 +893,13 @@ export default async function plugin(bb: BbPluginApi) {
       tg: (chat: number) => telegram(botToken, signal, 15_000, () => chat, apiRoot),
       zones: String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z: string) => z.trim()).filter(Boolean).slice(0, 30),
       role: String(cfg.employeeRole ?? "").trim().slice(0, 300),
-      onApproveGroup: async (pending: import("./setup-screens").PendingGroupApproval) => {
+      onApproveGroup: async (pending: import("./setup-screens").PendingGroupApproval, mode?: IntroMode) => {
         const o = ownerId(), b = botId();
         if (!o || !b) return;
         await activateAddedGroup(o, b, {
           chat: pending.chat, title: pending.title, date: pending.date,
           inviterName: pending.inviterName, seesAll: pending.seesAll,
-        }, signal);
+        }, signal, mode);
       },
     };
   };
@@ -4100,6 +4121,12 @@ export default async function plugin(bb: BbPluginApi) {
             if (privateOwner && privateBot && cfg.chatEnabled && bridge && await acceptOwnerAskCallback({store,bot:privateBot,owner:privateOwner,
                 tg:telegram(botToken,signal,15000,()=>privateOwner,apiRoot),deliver:deliverOwnerAnswer,
                 tgFor:chat=>telegram(botToken,signal,15000,()=>chat,apiRoot)},u)) {
+              store.put("ingress:offset",u.update_id+1);
+              continue;
+            }
+            // С113: «Что я умею» under an introduction — anyone in the chat gets the employee's PDF there.
+            if (privateOwner && privateBot && cfg.chatEnabled && await acceptWhatICanCallback({store,bot:privateBot,
+                dir:()=>String(cfg.presentationDir ?? ""),tgFor:chat=>telegram(botToken,signal,30000,()=>chat,apiRoot)},u)) {
               store.put("ingress:offset",u.update_id+1);
               continue;
             }

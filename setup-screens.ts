@@ -5,6 +5,7 @@ import { privacyKey } from "./group-visibility";
 import { currentGroup } from "./group-migration";
 import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
+import { introModeKey, type IntroMode } from "./group-presentation";
 import {
   accessList, activeGroupSettings, installKind, defaultGroupSettings, groupSettings, groupWorkingTools, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess,
   pendingGroupKey, type GroupSettings, type MembersMode,
@@ -39,8 +40,8 @@ export type SetupContext = {
   zones: string[];
   /** One line of the employee's role; empty for a personal assistant. */
   role: string;
-  /** Д1: invoked when the owner approves a group where an approved user added the bot. */
-  onApproveGroup?: (pending: PendingGroupApproval) => Promise<void>;
+  /** Д1: invoked when the owner approves a group where an approved user added the bot; mode — how to introduce myself. */
+  onApproveGroup?: (pending: PendingGroupApproval, mode?: IntroMode) => Promise<void>;
 };
 
 const memberships = (store: Store, bot: number) =>
@@ -180,14 +181,20 @@ export function shortGroupChoice(s: GroupSettings, locked?: "assistant") {
   return `${who}, ${reply}${s.reply === "mention" && s.ownerNoMention === true ? "; владельцу можно без отметки" : ""}`;
 }
 
-/** Step 2 card: confirm current group settings or open toggles. */
+/** Step 2 card: confirm current group settings by choosing how I introduce myself there, or open toggles (С113). */
 export function groupConfirmScreen(title: string, chat: number, s: GroupSettings, locked?: "assistant") {
   return {
-    text: `Настройки группы «${title}»: ${shortGroupChoice(s, locked)}`,
+    text: [`Настройки группы «${title}»: ${shortGroupChoice(s, locked)}.`, "",
+      "Как мне представиться в группе?",
+      "• Рабочий чат — полностью: чем помогаю и что умею.",
+      "• Общий вид — коротко, без перечня навыков (например, чат с поставщиками).",
+      "Под представлением будет кнопка «Что я умею», если у меня есть описание."].join("\n"),
     reply_markup: {
       inline_keyboard: [[
-        { text: "Утвердить", callback_data: `rs:cf:${chat}` },
-        { text: "Поменять", callback_data: `rs:ce:${chat}` },
+        { text: "Рабочий чат", callback_data: `rs:cf:${chat}:w` },
+        { text: "Общий вид", callback_data: `rs:cf:${chat}:g` },
+      ], [
+        { text: "Поменять настройки", callback_data: `rs:ce:${chat}` },
       ]],
     },
   };
@@ -548,11 +555,19 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
   let s = activeGroupSettings(ctx.store, ctx.bot, chat) ?? defaultGroupSettings();
   if (action === "cf" || action === "ce" || action === "cw" || action === "cr" || action === "co" || action === "ct" || action === "cd") {
     ctx.store.del(awaitKey);
+    if (action === "cd" && isConfiguringOwner) {
+      // The settings are set; the group is approved by the choice of how I introduce myself there.
+      await show(groupConfirmScreen(title, chat, s, lock));
+      await answer("Сохранено");
+      return true;
+    }
     if (action === "cf" || action === "cd") {
       if (isConfiguringOwner && pendingRec) {
+        const mode: IntroMode | undefined = extra === "w" ? "work" : extra === "g" ? "general" : undefined;
         ctx.store.del(pendingGroupKey(ctx.bot, chat));
+        if (mode) ctx.store.put(introModeKey(ctx.bot, chat), mode);
         markGroupAddedNotified(ctx, chat);
-        await ctx.onApproveGroup?.(pendingRec);
+        await ctx.onApproveGroup?.(pendingRec, mode);
       }
       await show(groupDoneScreen(title, chat, s, lock));
       await answer(action === "cf" ? "Утверждено" : "Сохранено");
