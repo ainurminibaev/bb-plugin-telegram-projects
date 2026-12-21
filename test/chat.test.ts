@@ -1,4 +1,5 @@
 import {createHash} from "node:crypto";
+import { formerThreads } from "../conversation-address";
 import {bindGroupTopic} from "../group-worker";
 import { ReplyRoutes } from "../reply-routing";
 import { routeUpdate } from "../ingress";
@@ -341,6 +342,18 @@ test("new chat and disconnect never delete or stop original", async () => {
     await f.bridge.handle(f.input("/disconnect"));
     await f.bridge.handle(f.input("must not send"));
     assert.equal(f.calls.length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+test("С141: /new leaves the former thread to be followed by its schedules (by the chat's address)", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("hello"));
+    const first = f.bridge.bindings()[0].threadId;
+    assert.ok(first);
+    await f.bridge.handle(f.input("/new"));
+    assert.deepEqual(formerThreads(f.store).map(r => [r.threadId, r.chat, r.topic]), [[first, OWNER_ID, 100]]);
   } finally {
     f.cleanup();
   }

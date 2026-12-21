@@ -1,4 +1,5 @@
 import { newThreadEnvironment } from "./thread-environment";
+import { conversationMoved } from "./conversation-address";
 import { markPromiseDelivered, normalizePromiseWords, recordPromiseLabel, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
@@ -334,6 +335,8 @@ export class ChatBridge {
       ownerNoticeSources?: () => readonly string[];
       /** Строка в журнал моста. */
       log?: (line: string) => void;
+      /** С141: a conversation is led by another thread now; its former thread's schedules are to follow. */
+      conversationMoved?: () => void;
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
@@ -796,7 +799,14 @@ export class ChatBridge {
     if (b.threadId && this.s.get("group:thread:"+b.threadId)) throw Error("thread_not_available");
     if (this.s.get("group:project:"+b.projectId) && this.s.get("rights:install-kind")!=="employee") throw Error("group_project_unavailable");
     this.s.put("private:project:"+b.projectId,true);
+    const before = this.s.get<Binding>("chat:binding:" + b.topicId)?.threadId;
     this.s.put("chat:binding:" + b.topicId, b);
+    // С141: another thread leads the owner's chat (or topic) now — the schedules of the former one follow it.
+    const owner = this.d.owner();
+    if (owner && before !== b.threadId) {
+      conversationMoved(this.s, {channel: "telegram", chat: owner, topic: b.topicId}, before, b.threadId);
+      if (b.threadId) this.d.conversationMoved?.();
+    }
   }
   private binding(topicId: number): Binding | undefined {
     const old = this.s.get<Binding>("chat:binding:" + topicId);

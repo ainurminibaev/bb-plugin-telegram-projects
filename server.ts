@@ -24,6 +24,7 @@ import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTop
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
+import {followConversations,formerThreads} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {acceptOwnerAskCallback,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
@@ -435,6 +436,8 @@ export const rpcContract = defineRpcContract({
   unpair: { input: z.null(), output: z.boolean() },
   status: { input: z.null(), output: statusSchema },
   sync: { input: z.null(), output: statusSchema },
+  /** С141: the thread that leads the owner's private chat now (the platform's coordinator follows it, not a fixed ID). */
+  ownerConversation: { input: z.null(), output: z.object({threadId: z.string().nullable(), projectId: z.string().nullable()}) },
 });
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -1536,6 +1539,43 @@ export default async function plugin(bb: BbPluginApi) {
           }
           return out;
         }
+  // С141: the schedules of a conversation's former thread follow the conversation to its current thread — right after
+  // the move and, for a move that did not finish, every ten minutes (no BB calls while there is nothing to follow).
+  let following:Promise<unknown>|undefined;
+  function followSoon() {
+    if (following || lifetime.signal.aborted || !formerThreads(store).length) return;
+    following=followConversations({store,bot:botId(),
+      current:(a)=>{
+        if (a.channel!=="telegram") return undefined;
+        const chat=Number(a.chat), topic=Number(a.topic);
+        if (chat===ownerId()) return store.get<{threadId?:string|null}>("chat:binding:"+topic)?.threadId ?? undefined;
+        return store.get<GroupTopicPolicy>(`group:policy:${chat}:${topic}`)?.threadId;
+      },
+      schedulesOf:(threadId)=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_list",input:{targetThreadId:threadId},
+        outputSchema:z.array(z.object({id:z.string(),projectId:z.string().optional()}).passthrough())}),
+      retarget:(a,to)=>{
+        const projectId=a.projectId ?? ownerBinding()?.projectId;
+        if (!projectId) return Promise.resolve(false);
+        return bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_update",
+          input:{projectId,automationId:a.id,agent:{target:{type:"target-thread",threadId:to}}},outputSchema:z.unknown()}).then(()=>true,()=>false);
+      },
+      notice:(from,to,moved,left)=>{
+        bb.log.info(`Telegram Projects: schedules followed the conversation ${from} → ${to}: moved ${moved.join(", ") || "—"}`+
+          (left.length ? `; not moved ${left.join(", ")}` : ""));
+        const service=(text:string)=>[{type:"text" as const,mentions:[],text:"[Мост Telegram] "+text+" Отвечать на это не нужно."}];
+        if (moved.length) {
+          void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
+            `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${moved.join(", ")}.`)}).catch(()=>undefined);
+          void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
+            `Разговор ведёт тред ${to}; расписания ${moved.join(", ")} перенесены туда.`)}).catch(()=>undefined);
+        }
+        if (left.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
+          `Расписания ${left.join(", ")} прежнего треда ${from} перенести не удалось — перенеси сам: bb automation update <id> --target-thread ${to}.`)}).catch(()=>undefined);
+      },
+    }).catch(()=>undefined).finally(()=>{following=undefined;});
+  }
+  const followTimer=setInterval(followSoon,10*60_000);
+  const followStart=setTimeout(followSoon,60_000);
   /** The owner's private chat binding (topic 0): its project is the owner's folder; another binding only as a fallback. */
   const ownerBinding=()=>{
     const own=store.get<{projectId?:string;threadId?:string}>("chat:binding:0");
@@ -2544,7 +2584,10 @@ export default async function plugin(bb: BbPluginApi) {
       void applyThreadTitles(store,bb.sdk,bot,chatId).catch(()=>{});   // С66
       // The conversation moved to another thread: neither thread loses the work silently. The former one learns where
       // to pass what it still holds; the new one learns where the earlier work and its results are.
-      if (before && before!==threadId) void handOverNotices(before,threadId,chatId,topicId).catch(()=>{});
+      if (before && before!==threadId) {
+        void handOverNotices(before,threadId,chatId,topicId).catch(()=>{});
+        followSoon();
+      }
       return warning ? {bound:true as const,warning} : {bound:true as const};
     },
     setForumTopicDefaults: async ({chatId,sourceTopicId,enabled,managers,closeManagers,deleteManagers})=>{
@@ -2918,6 +2961,10 @@ export default async function plugin(bb: BbPluginApi) {
       return status();
     },
     status: () => status(),
+    ownerConversation: async () => {
+      const own=store.get<{projectId?:string;threadId?:string|null}>("chat:binding:0");
+      return {threadId:own?.threadId ?? null,projectId:own?.projectId ?? null};
+    },
     sync: async () => {
       await sync();
       return status();
@@ -3995,6 +4042,7 @@ export default async function plugin(bb: BbPluginApi) {
                 bbMentions: () => bbMentionsOn(store, bbMentions),
                 employeeProject: () => employeeProjectSetting || undefined,
                 newThreadsInCheckout: () => newThreadsInCheckout,
+                conversationMoved: () => followSoon(),
                 ownerNoticeSources: () => ownerNoticeSources,
                 log: line => bb.log.info("Telegram Projects: " + line),
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),
@@ -4488,7 +4536,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   bb.onDispose(async () => {
-    clearInterval(historyTimer);
+    clearInterval(historyTimer); clearInterval(followTimer); clearTimeout(followStart);
     clearInterval(inboxTimer);
     clearInterval(outcomeTimer);
     clearTimeout(firstExpiry);

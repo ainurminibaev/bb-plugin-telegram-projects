@@ -1,0 +1,90 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {conversationMoved,followConversations,formerThreads,followFormerMs,type ConversationAddress} from "../conversation-address";
+import {bindGroupTopic} from "../group-worker";
+import {scheduleRequesterKey} from "../send-command";
+
+function memoryStore(){
+  const rows=new Map<string,any>();
+  return {rows,get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
+    list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
+}
+const BOT=5;
+const group:ConversationAddress={channel:"telegram",chat:-1001,topic:3};
+const owner:ConversationAddress={channel:"telegram",chat:7,topic:0};
+
+/** Schedules by target thread, as BB holds them; retarget moves one. */
+function bbSchedules(initial:Record<string,string[]>,failing:string[]=[]){
+  const target=new Map<string,string>();
+  for (const [thread,ids] of Object.entries(initial)) for (const id of ids) target.set(id,thread);
+  const calls:string[]=[];
+  return {target,calls,
+    schedulesOf:async(thread:string)=>{calls.push("list "+thread);return [...target].filter(([,t])=>t===thread).map(([id])=>({id,projectId:"proj"}));},
+    retarget:async(s:{id:string},to:string)=>{calls.push("move "+s.id);if (failing.includes(s.id)) return false;target.set(s.id,to);return true;}};
+}
+
+test("С141: a group's and the owner's schedules follow the conversation to its new thread; other threads' stay", async () => {
+  const store=memoryStore();
+  const current=new Map<string,string>([["-1001:3","thr_group_new"],["7:0","thr_owner_new"]]);
+  conversationMoved(store,group,"thr_group_old","thr_group_new",1000);
+  conversationMoved(store,owner,"thr_owner_old","thr_owner_new",1000);
+  store.put(scheduleRequesterKey(BOT,"thr_group_old","auto_digest"),22);
+  const bb=bbSchedules({thr_group_old:["auto_digest"],thr_owner_old:["auto_morning"],thr_work:["auto_build"]});
+  const notices:any[]=[];
+  const moved=await followConversations({store,bot:BOT,now:2000,current:a=>current.get(a.chat+":"+a.topic),
+    schedulesOf:bb.schedulesOf,retarget:bb.retarget,notice:(from,to,m,l)=>notices.push([from,to,m,l])});
+  assert.deepEqual(Object.fromEntries(bb.target),{auto_digest:"thr_group_new",auto_morning:"thr_owner_new",auto_build:"thr_work"});
+  assert.equal(moved.length,2);
+  assert.deepEqual(notices.sort(),[["thr_group_old","thr_group_new",["auto_digest"],[]],["thr_owner_old","thr_owner_new",["auto_morning"],[]]]);
+  // Who asked for the schedule moves with it: edits stay protected (bind-schedule).
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_group_new","auto_digest")),22);
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_group_old","auto_digest")),undefined);
+  // Done: nothing is left to follow, and an idle pass asks BB nothing.
+  assert.deepEqual(formerThreads(store),[]);
+  bb.calls.length=0;
+  await followConversations({store,bot:BOT,current:()=>"x",schedulesOf:bb.schedulesOf,retarget:bb.retarget});
+  assert.deepEqual(bb.calls,[]);
+});
+
+test("С141: after /new the schedules wait for the next thread; a schedule that would not move is retried and named once", async () => {
+  const store=memoryStore();
+  let current:string|undefined;
+  conversationMoved(store,owner,"thr_owner_old",null,1000);
+  const bb=bbSchedules({thr_owner_old:["auto_a","auto_b"]},["auto_b"]);
+  const notices:any[]=[];
+  const pass=()=>followConversations({store,bot:BOT,now:2000,current:()=>current,schedulesOf:bb.schedulesOf,retarget:bb.retarget,
+    notice:(from,to,m,l)=>notices.push([m,l])});
+  await pass();
+  assert.deepEqual(bb.calls,[]);   // no thread leads the chat yet: nothing moves
+  current="thr_owner_new";
+  conversationMoved(store,owner,null,"thr_owner_new",1500);
+  await pass();
+  assert.equal(bb.target.get("auto_a"),"thr_owner_new");
+  assert.equal(bb.target.get("auto_b"),"thr_owner_old");
+  await pass();
+  assert.deepEqual(notices,[[["auto_a"],["auto_b"]]]);
+  assert.equal(formerThreads(store).length,1);
+  // A week later the former thread is no longer followed.
+  await followConversations({store,bot:BOT,now:1000+followFormerMs+1,current:()=>current,schedulesOf:bb.schedulesOf,retarget:bb.retarget});
+  assert.deepEqual(formerThreads(store),[]);
+});
+
+test("С141: a conversation that came back to its former thread does not move that thread's schedules away", async () => {
+  const store=memoryStore();
+  conversationMoved(store,group,"thr_a","thr_b",1000);
+  conversationMoved(store,group,"thr_b","thr_a",1100);
+  const bb=bbSchedules({thr_a:["auto_x"],thr_b:["auto_y"]});
+  await followConversations({store,bot:BOT,now:2000,current:()=>"thr_a",schedulesOf:bb.schedulesOf,retarget:bb.retarget});
+  assert.deepEqual(Object.fromEntries(bb.target),{auto_x:"thr_a",auto_y:"thr_a"});
+});
+
+test("С141: binding a group topic to another thread remembers the former one by the conversation's address", () => {
+  const store=memoryStore();
+  store.put("group:project:group-project",true);
+  const policy={chatId:-1001,topicId:3,threadId:"thr_one",botId:BOT,botUsername:"bot",ownerOnly:true,requireMention:true,ownerId:7,revision:"one"};
+  bindGroupTopic(store,policy,"group-project");
+  assert.deepEqual(formerThreads(store),[]);
+  bindGroupTopic(store,{...policy,threadId:"thr_two",revision:"two"},"group-project");
+  assert.deepEqual(formerThreads(store).map(({threadId,channel,chat,topic})=>({threadId,channel,chat,topic})),
+    [{threadId:"thr_one",channel:"telegram",chat:-1001,topic:3}]);
+});

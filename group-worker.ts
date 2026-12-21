@@ -1,4 +1,5 @@
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
+import {conversationMoved} from "./conversation-address";
 import {markHanded} from "./turn-window";
 import {albumCaption,albumChanged,albumKind,deliverAlbumWarnings,sendAlbum,type AlbumMedia} from "./media-album";
 import {beginTopicSend,isTopicPaused} from "./topic-lifecycle";
@@ -223,6 +224,8 @@ export function bindGroupTopic(store: Store, policy: GroupTopicPolicy, projectId
       store.put("group:shared-project:"+projectId,true);
     } else if (!policy.privateChat && !policy.inOwnerProject) store.put("group:project:"+projectId,true);
     const prev=previous;
+    // С141: another thread takes this conversation over — the former one's schedules will follow it.
+    conversationMoved(store,{channel:"telegram",chat:chatId,topic:topicId},prev?.threadId,threadId);
     if (prev && prev.projectId === projectId && !!prev.isolated === !!policy.isolated && prev.acceptAfterSecond !== undefined && prev.threadId===threadId && prev.ownerOnly===policy.ownerOnly && prev.ownerTopic===policy.ownerTopic && prev.ownerSharedProject===policy.ownerSharedProject &&
         prev.ownerTopicManagerProjectId===policy.ownerTopicManagerProjectId &&
         JSON.stringify(prev.deliverySources??[])===JSON.stringify(policy.deliverySources??[]) &&
