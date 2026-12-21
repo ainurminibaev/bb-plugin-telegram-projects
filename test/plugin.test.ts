@@ -496,6 +496,64 @@ test("bound schedule edit permission follows the recorded requester, not the cur
   } finally {await harness.lifecycle.dispose();}
 });
 
+// 21.12: the agent asked the owner «Разрешаешь перенести проверку …?», he pressed «Да»; the bound schedule's edit was
+// refused because the answer's turn was not «started by a message». An answer is the answerer's own word here.
+test("the owner's answer to this conversation's question (button or reply) authorizes a bound schedule's edit", async () => {
+  const thread="thr_group_fixture", projectId="proj_fixture", bot=201, owner=101, requester=102, peer=103, chat=-902;
+  const automationId="auto_fixture", marker="0a77081a-d4ea-4608-8304-c7987148ead4";
+  let events:any[]=[];
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false},
+    sdk:{threads:{get:async()=>({projectId}),events:{list:async ({types,order,limit,afterSeq,beforeSeq}:any)=>events
+      .filter(e=>types.includes(e.type) && (afterSeq===undefined || e.seq>Number(afterSeq)) && (beforeSeq===undefined || e.seq<Number(beforeSeq)))
+      .sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}},
+      plugins:{callRpc:async()=>({id:"auto_new",projectId,createdAt:150,createdByThreadId:thread,
+        execution:{mode:"agent",targetThreadId:thread}})}}} as any);
+  try {
+    await plugin(bb);
+    const db=bb.storage.database(), write=db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put=(key:string,value:unknown)=>write.run(key,JSON.stringify(value));
+    const del=(key:string)=>db.prepare("DELETE FROM state WHERE key=?").run(key);
+    put("bot:id",bot); put("owner:id",owner);
+    put(`rights:${bot}:access`,[{id:requester,name:"A"},{id:peer,name:"B"}]);
+    put(`schedule:req:${bot}:${thread}:${automationId}`,requester);
+    put(`group:thread:${thread}`,`group:policy:${chat}:0`);
+    put(`group:policy:${chat}:0`,{threadId:thread,chatId:chat,topicId:0,botId:bot});
+    const check=async ()=>(await harness.behavior.runCli(["check-schedule-edit",automationId],{threadId:thread,projectId} as any)).exitCode;
+    const bind=()=>harness.behavior.runCli(["bind-schedule","--automation","auto_new"],{threadId:thread,projectId} as any);
+    const turn=(turnId:string,request:string,data:Record<string,unknown>)=>{
+      events=[{seq:1,type:"client/turn/requested",data:{requestId:request,...data}},
+        {seq:2,type:"turn/started",scope:{kind:"turn",turnId},createdAt:100},
+        {seq:3,type:"turn/input/accepted",scope:{kind:"turn",turnId},data:{clientRequestId:request}}];
+    };
+    // The answer queued under the original message: a negative update, the owner as its author.
+    turn("turn_answer","req_answer",{originPluginId:"telegram-projects",input:[{type:"text",text:"[Мост Telegram] Владелец ответил…"}]});
+    put(`reply:turn:${JSON.stringify([thread,"turn_answer"])}`,{requestIds:["req_answer"]});
+    put(`reply:request:${JSON.stringify([thread,"req_answer"])}`,{kind:"telegram",chatId:chat,topicId:0,updateId:-1795600000000,messageId:5});
+    put(`group:turn-author:${thread}:-1795600000000`,owner);
+    assert.equal(await check(),1,"a turn the bridge gives itself is not an answer without its record");
+    put(`ask:answer:${thread}:update:-1795600000000`,{by:owner,ask:"a1b2c3d4",at:Date.now()});
+    assert.equal(await check(),0,"the owner's «да» to this conversation's question");
+    const bound=await bind();
+    assert.equal(bound.exitCode,0,bound.stderr);
+    assert.equal(db.prepare("SELECT value FROM state WHERE key=?").get(`schedule:req:${bot}:${thread}:auto_new`)?.value,String(owner));
+    put(`group:turn-participants:${thread}:turn_answer`,[peer]);
+    assert.equal(await check(),1,"someone else's message joined the answer's turn");
+    del(`group:turn-participants:${thread}:turn_answer`);
+    put(`ask:answer:${thread}:update:-1795600000000`,{by:peer,ask:"a1b2c3d4",at:Date.now()});
+    assert.equal(await check(),1,"a participant's answer gives no right they do not have");
+    put(`ask:answer:${thread}:update:-1795600000000`,{by:requester,ask:"a1b2c3d4",at:Date.now()});
+    assert.equal(await check(),0,"the schedule's requester answered");
+    // An older question without the original message: the bridge's own request carries a hidden marker.
+    turn("turn_late","req_late",{originPluginId:"telegram-projects",input:[{type:"text",text:"[Мост Telegram] Владелец ответил…"},
+      {type:"text",visibility:"agent-only",text:`[bb-telegram-answer:${marker}]\nTransport metadata only; do not quote this marker in the answer.`}]});
+    assert.equal(await check(),1,"no record for the marker");
+    put(`ask:answer:${thread}:${marker}`,{by:owner,ask:"e5f6a7b8",at:Date.now()});
+    assert.equal(await check(),0,"the marked answer of the owner");
+    turn("turn_forged","req_forged",{initiator:"agent",senderThreadId:"thr_other",input:(events[0].data as any).input});
+    assert.equal(await check(),1,"the same marker sent by an agent is not the bridge's answer");
+  } finally {await harness.lifecycle.dispose();}
+});
+
 // 19.12: a group's agent sent `--file outputs/<task>/picture.png` from its own folder; the bridge looked for the path
 // in its own working directory and refused the file as «not from this conversation», twice, naming a stale folder.
 test("send --file takes a relative path from the agent's folder, and the refusal names the current task's folder",async()=>{

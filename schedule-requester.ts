@@ -24,7 +24,7 @@ export function automationOfRequest(data: Requested): string | undefined {
 }
 
 /** Correlate with the first BB input accepted into this exact turn, not the most recently queued request. */
-export async function automationStartingTurn(events: EventApi, threadId: string,
+export async function startingRequest(events: EventApi, threadId: string,
   turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, signal?: AbortSignal) {
   const accepted = await events.list({threadId, order:"asc", limit:"100", types:["turn/input/accepted"], signal,
     ...(turn.afterSeq !== undefined && {afterSeq:String(turn.afterSeq)})});
@@ -36,13 +36,17 @@ export async function automationStartingTurn(events: EventApi, threadId: string,
       types:["client/turn/requested"], signal});
     const request = requests.find(e => e.type === "client/turn/requested" && e.seq < before
       && e.data.requestId === first.data.clientRequestId);
-    if (request?.type === "client/turn/requested") {
-      return request.data.originPluginId === "automations" ? {id: automationOfRequest(request.data)} : undefined;
-    }
+    if (request?.type === "client/turn/requested") return request.data;
     if (requests.length < 100 || requests.at(-1)!.seq >= before) return undefined;
     before = requests.at(-1)!.seq;
   }
   return undefined;
+}
+
+export async function automationStartingTurn(events: EventApi, threadId: string,
+  turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, signal?: AbortSignal) {
+  const request = await startingRequest(events, threadId, turn, signal);
+  return request?.originPluginId === "automations" ? {id: automationOfRequest(request)} : undefined;
 }
 
 export const agentScheduleRecord = z.object({

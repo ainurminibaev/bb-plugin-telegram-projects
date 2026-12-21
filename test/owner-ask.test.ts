@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {takeChatLines, acceptOwnerAskCallback, answerTurnText, queueAnswerTurn, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage} from "../owner-ask";
+import {takeChatLines, acceptOwnerAskCallback, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage} from "../owner-ask";
 import {ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
 
@@ -92,6 +92,26 @@ test("the answer becomes a request of the asking conversation under the original
   assert.ok(job.route.updateId < 0, "no reaction on the owner's chat message");
   assert.match(job.route.text, /уйдёт сюда сам/);
   assert.equal(queueAnswerTurn(s as never, BOT, OWNER, {...ask, replyTo: undefined}, "x", {id: OWNER, name: "В"}), false);
+  // 21.12: that turn carries the answerer's own word, as a reply written in this chat would.
+  assert.equal(answerOfUpdate(s as never, "dm", job.route.updateId)?.by, OWNER);
+  assert.equal(answerOfUpdate(s as never, "other", job.route.updateId), undefined, "only for the asking conversation");
+  assert.equal(answerOfUpdate(s as never, "dm", -12), undefined, "another turn the bridge gives itself carries no answer");
+});
+
+test("21.12: the bridge's own answer marker names who answered; an agent's or a person's text with it does not", () => {
+  const s = memory();
+  const id = "0a77081a-d4ea-4608-8304-c7987148ead4";
+  recordAnswer(s as never, "group", OWNER, "ask1", id);
+  const input = [{type: "text", text: "[Мост Telegram] Владелец ответил…"}, {type: "text", visibility: "agent-only", text: answerMarkerText(id)}];
+  assert.equal(answerOfRequest(s as never, "group", {originPluginId: "telegram-projects", input})?.by, OWNER);
+  assert.equal(answerOfRequest(s as never, "group", {input}), undefined, "a tell from an agent or BB");
+  assert.equal(answerOfRequest(s as never, "group", {originPluginId: "telegram-projects",
+    input: [{type: "text", text: answerMarkerText(id)}]}), undefined, "visible text is not the bridge's marker");
+  assert.equal(answerOfRequest(s as never, "elsewhere", {originPluginId: "telegram-projects", input}), undefined);
+  s.put(`ask:answer:group:${id}`, {by: OWNER, ask: "ask1", at: Date.now() - 3 * 86400_000});
+  assert.equal(answerOfRequest(s as never, "group", {originPluginId: "telegram-projects", input}), undefined, "an old answer expired");
+  recordAnswer(s as never, "group", OWNER, "ask2", "update:-5");
+  assert.equal(s.get(`ask:answer:group:${id}`), undefined, "expired records are removed on the next write");
 });
 
 test("С83: a question posted into the topic the work came from is answered there by the owner", async () => {

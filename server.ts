@@ -4,7 +4,7 @@ import {ensureConversationProject,moveConversation,ownFolderProject,restoreConve
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
-import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn} from "./schedule-requester";
+import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn, startingRequest} from "./schedule-requester";
 import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
@@ -12,7 +12,7 @@ import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy
 import {handleDelegatedForumCommand} from "./forum-delegation";
 import {applyForumTopicChange,handleOwnerForumCommand,missingRightRefusal} from "./forum-commands";
 import {ReplyRoutes} from "./reply-routing";
-import {sendParticipants,authorOfTurn,starterOfTurn,turnStartedByMessage,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
+import {sendParticipants,authorOfTurn,starterOfTurn,turnStartedByMessage,turnMixedKey,turnParticipantsKey,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
@@ -23,7 +23,7 @@ import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOu
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum} from "./media-album";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {acceptOwnerAskCallback,answerTurnText,askButtons,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
+import {acceptOwnerAskCallback,answerMarkerText,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -1427,10 +1427,31 @@ export default async function plugin(bb: BbPluginApi) {
     // Without the original message (an older question) the answer still reaches the conversation as a turn.
     const threadId=store.get<GroupTopicPolicy>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
     if (!threadId) return false;
+    const marker=crypto.randomUUID();
+    recordAnswer(store,threadId,sender.id,ask.id,marker);
     await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
-      text:answerTurnText(ask,answer.trim(),via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."}]});
+      text:answerTurnText(ask,answer.trim(),via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."},
+      {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
     closeAsk(store,bot,ask.id);
     return true;
+  }
+  /**
+   * 21.12: who answered a question (a button or a reply to its card) in the turn the bridge gave with that answer.
+   * The answer is that person's own word, as if written in this chat; a turn begun otherwise from BB has none.
+   */
+  async function answerOfTurn(threadId:string,turn:NonNullable<Awaited<ReturnType<typeof activeTurn>>>) {
+    const routes=new ReplyRoutes(store);
+    if (routes.hasForwardedInput(threadId,turn.id)) return undefined;
+    const route=routes.destination(threadId,turn.id);
+    const update=route?.kind==="telegram" ? Number((route as {updateId?:number}).updateId) : NaN;
+    if (Number.isSafeInteger(update)) return answerOfUpdate(store,threadId,update);
+    const request=await startingRequest(bb.sdk.threads.events,threadId,turn,lifetime.signal).catch(()=>undefined);
+    return request ? answerOfRequest(store,threadId,request) : undefined;
+  }
+  /** The answerer and anyone whose message joined that turn: the turn's rights are the least trusted of them (С112). */
+  function answerTurnPeople(threadId:string,turnId:string,by:number) {
+    const mixed=store.get<number>(turnMixedKey(threadId,turnId));
+    return [...new Set([by,...store.get<number[]>(turnParticipantsKey(threadId,turnId)) ?? [],...(mixed===undefined ? [] : [mixed])])];
   }
   // С62: the person's conversation writes first after approval: a greeting, then the agent finds out what the person needs.
   async function greetPerson(subject:number,name:string,talkedBefore:boolean,late=false) {
@@ -3131,8 +3152,12 @@ export default async function plugin(bb: BbPluginApi) {
         if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return denied;
         // Unlike binding and scheduled delivery, an edit is authorized by the recorded ID, not the current target.
         const requester=scheduleRequesterForEdit(store,bot,argv[1]);
-        if (!requester || !turnStartedByMessage(store,threadId,started.id) || ownerId()!==owner || botId()!==bot || stateTransferBusy) return denied;
-        const people=sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
+        // A person's own message here, or their answer (a button or a reply) to this conversation's question (21.12).
+        const byMessage=turnStartedByMessage(store,threadId,started.id);
+        const answer=byMessage ? undefined : await answerOfTurn(threadId,started);
+        if (!requester || (!byMessage && !answer) || ownerId()!==owner || botId()!==bot || stateTransferBusy) return denied;
+        const people=answer ? answerTurnPeople(threadId,started.id,answer.by)
+          : sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
         // Do not let a second participant borrow the original requester's authority in a mixed turn.
         const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id)));
         return allowed ? {exitCode:0} : denied;
@@ -3146,9 +3171,14 @@ export default async function plugin(bb: BbPluginApi) {
         if (!automationId) return {exitCode:2,stderr:"usage: bind-schedule --automation <id>"};
         const started = await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal);
         const caller = conversationOfThread(store,ctx.threadId);
-        if (!caller || !started || !turnStartedByMessage(store,ctx.threadId,started.id))
+        const byMessage=!!caller && !!started && turnStartedByMessage(store,ctx.threadId,started.id);
+        const answer=caller && started && !byMessage ? await answerOfTurn(ctx.threadId,started) : undefined;
+        if (!caller || !started || (!byMessage && !answer))
           return {exitCode:1,stderr:"schedule_requires_current_telegram_request"};
-        const requester=starterOfTurn(store,ctx.threadId,started.id,caller.kind==="owner" ? owner : undefined);
+        // Someone else's message joined the answer's turn: no single verified requester to bind.
+        if (answer && answerTurnPeople(ctx.threadId,started.id,answer.by).length!==1)
+          return {exitCode:1,stderr:scheduleRequesterRefusal};
+        const requester=answer ? answer.by : starterOfTurn(store,ctx.threadId,started.id,caller.kind==="owner" ? owner : undefined);
         const schedule=await automationInThread(bb.sdk,ctx.threadId,automationId,lifetime.signal);
         if (!schedule || schedule.createdByThreadId !== ctx.threadId || schedule.createdAt < started.at)
           return {exitCode:1,stderr:"schedule_must_be_created_in_this_turn_and_target_this_thread"};
