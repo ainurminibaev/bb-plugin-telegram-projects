@@ -1931,6 +1931,12 @@ export class ChatBridge {
         : "Дополнение к сообщению пользователя выше (пришло следом, пока ты работал), это одно поручение:\n";
     return {route: prior.route, prefix};
   }
+  /** The previous message already has its answer: queued or sent to the chat, or its turn is over. */
+  private async followUpAnswered(threadId: string, route: RecentDispatch["route"]) {
+    const answer = this.s.list<Outbox>("chat:out:").some(({key, value}) =>
+      !/^chat:out:(progress|question):/.test(key) && this.routes.sameTask(value.taskRoute, route));
+    return answer || !(await this.runningTurnOf(threadId, route).catch(() => false));
+  }
   private async runningTurnOf(threadId: string, route: RecentDispatch["route"]) {
     const events = await this.d.sdk.threads.events.list({threadId, order: "desc", limit: "40", signal: this.d.signal,
       types: ["client/turn/requested", "turn/input/accepted", "turn/completed"]});
@@ -2233,9 +2239,9 @@ export class ChatBridge {
       if (open.length) text = text + "\n\n" + openQuestionsNote(open, open.length === 1 && (open[0] as any).payload?.kind !== "approval");
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
-      const followUp = input.albumId ? undefined : await this.forwardFollowUp(b, parts ?? [input]);
+      let followUp = input.albumId ? undefined : await this.forwardFollowUp(b, parts ?? [input]);
       const busy = thread.status === "active" && !followUp;
-      const metadata = busy ? this.routes.busyIngress(b.threadId, ownRoute) :
+      let metadata = busy ? this.routes.busyIngress(b.threadId, ownRoute) :
         [this.routes.ingress(b.threadId, followUp?.route ?? ownRoute)];
       if (followUp && !busy) this.routes.markFollowUp(metadata[0]);
       if (albumChanged(this.s,input.albumKey)) return;
@@ -2248,6 +2254,13 @@ export class ChatBridge {
           : `Правила обновлены (версия ${inForce.version}) и действуют с этого хода. Прежние формулировки правил в этом разговоре отменены — следуй этим:\n\n${inForce.text}`;
         rulesVersion = inForce.version;
       }
+      // The answer to the previous message went out (or its turn ended) while this one was being prepared: the
+      // message is an ordinary new one, not a follow-up «пока ты работал» — else the agent answers that message twice.
+      if (followUp && await this.followUpAnswered(b.threadId, followUp.route)) {
+        followUp = undefined;
+        metadata = [this.routes.ingress(b.threadId, ownRoute)];
+      }
+      const body = followUp ? followUp.prefix + text : await this.withCatchUp(b.threadId, text);
       // The token of this submission: if the call fails, the bridge checks later whether BB took the message after all.
       const dispatchToken = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(String((metadata[0] as {text?: string} | undefined)?.text ?? ""))?.[1];
       if (dispatchToken) this.s.put(dispatchKey(input.updateId), {token: dispatchToken, threadId: b.threadId, at: Date.now()});
@@ -2263,7 +2276,7 @@ export class ChatBridge {
       const dispatched = await this.d.sdk.threads.send({
         threadId: b.threadId,
         mode: busy || followUp ? "steer-if-active" : "queue-if-active",
-        input: [{ type: "text", text: followUp ? followUp.prefix + text : await this.withCatchUp(b.threadId, text), mentions: [] },
+        input: [{ type: "text", text: body, mentions: [] },
           ...(rulesInput ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInput,mentions:[]}] : []),
           ...(() => { try { const day = this.d.todayOf?.(input.chatId, input.topicId);
             return day ? [{type:"text" as const,visibility:"agent-only" as const,text:day,mentions:[]}] : []; } catch { return []; } })(),

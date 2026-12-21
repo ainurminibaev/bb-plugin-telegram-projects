@@ -2611,6 +2611,35 @@ test("П5: a message that follows the owner's text while that turn runs joins it
   } finally {f.cleanup();}
 });
 
+for (const how of ["answer queued", "turn ended meanwhile"]) test("a message after the previous one was answered is a new one, not «пока ты работал»: " + how, async () => {
+  const f=fixture();
+  try {
+    await f.bridge.handle(f.input("start"));
+    const first={...f.input("а кто получит отчёт?"),sentAt:600};
+    await f.bridge.handle(first);
+    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
+    const running=[
+      {seq:51,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"a-req",originPluginId:"telegram-projects",input:[marker]}},
+      {seq:52,type:"turn/input/accepted",scope:{kind:"turn",turnId:"a-turn"},data:{clientRequestId:"a-req"}},
+    ];
+    let calls=0;
+    f.sdk.threads.events.list=async()=>how==="answer queued" || ++calls<2 ? running
+      : [...running,{seq:53,type:"turn/completed",scope:{kind:"turn",turnId:"a-turn"},data:{status:"completed"}}];
+    if (how==="answer queued") {
+      const route=f.store.get<any>("reply:ingress:"+marker.text.match(/route:([^\]]+)/)[1]).route;
+      f.store.put("chat:out:event:rev:turn-a-turn",{topicId:0,text:"Отчёт получит только проект.",taskRoute:route,retryAt:0,at:Date.now()});
+    }
+    const second={...f.input("а помощник его получит?"),sentAt:606};
+    await f.bridge.handle(second);
+    const send=f.calls.filter(c=>c[0]==="send").at(-1)[1];
+    assert.equal(send.mode,"queue-if-active");
+    assert.doesNotMatch(send.input[0].text,/Дополнение к сообщению пользователя выше/);
+    assert.match(send.input[0].text,/а помощник его получит\?/);
+    const id=send.input.find((i:any)=>/route:/.test(i.text ?? "")).text.match(/route:([^\]]+)/)[1];
+    assert.equal(f.store.get<any>("reply:ingress:"+id).route.updateId,second.updateId,"answered as its own message");
+  } finally {f.cleanup();}
+});
+
 test("С48: an agent's message joining a group thread busy with a Telegram task is acknowledged to its sender", async () => {
   const f=fixture();
   try {
