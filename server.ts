@@ -947,11 +947,11 @@ export default async function plugin(bb: BbPluginApi) {
         const moved=await movedConversationOf(store,bb.sdk.threads,threadId,signal);
         throw Error(moved ? movedConversationRefusal(moved,movedTitle(moved.chatId)) : "telegram_conversation_required");
       }
-      // С136: in a «своим — всё» chat a turn of one person with access reads what that person reads in his private chat —
-      // when another chat is named; an unnamed search stays in this chat.
+      // С136: in a «Только свои» or «своим — всё» chat a turn of one person with access reads what that person reads in
+      // his private chat — when another chat is named; an unnamed search stays in this chat.
       const elsewhere=(args.chat!==undefined && args.chat.trim()!==String(conversation.kind==="group" ? conversation.chat : "")) ||
         args.message?.chat!==undefined || args.file!==undefined;
-      if (elsewhere && conversation.kind==="group" && groupSettings(store,bot,conversation.chat)?.data==="insiders") {
+      if (elsewhere && conversation.kind==="group" && ["internal","insiders"].includes(groupSettings(store,bot,conversation.chat)?.data ?? "")) {
         const people=await insiderTurnPeople(threadId);
         if (people?.length===1) conversation=people[0]===owner ? {kind:"owner"} : {kind:"person",subject:people[0]};
       }

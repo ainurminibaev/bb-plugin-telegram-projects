@@ -93,5 +93,15 @@ test("check-data-access lets a turn use data only when everyone writing in it ha
     assert.equal((await check()).exitCode, 1, "a person without access wrote");
     turn("turn_schedule", undefined);
     assert.equal((await check()).exitCode, 1, "a turn no person started (a schedule, a notice) brings no data into a chat with outsiders");
+    // Another chat named in a turn of the owner alone: «Только свои» and «своим — всё» read it, «только этот чат» does not.
+    const { openArchive } = await import("../archive");
+    openArchive(db).record(bot, { message: { chat: { id: -903, type: "supergroup", title: "Другая" }, from: { id: owner }, message_id: 5, date: 1, text: "кодовое слово АРБУЗ" } });
+    turn("turn_owner", 7003);
+    put(`group:turn-author:${thread}:7003`, owner);
+    for (const [data, sees] of [["internal", true], ["insiders", true], ["chat", false]] as const) {
+      put(`rights:${bot}:group:${chat}`, { version: 8, who: "all", data, memory: "separate" });
+      const found = await harness.behavior.runCli(["search-history", "--chat", "-903"], { threadId: thread, projectId } as any);
+      assert.equal(String(found.stdout).includes("АРБУЗ"), sees, `${data}: ${found.stdout ?? found.stderr}`);
+    }
   } finally { await harness.lifecycle.dispose(); }
 });
