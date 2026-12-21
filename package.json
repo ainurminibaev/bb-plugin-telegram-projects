@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-telegram-projects",
-  "version": "0.9.100",
+  "version": "0.9.101",
   "type": "module",
   "engines": {
     "bb": ">=0.43",
