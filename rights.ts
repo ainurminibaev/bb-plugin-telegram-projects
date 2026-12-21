@@ -31,6 +31,8 @@ export type GroupSettings = {
   shortName?: string;
   /** С136: which data the agent brings into this chat; working tools and memory follow from it. */
   data?: DataAccess;
+  /** С136: the owner keeps the group as it worked before the setting: no value, no card, no line about it in turns. */
+  dataAsBefore?: boolean;
 };
 /**
  * С136, one setting per chat (владелец, 21.12): «internal» — only our people, full context and tools;
@@ -50,8 +52,12 @@ export const DATA_ACCESS_HINT: Record<DataAccess, string> = {
 };
 /** The settings that follow from the data access: the platform's guard reads the same fields. */
 export function dataAccessSettings(data: DataAccess): Partial<GroupSettings> {
-  return data === "internal" ? { data, workingTools: true }
-    : { data, workingTools: data === "insiders", memory: "separate" };
+  return data === "internal" ? { data, dataAsBefore: undefined, workingTools: true }
+    : { data, dataAsBefore: undefined, workingTools: data === "insiders", memory: "separate" };
+}
+/** С136: keep the group as it worked before the setting (working tools and memory stay as they are). */
+export function keepDataAsBefore(store: Store, bot: number, chat: number, by?: string) {
+  return saveGroupSettings(store, bot, chat, { data: undefined, dataAsBefore: true }, by);
 }
 export type Person = { id: number; name: string };
 export type SenderRole = "access" | "member" | "none";
@@ -340,7 +346,7 @@ export function rulesNote(args: { title: string; settings?: GroupSettings; role:
       : args.role === "access"
       ? `Пишет ${args.senderName} — ${args.status === "owner" ? "владелец" : args.status === "approved" ? "одобренный собеседник (личный доступ выдан владельцем)" : ""}${args.status && args.status !== "member" ? ", " : ""}может тебе поручать. Явная просьба сделать и ответить сюда — его решение, даже если группе это обычно не разрешено. Если ответ раскроет группе то, что ей обычно не показывают, один раз переспроси.`
       : `Пишет ${args.senderName} — участник без права поручать. Отвечай в пределах правил группы. Изменения в файлах и внешних сервисах для него возможны только с согласия того, кто может тебе поручать: система сама спросит согласие. Отказ значит, что согласия нет: его отклонили или никто не ответил вовремя. Тогда скажи, что изменение не сделано и нужна отмашка.`,
-    data ? DATA_ACCESS_RULE[data] : DATA_ACCESS_UNSET,
+    data ? DATA_ACCESS_RULE[data] : s.dataAsBefore ? "" : DATA_ACCESS_UNSET,
     INTRO_RULE,
     DISCLOSURE,
   ];

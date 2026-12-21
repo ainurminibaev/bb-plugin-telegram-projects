@@ -143,10 +143,27 @@ test("the platform sets a group's data access on the owner's word: the log names
     const saved = await harness.behavior.callRpc("rightsGroupSet", { chatId: chat, data: "chat", by: "координатор по слову владельца" }) as any;
     assert.equal(saved.data, "chat");
     assert.equal(read(`rights:${bot}:group:${chat}`).workingTools, false, "the other switches stay as they were");
+    assert.equal(read(`rights:${bot}:group:${chat}`).memory, "separate", "the same as the owner's button");
     const log = read(`rights:${bot}:group-log:${chat}`);
-    assert.deepEqual(log.at(-1).changes, { data: [null, "chat"] });
+    assert.deepEqual(log.at(-1).changes.data, [null, "chat"]);
     assert.equal(log.at(-1).by, "вызов платформы: координатор по слову владельца");
     assert.ok(read(`rights:${bot}:data-asked:${chat}`), "the owner gets no card for it");
     await assert.rejects(harness.behavior.callRpc("rightsGroupSet", { chatId: chat, data: "everyone" }));
+    // «Как было»: a group that worked with its own switches keeps them, without a value, a card or a line in turns.
+    const other = -1009990002;
+    write.run(`rights:${bot}:group:${other}`, JSON.stringify({ version: 1, who: "all", reply: "mention", members: "propose", zones: [], note: "", memory: "shared", workingTools: false, workingToolsCustomized: true }));
+    const kept = await harness.behavior.callRpc("rightsGroupSet", { chatId: other, data: "as-before", by: "координатор" }) as any;
+    assert.equal(kept.data, undefined);
+    assert.equal(kept.dataAsBefore, true);
+    const stored = read(`rights:${bot}:group:${other}`);
+    assert.deepEqual([stored.workingTools, stored.memory], [false, "shared"], "its switches stay");
+    assert.ok(read(`rights:${bot}:data-asked:${other}`));
+    assert.equal(read(`rights:${bot}:group-log:${other}`).at(-1).by, "вызов платформы: координатор");
+    const base = { title: "Пример", role: "access" as const, senderName: "Владелец" };
+    assert.doesNotMatch(rulesNote({ ...base, settings: stored }), /Доступ к данным/, "no line about data access, as before");
+    assert.match(rulesNote({ ...base, settings: { ...stored, dataAsBefore: undefined } }), /владелец не выбирал: суди по составу/);
+    // The owner's button later replaces «as before» with the value.
+    await harness.behavior.callRpc("rightsGroupSet", { chatId: other, data: "internal" });
+    assert.deepEqual([read(`rights:${bot}:group:${other}`).data, read(`rights:${bot}:group:${other}`).dataAsBefore], ["internal", undefined]);
   } finally { await harness.dispose?.(); }
 });

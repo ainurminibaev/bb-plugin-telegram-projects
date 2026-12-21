@@ -69,7 +69,7 @@ import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, watchConsents } from "./consent";
 import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -170,7 +170,7 @@ const groupRightsSchema = z.object({
   version: z.number(), who: z.enum(["access", "all"]), reply: z.enum(["mention", "auto"]),
   members: z.enum(["silent", "read", "propose"]), zones: z.array(z.string().max(64)).max(50), note: z.string().max(500),
   ownerNoMention: z.boolean().optional(), shortName: z.string().max(64).optional(),
-  data: z.enum(["internal", "insiders", "chat"]).optional(),
+  data: z.enum(["internal", "insiders", "chat"]).optional(), dataAsBefore: z.boolean().optional(),
 });
 export const rpcContract = defineRpcContract({
   // П28/С60: a plugin of this BB tells the owner something in their private chat, without a model turn.
@@ -188,7 +188,7 @@ export const rpcContract = defineRpcContract({
       shortName: z.string().max(64).optional(),
       // С136: the chat's data access set for the owner (on their word) instead of the card; who did it goes into the
       // group's settings log.
-      data: z.enum(["internal", "insiders", "chat"]).optional(), by: z.string().min(1).max(120).optional() }).strict(),
+      data: z.enum(["internal", "insiders", "chat", "as-before"]).optional(), by: z.string().min(1).max(120).optional() }).strict(),
     output: groupRightsSchema,
   },
   reconcileEmployeeTicket:{input:z.object({idempotencyKey:z.string().regex(/^[a-f0-9]{32}$/)}).strict(),output:z.object({state:z.string(),messageId:z.number().optional()})},
@@ -2355,11 +2355,16 @@ export default async function plugin(bb: BbPluginApi) {
       return setAccess(store, botId()!, people);
     },
     rightsGroup: async ({ chatId }) => botId() ? groupSettings(store, botId()!, chatId) ?? null : null,
-    rightsGroupSet: async ({ chatId, by, ...change }) => {
+    rightsGroupSet: async ({ chatId, by, data, ...change }) => {
       if (!botId()) throw Error("bot_unavailable");
-      const saved = saveGroupSettings(store, botId()!, chatId, change, by ? `вызов платформы: ${by}` : "вызов платформы");
-      // A value set here needs no card: the owner is not asked again for this group.
-      if (change.data) store.put(`rights:${botId()}:data-asked:${chatId}`, Date.now());
+      const actor = by ? `вызов платформы: ${by}` : "вызов платформы";
+      // С136: a value set here is the same as the owner's button (working tools and memory follow from it);
+      // «as-before» keeps the group as it worked before the setting. Either way the owner gets no card for it.
+      if (data === "as-before") keepDataAsBefore(store, botId()!, chatId, actor);
+      else if (data) saveDataAccess(store, botId()!, chatId, data, actor);
+      if (data) store.put(`rights:${botId()}:data-asked:${chatId}`, Date.now());
+      const saved = Object.keys(change).length ? saveGroupSettings(store, botId()!, chatId, change, actor)
+        : groupSettings(store, botId()!, chatId) ?? saveGroupSettings(store, botId()!, chatId, {}, actor);
       markOwnerMemoryChoice(store, botId()!, chatId, (change as {memory?:unknown}).memory);
       if (change.shortName !== undefined) void applyThreadTitles(store, bb.sdk, botId()!, chatId).catch(() => {});   // С66
       return saved;

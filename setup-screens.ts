@@ -249,7 +249,7 @@ export function compactGroupScreen(
   rows.push([{ text: "Готово", callback_data: `rs:cd:${chat}` }]);
   return {
     text: [`Группа «${title}»`, `• Кто обращается: ${whoLabel}`, `• Когда отвечаю: ${replyLabel}`,
-      `• Доступ к данным: ${s.data ? `${dataLabel} — ${DATA_ACCESS_HINT[s.data]}` : "не выбран — сужу по составу чата, при сомнении данных не выношу"}`].join("\n"),
+      `• Доступ к данным: ${s.data ? `${dataLabel} — ${DATA_ACCESS_HINT[s.data]}` : (s.dataAsBefore ? "как было до этой настройки (рабочие инструменты и память — по своим выключателям)" : "не выбран — сужу по составу чата, при сомнении данных не выношу")}`].join("\n"),
     reply_markup: { inline_keyboard: rows },
   };
 }
@@ -384,7 +384,7 @@ export async function askMissingDataAccess(ctx: SetupContext) {
     if (ctx.store.get(asked) || ctx.store.get(pendingGroupKey(ctx.bot, g.chat)) || groupOnModeration(ctx.store, ctx.bot, g.chat)) continue;
     const s = activeGroupSettings(ctx.store, ctx.bot, g.chat);
     const bound = ctx.store.list<GroupTopicPolicy>(`group:policy:${g.chat}:`).some((p) => p.value.botId === ctx.bot);
-    if (!s || s.data || !bound) continue;
+    if (!s || s.data || s.dataAsBefore || !bound) continue;
     const screen = dataAccessScreen(g.title, g.chat, s);
     try {
       await ctx.tg(ctx.owner)("sendMessage", { chat_id: ctx.owner, reply_markup: screen.reply_markup,
