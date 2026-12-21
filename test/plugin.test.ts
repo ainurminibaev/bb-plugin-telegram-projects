@@ -83,8 +83,10 @@ test("send --text-file reports every receipt and a later refusal for an ordinary
   const sent: any[] = [];
   let scenario = "ok";
   let echoText="";
+  let lastForm:FormData|undefined;
   globalThis.fetch = async (_url, init) => {
     if(init?.body instanceof FormData){
+      lastForm=init.body;
       sent.push(String(_url).split("/").at(-1));
       return Response.json({ok:true,result:sent.length===1 ? [] : {chat:{id:82},message_id:91,document:{file_size:1}}});
     }
@@ -155,6 +157,20 @@ test("send --text-file reports every receipt and a later refusal for an ordinary
     assert.deepEqual(singleReceipt.messageIds,[]);
     assert.match(singleReceipt.note,/не повторяй/);
     assert.deepEqual(sent,["sendDocument"]);
+    // С142: several pictures go as one album of photos, not as documents.
+    const pictures:string[]=[];
+    for (const name of ["a.jpg","b.png","c.jpeg"]) { await writeFile(directory+"/"+name,"picture "+name); pictures.push("--file",directory+"/"+name); }
+    sent.length=0;
+    const photos=await harness.behavior.runCli(["send","--person","owner",...pictures],{threadId:"sample-thread"} as any);
+    assert.equal(photos.exitCode,0,photos.stderr);
+    assert.deepEqual(sent,["sendMediaGroup"]);
+    assert.deepEqual(JSON.parse(String(lastForm!.get("media"))).map((m:any)=>m.type),["photo","photo","photo"]);
+    assert.equal((lastForm!.get("media0") as Blob).type,"image/jpeg");
+    // A picture with a text file: the whole set as documents (Telegram does not mix them in one album).
+    sent.length=0;
+    const mixed=await harness.behavior.runCli(["send","--person","owner","--again",...pictures.slice(0,2),...files.slice(0,2)],{threadId:"sample-thread"} as any);
+    assert.equal(mixed.exitCode,0,mixed.stderr);
+    assert.deepEqual(JSON.parse(String(lastForm!.get("media"))).map((m:any)=>m.type),["document","document"]);
     sent.length=0;
     put.run("visibility:81:group:-10082",JSON.stringify({chat:-10082}));
     put.run("group:thread:sample-thread",JSON.stringify("group:policy:-10082:7"));

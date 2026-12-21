@@ -7,6 +7,12 @@ export const albumQuietMs = 2_500;
 const albumCollectionMs = 8_000;
 const retentionMs = 24 * 60 * 60 * 1000;
 export const maxAlbumItems = 10;
+/** Telegram's limit for a photo; a larger picture goes as a document. */
+export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
+/** The type of a picture Telegram shows as a photo, or undefined for any other file. */
+export function photoTypeOf(path:string) {
+  return ({png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",webp:"image/webp"} as Record<string,string>)[/\.([a-z]+)$/i.exec(path)?.[1]?.toLowerCase() ?? ""];
+}
 
 export type AlbumItem = {messageId:number; updateId:number};
 type Album<T> = {due:number; expires:number; firstAt:number; items?:T[]; positions?:number[]; updates?:number[]; anchor?:number; changed?:true};

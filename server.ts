@@ -20,10 +20,10 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from 
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
-import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach} from "./send-command";
+import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach,childMadeFile} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
-import {maxAlbumItems,sendAlbum} from "./media-album";
+import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {acceptOwnerAskCallback,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
@@ -1391,6 +1391,14 @@ export default async function plugin(bb: BbPluginApi) {
           if (value.threadId && threads.has(value.threadId)) taskDirs.push(`${root}/outputs/${key.slice("group:origin:".length,"group:origin:".length+8)}`);
       }
       if (conversationMayAttach(real,{inboxRoots,bot,chat,taskDirs})) return true;
+      // С142: a subthread's result relayed by this conversation keeps the files the subthread made for it.
+      if (await childMadeFile(real,threadId,{
+        children:async()=>await bb.sdk.threads.list({parentThreadId:threadId,limit:100}) as import("./send-command").ChildThread[],
+        root:async environmentId=>{const env=await bb.sdk.environments.get({environmentId}) as {path?:string};
+          return env.path ? await realpath(env.path) : "";},
+        mtime:async path=>(await stat(path)).mtimeMs,
+        said:async childId=>JSON.stringify(await bb.sdk.threads.events.list({threadId:childId,order:"desc",limit:"50",types:["item/completed"]})),
+      })) return true;
       // A run without a task number (a schedule from the group): a file under outputs/ made during this very turn.
       const started=(await bb.sdk.threads.events.list({threadId,order:"desc",limit:"1",types:["turn/started"]}))[0] as {createdAt?:number}|undefined;
       const thread=await bb.sdk.threads.get({threadId}).catch(()=>undefined) as {environmentId?:string|null}|undefined;
@@ -3524,11 +3532,17 @@ export default async function plugin(bb: BbPluginApi) {
           if (files.length>1) {
             if (ask) return {exitCode:2,stderr:"ask_with_one_file_only"};
             const media:import("./media-album").AlbumMedia[]=[];
+            // С142: pictures only — an album of photos; any other file among them — all as documents (Telegram mixes neither).
+            const photos=files.every(path=>photoTypeOf(path));
             for (const path of files) {
               const bytes=await readFile(path);
               if (bytes.length>uploadLimit()) return {exitCode:1,stderr:"file_too_large: "+path};
-              media.push({kind:"document",name:safeTelegramFilename(path.split("/").at(-1) ?? "file"),data:new Blob([new Uint8Array(bytes)],{type:"application/octet-stream"})});
+              const asPhoto=photos && bytes.length<=MAX_PHOTO_BYTES;
+              media.push({kind:asPhoto ? "photo" : "document",name:safeTelegramFilename(path.split("/").at(-1) ?? "file"),
+                data:new Blob([new Uint8Array(bytes)],{type:asPhoto ? photoTypeOf(path)! : "application/octet-stream"})});
             }
+            // A picture over the photo limit goes as a document: the whole set then goes as documents.
+            if (media.some(m=>m.kind==="document")) for (const m of media) m.kind="document";
             if (text?.trim()) {
               messageIds.push(...await sendFormattedText(tg,{chatId:target.chat,topicId:target.topic,replyTo,markdown:text,...checks}));
               messageId=messageIds.at(-1);
@@ -3537,7 +3551,7 @@ export default async function plugin(bb: BbPluginApi) {
               const chunk=media.slice(i,i+maxAlbumItems);
               try {
                 const ids=chunk.length>1 ? (await sendAlbum(tg,{chatId:target.chat,topicId:target.topic,replyTo:i===0 && !text?.trim() ? replyTo ?? 0 : 0},chunk)).messageIds
-                  : [await sendOutboundMessage(tg,{chatId:target.chat,topicId:target.topic,file:{name:chunk[0].name!,kind:"document",data:chunk[0].data as Blob,sha256:"",bytes:(chunk[0].data as Blob).size},replyTo:i===0 && !text?.trim() ? replyTo : undefined})];
+                  : [await sendOutboundMessage(tg,{chatId:target.chat,topicId:target.topic,file:{name:chunk[0].name!,kind:chunk[0].kind==="photo" ? "photo" : "document",data:chunk[0].data as Blob,sha256:"",bytes:(chunk[0].data as Blob).size},replyTo:i===0 && !text?.trim() ? replyTo : undefined})];
                 messageIds.push(...ids);
                 messageId??=ids[0];
                 remember(files.slice(i,i+maxAlbumItems),"delivered");

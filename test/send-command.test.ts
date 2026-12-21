@@ -1,7 +1,7 @@
 import {rememberGroupTitle} from "../thread-titles";
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askNotes,ownerAskNotes,findGroup,findPerson,findTopic,openAsks,ownerReport,curatorTarget,conversationMayAttach,rememberAsk,sendRefusal,sendTargets} from "../send-command";
+import {askNotes,ownerAskNotes,findGroup,findPerson,findTopic,openAsks,ownerReport,curatorTarget,conversationMayAttach,childMadeFile,rememberAsk,sendRefusal,sendTargets} from "../send-command";
 import {setAccess} from "../rights";
 import {learnTopicName} from "../forum-defaults";
 import {migrateGroupChat} from "../group-migration";
@@ -247,4 +247,27 @@ test("С112 checks current membership for targets and each cross-group send",asy
   assert.equal(await send(),"не удалось проверить, состоит ли Алиса в «Склад»");
   assert.match((await send(group,false))!,/group_not_allowed/);
   assert.match((await send(group,true,[999,ALICE]))!,/group_not_allowed/);
+});
+
+test("С142: a subthread's result keeps the files the subthread made under its outputs/ and named in its answer", async () => {
+  const made=2_000_000;
+  const children=[
+    {id:"thr_child",parentThreadId:"thr_talk",environmentId:"env_work",createdAt:1_000_000},
+    {id:"thr_stranger",parentThreadId:"thr_other",environmentId:"env_work",createdAt:1_000_000},
+  ];
+  const deps=(over:Partial<Parameters<typeof childMadeFile>[2]>={})=>({
+    children:async()=>children,
+    root:async(env:string)=>env==="env_work" ? "/work/shop" : "",
+    mtime:async()=>made,
+    said:async(id:string)=>id==="thr_child" ? "[Выбор](/work/shop/outputs/pictures/choice-1.jpg)" : "",
+    ...over,
+  });
+  const file="/work/shop/outputs/pictures/choice-1.jpg";
+  assert.equal(await childMadeFile(file,"thr_talk",deps()),true);
+  // Not this conversation's subthread, not named by the subthread, outside outputs/, older than the subthread: not attached.
+  assert.equal(await childMadeFile(file,"thr_other",deps({said:async()=>"готово"})),false);
+  assert.equal(await childMadeFile("/work/shop/outputs/pictures/choice-2.jpg","thr_talk",deps()),false);
+  assert.equal(await childMadeFile("/work/shop/local/choice-1.jpg","thr_talk",deps()),false);
+  assert.equal(await childMadeFile(file,"thr_talk",deps({mtime:async()=>500_000})),false);
+  assert.equal(await childMadeFile(file,"thr_talk",deps({children:async()=>{throw Error("offline");}})),false);
 });

@@ -1,4 +1,5 @@
 import {randomUUID} from "node:crypto";
+import {basename} from "node:path";
 import type {Store} from "./model";
 import type {Conversation} from "./archive-access";
 import {accessList,hasAccess} from "./rights";
@@ -287,4 +288,24 @@ export function conversationMayAttach(real:string,where:{inboxRoots:string[];bot
   const under=(dir:string)=>real.startsWith(dir.replace(/\/+$/,"")+"/");
   return where.inboxRoots.some(root=>under(`${root}/groups/${where.bot}/${where.chat}`) || under(`${root}/archive/${where.bot}/${where.chat}`)) ||
     where.taskDirs.some(under);
+}
+
+export type ChildThread = {id:string; parentThreadId?:string|null; environmentId?:string|null; createdAt?:number; deletedAt?:number|null};
+/**
+ * С142: a file a subthread of this conversation made — under its own folder's outputs/, after the subthread was
+ * created — and named in its own answer. The conversation relays the subthread's result with that file.
+ */
+export async function childMadeFile(real:string,threadId:string,deps:{
+  children:()=>Promise<ChildThread[]>; root:(environmentId:string)=>Promise<string>;
+  mtime:(path:string)=>Promise<number>; said:(childId:string)=>Promise<string>;
+}) {
+  const name=basename(real);
+  for (const child of await deps.children().catch(()=>[] as ChildThread[])) {
+    if (child.parentThreadId!==threadId || child.deletedAt || !child.environmentId || !child.createdAt) continue;
+    const root=(await deps.root(child.environmentId).catch(()=>"")).replace(/\/+$/,"");
+    if (!root || !real.startsWith(root+"/outputs/")) continue;
+    if (await deps.mtime(real).catch(()=>0)<child.createdAt-1000) continue;
+    if ((await deps.said(child.id).catch(()=>"")).includes(name)) return true;
+  }
+  return false;
 }
