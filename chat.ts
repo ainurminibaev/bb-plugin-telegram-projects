@@ -22,7 +22,7 @@ import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
 import { takeChatLines } from "./owner-ask";
 import { bbText } from "./bb-mentions";
-import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS } from "./telegram-ux";
+import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { createHash, randomBytes } from "node:crypto";
@@ -3605,7 +3605,7 @@ export class ChatBridge {
         }
       }
       if (receipt?.state==="delivered") lastMediaId=receipt.messageIds?.at(-1)??0;
-      const rest=links.reduce((body,link)=>body.replace(link.markdown,""),text).trim();
+      const rest=withoutArtifactLinks(text,links).trim();
       return {text:receipt?.state==="delivered" ? rest : [rest,"Не удалось подтвердить доставку альбома."].filter(Boolean).join("\n"),
         lastMediaId};
     }
@@ -3729,9 +3729,10 @@ export class ChatBridge {
       // No service words to the person: a file that did not go stays its name; the agent gets the reason.
       if (typeof state !== "number" && !notAttached.some(n => n.startsWith(basename(link.path)+":")))
         notAttached.push(basename(link.path)+(state === "uncertain" ? ": доставка не подтверждена Telegram, повтор не делался" : ": не удалось прочитать или отправить файл"));
-      const label = typeof state === "number" ? (addressedFile || isImage || isVideo ? "" : basename(link.path) + " — файл отправлен выше") :
-        basename(link.path);
-      text = text.split(link.markdown).join(label);
+      // The link's label stays as the agent's words (21.12); a file not sent stays its name.
+      const label = (inline: boolean) => typeof state !== "number" ? basename(link.path) :
+        !(addressedFile || isImage || isVideo) ? basename(link.path) + " — файл отправлен выше" : inline ? artifactWords(link) : "";
+      text = withoutArtifactLink(text, link, label);
     }
     // The agent learns which files were not attached and why (once per answer).
     if (notAttached.length && sourceThreadId && !this.s.get("chat:not-attached:"+key)) {

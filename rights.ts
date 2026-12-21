@@ -258,7 +258,14 @@ export function authorStatus(store: Store, bot: number, owner: number, sender: n
     : accessList(store, bot).some((p) => p.id === sender) ? "approved" : "member";
 }
 
-export function rulesNote(args: { title: string; settings?: GroupSettings; role: SenderRole; senderName: string; status?: AuthorStatus }) {
+/** 21.12: the chat's kind the owner chose with a button when the agent was added (С113) comes with every turn. */
+const INTRO_MODE = {
+  work: "Вид этого чата (выбрал владелец при добавлении): рабочий чат. На «что ты умеешь» — полное представление и «Что я умею», если они есть.",
+  general: "Вид этого чата (выбрал владелец при добавлении): общий вид. О себе — коротко, без списка умений и без «Что я умею».",
+} as const;
+
+export function rulesNote(args: { title: string; settings?: GroupSettings; role: SenderRole; senderName: string; status?: AuthorStatus;
+  mode?: "work" | "general" }) {
   const s = args.settings ?? defaultGroupSettings();
   const lines = [
     `Правила группы «${args.title}»: обращаться к тебе могут ${WHO[s.who]}; отвечаешь ${REPLY[s.reply]}${s.reply === "mention" && s.ownerNoMention === true ? " (владелец обращается и без отметки)" : ""}; остальным участникам ${MEMBERS[s.members]}.`,
@@ -273,6 +280,7 @@ export function rulesNote(args: { title: string; settings?: GroupSettings; role:
       : args.role === "access"
       ? `Пишет ${args.senderName} — ${args.status === "owner" ? "владелец" : args.status === "approved" ? "одобренный собеседник (личный доступ выдан владельцем)" : ""}${args.status && args.status !== "member" ? ", " : ""}может тебе поручать. Явная просьба сделать и ответить сюда — его решение, даже если группе это обычно не разрешено. Если ответ раскроет группе то, что ей обычно не показывают, один раз переспроси.`
       : `Пишет ${args.senderName} — участник без права поручать. Отвечай в пределах правил группы. Изменения в файлах и внешних сервисах для него возможны только с согласия того, кто может тебе поручать: система сама спросит согласие. Отказ значит, что согласия нет: его отклонили или никто не ответил вовремя. Тогда скажи, что изменение не сделано и нужна отмашка.`,
+    args.mode && INTRO_MODE[args.mode] ? INTRO_MODE[args.mode] : "",
     DISCLOSURE,
   ];
   return lines.filter(Boolean).join("\n");

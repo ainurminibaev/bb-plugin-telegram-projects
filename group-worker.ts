@@ -13,7 +13,7 @@ import {realpath} from "node:fs/promises";
 import {groupExecutor} from "./isolated-client";
 import {historyPrefix,topicPassages} from "./topic-search";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
-import {absoluteArtifactLinks,cleanAssistantText,localArtifacts,renderTelegramParts} from "./telegram-ux";
+import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,renderTelegramParts,withoutArtifactLink,withoutArtifactLinks} from "./telegram-ux";
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedArtifactKind,routedCaption} from "./routed-message";
@@ -22,6 +22,7 @@ import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, prom
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
 import {turnMessageKey} from "./owner-ask";
+import {introModeKey,type IntroMode} from "./group-presentation";
 import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
 import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
@@ -952,7 +953,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const asks=askNotes(store,botId,r.chatId);
       const rulesBase=policy.privateChat
         ? `Личный чат в Telegram: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId)});
+        : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId),
+          mode:store.get<IntroMode>(introModeKey(botId,r.chatId))});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
       const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если реплика обращена не к тебе (он говорит с другими людьми), ничего не делай и ответь ровно "+NO_REPLY+"." : "";
@@ -1263,7 +1265,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             store.put(key,job);
           } finally {end();}
         }
-        text=artifacts.reduce((body,link)=>body.replace(link.markdown,""),text).trim();
+        text=withoutArtifactLinks(text,artifacts).trim();
         if (!text) {finish("done",job.albumSent.at(-1));continue;}
       }
       for (let i=job.albumSent ? paths.length : job.pdfIndex??0;i<paths.length;i++) {
@@ -1307,8 +1309,11 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       if (!store.get(key)) continue;
       if (!allowed()) {finish("revoked");continue;}
-      for (const link of links) text=text.replace(link.markdown,
-        !paths.includes(link.path) || job.failedPdfs?.includes(link.path) ? "Вложение недоступно для отправки." : "");
+      // Not sent: a link inside a sentence keeps its words with a note; a link on its own line becomes the note.
+      const unsent=(link:typeof artifacts[number],what:string)=>(inline:boolean)=>
+        inline && artifactWords(link) ? artifactWords(link)+" ("+what.toLowerCase().replace(/\.$/,"")+")" : what;
+      for (const link of links) text=withoutArtifactLink(text,link,
+        !paths.includes(link.path) || job.failedPdfs?.includes(link.path) ? unsent(link,"Вложение недоступно для отправки.") : undefined);
       const imageLinks=artifacts.filter(link=>routedArtifactKind(byPath.get(link.path)!)==="image");
       const images=[...new Set(imageLinks.map(link=>link.path))];
       for (let i=job.albumSent ? images.length : job.imageIndex??0;i<images.length;i++) {
@@ -1339,8 +1344,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       if (!store.get(key)) continue;
       if (!allowed()) {finish("revoked");continue;}
-      for (const link of imageLinks) text=text.replace(link.markdown,
-        job.failedImages?.includes(link.path) ? "Изображение недоступно для отправки." : "");
+      for (const link of imageLinks) text=withoutArtifactLink(text,link,
+        job.failedImages?.includes(link.path) ? unsent(link,"Изображение недоступно для отправки.") : undefined);
       if (job.captionSent || !text.trim()) {finish("done");continue;}
       sendingFiles=false;
       // The same formatting as a private chat: bold, italic, lists, code and links; plain words if Telegram rejects it.

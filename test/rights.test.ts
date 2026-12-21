@@ -74,6 +74,12 @@ test("any member of an employee group may ask within the group, with the group r
   assert.match(rules,/Сроки задач/);
   assert.match(rules,/пояснение, а не разрешение/);
   assert.match(rules,/Лена — участник этой группы: может просить в пределах дела этой группы/);
+  assert.doesNotMatch(rules,/Вид этого чата/,"the owner has not chosen the chat's kind");
+  // 21.12: the kind chosen with the button when the agent was added comes with the next turn.
+  store.put(`presentation:mode:${BOT}:${CHAT}`,"general");
+  assert.ok(acceptGroupUpdate(store as any,message(2,STRANGER,"что ты умеешь?"),OWNER,BOT));
+  await processGroupInputs(store as any,sdk as any,OWNER,BOT,()=>(async()=>({}))as any,new AbortController().signal);
+  assert.match(sends.at(-1).input.find((x:any)=>/Правила группы/.test(x.text??""))?.text,/Вид этого чата \(выбрал владелец при добавлении\): общий вид/);
 });
 
 test("a group closed to people with access ignores other members",async()=>{

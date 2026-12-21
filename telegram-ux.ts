@@ -73,6 +73,31 @@ export function localArtifacts(text: string, options: {relative?: boolean} = {})
 }
 
 /**
+ * 21.12 (a group's answer «…в PDF [«Что я умею»](…).» reached the chat as «…в PDF .»): an attached link leaves the text.
+ * Inside a sentence its label stays — the label is the agent's words there. A link on a line of its own is the file's
+ * own title (often its caption) and leaves nothing, as before; so do an image's alt text (`![…](…)`) and an empty label
+ * (`[](…)`) — without a stray space before the punctuation that followed the link.
+ */
+export function artifactWords(link: {markdown: string; label: string}) {
+  return link.markdown.startsWith("!") ? "" : link.label.trim();
+}
+const listMark = /^\s*(?:[-*•]|\d+[.)])?\s*$/;
+export function withoutArtifactLink(text: string, link: {markdown: string; label: string},
+  words: (inline: boolean) => string = inline => inline ? artifactWords(link) : "") {
+  const [first, ...rest] = text.split(link.markdown);
+  return rest.reduce((body, part) => {
+    // Other links on the same line do not make it a sentence: «[a](x) [b](y)» is a line of files.
+    const words_ = (line: string) => line.replace(/!?\[[^\[\]\r\n]*\]\([^\r\n)]*\)/g, "");
+    const inline = !listMark.test(words_(body.slice(body.lastIndexOf("\n") + 1))) || !/^\s*$/.test(words_(part.split("\n")[0]));
+    const said = words(inline);
+    return said ? body + said + part : (/^[.,;:!?)»]/.test(part) ? body.replace(/[ \t]+$/, "") : body) + part;
+  }, first);
+}
+export function withoutArtifactLinks(text: string, links: readonly {markdown: string; label: string}[]) {
+  return links.reduce((body, link) => withoutArtifactLink(body, link), text);
+}
+
+/**
  * A group's answer may name its file relative to the thread's folder — `outputs/<task>/picture.png`, the very folder
  * the bridge's task note gives the agent. Such a link is rewritten to the absolute path inside `root`, so it is
  * attached (or refused aloud) like an absolute one, never left in the message as a bare local path. A relative link

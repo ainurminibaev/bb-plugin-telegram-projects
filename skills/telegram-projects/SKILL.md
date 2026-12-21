@@ -79,6 +79,14 @@ allowed files from the connected thread or its visible direct children before th
 text. Files must currently exist on the bridge host, be under an environment workspace,
 not a hidden path, and at most 49 MiB through api.telegram.org or 2000 MB when the bridge uses a local Telegram server (do not refuse a larger file in advance: the bridge checks the limit). Unsupported/unavailable files and uncertain
 uploads are explicitly labelled. Never claim delivery before a bridge receipt.
+How to attach a file to a reply (one rule for private chats, groups and topics): save the file in this
+conversation's `outputs/<task>/` folder (the task note names it) and put a Markdown link to it in the reply —
+`[label](outputs/<task>/file.pdf)` or the absolute path inside the parentheses (`[label](</abs/path/file.pdf>)` when the
+path has spaces). Only a link attaches a file; a bare path in text is never attached. Inside a sentence the link's label
+stays as your words («— в PDF [«Что я умею»](…).» reads «— в PDF «Что я умею».»); a link on a line of its own is the
+file's title and leaves the text; `[](path)` attaches with no words; `![alt](path)` sends a picture without its alt
+text. A file from elsewhere: copy it into `outputs/<task>/` first, or send it at once with
+`bb telegram-projects send … --file <path>`.
 Do not tell the user to click a local server path. Explain work in ordinary language,
 without dispatch/subthread/tool names. Only public progress is forwarded, not reasoning.
 
