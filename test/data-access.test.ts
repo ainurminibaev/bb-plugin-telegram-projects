@@ -130,3 +130,23 @@ test("a served group with no data access value gets one card with the three valu
   await askMissingDataAccess(ctx as any);
   assert.equal(sent.length, 2, "asked once per group");
 });
+
+test("the platform sets a group's data access on the owner's word: the log names who, and no card is sent after", async () => {
+  const bot = 501, owner = 7, chat = -1009990001;
+  const { bb, harness } = createFakePluginHost({ pluginId: "telegram-projects", settings: { enabled: false } } as any);
+  try {
+    await plugin(bb);
+    const db = bb.storage.database(), write = db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const read = (key: string) => { const row = db.prepare("SELECT value FROM state WHERE key=?").get(key) as {value: string} | undefined; return row && JSON.parse(row.value); };
+    write.run("bot:id", JSON.stringify(bot)); write.run("owner:id", JSON.stringify(owner));
+    write.run(`rights:${bot}:group:${chat}`, JSON.stringify({ version: 1, who: "all", reply: "mention", members: "propose", zones: [], note: "", workingTools: false }));
+    const saved = await harness.behavior.callRpc("rightsGroupSet", { chatId: chat, data: "chat", by: "координатор по слову владельца" }) as any;
+    assert.equal(saved.data, "chat");
+    assert.equal(read(`rights:${bot}:group:${chat}`).workingTools, false, "the other switches stay as they were");
+    const log = read(`rights:${bot}:group-log:${chat}`);
+    assert.deepEqual(log.at(-1).changes, { data: [null, "chat"] });
+    assert.equal(log.at(-1).by, "вызов платформы: координатор по слову владельца");
+    assert.ok(read(`rights:${bot}:data-asked:${chat}`), "the owner gets no card for it");
+    await assert.rejects(harness.behavior.callRpc("rightsGroupSet", { chatId: chat, data: "everyone" }));
+  } finally { await harness.dispose?.(); }
+});
