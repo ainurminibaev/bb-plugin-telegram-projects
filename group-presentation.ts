@@ -1,6 +1,7 @@
 import {closeSync,constants,fstatSync,openSync,readSync} from "node:fs";
 import {isAbsolute,join} from "node:path";
 import type {Store,Telegram} from "./model";
+import {groupSettings} from "./rights";
 import {formattedCaption,plainFromHtml,prepareOutboundFile,sendFormattedFile,sendFormattedText,sendOutboundMessage,type OutboundFile} from "./outbound-message";
 import {TelegramFailure} from "./model";
 
@@ -63,60 +64,139 @@ export function presentationText(dir: string | undefined, mode: IntroMode): stri
   return text && text.length <= maxIntroChars ? text : undefined;
 }
 
-/** The «Что я умею» PDF, ready to send; undefined when there is none or it is not a PDF. */
+/** The «Что я умею» PDF, ready to send: the employee's own, else the one the platform made; undefined when there is none. */
 export function presentationPdf(dir: string | undefined): OutboundFile | undefined {
   const root = usableDir(dir);
   if (!root) return undefined;
-  const bytes = readRegular(join(root, WHAT_I_CAN_FILE), maxPdfBytes);
-  if (!bytes || bytes.subarray(0, 5).toString("latin1") !== "%PDF-") return undefined;
-  return prepareOutboundFile(bytes, WHAT_I_CAN_FILE, "document");
+  for (const name of [WHAT_I_CAN_FILE, WHAT_I_CAN_AUTO_FILE]) {
+    const bytes = readRegular(join(root, name), maxPdfBytes);
+    if (bytes && bytes.subarray(0, 5).toString("latin1") === "%PDF-") return prepareOutboundFile(bytes, WHAT_I_CAN_FILE, "document");
+  }
+  return undefined;
+}
+
+/**
+ * С136 (владелец, 21.12): the introduction is assembled from the agent's capabilities and the chat's data access, not
+ * written by hand for each agent. The platform's installer writes capabilities.json (and what-i-can-auto.pdf) into the
+ * presentation folder from its module registry and the employee's capabilities.yml. A hand-written text stays an
+ * optional override: intro-short.md (the card), intro-work.md (the full list), intro-general.md («только этот чат»).
+ */
+export const CAPABILITIES_FILE = "capabilities.json";
+export const WHAT_I_CAN_AUTO_FILE = "what-i-can-auto.pdf";
+export type ChatData = "internal" | "insiders" | "chat";
+type Capability = {title: string; text?: string; example?: string; chats: ChatData[]; onRequest: boolean};
+export type Capabilities = {name?: string; about?: string; capabilities: Capability[]};
+
+const str = (v: unknown, max: number) => typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
+/** The capabilities the platform wrote; undefined when there are none or the file is not readable. */
+export function presentationCapabilities(dir: string | undefined): Capabilities | undefined {
+  const root = usableDir(dir);
+  const bytes = root ? readRegular(join(root, CAPABILITIES_FILE), 256 * 1024) : undefined;
+  if (!bytes) return undefined;
+  try {
+    const raw = JSON.parse(bytes.toString("utf8"));
+    const list = Array.isArray(raw?.capabilities) ? raw.capabilities : [];
+    const capabilities = list.slice(0, 40).flatMap((c: any): Capability[] => {
+      const title = str(c?.title, 80);
+      if (!title) return [];
+      const chats = Array.isArray(c.chats) ? c.chats.filter((x: unknown): x is ChatData => x === "internal" || x === "insiders" || x === "chat") : [];
+      return [{title, text: str(c.text, 400), example: str(c.example, 200), chats: chats.length ? chats : ["internal", "insiders", "chat"],
+        onRequest: c.on_request === true || c.onRequest === true}];
+    });
+    return capabilities.length ? {name: str(raw.name, 60), about: str(raw.about, 200), capabilities} : undefined;
+  } catch { return undefined; }
+}
+
+const sentence = (text: string) => text.replace(/[.\s]+$/, "");
+const hello = (c: Capabilities) => `Здравствуйте! Я ${c.name ? `**${c.name}**` : "ИИ-помощник"}${c.about ? ` — ${sentence(c.about)}` : ""}.`;
+const available = (c: Capabilities, data: ChatData) => c.capabilities.filter((x) => x.chats.includes(data));
+
+/** The card's text: in «только этот чат» what is available here, with a few words each; otherwise the list of titles. */
+export function assembledShort(c: Capabilities, data: ChatData): string {
+  const items = available(c, data);
+  if (!items.length) return hello(c);
+  const lines = data === "chat"
+    ? items.map((x) => `- **${x.title}**${x.text ? `: ${sentence(x.text)}` : ""}${x.onRequest ? " (включается по просьбе)" : ""}.`)
+    : items.map((x) => `- **${x.title}**${x.onRequest ? " (включается по просьбе)" : ""}`);
+  return `${hello(c)} ${data === "chat" ? "В этом чате могу:" : "Основное, с чем помогаю:"}\n\n${lines.join("\n")}`;
+}
+
+/** The full list by «Основные возможности»: what it is, and an example of how to ask. */
+export function assembledLong(c: Capabilities, data: ChatData): string | undefined {
+  const items = available(c, data);
+  if (!items.length) return undefined;
+  return `**Основные возможности**\n\n` + items.map((x) => `- **${x.title}**${x.text ? `: ${sentence(x.text)}` : ""}` +
+    `${x.onRequest ? " (включается по просьбе)" : ""}.${x.example ? ` Например: ${x.example}` : ""}`).join("\n");
+}
+
+function manualFile(dir: string | undefined, name: string) {
+  const root = usableDir(dir);
+  const text = root ? readRegular(join(root, name), maxIntroChars * 4)?.toString("utf8").replace(/^\uFEFF/, "").trim() : undefined;
+  return text && text.length <= maxIntroChars ? text : undefined;
+}
+function cardPicture(dir: string | undefined) {
+  const root = usableDir(dir);
+  const bytes = root ? readRegular(join(root, INTRO_CARD_FILE), maxCardBytes) : undefined;
+  try { return bytes ? prepareOutboundFile(bytes, INTRO_CARD_FILE, "photo") : undefined; } catch { return undefined; }
+}
+/** The full text by the button for a chat: the employee's intro-work.md, else the assembled list. */
+export function fullText(dir: string | undefined, data: ChatData = "internal") {
+  const caps = presentationCapabilities(dir);
+  return presentationText(dir, "work") ?? (caps ? assembledLong(caps, data) : undefined);
 }
 
 export const whatICanMarkup = () => ({inline_keyboard: [[{text: "Что я умею", callback_data: WHAT_I_CAN_DATA}]]});
 export const mainAbilitiesMarkup = () => ({inline_keyboard: [[{text: "Основные возможности", callback_data: MAIN_ABILITIES_DATA}]]});
 
-/** The short card: the picture and its text, both present; undefined otherwise. */
-export function presentationCard(dir: string | undefined): {photo: OutboundFile; text: string} | undefined {
-  const root = usableDir(dir);
-  if (!root) return undefined;
-  const text = readRegular(join(root, INTRO_SHORT_FILE), maxIntroChars * 4)?.toString("utf8").replace(/^\uFEFF/, "").trim();
-  const bytes = text && text.length <= maxIntroChars ? readRegular(join(root, INTRO_CARD_FILE), maxCardBytes) : undefined;
-  if (!text || !bytes) return undefined;
-  try { return {photo: prepareOutboundFile(bytes, INTRO_CARD_FILE, "photo"), text}; } catch { return undefined; }
+/** The short card: a picture (optional with assembled capabilities) and its text; undefined when there is no card. */
+export function presentationCard(dir: string | undefined, data: ChatData = "internal"): {photo?: OutboundFile; text: string} | undefined {
+  const caps = presentationCapabilities(dir);
+  const photo = cardPicture(dir);
+  // Hand-written: intro-short.md with the picture, as in 0.9.101. Assembled: the platform's capabilities, a picture if any.
+  const text = manualFile(dir, INTRO_SHORT_FILE);
+  if (text && (photo || caps)) return {photo, text};
+  return caps ? {photo, text: assembledShort(caps, data)} : undefined;
 }
 
-/** One line on how to reach the agent here, when people cannot just write: privacy mode, or answers only on a mention
- * (by the name set for the group — «Валя, …» — when there is one). */
+/** One line on how to reach the agent here, from the bridge's own settings (владелец, 21.12: tag, not «Имя, …»): the bot
+ * sees all messages — a mention or a reply; privacy mode on — only a reply or the command. */
 export function howToReachLine(a: {seesAll: boolean; reply: "mention" | "auto"; botUsername?: string; addressName?: string}) {
   const bot = a.botUsername ? "@" + a.botUsername : undefined;
   if (!a.seesAll) return `Чтобы обратиться ко мне здесь, ответьте на это сообщение${bot ? ` или напишите /ask${bot} и вопрос` : ""}.`;
-  if (a.reply === "mention") return a.addressName
-    ? `Чтобы обратиться ко мне здесь, напишите «${a.addressName}, …» или ответьте на моё сообщение.`
-    : `Чтобы обратиться ко мне здесь, ${bot ? `отметьте ${bot} или ` : ""}ответьте на моё сообщение.`;
-  return undefined;
+  return `Чтобы обратиться ко мне здесь, ${bot ? `отметьте меня ${bot} или ` : ""}ответьте на моё сообщение.`;
 }
 
 /**
  * Sends the employee's introduction for the chosen mode into the group; «Рабочий чат» gets the «Что я умею» button when
  * the PDF is there. Returns the message ids, or undefined when the employee has no text for this mode (the caller falls back).
  */
-export async function sendPresentation(tg: Telegram, a: {chatId: number; dir: string | undefined; mode: IntroMode;
-  seesAll: boolean; reply: "mention" | "auto"; botUsername?: string; addressName?: string}) {
+export async function sendPresentation(tg: Telegram, a: {chatId: number; topicId?: number; dir: string | undefined; mode: IntroMode;
+  data?: ChatData; seesAll: boolean; reply: "mention" | "auto"; botUsername?: string; addressName?: string}) {
   const how = howToReachLine(a);
-  const card = a.mode === "work" ? presentationCard(a.dir) : undefined;
+  const topicId = a.topicId ?? 0;
+  const data: ChatData = a.data ?? (a.mode === "work" ? "internal" : "chat");
+  const card = data !== "chat" ? presentationCard(a.dir, data) : undefined;
   if (card) {
     // The card in one message (the picture, its text and how to reach me); the long text and the PDF by the button.
-    const more = presentationText(a.dir, "work") !== undefined || presentationPdf(a.dir) !== undefined;
+    const more = fullText(a.dir, data) !== undefined || presentationPdf(a.dir) !== undefined;
+    const markdown = how ? `${card.text}\n\n${how}` : card.text, replyMarkup = more ? mainAbilitiesMarkup() : undefined;
+    if (!card.photo) return sendFormattedText(tg, {chatId: a.chatId, topicId, markdown, ...(replyMarkup && {replyMarkup})});
     const ids: number[] = [];
-    await sendFormattedFile(tg, {chatId: a.chatId, topicId: 0, markdown: how ? `${card.text}\n\n${how}` : card.text, file: card.photo,
-      ...(more && {replyMarkup: mainAbilitiesMarkup()})}, ids);
+    await sendFormattedFile(tg, {chatId: a.chatId, topicId, markdown, file: card.photo, ...(replyMarkup && {replyMarkup})}, ids);
     return ids;
   }
-  const text = presentationText(a.dir, a.mode);
+  // «только этот чат»: what is available here — the employee's intro-general.md, else assembled; no button.
+  const caps = data === "chat" ? presentationCapabilities(a.dir) : undefined;
+  const text = presentationText(a.dir, a.mode === "work" && data !== "chat" ? "work" : "general") ?? (caps ? assembledShort(caps, "chat") : undefined);
   if (!text) return undefined;
+  if (caps || data === "chat") {
+    const photo = cardPicture(a.dir);
+    if (photo) { const ids: number[] = []; await sendFormattedFile(tg, {chatId: a.chatId, topicId, markdown: how ? `${text}\n\n${how}` : text, file: photo}, ids); return ids; }
+    return sendFormattedText(tg, {chatId: a.chatId, topicId, markdown: how ? `${text}\n\n${how}` : text});
+  }
   // «Общий вид» is for chats where the list of skills is not shown (e.g. suppliers): no «Что я умею» there.
   const pdf = a.mode === "work" ? presentationPdf(a.dir) : undefined;
-  return sendFormattedText(tg, {chatId: a.chatId, topicId: 0, markdown: how ? `${text}\n\n${how}` : text,
+  return sendFormattedText(tg, {chatId: a.chatId, topicId, markdown: how ? `${text}\n\n${how}` : text,
     ...(pdf && {replyMarkup: whatICanMarkup()})});
 }
 
@@ -136,7 +216,10 @@ export async function acceptWhatICanCallback(a: {store: Store; bot: number; dir:
   const answer = (text?: string) => tg("answerCallbackQuery", {callback_query_id: cb.id, ...(text && {text})}).catch(() => {});
   const pdf = (() => { try { return presentationPdf(a.dir()); } catch { return undefined; } })();
   // «Основные возможности»: the long text with the PDF; «Что я умею» under an earlier introduction: the PDF.
-  const text = main ? (() => { try { return presentationText(a.dir(), "work"); } catch { return undefined; } })() : undefined;
+  const data = groupSettings(a.store, a.bot, chat)?.data;
+  // A button left under an earlier introduction of a chat that is now «только этот чат»: the full list is not shown here.
+  if (data === "chat") { await answer("В этом чате — только то, что в представлении выше."); return true; }
+  const text = main ? (() => { try { return fullText(a.dir(), data === "insiders" ? "insiders" : "internal"); } catch { return undefined; } })() : undefined;
   if (!pdf && !text) { await answer("Описание сейчас недоступно."); return true; }
   const topic = msg.is_topic_message && Number.isSafeInteger(msg.message_thread_id) ? msg.message_thread_id as number : 0;
   const key = pdfSentKey(a.bot, chat, topic), now = (a.now ?? Date.now)();

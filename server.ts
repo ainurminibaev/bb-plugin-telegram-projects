@@ -873,7 +873,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (mode && policy?.threadId && !store.get(introKey)) {
         const cfg = await settings.get();
         const sent = await sendPresentation(telegram(botToken, signal, 30_000, () => info.chat, apiRoot), {
-          chatId: info.chat, dir: String(cfg.presentationDir ?? ""), mode, seesAll: info.seesAll, reply: s.reply,
+          chatId: info.chat, dir: String(cfg.presentationDir ?? ""), mode, data: s.data, seesAll: info.seesAll, reply: s.reply,
           botUsername: store.get<string>("bot:username"), addressName: policy.addressName,
         }).catch(() => undefined);
         if (sent?.length) {
@@ -2952,6 +2952,8 @@ export default async function plugin(bb: BbPluginApi) {
       },
       {name:"bind-schedule", summary:"Bind this schedule to the verified requester of the current Telegram turn",
         usage:"bb telegram-projects bind-schedule --automation <id>"},
+      {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
+        usage:"bb telegram-projects intro"},
       {name:"check-data-access", summary:"Check whether this turn of a chat with outsiders may use data (people with access only)",
         usage:"bb telegram-projects check-data-access"},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
@@ -2983,7 +2985,7 @@ export default async function plugin(bb: BbPluginApi) {
         const caller=ctx.threadId ? await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal).catch(()=>undefined) : "local";
         return waiting.command(caller,argv);
       }
-      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
+      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access","intro"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
           (ctx.threadId && (await sharedGroupThreads(store,bb.sdk.threads,[ctx.threadId])).has(ctx.threadId))))
         return {exitCode: 1, stderr: "bridge_admin_command_unavailable_in_group"};
       if(argv[0]==="message"){
@@ -3199,6 +3201,20 @@ export default async function plugin(bb: BbPluginApi) {
           }
           return {exitCode:1,stderr:String((error as Error).message)};
         }
+      }
+      if (argv[0]==="intro") {
+        // С136: «что ты умеешь» in a group — the same assembled introduction as when the agent was added, for this chat's data access.
+        const bot=botId(),caller=ctx.threadId ? conversationOfThread(store,ctx.threadId) : undefined;
+        if (!bot || caller?.kind!=="group" || argv.length!==1 || groupOnModeration(store,bot,caller.chat))
+          return {exitCode:1,stderr:"intro_only_in_a_group_conversation"};
+        const s=activeGroupSettings(store,bot,caller.chat) ?? defaultGroupSettings(), cfg=await settings.get();
+        const seesAll=store.get<{administrator?:boolean}>(`visibility:${bot}:group:${caller.chat}`)?.administrator===true || store.get<boolean>(privacyKey(bot))===false;
+        const policy=store.get<{addressName?:string}>(`group:policy:${caller.chat}:${caller.topic ?? 0}`);
+        const sent=await sendPresentation(telegram(botToken,lifetime.signal,30_000,()=>caller.chat,apiRoot),{chatId:caller.chat,topicId:caller.topic ?? 0,
+          dir:String(cfg.presentationDir ?? ""),mode:s.data==="chat" ? "general" : "work",data:s.data,seesAll,reply:s.reply,
+          botUsername:store.get<string>("bot:username"),addressName:policy?.addressName}).catch(error=>{ throw error; });
+        return sent?.length ? {exitCode:0,stdout:"sent: the introduction is in this chat; end this turn with NO_REPLY"}
+          : {exitCode:1,stderr:"no_introduction: the employee has no texts or capabilities; introduce yourself in your own words, briefly"};
       }
       if (argv[0]==="check-data-access") {
         // С136, for the platform's guard: may this turn of a «своим — всё» chat use data (catalog, browser, knowledge)?

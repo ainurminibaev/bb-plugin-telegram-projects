@@ -24,7 +24,7 @@ test("the chat's data access comes with every group turn, and unset means judgin
   assert.match(rulesNote({ ...base, settings: { ...settings, data: "internal" } }), /«Только свои» — внутренний чат, полный контекст и инструменты/);
   const insiders = rulesNote({ ...base, settings: { ...settings, data: "insiders" } });
   assert.match(insiders, /«Есть внешние: своим — всё»\. Если в этом ходе пишут только люди с доступом к тебе — им всё/);
-  assert.match(insiders, /полное представление и «Что я умею»/, "people with access see the full introduction");
+  assert.match(insiders, /«что ты умеешь» — `bb telegram-projects intro`: мост отправит сюда представление/, "one introduction, the bridge's");
   const chat = rulesNote({ ...base, settings: { ...settings, data: "chat" } });
   assert.match(chat, /Всем, в том числе владельцу и людям с доступом, — только контекст этого чата/);
   assert.match(chat, /Поручения в рамках этого чата \(обещания, сводка, сроки\) выполняешь/);

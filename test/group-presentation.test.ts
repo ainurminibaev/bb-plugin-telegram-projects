@@ -82,12 +82,12 @@ test("С113: a text over the limit or a file that is not a PDF is not used", () 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("С113: how to reach me — only when people cannot just write in the group", () => {
-  assert.equal(howToReachLine({ seesAll: true, reply: "auto", botUsername: "demobot" }), undefined);
-  assert.equal(howToReachLine({ seesAll: true, reply: "mention", botUsername: "demobot" }), "Чтобы обратиться ко мне здесь, отметьте @demobot или ответьте на моё сообщение.");
-  // The group's name for the agent: people address it by the name, as they do in this group.
-  assert.equal(howToReachLine({ seesAll: true, reply: "mention", botUsername: "demobot", addressName: "Анна" }), "Чтобы обратиться ко мне здесь, напишите «Анна, …» или ответьте на моё сообщение.");
-  assert.match(howToReachLine({ seesAll: false, reply: "mention", botUsername: "demobot", addressName: "Анна" })!, /ответьте на это сообщение/);
+// 21.12 (владелец): the line comes from the bridge's own settings — a tag (not «Имя, …») when the bot sees all messages.
+test("С136: how to reach me — a mention or a reply; with the privacy mode on, a reply or the command", () => {
+  for (const reply of ["auto", "mention"] as const)
+    assert.equal(howToReachLine({ seesAll: true, reply, botUsername: "demobot", addressName: "Анна" }), "Чтобы обратиться ко мне здесь, отметьте меня @demobot или ответьте на моё сообщение.");
+  assert.equal(howToReachLine({ seesAll: false, reply: "mention", botUsername: "demobot", addressName: "Анна" }),
+    "Чтобы обратиться ко мне здесь, ответьте на это сообщение или напишите /ask@demobot и вопрос.");
 });
 
 test("С113: «Что я умею» — anyone who taps gets the PDF in the chat, as a reply to the introduction; a repeat within a minute is told it is above", async () => {
@@ -162,7 +162,7 @@ test("a card with a short text goes first; «Основные возможнос
     const ids = await sendPresentation(tg, { chatId: CHAT, dir, mode: "work", seesAll: true, reply: "mention", botUsername: "demobot" });
     assert.equal(ids?.length, 1, "one message");
     assert.equal(calls[0].method, "sendPhoto");
-    assert.match(calls[0].params.caption, /^Я <b>Анна<\/b>, помощница компании: задачи, сроки и итоги встреч\.\n\nЧтобы обратиться ко мне здесь, отметьте @demobot или ответьте на моё сообщение\.$/);
+    assert.match(calls[0].params.caption, /^Я <b>Анна<\/b>, помощница компании: задачи, сроки и итоги встреч\.\n\nЧтобы обратиться ко мне здесь, отметьте меня @demobot или ответьте на моё сообщение\.$/);
     assert.deepEqual(calls[0].params.reply_markup, { inline_keyboard: [[{ text: "Основные возможности", callback_data: "wm" }]] });
     const store = memoryStore();
     const tap = (id: string) => acceptWhatICanCallback({ store, bot: BOT, dir: () => dir, tgFor: () => tg },
@@ -189,5 +189,62 @@ test("a card with a short text goes first; «Основные возможнос
     await sendPresentation(tg, { chatId: CHAT, dir, mode: "work", seesAll: true, reply: "auto", botUsername: "demobot" });
     assert.equal(calls[0].method, "sendMessage");
     assert.deepEqual(calls.at(-1)!.params.reply_markup, { inline_keyboard: [[{ text: "Что я умею", callback_data: WHAT_I_CAN_DATA }]] });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// С136 (владелец, 21.12): the introduction = the chat's data access × the agent's capabilities; hand texts are optional.
+test("the introduction is assembled from the capabilities for the chat's data access; a hand text overrides it", async () => {
+  const caps = { name: "Анна", about: "ИИ-помощница компании", capabilities: [
+    { title: "Контроль договорённостей", text: "записываю, кто что пообещал и к какому сроку", example: "«следи за обещаниями»", chats: ["internal", "insiders", "chat"], on_request: true },
+    { title: "Подсказать по переписке", text: "найду сообщение или файл в этом чате", chats: ["internal", "insiders", "chat"] },
+    { title: "Задачи в трекере", text: "ставлю и закрываю задачи", example: "«поставь задачу Олегу»", chats: ["internal", "insiders"] },
+    { title: "Аналитика", text: "цифры по заказам", chats: ["internal"] },
+  ] };
+  const dir = folder({ "capabilities.json": JSON.stringify(caps) });
+  const calls: { method: string; params: Record<string, any> }[] = [];
+  const tg = (async (method: string, params: Record<string, any> = {}) => {
+    calls.push({ method, params });
+    const base = { message_id: 800 + calls.length, chat: { id: params.chat_id },
+      ...(params.reply_parameters && { reply_to_message: { message_id: params.reply_parameters.message_id } }) };
+    if (method === "sendMessage") return { ...base, text: params.text };
+    if (method === "sendDocument") return { ...base, document: { file_size: PDF.length, file_name: params.document_filename } };
+    return true;
+  }) as Telegram;
+  try {
+    await sendPresentation(tg, { chatId: CHAT, dir, mode: "general", data: "chat", seesAll: true, reply: "mention", botUsername: "demobot" });
+    const chatOnly = calls[0].params.text as string;
+    assert.match(chatOnly, /^Здравствуйте! Я <b>Анна<\/b> — ИИ-помощница компании\. В этом чате могу:/);
+    assert.match(chatOnly, /Контроль договорённостей<\/b>: записываю, кто что пообещал и к какому сроку \(включается по просьбе\)\./);
+    assert.match(chatOnly, /Подсказать по переписке/);
+    assert.doesNotMatch(chatOnly, /Задачи в трекере|Аналитика/, "only what is available in this chat");
+    assert.match(chatOnly, /отметьте меня @demobot или ответьте на моё сообщение\.$/);
+    assert.equal(calls[0].params.reply_markup, undefined, "no button in «только этот чат»");
+    calls.length = 0;
+    await sendPresentation(tg, { chatId: CHAT, dir, mode: "work", data: "insiders", seesAll: true, reply: "mention", botUsername: "demobot" });
+    assert.match(calls[0].params.text, /Основное, с чем помогаю:/);
+    assert.match(calls[0].params.text, /Задачи в трекере/);
+    assert.doesNotMatch(calls[0].params.text, /Аналитика/, "«своим — всё» lists what is marked for it");
+    assert.deepEqual(calls[0].params.reply_markup, { inline_keyboard: [[{ text: "Основные возможности", callback_data: "wm" }]] });
+    // The button: the full list with examples; a chat that is now «только этот чат» does not get it.
+    const store = memoryStore();
+    store.put(`rights:${BOT}:group:${CHAT}`, { version: 1, who: "access", reply: "mention", members: "silent", zones: [], note: "", data: "internal" });
+    const tap = (id: string) => acceptWhatICanCallback({ store, bot: BOT, dir: () => dir, tgFor: () => tg },
+      { callback_query: { id, data: "wm", from: { id: PERSON }, message: { message_id: 801, chat: { id: CHAT } } } });
+    calls.length = 0;
+    await tap("c1");
+    const full = calls.find((c) => c.method === "sendMessage")!.params.text as string;
+    assert.match(full, /Основные возможности/);
+    assert.match(full, /Аналитика/);
+    assert.match(full, /Задачи в трекере<\/b>: ставлю и закрываю задачи\. Например: «поставь задачу Олегу»/);
+    store.put(`rights:${BOT}:group:${CHAT}`, { version: 2, who: "access", reply: "mention", members: "silent", zones: [], note: "", data: "chat" });
+    store.del(`presentation:pdf:${BOT}:${CHAT}:0`);
+    calls.length = 0;
+    await tap("c2");
+    assert.deepEqual(calls.map((c) => c.method), ["answerCallbackQuery"]);
+    // A hand-written text for «только этот чат» wins over the assembled one.
+    writeFileSync(join(dir, "intro-general.md"), "Я помогаю в этом чате с обещаниями.");
+    calls.length = 0;
+    await sendPresentation(tg, { chatId: CHAT, dir, mode: "general", data: "chat", seesAll: true, reply: "mention", botUsername: "demobot" });
+    assert.match(calls[0].params.text, /^Я помогаю в этом чате с обещаниями\./);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
