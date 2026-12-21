@@ -43,13 +43,13 @@ function recorder() {
 }
 
 test("С113: the employee's text for the chosen mode goes into the group with the «Что я умею» button when the PDF is there", async () => {
-  const dir = folder({ "intro-work.md": "Я **Валентина**, помощница компании.\n\n- **Задачи**: контроль поручений", "intro-general.md": "Я помощница компании.", "what-i-can.pdf": PDF });
+  const dir = folder({ "intro-work.md": "Я **Анна**, помощница компании.\n\n- **Задачи**: контроль поручений", "intro-general.md": "Я помощница компании.", "what-i-can.pdf": PDF });
   try {
     const { calls, tg } = recorder();
     const ids = await sendPresentation(tg, { chatId: CHAT, dir, mode: "work", seesAll: true, reply: "auto", botUsername: "demobot" });
     assert.equal(ids?.length, 1);
     assert.equal(calls[0].method, "sendMessage");
-    assert.match(calls[0].params.text, /<b>Валентина<\/b>/);
+    assert.match(calls[0].params.text, /<b>Анна<\/b>/);
     assert.deepEqual(calls[0].params.reply_markup, { inline_keyboard: [[{ text: "Что я умею", callback_data: WHAT_I_CAN_DATA }]] });
     // «Общий вид» — the other text; a bot that does not see all messages adds how to reach it.
     const general = recorder();
