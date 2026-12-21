@@ -131,11 +131,19 @@ export function groupMemoryAnswer(store:Store,bot:number,owner:number,update:any
   return {...reply,text:`Готово: ${name} одобрен, в группе снова общая память.`};
 }
 
+/** A previous thread of the owner's private chat or topic (/new, a moved folder) whose answers the bridge still
+ *  delivers there: until it is archived it stays the owner's, so schedules and subthreads set up in it keep reading. */
+function formerOwnerThread(store:Store,threadId:string) {
+  const owner=store.get<number>("owner:id");
+  return Boolean(owner) && store.list<{threadId?:string;owner?:number}>("reply:watch:")
+    .some(({value})=>value.threadId===threadId && value.owner===owner);
+}
+
 export function conversationOfThread(store:Store,threadId:string):Conversation|undefined {
   if (store.list<{threadId?:string}>("chat:binding:").some(({value})=>value.threadId===threadId)) return {kind:"owner"};
   const scope=store.get<string>("group:thread:"+threadId);
   const policy=scope ? store.get<GroupTopicPolicy>(scope) : undefined;
-  if (!policy || policy.threadId!==threadId) return;
+  if (!policy || policy.threadId!==threadId) return scope || !formerOwnerThread(store,threadId) ? undefined : {kind:"owner"};
   return policy.privateChat ? {kind:"person",subject:policy.chatId} : {kind:"group",chat:policy.chatId,topic:policy.topicId};
 }
 

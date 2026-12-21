@@ -200,6 +200,25 @@ test("history kept before the archive moves into it once, without duplicates or 
   assert.equal(a.find(BOT,()=>true,{words:"уже в архиве"},"UTC")[0].message,live.message,"the live message is untouched");
 });
 
+test("the owner's previous private-chat thread stays the owner's while its answers still go there", () => {
+  const store=memoryStore(); store.put("owner:id",OWNER);
+  store.put("chat:binding:0",{topicId:0,threadId:"thr_now",projectId:"p"});
+  // /new moved the private chat; the previous thread is still watched for its answers (a schedule targets it).
+  store.put("reply:watch:rev_old",{topicId:0,threadId:"thr_before",projectId:"p",revision:"rev_old",owner:OWNER});
+  store.put("reply:watch:rev_other",{topicId:0,threadId:"thr_foreign",projectId:"p",revision:"rev_other",owner:BOB});
+  store.put(`group:policy:${TEAM}:0`,{chatId:TEAM,topicId:0,threadId:"thr_team"}); store.put("group:thread:thr_team",`group:policy:${TEAM}:0`);
+  store.put("reply:watch:rev_team",{topicId:0,threadId:"thr_team",projectId:"p",revision:"rev_team",owner:OWNER});
+  store.put("group:thread:thr_gone",`group:policy:${TEAM}:0`);
+  store.put("reply:watch:rev_gone",{topicId:0,threadId:"thr_gone",projectId:"p",revision:"rev_gone",owner:OWNER});
+  assert.deepEqual(conversationOfThread(store as any,"thr_before"),{kind:"owner"});
+  assert.deepEqual(conversationOfThread(store as any,"thr_team"),{kind:"group",chat:TEAM,topic:0},"a group stays a group");
+  assert.equal(conversationOfThread(store as any,"thr_gone"),undefined,"a moved group thread never becomes the owner's");
+  assert.equal(conversationOfThread(store as any,"thr_foreign"),undefined,"a watch left by a previous owner gives nothing");
+  assert.equal(conversationOfThread(store as any,"thr_unknown"),undefined);
+  store.del("reply:watch:rev_old");
+  assert.equal(conversationOfThread(store as any,"thr_before"),undefined,"archived (no longer watched): not a conversation");
+});
+
 test("a thread whose group conversation moved to another thread is told where it went", async () => {
   const store=memoryStore();
   store.put("group:policy:-100500:0",{chatId:-100500,topicId:0,threadId:"thr_new"});
