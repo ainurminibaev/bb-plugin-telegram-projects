@@ -38,6 +38,8 @@ export function rememberMembership(store: Store, bot: number, update: any) {
   ) {
     store.del(key);
     store.del(notice(bot, chat));
+    // С113: added again later, the bot introduces itself again (the owner chooses how once more).
+    store.del(`group:introduced:${bot}:${chat}`);
     return;
   }
   store.put(key, {

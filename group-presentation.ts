@@ -9,7 +9,7 @@ import {prepareOutboundFile,sendFormattedText,sendOutboundMessage,type OutboundF
  * «<employee description>/presentation»): intro-work.md — the full introduction for a working chat, intro-general.md — a
  * short one without the list of skills, what-i-can.pdf — what the agent can do. Read at the moment of use: the employee
  * updates them without a restart. A missing text — the agent introduces itself in its own words, as before; a missing
- * PDF — no button.
+ * PDF or «Общий вид» — no button.
  */
 export type IntroMode = "work" | "general";
 export const INTRO_FILES: Record<IntroMode, string> = {work: "intro-work.md", general: "intro-general.md"};
@@ -74,15 +74,16 @@ export function howToReachLine(a: {seesAll: boolean; reply: "mention" | "auto"; 
 }
 
 /**
- * Sends the employee's introduction for the chosen mode into the group, with the «Что я умею» button when the PDF is
- * there. Returns the message ids, or undefined when the employee has no text for this mode (the caller falls back).
+ * Sends the employee's introduction for the chosen mode into the group; «Рабочий чат» gets the «Что я умею» button when
+ * the PDF is there. Returns the message ids, or undefined when the employee has no text for this mode (the caller falls back).
  */
 export async function sendPresentation(tg: Telegram, a: {chatId: number; dir: string | undefined; mode: IntroMode;
   seesAll: boolean; reply: "mention" | "auto"; botUsername?: string}) {
   const text = presentationText(a.dir, a.mode);
   if (!text) return undefined;
   const how = howToReachLine(a);
-  const pdf = presentationPdf(a.dir);
+  // «Общий вид» is for chats where the list of skills is not shown (e.g. suppliers): no «Что я умею» there.
+  const pdf = a.mode === "work" ? presentationPdf(a.dir) : undefined;
   return sendFormattedText(tg, {chatId: a.chatId, topicId: 0, markdown: how ? `${text}\n\n${how}` : text,
     ...(pdf && {replyMarkup: whatICanMarkup()})});
 }

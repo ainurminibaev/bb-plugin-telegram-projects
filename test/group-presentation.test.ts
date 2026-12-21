@@ -8,6 +8,7 @@ import {
   acceptWhatICanCallback, howToReachLine, maxIntroChars, presentationPdf, presentationText, sendPresentation, WHAT_I_CAN_DATA,
 } from "../group-presentation";
 import { startAddedIntroduction } from "../group-result";
+import { rememberMembership } from "../group-visibility";
 
 function memoryStore(): Store {
   const data = new Map<string, unknown>();
@@ -42,7 +43,7 @@ function recorder() {
   return { calls, tg };
 }
 
-test("С113: the employee's text for the chosen mode goes into the group with the «Что я умею» button when the PDF is there", async () => {
+test("С113: the employee's text for the chosen mode goes into the group; «Рабочий чат» with the «Что я умею» button when the PDF is there", async () => {
   const dir = folder({ "intro-work.md": "Я **Анна**, помощница компании.\n\n- **Задачи**: контроль поручений", "intro-general.md": "Я помощница компании.", "what-i-can.pdf": PDF });
   try {
     const { calls, tg } = recorder();
@@ -55,6 +56,7 @@ test("С113: the employee's text for the chosen mode goes into the group with th
     const general = recorder();
     await sendPresentation(general.tg, { chatId: CHAT, dir, mode: "general", seesAll: false, reply: "auto", botUsername: "demobot" });
     assert.match(general.calls[0].params.text, /^Я помощница компании\.\n\nЧтобы обратиться ко мне здесь, ответьте на это сообщение или напишите \/ask@demobot и вопрос\.$/);
+    assert.equal(general.calls[0].params.reply_markup, undefined, "«Общий вид» — without «Что я умею»");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -122,4 +124,17 @@ test("С113: without the employee's text the agent introduces itself — «об�
     inviterName: "Владелец", botUsername: "demobot", reply: "mention", seesAll: true, mode: "general" }), true);
   const turn = store.list<any>(`group:in:${BOT}:`)[0].value;
   assert.match(turn.route.text, /одним-двумя предложениями.*Без перечня навыков/s);
+});
+
+test("С113: the bot removed from a group and added again introduces itself again", () => {
+  const store = memoryStore();
+  const args = { chatId: CHAT, threadId: "thr_demo", bot: BOT, owner: OWNER, title: "Склад", inviterName: "Владелец",
+    reply: "auto" as const, seesAll: true };
+  assert.equal(startAddedIntroduction(store, args), true);
+  assert.equal(startAddedIntroduction(store, args), false, "one introduction per joining");
+  const change = (id: number, status: string) => ({ update_id: id, my_chat_member: { chat: { id: CHAT, type: "group", title: "Склад" },
+    from: { id: OWNER }, new_chat_member: { status, user: { id: BOT } } } });
+  rememberMembership(store, BOT, change(10, "member"));
+  rememberMembership(store, BOT, change(11, "left"));
+  assert.equal(startAddedIntroduction(store, args), true);
 });
