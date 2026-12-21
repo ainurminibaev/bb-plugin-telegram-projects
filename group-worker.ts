@@ -22,7 +22,6 @@ import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, prom
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
 import {turnMessageKey} from "./owner-ask";
-import {introModeKey,type IntroMode} from "./group-presentation";
 import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
 import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
@@ -953,8 +952,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const asks=askNotes(store,botId,r.chatId);
       const rulesBase=policy.privateChat
         ? `Личный чат в Telegram: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId),
-          mode:store.get<IntroMode>(introModeKey(botId,r.chatId))});
+        : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
       const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если реплика обращена не к тебе (он говорит с другими людьми), ничего не делай и ответь ровно "+NO_REPLY+"." : "";

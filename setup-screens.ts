@@ -7,8 +7,8 @@ import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
 import { introModeKey, type IntroMode } from "./group-presentation";
 import {
-  accessList, activeGroupSettings, installKind, defaultGroupSettings, groupSettings, groupWorkingTools, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess,
-  pendingGroupKey, type GroupSettings, type MembersMode,
+  accessList, activeGroupSettings, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT,
+  pendingGroupKey, type GroupSettings, type MembersMode, type DataAccess,
 } from "./rights";
 
 /**
@@ -139,6 +139,7 @@ export function groupScreen(title: string, chat: number, s: GroupSettings, lock?
     ...(who === "all" && !membersAreAccess ? [MEMBERS_HINT[s.members]] : []),
     "Можно рассказывать: " + (s.zones.length ? s.zones.join(", ") : "всё, что относится к работе группы"),
     "Заметка: " + (s.note || "—"),
+    "Доступ к данным: " + (s.data ? `${DATA_ACCESS_LABEL[s.data]} — ${DATA_ACCESS_HINT[s.data]}` : "не выбран"),
     "Кто может мне поручать, всегда может попросить сделать что-то и ответить сюда.",
     ...(lock ? ["", lockText(lock)!] : []),
   ];
@@ -149,6 +150,7 @@ export function groupScreen(title: string, chat: number, s: GroupSettings, lock?
     ...(who === "all" && !membersAreAccess ? [[{ text: MEMBERS_BUTTON[s.members], callback_data: `rs:m:${chat}` }]] : []),
     [{ text: "Что можно рассказывать ›", callback_data: `rs:z:${chat}` }],
     [{ text: "✏️ Заметка", callback_data: `rs:n:${chat}` }],
+    [{ text: "Доступ к данным ›", callback_data: `rs:cx:${chat}` }],
     [{ text: "Готово", callback_data: `rs:d:${chat}` }],
   ];
   return { text: lines.join("\n"), reply_markup: { inline_keyboard: rows } };
@@ -178,25 +180,41 @@ export function noteScreen(chat: number) {
 export function shortGroupChoice(s: GroupSettings, locked?: "assistant") {
   const who = s.who === "all" && !locked ? "отвечаю всем" : "отвечаю допущенным";
   const reply = s.reply === "mention" ? "по отметке" : "по смыслу";
-  return `${who}, ${reply}${s.reply === "mention" && s.ownerNoMention === true ? "; владельцу можно без отметки" : ""}`;
+  return `${who}, ${reply}${s.reply === "mention" && s.ownerNoMention === true ? "; владельцу можно без отметки" : ""}` +
+    (s.data ? `; данные: «${DATA_ACCESS_LABEL[s.data]}»` : "");
 }
 
-/** Step 2 card: confirm current group settings by choosing how I introduce myself there, or open toggles (С113). */
+const DATA_CODE: Record<DataAccess, string> = { internal: "i", insiders: "s", chat: "c" };
+/** The pressed button: «i», «s», «c»; a card sent before С136 — «w» (work chat) or «g» (general view, the stricter one). */
+export const dataAccessOfCode = (code?: string): DataAccess | undefined =>
+  code === "i" || code === "w" ? "internal" : code === "s" ? "insiders" : code === "c" || code === "g" ? "chat" : undefined;
+const dataAccessLines = () => (Object.keys(DATA_ACCESS_LABEL) as DataAccess[]).map((d) => `• ${DATA_ACCESS_LABEL[d]} — ${DATA_ACCESS_HINT[d]}.`);
+
+/** Step 2 card: the chat's data access, which also decides how I introduce myself there (С113, С136). */
 export function groupConfirmScreen(title: string, chat: number, s: GroupSettings, locked?: "assistant") {
   return {
     text: [`Настройки группы «${title}»: ${shortGroupChoice(s, locked)}.`, "",
-      "Как мне представиться в группе?",
-      "• Рабочий чат — полностью: чем помогаю и что умею.",
-      "• Общий вид — коротко, без перечня навыков (например, чат с поставщиками).",
-      "В рабочем чате под представлением будет кнопка «Что я умею», если у меня есть описание."].join("\n"),
+      "Кто в этом чате и какие данные мне здесь можно?",
+      ...dataAccessLines(),
+      "В «только этот чат» я представлюсь коротко, тем, что доступно в этом чате; иначе — полностью, с кнопкой «Что я умею».",
+      "Поменять можно позже: «Поменять настройки»."].join("\n"),
     reply_markup: {
-      inline_keyboard: [[
-        { text: "Рабочий чат", callback_data: `rs:cf:${chat}:w` },
-        { text: "Общий вид", callback_data: `rs:cf:${chat}:g` },
-      ], [
-        { text: "Поменять настройки", callback_data: `rs:ce:${chat}` },
-      ]],
+      inline_keyboard: [
+        ...(Object.keys(DATA_ACCESS_LABEL) as DataAccess[]).map((d) => [{ text: DATA_ACCESS_LABEL[d], callback_data: `rs:cf:${chat}:${DATA_CODE[d]}` }]),
+        [{ text: "Поменять настройки", callback_data: `rs:ce:${chat}` }],
+      ],
     },
+  };
+}
+
+/** С136: the chat's data access, changed later from the settings. */
+export function dataAccessScreen(title: string, chat: number, s: GroupSettings) {
+  return {
+    text: [`Доступ к данным в «${title}»`, ...dataAccessLines()].join("\n"),
+    reply_markup: { inline_keyboard: [
+      ...(Object.keys(DATA_ACCESS_LABEL) as DataAccess[]).map((d) => [{ text: (s.data === d ? "✅ " : "") + DATA_ACCESS_LABEL[d], callback_data: `rs:cy:${chat}:${DATA_CODE[d]}` }]),
+      [{ text: "← Назад", callback_data: `rs:ce:${chat}` }],
+    ] },
   };
 }
 
@@ -225,12 +243,13 @@ export function compactGroupScreen(
   }
   rows.push([{ text: s.reply === "mention" ? "Когда: по отметке → по смыслу" : "Когда: по смыслу → по отметке", callback_data: `rs:cr:${chat}` }]);
   if (s.reply === "mention") rows.push([{ text: ownerNoMentionButton(s), callback_data: `rs:co:${chat}` }]);
-  const toolsLabel = groupWorkingTools(s) ? "вкл" : "выкл";
-  rows.push([{ text: `Рабочие инструменты: ${toolsLabel}`, callback_data: `rs:ct:${chat}` }]);
+  // С136: one data access setting instead of the working tools and memory switches.
+  const dataLabel = s.data ? DATA_ACCESS_LABEL[s.data] : "не выбран";
+  rows.push([{ text: `Доступ к данным: ${dataLabel} ›`, callback_data: `rs:cx:${chat}` }]);
   rows.push([{ text: "Готово", callback_data: `rs:cd:${chat}` }]);
   return {
     text: [`Группа «${title}»`, `• Кто обращается: ${whoLabel}`, `• Когда отвечаю: ${replyLabel}`,
-      `• Рабочие инструменты (каталог и браузер): ${toolsLabel}`].join("\n"),
+      `• Доступ к данным: ${s.data ? `${dataLabel} — ${DATA_ACCESS_HINT[s.data]}` : "не выбран — сужу по составу чата, при сомнении данных не выношу"}`].join("\n"),
     reply_markup: { inline_keyboard: rows },
   };
 }
@@ -564,6 +583,19 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
   const title = membership(ctx.store, ctx.bot, chat)?.title ?? pendingRec?.title ?? "группа";
   const lock = openGroupLock(ctx.store, await providerOf(ctx, chat));
   let s = activeGroupSettings(ctx.store, ctx.bot, chat) ?? defaultGroupSettings();
+  if (action === "cx") {
+    ctx.store.del(awaitKey);
+    await show(dataAccessScreen(title, chat, s));
+    await answer();
+    return true;
+  }
+  if (action === "cy") {
+    const data = dataAccessOfCode(extra);
+    if (data) s = saveDataAccess(ctx.store, ctx.bot, chat, data);
+    await show(isConfiguringOwner ? groupConfirmScreen(title, chat, s, lock) : compactGroupScreen(ctx, title, chat, s, { locked: lock }));
+    await answer(data ? "Сохранено" : undefined);
+    return true;
+  }
   if (action === "cf" || action === "ce" || action === "cw" || action === "cr" || action === "co" || action === "ct" || action === "cd") {
     ctx.store.del(awaitKey);
     if (action === "cd" && isConfiguringOwner) {
@@ -574,8 +606,11 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
     }
     if (action === "cf" || action === "cd") {
       if (isConfiguringOwner && pendingRec) {
-        const mode: IntroMode | undefined = extra === "w" ? "work" : extra === "g" ? "general" : undefined;
+        const data = action === "cf" ? dataAccessOfCode(extra) : undefined;
+        // С136: the data access decides the introduction: only this chat — short, otherwise full with «Что я умею».
+        const mode: IntroMode | undefined = data ? (data === "chat" ? "general" : "work") : undefined;
         ctx.store.del(pendingGroupKey(ctx.bot, chat));
+        if (data) s = saveDataAccess(ctx.store, ctx.bot, chat, data, "владелец (карточка при добавлении)");
         if (mode) ctx.store.put(introModeKey(ctx.bot, chat), mode);
         markGroupAddedNotified(ctx, chat);
         await ctx.onApproveGroup?.(pendingRec, mode);
@@ -591,9 +626,7 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
       s = saveGroupSettings(ctx.store, ctx.bot, chat, { reply: s.reply === "mention" ? "auto" : "mention" });
     } else if (action === "co" && s.reply === "mention") {
       s = saveGroupSettings(ctx.store, ctx.bot, chat, { ownerNoMention: s.ownerNoMention !== true });
-    } else if (action === "ct") {
-      s = saveGroupSettings(ctx.store, ctx.bot, chat, { workingTools: !groupWorkingTools(s) });
-    }
+    }   // «ct» on a card sent before С136: the working tools now follow from the data access, so it only shows the settings.
     await show(compactGroupScreen(ctx, title, chat, s, { locked: lock }));
     await answer();
     return true;

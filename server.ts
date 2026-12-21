@@ -69,7 +69,7 @@ import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, saveGroupSettings,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, watchConsents } from "./consent";
 import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -942,10 +942,18 @@ export default async function plugin(bb: BbPluginApi) {
   async function readArchive(args:z.infer<typeof archiveToolInput>,threadId:string,signal:AbortSignal) {
       const owner=ownerId(),bot=botId();
       if (!owner || !bot || !archive) throw Error("archive_unavailable");
-      const conversation=await conversationOf(store,bb.sdk.threads,threadId,signal);
+      let conversation=await conversationOf(store,bb.sdk.threads,threadId,signal);
       if (!conversation) {
         const moved=await movedConversationOf(store,bb.sdk.threads,threadId,signal);
         throw Error(moved ? movedConversationRefusal(moved,movedTitle(moved.chatId)) : "telegram_conversation_required");
+      }
+      // С136: in a «своим — всё» chat a turn of one person with access reads what that person reads in his private chat —
+      // when another chat is named; an unnamed search stays in this chat.
+      const elsewhere=(args.chat!==undefined && args.chat.trim()!==String(conversation.kind==="group" ? conversation.chat : "")) ||
+        args.message?.chat!==undefined || args.file!==undefined;
+      if (elsewhere && conversation.kind==="group" && groupSettings(store,bot,conversation.chat)?.data==="insiders") {
+        const people=await insiderTurnPeople(threadId);
+        if (people?.length===1) conversation=people[0]===owner ? {kind:"owner"} : {kind:"person",subject:people[0]};
       }
       const {query,whereSearched}=archiveSearchScope(args,conversation);
       const singleChat=args.message ? (args.message.chat ?? (conversation.kind==="group" ? conversation.chat : conversation.kind==="person" ? conversation.subject : owner))
@@ -1457,6 +1465,21 @@ export default async function plugin(bb: BbPluginApi) {
   function answerTurnPeople(threadId:string,turnId:string,by:number) {
     const mixed=store.get<number>(turnMixedKey(threadId,turnId));
     return [...new Set([by,...store.get<number[]>(turnParticipantsKey(threadId,turnId)) ?? [],...(mixed===undefined ? [] : [mixed])])];
+  }
+  /**
+   * С136: the people of this group conversation's current turn when every one of them has access to the agent: their own
+   * message here or their answer to this conversation's question. A turn begun otherwise (a schedule, a notice) has none.
+   */
+  async function insiderTurnPeople(threadId:string) {
+    const owner=ownerId(),bot=botId(),caller=conversationOfThread(store,threadId);
+    if (!owner || !bot || caller?.kind!=="group" || groupOnModeration(store,bot,caller.chat)) return undefined;
+    const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
+    if (!started) return undefined;
+    const byMessage=turnStartedByMessage(store,threadId,started.id);
+    const answer=byMessage ? undefined : await answerOfTurn(threadId,started);
+    if (!byMessage && !answer) return undefined;
+    const people=answer ? answerTurnPeople(threadId,started.id,answer.by) : sendParticipants(store,threadId,started.id);
+    return people.length && people.every(id=>hasAccess(store,bot,owner,id)) ? people : undefined;
   }
   // С62: the person's conversation writes first after approval: a greeting, then the agent finds out what the person needs.
   async function greetPerson(subject:number,name:string,talkedBefore:boolean,late=false) {
@@ -2929,6 +2952,8 @@ export default async function plugin(bb: BbPluginApi) {
       },
       {name:"bind-schedule", summary:"Bind this schedule to the verified requester of the current Telegram turn",
         usage:"bb telegram-projects bind-schedule --automation <id>"},
+      {name:"check-data-access", summary:"Check whether this turn of a chat with outsiders may use data (people with access only)",
+        usage:"bb telegram-projects check-data-access"},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
         usage:"bb telegram-projects check-schedule-edit <id>"},
       {
@@ -2958,7 +2983,7 @@ export default async function plugin(bb: BbPluginApi) {
         const caller=ctx.threadId ? await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal).catch(()=>undefined) : "local";
         return waiting.command(caller,argv);
       }
-      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
+      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
           (ctx.threadId && (await sharedGroupThreads(store,bb.sdk.threads,[ctx.threadId])).has(ctx.threadId))))
         return {exitCode: 1, stderr: "bridge_admin_command_unavailable_in_group"};
       if(argv[0]==="message"){
@@ -3174,6 +3199,12 @@ export default async function plugin(bb: BbPluginApi) {
           }
           return {exitCode:1,stderr:String((error as Error).message)};
         }
+      }
+      if (argv[0]==="check-data-access") {
+        // С136, for the platform's guard: may this turn of a «своим — всё» chat use data (catalog, browser, knowledge)?
+        const denied={exitCode:1,stderr:"data_access_insiders_only: в этом чате данные подключений — только когда пишут люди с доступом к тебе. Ответь в общем виде или предложи спросить в личке."};
+        if (stateTransferBusy || !ctx.threadId || argv.length!==1) return denied;
+        return await insiderTurnPeople(ctx.threadId) ? {exitCode:0} : denied;
       }
       if (argv[0]==="check-schedule-edit") {
         const denied={exitCode:1,stderr:"schedule_edit_requester_required"};
@@ -4089,6 +4120,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (configuredBot) {
           if (cfg.installKind === "employee") preserveLegacyEmployeeGroups(store, configuredBot);
           backfillGroupWorkingTools(store, configuredBot);
+          backfillDataAccess(store, configuredBot);
         }
         store.put(agentBotsKey, String(cfg.agentBots ?? "").split(/[\s,]+/).map(Number).filter(n => Number.isSafeInteger(n) && n > 0));
         store.put("rights:agent-chain-limit", Math.max(1, Math.min(50, Number(cfg.agentChainLimit) || 12)));

@@ -29,7 +29,30 @@ export type GroupSettings = {
   ownerNoMention?: boolean;
   /** С66: the group's name in thread titles; empty — its Telegram title. */
   shortName?: string;
+  /** С136: which data the agent brings into this chat; working tools and memory follow from it. */
+  data?: DataAccess;
 };
+/**
+ * С136, one setting per chat (владелец, 21.12): «internal» — only our people, full context and tools;
+ * «insiders» — outsiders are there: people with access get everything, a turn with anyone else gets the general view;
+ * «chat» — outsiders are there: everyone, people with access too, gets only this chat's context.
+ */
+export type DataAccess = "internal" | "insiders" | "chat";
+export const DATA_ACCESS_LABEL: Record<DataAccess, string> = {
+  internal: "Только свои",
+  insiders: "Есть внешние: своим — всё",
+  chat: "Есть внешние: только этот чат",
+};
+export const DATA_ACCESS_HINT: Record<DataAccess, string> = {
+  internal: "внутренний чат: полный контекст и инструменты",
+  insiders: "люди с доступом получают всё, остальные — общий вид",
+  chat: "всем, даже своим, только контекст этого чата",
+};
+/** The settings that follow from the data access: the platform's guard reads the same fields. */
+export function dataAccessSettings(data: DataAccess): Partial<GroupSettings> {
+  return data === "internal" ? { data, workingTools: true }
+    : { data, workingTools: data === "insiders", memory: "separate" };
+}
 export type Person = { id: number; name: string };
 export type SenderRole = "access" | "member" | "none";
 export type PermissionMode = "accept-edits" | "auto" | "full";
@@ -180,6 +203,31 @@ export function backfillGroupWorkingTools(store: Store, bot: number): void {
   });
 }
 
+/**
+ * С136: a chat whose introduction was chosen in 0.9.97–0.9.100 gets the data access once: «Рабочий чат» — only our
+ * people, «Общий вид» — only this chat (in doubt, the stricter one). The owner changes it in «Поменять настройки».
+ */
+export function backfillDataAccess(store: Store, bot: number): void {
+  const marker = `rights:${bot}:data-access-defaults-written`;
+  store.atomic(() => {
+    if (store.get(marker)) return;
+    for (const {key, value} of store.list<string>(`presentation:mode:${bot}:`)) {
+      const chat = Number(key.slice(`presentation:mode:${bot}:`.length));
+      if (!Number.isSafeInteger(chat) || chat >= 0 || (value !== "work" && value !== "general")) continue;
+      if (groupSettings(store, bot, chat)?.data) continue;
+      saveDataAccess(store, bot, chat, value === "work" ? "internal" : "chat", "мост: вид чата, выбранный при добавлении");
+    }
+    store.put(marker, true);
+  });
+}
+
+/** The owner's own choice of a separate memory is kept: approving a person later does not bring the shared one back. */
+export function saveDataAccess(store: Store, bot: number, chat: number, data: DataAccess, by?: string) {
+  const next = saveGroupSettings(store, bot, chat, dataAccessSettings(data), by);
+  if (next.memory === "separate") markOwnerMemoryChoice(store, bot, chat, "separate");
+  return next;
+}
+
 export function saveGroupSettings(store: Store, bot: number, chat: number, change: Partial<Omit<GroupSettings, "version">>, by?: string) {
   const current = activeGroupSettings(store, bot, chat) ?? defaultGroupSettings();
   const next: GroupSettings = {
@@ -258,17 +306,27 @@ export function authorStatus(store: Store, bot: number, owner: number, sender: n
     : accessList(store, bot).some((p) => p.id === sender) ? "approved" : "member";
 }
 
-/** 21.12: the chat's kind the owner chose with a button when the agent was added (С113) comes with every turn. */
-const INTRO_MODE = {
-  work: "Вид этого чата (выбрал владелец при добавлении): рабочий чат. На «что ты умеешь» — полное представление и «Что я умею», если они есть.",
-  general: "Вид этого чата (выбрал владелец при добавлении): общий вид. О себе — коротко, без списка умений и без «Что я умею».",
-} as const;
+/** С136: the chat's data access chosen by the owner comes with every turn of the group and its subthreads. */
+const DATA_ACCESS_RULE: Record<DataAccess, string> = {
+  internal: "Доступ к данным в этом чате (выбрал владелец): «Только свои» — внутренний чат, полный контекст и инструменты. На «что ты умеешь» — полное представление и «Что я умею», если они есть.",
+  insiders: "Доступ к данным в этом чате (выбрал владелец): «Есть внешние: своим — всё». Если в этом ходе пишут только люди с доступом к тебе — им всё: данные подключений, поручения, инструменты, другие чаты; ответ видит весь чат, поэтому сведения, которые внешним видеть не стоит, сначала один раз уточни. Если пишет кто-то без доступа — общий вид: без данных подключений, других чатов и твоей личной памяти. На «что ты умеешь» — полное представление и «Что я умею», если они есть.",
+  chat: "Доступ к данным в этом чате (выбрал владелец): «Есть внешние: только этот чат». Всем, в том числе владельцу и людям с доступом, — только контекст этого чата: без данных подключений и каталога инструментов, без других чатов и твоей личной памяти; просят такое — скажи, что в этом чате это недоступно, и предложи спросить в личке. Поручения в рамках этого чата (обещания, сводка, сроки) выполняешь. О себе — коротко, без списка умений.",
+};
+const DATA_ACCESS_UNSET = "Доступ к данным в этом чате владелец не выбирал: суди по составу чата. Есть внешние люди или сомневаешься — данных подключений, других чатов и своей личной памяти здесь не выноси.";
+/** With outsiders in the chat, members get answers within this chat only. */
+const MEMBERS_EXTERNAL: Record<MembersMode, string> = {
+  silent: MEMBERS.silent,
+  read: "отвечаешь на вопросы в пределах этого чата; ничего не меняешь",
+  propose: "отвечаешь в пределах этого чата и можешь предложить действие; само действие выполняется только с согласия того, кто может тебе поручать",
+};
 
 export function rulesNote(args: { title: string; settings?: GroupSettings; role: SenderRole; senderName: string; status?: AuthorStatus;
-  mode?: "work" | "general" }) {
+  data?: DataAccess }) {
   const s = args.settings ?? defaultGroupSettings();
+  const data = args.data ?? s.data;
+  const members = data === "insiders" || data === "chat" ? MEMBERS_EXTERNAL : MEMBERS;
   const lines = [
-    `Правила группы «${args.title}»: обращаться к тебе могут ${WHO[s.who]}; отвечаешь ${REPLY[s.reply]}${s.reply === "mention" && s.ownerNoMention === true ? " (владелец обращается и без отметки)" : ""}; остальным участникам ${MEMBERS[s.members]}.`,
+    `Правила группы «${args.title}»: обращаться к тебе могут ${WHO[s.who]}; отвечаешь ${REPLY[s.reply]}${s.reply === "mention" && s.ownerNoMention === true ? " (владелец обращается и без отметки)" : ""}; остальным участникам ${members[s.members]}.`,
     s.zones.length
       ? `В этой группе можно рассказывать только о: ${s.zones.join(", ")}. Остальное здесь не обсуждай.`
       : "Темы для этой группы не отмечены: рассказывай только то, что относится к работе этой группы.",
@@ -280,7 +338,7 @@ export function rulesNote(args: { title: string; settings?: GroupSettings; role:
       : args.role === "access"
       ? `Пишет ${args.senderName} — ${args.status === "owner" ? "владелец" : args.status === "approved" ? "одобренный собеседник (личный доступ выдан владельцем)" : ""}${args.status && args.status !== "member" ? ", " : ""}может тебе поручать. Явная просьба сделать и ответить сюда — его решение, даже если группе это обычно не разрешено. Если ответ раскроет группе то, что ей обычно не показывают, один раз переспроси.`
       : `Пишет ${args.senderName} — участник без права поручать. Отвечай в пределах правил группы. Изменения в файлах и внешних сервисах для него возможны только с согласия того, кто может тебе поручать: система сама спросит согласие. Отказ значит, что согласия нет: его отклонили или никто не ответил вовремя. Тогда скажи, что изменение не сделано и нужна отмашка.`,
-    args.mode && INTRO_MODE[args.mode] ? INTRO_MODE[args.mode] : "",
+    data ? DATA_ACCESS_RULE[data] : DATA_ACCESS_UNSET,
     DISCLOSURE,
   ];
   return lines.filter(Boolean).join("\n");

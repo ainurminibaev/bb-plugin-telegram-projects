@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { localArtifacts, withoutArtifactLinks } from "../telegram-ux";
 import { routedCaption } from "../routed-message";
-import { rulesNote } from "../rights";
 
 const strip = (text: string) => withoutArtifactLinks(text, localArtifacts(text, {relative: true}));
 
@@ -21,11 +20,4 @@ test("an attached link inside a sentence keeps its words; a link on its own line
 test("a single file's caption keeps the words of a link inside a sentence", () => {
   const text = "Итоги недели — в [отчёте](/srv/example/outputs/report.pdf), главное: **сроки**.";
   assert.match(routedCaption(text, localArtifacts(text))!, /Итоги недели — в отчёте, главное: <b>сроки<\/b>\./);
-});
-
-test("the chat's kind chosen by the owner when the agent was added comes with every group turn", () => {
-  const base = {title: "Пример", role: "access" as const, senderName: "Владелец"};
-  assert.match(rulesNote({...base, mode: "work"}), /Вид этого чата \(выбрал владелец при добавлении\): рабочий чат/);
-  assert.match(rulesNote({...base, mode: "general"}), /Вид этого чата \(выбрал владелец при добавлении\): общий вид/);
-  assert.doesNotMatch(rulesNote(base), /Вид этого чата/, "not chosen — no line");
 });

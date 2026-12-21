@@ -109,7 +109,7 @@ test("membership-only legacy groups retain their old audience without sending an
   assert.deepEqual(preserveLegacyEmployeeGroups(store,BOT),[]);
 });
 
-test("working tools button stores both states and defaults follow the audience", async () => {
+test("the data access replaces the working tools switch; old groups keep their defaults", async () => {
   const store=memoryStore();
   const bot=201, owner=101, chat=-902, restricted=-903;
   store.put("rights:install-kind","employee");
@@ -122,17 +122,27 @@ test("working tools button stores both states and defaults follow the audience",
   store.put(`visibility:${bot}:group:${chat}`,{chat,title:"Demo",administrator:true,inviter:owner,event:1});
   const ctx: SetupContext={store,bot,owner,zones:[],role:"",
     tg:()=> (async (method: string, params: Record<string,unknown>)=>{if(method==="editMessageText") updates.push(params);return true;}) as Telegram};
-  const tap=(action:string)=>handleSetupUpdate(ctx,{callback_query:{id:"tap_demo",data:`rs:${action}:${chat}`,
+  const tap=(action:string,extra?:string)=>handleSetupUpdate(ctx,{callback_query:{id:"tap_demo",data:`rs:${action}:${chat}${extra ? ":"+extra : ""}`,
     from:{id:owner},message:{message_id:1,chat:{id:owner,type:"private"}}}});
-  const toolsLabel=()=>(updates.at(-1)?.reply_markup as {inline_keyboard: {callback_data?: string; text: string}[][]})
-    .inline_keyboard.flat().find(button=>button.callback_data===`rs:ct:${chat}`)?.text;
+  const buttons=()=>(updates.at(-1)?.reply_markup as {inline_keyboard: {callback_data?: string; text: string}[][]}).inline_keyboard.flat();
+  const dataLabel=()=>buttons().find(button=>button.callback_data===`rs:cx:${chat}`)?.text;
   await tap("ce");
-  assert.equal(toolsLabel(),"Рабочие инструменты: выкл");
+  assert.equal(dataLabel(),"Доступ к данным: не выбран ›");
+  assert.ok(!buttons().some(button=>button.callback_data===`rs:ct:${chat}`),"no separate working tools switch");
+  await tap("cx");
+  assert.deepEqual(buttons().map(button=>button.text),["Только свои","Есть внешние: своим — всё","Есть внешние: только этот чат","← Назад"]);
+  await tap("cy","c");
+  assert.deepEqual([groupSettings(store,bot,chat)?.data,groupSettings(store,bot,chat)?.workingTools,groupSettings(store,bot,chat)?.memory],["chat",false,"separate"]);
+  assert.equal(store.get(`gm:owner-choice:${bot}:${chat}`),"separate","approving a person later keeps this chat's own memory");
+  assert.equal(dataLabel(),"Доступ к данным: Есть внешние: только этот чат ›");
+  await tap("cx");
+  assert.equal(buttons()[2].text,"✅ Есть внешние: только этот чат");
+  await tap("cy","s");
+  assert.deepEqual([groupSettings(store,bot,chat)?.data,groupSettings(store,bot,chat)?.workingTools],["insiders",true]);
   await tap("ct");
-  assert.equal(groupSettings(store,bot,chat)?.workingTools,true);
-  assert.equal(toolsLabel(),"Рабочие инструменты: вкл");
-  await tap("ct");
-  assert.equal(groupSettings(store,bot,chat)?.workingTools,false);
+  assert.equal(groupSettings(store,bot,chat)?.workingTools,true,"a switch on an old card changes nothing now");
+  saveGroupSettings(store,bot,chat,{who:"access"});
+  assert.equal(groupSettings(store,bot,chat)?.workingTools,true,"the audience no longer moves tools chosen with the data access");
   saveGroupSettings(store,bot,restricted,{who:"all"});
   assert.equal(groupSettings(store,bot,restricted)?.workingTools,false,"changing audience updates a non-customized default");
 });
@@ -224,7 +234,7 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
   });
   assert.equal(approved.length, 0);
 
-  // 3. Owner clicks Одобрить -> moves to Step 2 ([Рабочий чат] [Общий вид] / [Поменять настройки]); group STILL NOT introduced yet!
+  // 3. Owner clicks Одобрить -> moves to Step 2 (the chat's data access, three values / [Поменять настройки]); group STILL NOT introduced yet!
   await handleSetupUpdate(ctx, {
     callback_query: {
       id: "cq_ok", data: `rs:ga:${CHAT_OK}`, from: { id: OWNER },
@@ -234,11 +244,12 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
   assert.equal(approved.length, 0, "group intro must wait until the owner chooses how I introduce myself");
   assert.equal(store.get<PendingGroupApproval>(pendingGroupKey(BOT, CHAT_OK))?.status, "configuring");
   const step2Edit = sent.filter((s) => s.method === "editMessageText").at(-1)!;
-  assert.match(String(step2Edit.params.text), /^Настройки группы «Склад»: отвечаю допущенным, по отметке\.\n\nКак мне представиться в группе\?/);
+  assert.match(String(step2Edit.params.text), /^Настройки группы «Склад»: отвечаю допущенным, по отметке\.\n\nКто в этом чате и какие данные мне здесь можно\?/);
+  // С136: one setting, three values, each on its own row.
   assert.deepEqual(((step2Edit.params.reply_markup as any).inline_keyboard as any[][]).map((r) => r.map((b) => b.text)),
-    [["Рабочий чат", "Общий вид"], ["Поменять настройки"]]);
+    [["Только свои"], ["Есть внешние: своим — всё"], ["Есть внешние: только этот чат"], ["Поменять настройки"]]);
 
-  // 4. Owner clicks Поменять -> toggles reply to auto -> Готово returns to the choice -> «Общий вид» binds/introduces
+  // 4. Owner clicks Поменять -> toggles reply to auto -> Готово returns to the choice -> «только этот чат» binds/introduces
   // the group in the short mode + final summary has [Поменять].
   await handleSetupUpdate(ctx, {
     callback_query: {
@@ -259,10 +270,10 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
     },
   });
   assert.equal(approved.length, 0, "Готово during the first setup returns to the choice of introduction");
-  assert.match(String(sent.filter((s) => s.method === "editMessageText").at(-1)!.params.text), /по смыслу\.\n\nКак мне представиться/);
+  assert.match(String(sent.filter((s) => s.method === "editMessageText").at(-1)!.params.text), /по смыслу\.\n\nКто в этом чате/);
   await handleSetupUpdate(ctx, {
     callback_query: {
-      id: "cq_general", data: `rs:cf:${CHAT_OK}:g`, from: { id: OWNER },
+      id: "cq_general", data: `rs:cf:${CHAT_OK}:c`, from: { id: OWNER },
       message: { message_id: 1, chat: { id: OWNER, type: "private" } },
     },
   });
@@ -272,7 +283,7 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
   assert.equal(approved[0].chat, CHAT_OK);
   assert.equal(store.get(pendingGroupKey(BOT, CHAT_OK)), undefined);
   const doneEdit = sent.filter((s) => s.method === "editMessageText").at(-1)!;
-  assert.equal(doneEdit.params.text, "Группа «Склад»: отвечаю допущенным, по смыслу.");
+  assert.equal(doneEdit.params.text, "Группа «Склад»: отвечаю допущенным, по смыслу; данные: «Есть внешние: только этот чат».");
   assert.deepEqual(((doneEdit.params.reply_markup as any).inline_keyboard[0] as any[]).map((b) => b.text), ["Поменять"]);
 
   // 5. Later reconfiguration via [Поменять] -> [Готово] updates settings WITHOUT re-introducing in the group.
@@ -290,16 +301,17 @@ test("Д1: group added by approved non-owner waits for owner approval; silent on
   });
   assert.equal(approved.length, 1, "reconfiguring later must not re-announce in the group");
 
-  // 6. Owner themselves adds bot to CHAT_OWN -> starts directly at Step 2, introduces on «Рабочий чат».
+  // 6. Owner themselves adds bot to CHAT_OWN -> starts directly at Step 2; «своим — всё» introduces in full.
   const CHAT_OWN = -100603;
   await requestGroupSetup(ctx, { chat: CHAT_OWN, title: "Офис", inviterId: OWNER, inviterName: "Владелец", date: 102, seesAll: true });
   const ownMsg = sent.filter((s) => s.method === "sendMessage").at(-1)!;
   assert.match(String(ownMsg.params.text), /^Настройки группы «Офис»: отвечаю допущенным, по отметке\./);
-  assert.deepEqual(((ownMsg.params.reply_markup as any).inline_keyboard[0] as any[]).map((b) => b.callback_data), [`rs:cf:${CHAT_OWN}:w`, `rs:cf:${CHAT_OWN}:g`]);
+  assert.deepEqual(((ownMsg.params.reply_markup as any).inline_keyboard as any[][]).slice(0, 3).map((r) => r[0].callback_data),
+    [`rs:cf:${CHAT_OWN}:i`, `rs:cf:${CHAT_OWN}:s`, `rs:cf:${CHAT_OWN}:c`]);
   assert.equal(approved.length, 1, "not introduced before the choice");
   await handleSetupUpdate(ctx, {
     callback_query: {
-      id: "cq_cf", data: `rs:cf:${CHAT_OWN}:w`, from: { id: OWNER },
+      id: "cq_cf", data: `rs:cf:${CHAT_OWN}:s`, from: { id: OWNER },
       message: { message_id: 3, chat: { id: OWNER, type: "private" } },
     },
   });

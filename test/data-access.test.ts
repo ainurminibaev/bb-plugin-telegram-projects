@@ -1,0 +1,97 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import plugin from "../server.ts";
+import { backfillDataAccess, DATA_ACCESS_LABEL, groupSettings, rulesNote, saveDataAccess, saveGroupSettings } from "../rights";
+import { dataAccessOfCode } from "../setup-screens";
+import type { Store } from "../model";
+
+function memoryStore(): Store {
+  const data = new Map<string, unknown>();
+  return {
+    get: <T>(key: string) => data.get(key) as T | undefined,
+    put: (key: string, value: unknown) => { data.set(key, value); },
+    del: (key: string) => { data.delete(key); },
+    list: <T>(prefix: string) => [...data].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: value as T })),
+    atomic: <T>(run: () => T) => run(),
+  } as unknown as Store;
+}
+
+// С136 (владелец, 21.12): one setting per chat — which data the agent brings into it.
+test("the chat's data access comes with every group turn, and unset means judging by who is there", () => {
+  const base = { title: "Пример", role: "access" as const, senderName: "Владелец" };
+  const settings = { version: 1, who: "all" as const, reply: "mention" as const, members: "read" as const, zones: [], note: "" };
+  assert.match(rulesNote({ ...base, settings: { ...settings, data: "internal" } }), /«Только свои» — внутренний чат, полный контекст и инструменты/);
+  const insiders = rulesNote({ ...base, settings: { ...settings, data: "insiders" } });
+  assert.match(insiders, /«Есть внешние: своим — всё»\. Если в этом ходе пишут только люди с доступом к тебе — им всё/);
+  assert.match(insiders, /полное представление и «Что я умею»/, "people with access see the full introduction");
+  const chat = rulesNote({ ...base, settings: { ...settings, data: "chat" } });
+  assert.match(chat, /Всем, в том числе владельцу и людям с доступом, — только контекст этого чата/);
+  assert.match(chat, /Поручения в рамках этого чата \(обещания, сводка, сроки\) выполняешь/);
+  assert.match(chat, /остальным участникам отвечаешь на вопросы в пределах этого чата; ничего не меняешь/, "members get no data from connections");
+  assert.doesNotMatch(chat, /в своих подключениях/);
+  assert.match(rulesNote({ ...base, settings }), /владелец не выбирал: суди по составу чата\. Есть внешние люди или сомневаешься — данных подключений/);
+  assert.match(rulesNote({ ...base, settings }), /сам смотришь данные в своих подключениях/, "an internal or unset chat keeps the members' rule");
+});
+
+test("the three values fit a phone's button row; a card sent before them still works", () => {
+  for (const label of Object.values(DATA_ACCESS_LABEL)) assert.ok(label.length <= 30, label);
+  assert.deepEqual(["i", "s", "c", "w", "g", "x"].map(dataAccessOfCode), ["internal", "insiders", "chat", "internal", "chat", undefined]);
+});
+
+test("a chat's introduction chosen in 0.9.97–0.9.100 becomes its data access once, the stricter one for the general view", () => {
+  const store = memoryStore(), bot = 201;
+  store.put("rights:install-kind", "employee");
+  store.put(`presentation:mode:${bot}:-901`, "work");
+  store.put(`presentation:mode:${bot}:-902`, "general");
+  store.put(`presentation:mode:${bot}:-903`, "general");
+  saveDataAccess(store, bot, -903, "insiders");
+  backfillDataAccess(store, bot);
+  assert.deepEqual([-901, -902, -903].map((chat) => groupSettings(store, bot, chat)?.data), ["internal", "chat", "insiders"]);
+  assert.deepEqual([groupSettings(store, bot, -902)?.workingTools, groupSettings(store, bot, -902)?.memory], [false, "separate"],
+    "the fields the platform's older guard reads close the catalog too");
+  saveDataAccess(store, bot, -902, "internal");
+  backfillDataAccess(store, bot);
+  assert.equal(groupSettings(store, bot, -902)?.data, "internal", "runs once: the owner's later choice stays");
+  saveGroupSettings(store, bot, -901, { who: "access" });
+  assert.equal(groupSettings(store, bot, -901)?.workingTools, true);
+});
+
+test("check-data-access lets a turn use data only when everyone writing in it has access", async () => {
+  const thread = "thr_group_fixture", projectId = "proj_fixture", bot = 201, owner = 101, approved = 102, stranger = 104, chat = -902;
+  let events: any[] = [];
+  const { bb, harness } = createFakePluginHost({ pluginId: "telegram-projects", settings: { enabled: false },
+    sdk: { threads: { get: async () => ({ projectId }), events: { list: async ({ types, order, limit, afterSeq, beforeSeq }: any) => events
+      .filter(e => types.includes(e.type) && (afterSeq === undefined || e.seq > Number(afterSeq)) && (beforeSeq === undefined || e.seq < Number(beforeSeq)))
+      .sort((a, b) => order === "asc" ? a.seq - b.seq : b.seq - a.seq).slice(0, Number(limit)) } } } } as any);
+  try {
+    await plugin(bb);
+    const db = bb.storage.database(), write = db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put = (key: string, value: unknown) => write.run(key, JSON.stringify(value));
+    put("bot:id", bot); put("owner:id", owner);
+    put(`rights:${bot}:access`, [{ id: approved, name: "A" }]);
+    put(`group:thread:${thread}`, `group:policy:${chat}:0`);
+    put(`group:policy:${chat}:0`, { threadId: thread, chatId: chat, topicId: 0, botId: bot });
+    const check = async () => (await harness.behavior.runCli(["check-data-access"], { threadId: thread, projectId } as any));
+    const turn = (turnId: string, update: number | undefined) => {
+      events = [{ seq: 1, type: "client/turn/requested", data: { requestId: "req_" + turnId } },
+        { seq: 2, type: "turn/started", scope: { kind: "turn", turnId }, createdAt: 100 },
+        { seq: 3, type: "turn/input/accepted", scope: { kind: "turn", turnId }, data: { clientRequestId: "req_" + turnId } }];
+      if (update === undefined) return;
+      put(`reply:turn:${JSON.stringify([thread, turnId])}`, { requestIds: ["req_" + turnId] });
+      put(`reply:request:${JSON.stringify([thread, "req_" + turnId])}`, { kind: "telegram", chatId: chat, topicId: 0, updateId: update, messageId: update });
+    };
+    turn("turn_approved", 7001);
+    put(`group:turn-author:${thread}:7001`, approved);
+    assert.equal((await check()).exitCode, 0, "a person with access wrote");
+    put(`group:turn-participants:${thread}:turn_approved`, [stranger]);
+    const mixed = await check();
+    assert.equal(mixed.exitCode, 1, "someone without access joined the turn");
+    assert.match(String(mixed.stderr), /только когда пишут люди с доступом/);
+    turn("turn_stranger", 7002);
+    put(`group:turn-author:${thread}:7002`, stranger);
+    assert.equal((await check()).exitCode, 1, "a person without access wrote");
+    turn("turn_schedule", undefined);
+    assert.equal((await check()).exitCode, 1, "a turn no person started (a schedule, a notice) brings no data into a chat with outsiders");
+  } finally { await harness.lifecycle.dispose(); }
+});
