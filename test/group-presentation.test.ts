@@ -85,6 +85,9 @@ test("С113: a text over the limit or a file that is not a PDF is not used", () 
 test("С113: how to reach me — only when people cannot just write in the group", () => {
   assert.equal(howToReachLine({ seesAll: true, reply: "auto", botUsername: "demobot" }), undefined);
   assert.equal(howToReachLine({ seesAll: true, reply: "mention", botUsername: "demobot" }), "Чтобы обратиться ко мне здесь, отметьте @demobot или ответьте на моё сообщение.");
+  // The group's name for the agent: people address it by the name, as they do in this group.
+  assert.equal(howToReachLine({ seesAll: true, reply: "mention", botUsername: "demobot", addressName: "Анна" }), "Чтобы обратиться ко мне здесь, напишите «Анна, …» или ответьте на моё сообщение.");
+  assert.match(howToReachLine({ seesAll: false, reply: "mention", botUsername: "demobot", addressName: "Анна" })!, /ответьте на это сообщение/);
 });
 
 test("С113: «Что я умею» — anyone who taps gets the PDF in the chat, as a reply to the introduction; a repeat within a minute is told it is above", async () => {

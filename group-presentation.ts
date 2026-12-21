@@ -65,11 +65,14 @@ export function presentationPdf(dir: string | undefined): OutboundFile | undefin
 
 export const whatICanMarkup = () => ({inline_keyboard: [[{text: "Что я умею", callback_data: WHAT_I_CAN_DATA}]]});
 
-/** One line on how to reach the agent here, when people cannot just write: privacy mode, or answers only on a mention. */
-export function howToReachLine(a: {seesAll: boolean; reply: "mention" | "auto"; botUsername?: string}) {
+/** One line on how to reach the agent here, when people cannot just write: privacy mode, or answers only on a mention
+ * (by the name set for the group — «Валя, …» — when there is one). */
+export function howToReachLine(a: {seesAll: boolean; reply: "mention" | "auto"; botUsername?: string; addressName?: string}) {
   const bot = a.botUsername ? "@" + a.botUsername : undefined;
   if (!a.seesAll) return `Чтобы обратиться ко мне здесь, ответьте на это сообщение${bot ? ` или напишите /ask${bot} и вопрос` : ""}.`;
-  if (a.reply === "mention") return `Чтобы обратиться ко мне здесь, ${bot ? `отметьте ${bot} или ` : ""}ответьте на моё сообщение.`;
+  if (a.reply === "mention") return a.addressName
+    ? `Чтобы обратиться ко мне здесь, напишите «${a.addressName}, …» или ответьте на моё сообщение.`
+    : `Чтобы обратиться ко мне здесь, ${bot ? `отметьте ${bot} или ` : ""}ответьте на моё сообщение.`;
   return undefined;
 }
 
@@ -78,7 +81,7 @@ export function howToReachLine(a: {seesAll: boolean; reply: "mention" | "auto"; 
  * the PDF is there. Returns the message ids, or undefined when the employee has no text for this mode (the caller falls back).
  */
 export async function sendPresentation(tg: Telegram, a: {chatId: number; dir: string | undefined; mode: IntroMode;
-  seesAll: boolean; reply: "mention" | "auto"; botUsername?: string}) {
+  seesAll: boolean; reply: "mention" | "auto"; botUsername?: string; addressName?: string}) {
   const text = presentationText(a.dir, a.mode);
   if (!text) return undefined;
   const how = howToReachLine(a);

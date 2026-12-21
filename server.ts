@@ -861,7 +861,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (await bindConversation(privateOwner, privateBot, {
       chatId: info.chat, topicId: 0, title: info.title, acceptAfterSecond: info.date || undefined,
     }, signal).catch(() => false)) {
-      const policy = store.get<{ threadId?: string; revision?: string }>(`group:policy:${info.chat}:0`);
+      const policy = store.get<{ threadId?: string; revision?: string; addressName?: string }>(`group:policy:${info.chat}:0`);
       const s = activeGroupSettings(store, privateBot, info.chat) ?? defaultGroupSettings();
       // С113: the employee's own introduction for the chosen mode goes as is, with «Что я умею»; without it — its own words.
       const introKey = `group:introduced:${privateBot}:${info.chat}`;
@@ -869,7 +869,7 @@ export default async function plugin(bb: BbPluginApi) {
         const cfg = await settings.get();
         const sent = await sendPresentation(telegram(botToken, signal, 30_000, () => info.chat, apiRoot), {
           chatId: info.chat, dir: String(cfg.presentationDir ?? ""), mode, seesAll: info.seesAll, reply: s.reply,
-          botUsername: store.get<string>("bot:username"),
+          botUsername: store.get<string>("bot:username"), addressName: policy.addressName,
         }).catch(() => undefined);
         if (sent?.length) {
           store.put(introKey, Date.now());
@@ -880,7 +880,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (policy?.threadId && startAddedIntroduction(store, {
         chatId: info.chat, threadId: policy.threadId, bot: privateBot, owner: privateOwner,
         revision: policy.revision, title: info.title, botUsername: store.get<string>("bot:username"), reply: s.reply,
-        inviterName: info.inviterName, seesAll: info.seesAll, mode,
+        inviterName: info.inviterName, seesAll: info.seesAll, mode, addressName: policy.addressName,
       })) {
         store.put(`rights:${privateBot}:announced:${info.chat}`, Date.now());
       }
