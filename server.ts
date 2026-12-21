@@ -14,6 +14,7 @@ import {handleDelegatedForumCommand} from "./forum-delegation";
 import {applyForumTopicChange,handleOwnerForumCommand,missingRightRefusal} from "./forum-commands";
 import {ReplyRoutes} from "./reply-routing";
 import {sendParticipants,authorOfTurn,starterOfTurn,turnStartedByMessage,turnMixedKey,turnParticipantsKey,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
+import {placeOf,turnAuthorOf} from "./turn-author";
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
@@ -2262,6 +2263,31 @@ export default async function plugin(bb: BbPluginApi) {
           return text ? [{date:row.date,speaker:row.authorId===bot ? "assistant" : (row.author || "participant").slice(0,100),text:text.slice(0,1000)}] : [];
         });
       return {scope:createHash("sha256").update(JSON.stringify([bot,scope.chat,scope.topic,scope.revision])).digest("hex"),rows};
+    },
+  }, {experimental_discoverable:false});
+  // С26: the platform's «и впредь» permissions take the author of the turn from here, never from the agent.
+  bb.rpc.register(defineRpcContract({
+    turnAuthor: {
+      input:z.object({threadId:z.string().min(1)}).strict(),
+      output:z.object({by:z.number(),role:z.enum(["owner","access","member"]),place:z.string()}).nullable(),
+    },
+  }), {
+    turnAuthor: async ({threadId},ctx) => {
+      if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
+        throw Error("personal_assistant_plugin_required");
+      const owner=ownerId(),bot=botId();
+      if (stateTransferBusy || !owner || !bot) return null;
+      const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
+      const caller=conversationOfThread(store,threadId);
+      if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return null;
+      // Same as check-schedule-edit: a person's own message here, or their answer to this conversation's question.
+      const byMessage=turnStartedByMessage(store,threadId,started.id);
+      const answer=byMessage ? undefined : await answerOfTurn(threadId,started);
+      if (!byMessage && !answer) return null;
+      const people=answer ? answerTurnPeople(threadId,started.id,answer.by)
+        : sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
+      if (ownerId()!==owner || botId()!==bot || stateTransferBusy) return null;
+      return turnAuthorOf(people,owner,id=>hasAccess(store,bot,owner,id),placeOf(store,threadId,caller,owner));
     },
   }, {experimental_discoverable:false});
   bb.rpc.register(rpcContract, {
