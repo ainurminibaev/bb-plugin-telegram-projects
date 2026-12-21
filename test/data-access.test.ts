@@ -105,3 +105,28 @@ test("check-data-access lets a turn use data only when everyone writing in it ha
     }
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test("a served group with no data access value gets one card with the three values in the owner's private chat", async () => {
+  const { askMissingDataAccess } = await import("../setup-screens");
+  const rows = new Map<string, any>(), BOT = 5, OWNER = 7;
+  const store = { get: <T>(k: string) => rows.get(k) as T, put: (k: string, v: unknown) => { rows.set(k, v); }, del: (k: string) => { rows.delete(k); },
+    list: <T>(p: string) => [...rows].filter(([k]) => k.startsWith(p)).map(([key, value]) => ({ key, value: value as T })), atomic: (f: () => void) => f() };
+  const group = (chat: number, title: string, settings: object | undefined, bound = true) => {
+    store.put(`visibility:${BOT}:group:${chat}`, { chat, title, administrator: true, inviter: OWNER, event: 1 });
+    if (settings) store.put(`rights:${BOT}:group:${chat}`, { version: 8, who: "access", reply: "mention", members: "silent", zones: [], note: "", ...settings });
+    if (bound) store.put(`group:policy:${chat}:0`, { threadId: "thr_" + -chat, chatId: chat, topicId: 0, botId: BOT });
+  };
+  group(-901, "Руководители", { workingTools: true });
+  group(-902, "Поставщики", { workingTools: true });
+  group(-903, "Уже выбрано", { data: "chat", workingTools: false });
+  group(-904, "Не привязана", { workingTools: true }, false);
+  const sent: any[] = [];
+  const tg = () => (async (method: string, p: any) => { sent.push({ method, ...p }); return { message_id: sent.length }; }) as any;
+  const ctx = { store: store as any, bot: BOT, owner: OWNER, botUsername: "helper_bot", tg, zones: [], role: "Помощник", sdk: {} as any };
+  await askMissingDataAccess(ctx as any);
+  assert.deepEqual(sent.map((m) => m.text.match(/«(.+?)»/)?.[1]).sort(), ["Поставщики", "Руководители"], "only served groups without a value");
+  assert.ok(sent.every((m) => m.chat_id === OWNER));
+  assert.deepEqual(sent.find((m) => m.text.includes("Руководители")).reply_markup.inline_keyboard.slice(0, 3).map((r: any) => r[0].callback_data), ["rs:cy:-901:i", "rs:cy:-901:s", "rs:cy:-901:c"]);
+  await askMissingDataAccess(ctx as any);
+  assert.equal(sent.length, 2, "asked once per group");
+});

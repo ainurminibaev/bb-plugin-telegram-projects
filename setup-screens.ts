@@ -7,7 +7,7 @@ import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
 import { introModeKey, type IntroMode } from "./group-presentation";
 import {
-  accessList, activeGroupSettings, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT,
+  accessList, activeGroupSettings, groupOnModeration, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT,
   pendingGroupKey, type GroupSettings, type MembersMode, type DataAccess,
 } from "./rights";
 
@@ -357,14 +357,41 @@ export async function notifyGroupsAdded(ctx: SetupContext) {
     if (!visible)
       lines.push("Чтобы я видел обсуждение, а не только обращения ко мне, сделайте меня администратором группы.");
     if (!rights.ok && !rights.error && rights.hint) lines.push(rights.hint);
+    // С136: no data access value yet — the three values on this same notice, so the owner is not asked twice.
+    const choose = s.data ? [] : dataAccessScreen(g.title, g.chat, s).reply_markup.inline_keyboard.slice(0, 3);
+    if (choose.length) lines.push("Доступ к данным в этом чате:", ...dataAccessLines());
     try {
-      await ctx.tg(recipient)("sendMessage", { chat_id: recipient, text: lines.join("\n"), reply_markup: { inline_keyboard: [[
+      await ctx.tg(recipient)("sendMessage", { chat_id: recipient, text: lines.join("\n"), reply_markup: { inline_keyboard: [...choose, [
         { text: "Поменять", callback_data: "rs:ce:" + g.chat },
       ]] } });
       ctx.store.put(key, signature);
+      if (choose.length) ctx.store.put(`rights:${ctx.bot}:data-asked:${g.chat}`, Date.now());
     } catch { continue; /* retried on the next pass */ }
     // Only a group the bot has just joined: an update never posts into an existing group.
     if (visible) await announceInGroup(ctx, g.chat, s);
+  }
+  await askMissingDataAccess(ctx);
+}
+
+/**
+ * С136: a group served before the data access setting existed, with no value carried over (its introduction was never
+ * chosen), gets one card in the owner's private chat with the three values. Asked once per group; the owner may also
+ * leave it — the agent then judges by who is in the chat, and in doubt brings no data.
+ */
+export async function askMissingDataAccess(ctx: SetupContext) {
+  for (const g of memberships(ctx.store, ctx.bot)) {
+    const asked = `rights:${ctx.bot}:data-asked:${g.chat}`;
+    if (ctx.store.get(asked) || ctx.store.get(pendingGroupKey(ctx.bot, g.chat)) || groupOnModeration(ctx.store, ctx.bot, g.chat)) continue;
+    const s = activeGroupSettings(ctx.store, ctx.bot, g.chat);
+    const bound = ctx.store.list<GroupTopicPolicy>(`group:policy:${g.chat}:`).some((p) => p.value.botId === ctx.bot);
+    if (!s || s.data || !bound) continue;
+    const screen = dataAccessScreen(g.title, g.chat, s);
+    try {
+      await ctx.tg(ctx.owner)("sendMessage", { chat_id: ctx.owner, reply_markup: screen.reply_markup,
+        text: [`В группе «${g.title}» не выбран доступ к данным. Кто в этом чате и какие данные мне здесь можно?`,
+          ...dataAccessLines(), "Пока не выбрано — сужу по составу чата и при сомнении не выношу данные."].join("\n") });
+      ctx.store.put(asked, Date.now());
+    } catch { /* retried on the next pass */ }
   }
 }
 

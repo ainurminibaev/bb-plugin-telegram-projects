@@ -143,7 +143,9 @@ test("the owner is told once, in plain words, what happens if nothing is changed
   assert.equal(notes[0].chat_id,OWNER,"the inviter cannot give tasks, so the owner is told");
   assert.match(notes[0].text,/^Подключился к «Склад»: отвечаю только вам, когда меня отметят или ответят мне; память только этой группы\./);
   assert.match(notes[0].text,/сделайте меня администратором группы/);
-  assert.deepEqual(notes[0].reply_markup.inline_keyboard[0].map((b:any)=>b.text),["Поменять"]);
+  assert.deepEqual(notes[0].reply_markup.inline_keyboard.map((r:any)=>r[0].text),
+    ["Только свои","Есть внешние: своим — всё","Есть внешние: только этот чат","Поменять"],"С136: the data access is chosen on the same notice");
+  assert.match(notes[0].text,/Доступ к данным в этом чате:/);
 });
 
 test("the welcome tells the owner what to do next",()=>{
