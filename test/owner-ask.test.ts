@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {takeChatLines, acceptOwnerAskCallback, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage} from "../owner-ask";
+import {takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage} from "../owner-ask";
 import {ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
 
@@ -136,4 +136,55 @@ test("С83: a question posted into the topic the work came from is answered ther
 test("a long owner question keeps its final paragraph", () => {
   const body = "Проверить макет?\n".repeat(300) + "Последний вопрос?";
   assert.ok(ownerQuestion({store: {} as never, bot: 71, owner: 72, place: "группы", body}).includes(body));
+});
+
+test("С137: a button answer gets «Принято, делаю» / «Понял, не делаю» at once and the agent's outcome under the question", async () => {
+  const s = memory();
+  s.put("group:policy:-1001:68", {threadId: "thr_group", botId: BOT});
+  const yes = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, "Разрешите перенести проверку на 22.12 09:30?");
+  const no = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, "Разрешите удалить старую тему?");
+  const calls: any[] = [];
+  const tg = (async (method: string, body: any) => { calls.push([method, body]); return {}; }) as any;
+  const deliver = async () => true;
+  const press = (data: string, message: number) => acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver},
+    {callback_query: {id: "c", from: {id: OWNER}, data, message: {message_id: message, chat: {id: OWNER}}}});
+  const replies = () => calls.filter(([m]) => m === "sendMessage").map(([, b]) => [b.reply_parameters?.message_id, b.text]);
+  await press(`oa:y:${yes.id}`, 9);
+  await press(`oa:n:${no.id}`, 10);
+  assert.deepEqual(replies(), [[9, ACKNOWLEDGED["да"]], [10, ACKNOWLEDGED["нет"]]], "said at once, under each question");
+  assert.match(answerOutcomeLine("да", "button"), /ask-outcome --done/);
+  assert.match(answerOutcomeLine("нет", "button"), /ask-outcome --next/);
+  assert.equal(answerOutcomeLine("да", "text"), "", "a written answer has no card to answer under");
+  // The latest answered question of the asking conversation takes the outcome; then the earlier one.
+  const latest = openCardOfThread(s as never, BOT, "thr_group")!;
+  assert.equal(latest.message, 10);
+  await postOutcome(s as never, BOT, () => tg, latest, "next", "сообщу Виктору, что тема остаётся");
+  const first = openCardOfThread(s as never, BOT, "thr_group")!;
+  assert.equal(first.message, 9);
+  await postOutcome(s as never, BOT, () => tg, first, "done", "Готово: перенёс на 22.12 09:30 и включил");
+  assert.deepEqual(replies().slice(2), [[10, "Дальше: сообщу Виктору, что тема остаётся"], [9, "Готово: перенёс на 22.12 09:30 и включил"]]);
+  assert.equal(openCardOfThread(s as never, BOT, "thr_group"), undefined, "one outcome per question");
+  assert.equal(openCardOfThread(s as never, BOT, "thr_other"), undefined, "another conversation never answers under it");
+});
+
+test("С137: a «да» whose turn ended without an outcome gets the bridge's line once; «нет» and a turn still running do not", async () => {
+  const s = memory();
+  s.put("group:policy:-1001:68", {threadId: "thr_group", botId: BOT});
+  const calls: any[] = [];
+  const tg = (async (method: string, body: any) => { calls.push([method, body]); return {}; }) as any;
+  const asks = ["Разрешите создать задачу?", "Разрешите удалить тему?"].map(q => rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, q));
+  for (const [i, a] of asks.entries())
+    await acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver: async () => true},
+      {callback_query: {id: "c", from: {id: OWNER}, data: `oa:${i ? "n" : "y"}:${a.id}`, message: {message_id: 20 + i, chat: {id: OWNER}}}});
+  calls.length = 0;
+  let idle = false;
+  const later = Date.now() + 120_000;
+  await sweepOutcomes(s as never, BOT, () => tg, async () => idle, later);
+  assert.equal(calls.length, 0, "the answer turn is still running");
+  await sweepOutcomes(s as never, BOT, () => tg, async () => true, Date.now());
+  assert.equal(calls.length, 0, "not within the first minute");
+  idle = true;
+  await sweepOutcomes(s as never, BOT, () => tg, async () => idle, later);
+  await sweepOutcomes(s as never, BOT, () => tg, async () => idle, later);
+  assert.deepEqual(calls.map(([, b]) => [b.reply_parameters.message_id, b.text]), [[20, NO_OUTCOME]], "once, only under the «да»");
 });

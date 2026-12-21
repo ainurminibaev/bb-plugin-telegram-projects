@@ -105,6 +105,8 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
     return true;
   }
   const ok = await d.deliver(ask, answer, "button").catch(() => false);
+  // С137: no silence after the owner's answer — the bridge says at once under the question that it was taken.
+  if (ok) await acknowledgeAnswer(d.store, d.bot, ask, answer, cq.message, tgHere);
   // Case 35 (0.9.77): the card and its button answer stay in this chat's own conversation as ordinary lines — the next
   // turn of the owner's chat sees «there was a question …; the owner answered …», nothing is wiped or substituted.
   if (ok && chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил кнопкой: «${answer}»`);
@@ -114,13 +116,22 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
   return true;
 }
 
+/** С137: what the agent does with the outcome of a button answer (none for a text answer). */
+export function answerOutcomeLine(answer: string, via: "button" | "text") {
+  return via !== "button" ? "" : answer === "да"
+    ? "Под вопросом у ответившего мост уже написал «Принято, делаю». Когда сделаешь — итог туда же: `bb telegram-projects ask-outcome --done \"что сделано\"`; не вышло — `--failed \"что не вышло, пробую иначе / что нужно от него\"`. Без итога мост сам напишет там «Не вышло: агент не сообщил итог»."
+    : answer === "нет" ? "Под вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: `bb telegram-projects ask-outcome --next \"другой путь или сообщу просившему\"`." : "";
+}
+
 /** The answer as a turn of the asking conversation: it continues the work and reports where the request was made. */
 export function answerTurnText(ask: Ask, answer: string, via: "button" | "text", who = "Владелец") {
+  const outcome = answerOutcomeLine(answer, via);
   return [
     `[Мост Telegram] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой в Telegram" : "в своей личке"}: «${answer}».`,
     `Вопрос был: «${ask.question.slice(0, 400)}».`,
     `Это ответ ${who === "Владелец" ? "самого владельца" : "этого человека"}. Продолжи дело по нему; твой ответ уйдёт сюда сам, под исходной просьбой — одним сообщением человеку: что решено и что сделано.`,
-  ].join("\n");
+    outcome,
+  ].filter(Boolean).join("\n");
 }
 
 /**
@@ -174,4 +185,73 @@ export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: A
     kind: "group", chatId: ask.origin.chat, topicId: ask.origin.topic, senderId: sender.id, senderName: sender.name,
     threadId: policy.threadId, messageId: ask.replyTo, updateId, text}});
   return true;
+}
+
+/**
+ * С137: the owner's button answer to an agent's question gets a line under the question at once — «Принято, делаю» or
+ * «Понял, не делаю» — and later, there too, the agent's outcome (`bb telegram-projects ask-outcome`): «Готово: …»,
+ * «Не вышло: …» or, after «нет», what comes next. A «да» whose turn ended without an outcome gets the bridge's own line.
+ */
+export type AnswerCard = {ask: string; chat: number; message: number; topic?: number; answer: "да" | "нет"; thread?: string;
+  at: number; outcome?: number};
+const CARD_DAYS = 2;
+const cardKey = (bot: number, ask: string) => `ask:card:${bot}:${ask}`;
+export const ACKNOWLEDGED = {да: "Принято, делаю.", нет: "Понял, не делаю."} as const;
+export const OUTCOME = {done: "Готово", failed: "Не вышло", next: "Дальше"} as const;
+export const NO_OUTCOME = "Не вышло: агент не сообщил итог. Спросите его там, где просили.";
+
+/** The conversation that asked and gets the answer as a turn. */
+export function askingThread(store: Store, ask: Ask) {
+  return ask.originThread ?? store.get<{threadId?: string}>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
+}
+
+async function acknowledgeAnswer(store: Store, bot: number, ask: Ask, answer: string, message: any, tg: Telegram) {
+  if (answer !== "да" && answer !== "нет") return;
+  const chat = Number(message?.chat?.id), id = Number(message?.message_id);
+  if (!Number.isSafeInteger(chat) || !Number.isSafeInteger(id)) return;
+  const topic = message.is_topic_message && Number.isSafeInteger(message.message_thread_id) ? message.message_thread_id as number : undefined;
+  const now = Date.now();
+  for (const {key, value} of store.list<AnswerCard>(`ask:card:${bot}:`))
+    if (!(now - value.at < CARD_DAYS * 86400_000)) store.del(key);
+  store.put(cardKey(bot, ask.id), {ask: ask.id, chat, message: id, ...(topic && {topic}), answer, thread: askingThread(store, ask), at: now} satisfies AnswerCard);
+  await replyUnder(tg, {chat, message: id, topic}, ACKNOWLEDGED[answer]).catch(() => {});
+}
+
+function replyUnder(tg: Telegram, card: {chat: number; message: number; topic?: number}, text: string) {
+  return tg("sendMessage", {chat_id: card.chat, ...(card.topic && {message_thread_id: card.topic}),
+    reply_parameters: {message_id: card.message, allow_sending_without_reply: true}, text});
+}
+
+/** The latest answered question of this conversation still without an outcome. */
+export function openCardOfThread(store: Store, bot: number, thread: string) {
+  const now = Date.now();
+  return store.list<AnswerCard>(`ask:card:${bot}:`).map(r => r.value)
+    .filter(c => c.thread === thread && c.outcome === undefined && now - c.at < CARD_DAYS * 86400_000)
+    .sort((a, b) => b.at - a.at || b.message - a.message)[0];
+}
+
+/** The agent's outcome under the owner's question; the card is closed for further outcomes. */
+export async function postOutcome(store: Store, bot: number, tg: (chat: number) => Telegram, card: AnswerCard,
+  kind: keyof typeof OUTCOME, text: string) {
+  const body = text.trim().replace(/^(готово|не вышло|дальше)\s*[:—-]\s*/iu, "");
+  const line = `${OUTCOME[kind]}: ${body}`.slice(0, 1000);
+  await replyUnder(tg(card.chat), card, line);
+  store.put(cardKey(bot, card.ask), {...card, outcome: Date.now()} satisfies AnswerCard);
+  return line;
+}
+
+/**
+ * A «да» whose conversation has finished its turn after the answer, with nothing in its queue, and no outcome: the
+ * bridge says so under the question, once. `idleAfter` tells whether the thread finished a turn after a moment and
+ * is idle now.
+ */
+export async function sweepOutcomes(store: Store, bot: number, tg: (chat: number) => Telegram,
+  idleAfter: (thread: string, since: number) => Promise<boolean>, now = Date.now()) {
+  for (const {key, value: card} of store.list<AnswerCard>(`ask:card:${bot}:`)) {
+    if (!(now - card.at < CARD_DAYS * 86400_000)) { store.del(key); continue; }
+    if (card.outcome !== undefined || card.answer !== "да" || !card.thread || now - card.at < 60_000) continue;
+    if (!await idleAfter(card.thread, card.at).catch(() => false)) continue;
+    store.put(key, {...card, outcome: now} satisfies AnswerCard);
+    await replyUnder(tg(card.chat), card, NO_OUTCOME).catch(() => {});
+  }
 }

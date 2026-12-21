@@ -25,7 +25,7 @@ import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOu
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum} from "./media-album";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {acceptOwnerAskCallback,answerMarkerText,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
+import {acceptOwnerAskCallback,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -1429,7 +1429,8 @@ export default async function plugin(bb: BbPluginApi) {
     // П28: an ordinary thread asked — the answer comes to it as a turn.
     if (ask.originThread) {
       await bb.sdk.threads.send({threadId:ask.originThread,mode:"queue-if-active",input:[{type:"text",mentions:[],
-        text:answerTurnText(ask,answer.trim(),via,who).split("\n").slice(0,2).join("\n")+"\nЭто ответ самого владельца. Продолжи дело по нему."}]});
+        text:[...answerTurnText(ask,answer.trim(),via,who).split("\n").slice(0,2),"Это ответ самого владельца. Продолжи дело по нему.",
+          answerOutcomeLine(answer.trim(),via)].filter(Boolean).join("\n")}]});
       closeAsk(store,bot,ask.id);
       return true;
     }
@@ -1644,6 +1645,23 @@ export default async function plugin(bb: BbPluginApi) {
     } catch { console.warn("Telegram inbox maintenance deferred"); }
     finally {cleaning=false;}
   },3600_000);
+  // С137: a «да» whose turn ended without the agent's outcome gets the bridge's line under the owner's question.
+  let sweepingOutcomes=false;
+  const outcomeTimer=setInterval(async()=>{
+    const bot=botId();
+    if (sweepingOutcomes || stateTransferBusy || !bot || !store.list("ask:card:").length) return;
+    sweepingOutcomes=true;
+    try {
+      await sweepOutcomes(store,bot,chat=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot),async(threadId,since)=>{
+        const t=await bb.sdk.threads.get({threadId,signal:lifetime.signal});
+        if (t.status!=="idle" || t.queuedMessageCount) return false;
+        if (store.list<{route?:{threadId?:string};state?:string}>("group:in:").some(r=>r.value.route?.threadId===threadId && r.value.state!=="done")) return false;
+        const [end]=await bb.sdk.threads.events.list({threadId,types:["turn/completed"],order:"desc",limit:"1",signal:lifetime.signal});
+        return !!end && Number(end.createdAt)>since;
+      });
+    } catch { /* the next minute tries again */ }
+    finally { sweepingOutcomes=false; }
+  },60_000);
   const localFiles = async () => {
     const c = await settings.get();
     return {localRoot:c.telegramLocalRoot, inboxRoot:c.telegramInboxRoot};
@@ -2954,6 +2972,8 @@ export default async function plugin(bb: BbPluginApi) {
         usage:"bb telegram-projects bind-schedule --automation <id>"},
       {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
         usage:"bb telegram-projects intro"},
+      {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next) or, after «нет», what next",
+        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT)"},
       {name:"check-data-access", summary:"Check whether this turn of a chat with outsiders may use data (people with access only)",
         usage:"bb telegram-projects check-data-access"},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
@@ -2985,7 +3005,7 @@ export default async function plugin(bb: BbPluginApi) {
         const caller=ctx.threadId ? await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal).catch(()=>undefined) : "local";
         return waiting.command(caller,argv);
       }
-      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access","intro"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
+      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access","intro","ask-outcome"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
           (ctx.threadId && (await sharedGroupThreads(store,bb.sdk.threads,[ctx.threadId])).has(ctx.threadId))))
         return {exitCode: 1, stderr: "bridge_admin_command_unavailable_in_group"};
       if(argv[0]==="message"){
@@ -3215,6 +3235,20 @@ export default async function plugin(bb: BbPluginApi) {
           botUsername:store.get<string>("bot:username"),addressName:policy?.addressName}).catch(error=>{ throw error; });
         return sent?.length ? {exitCode:0,stdout:"sent: the introduction is in this chat; end this turn with NO_REPLY"}
           : {exitCode:1,stderr:"no_introduction: the employee has no texts or capabilities; introduce yourself in your own words, briefly"};
+      }
+      if (argv[0]==="ask-outcome") {
+        // С137: the outcome of the work the owner allowed (or refused) with a button, under his question.
+        const bot=botId(),kinds={"--done":"done","--failed":"failed","--next":"next"} as const;
+        const kind=kinds[argv[1] as keyof typeof kinds],text=argv.slice(2).join(" ").trim();
+        if (!kind || !text) return {exitCode:2,stderr:"usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT)"};
+        if (stateTransferBusy || !bot || !ctx.threadId) return {exitCode:1,stderr:"ask_outcome_unavailable"};
+        const card=openCardOfThread(store,bot,ctx.threadId);
+        if (!card) return {exitCode:1,stderr:"no_answered_question: в этом разговоре нет вопроса, на который ответили кнопкой и ещё ждут итога. Ответь просившему как обычно."};
+        if (kind==="next" && card.answer==="да") return {exitCode:2,stderr:"answer_was_yes: ответили «да» — итог --done или --failed"};
+        try {
+          const line=await postOutcome(store,bot,chat=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot),card,kind,text);
+          return {exitCode:0,stdout:JSON.stringify({posted:line,note:"Итог под вопросом. Человеку, который просил, ответь как обычно."})};
+        } catch (error) { return {exitCode:1,stderr:"telegram_failed: "+String((error as Error).message).slice(0,200)}; }
       }
       if (argv[0]==="check-data-access") {
         // С136, for the platform's guard: may this turn of a «своим — всё» chat use data (catalog, browser, knowledge)?
@@ -4431,6 +4465,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.onDispose(async () => {
     clearInterval(historyTimer);
     clearInterval(inboxTimer);
+    clearInterval(outcomeTimer);
     clearTimeout(firstExpiry);
     lifetime.abort();
     wake?.();
