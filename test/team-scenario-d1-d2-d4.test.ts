@@ -372,3 +372,39 @@ test("Д4: scheduled sends inherit approved requester rights (DM->group and grou
   const leftRefusal = await sendRefusal(store, BOT, OWNER, groupCaller, { chat: ALICE, topic: 0 }, () => [GROUP], undefined, groupAuthor, false, true, leftGroupLookup, undefined, true);
   assert.match(String(leftRefusal), /вышел из группы/);
 });
+
+// 21.12: the group's own owner (no access to the agent) added it; the owner of the agent said «утверди». The agent's
+// owner gets the same card in his private chat — only his approval opens the group; he need not be the group's admin.
+test("a group added by someone without access waits for the owner's approval in his private chat", async () => {
+  const store = memoryStore();
+  const BOT = 90001, OWNER = 10001, GROUP_OWNER = 10077, CHAT = -100901;
+  store.put("rights:install-kind", "employee");
+  store.put(`visibility:${BOT}:group:${CHAT}`, { chat: CHAT, title: "Руководители", administrator: true, inviter: GROUP_OWNER, event: 5 });
+  const sent: { chat: number; method: string; params: Record<string, any> }[] = [];
+  const approved: PendingGroupApproval[] = [];
+  const ctx: SetupContext = { store, bot: BOT, owner: OWNER, botUsername: "demobot", zones: [], role: "",
+    tg: (chat: number): Telegram => (async (method: string, params?: Record<string, any>) => {
+      sent.push({ chat, method, params: params ?? {} });
+      if (method === "getChatMember") return { status: "creator", user: { id: GROUP_OWNER, first_name: "Олег" } };
+      return { message_id: sent.length };
+    }) as Telegram,
+    onApproveGroup: async (p) => { approved.push(p); } };
+  await notifyGroupsAdded(ctx);
+  const cards = sent.filter((s) => s.method === "sendMessage");
+  assert.deepEqual(cards.map((s) => s.chat), [OWNER], "the owner only; nothing to the stranger, nothing into the group");
+  assert.equal(cards[0].params.text, "Олег добавил меня в группу «Руководители». Доступа ко мне у него нет: без вашего одобрения я там не работаю.");
+  assert.equal(store.get<PendingGroupApproval>(pendingGroupKey(BOT, CHAT))?.status, "pending");
+  await notifyGroupsAdded(ctx);
+  assert.equal(sent.filter((s) => s.method === "sendMessage").length, 1, "asked once");
+  const tap = (from: number, chat: { id: number; type: string }) => handleSetupUpdate(ctx, { callback_query: { id: "cq", data: `rs:ga:${CHAT}`,
+    from: { id: from }, message: { message_id: 1, chat } } });
+  await tap(GROUP_OWNER, { id: GROUP_OWNER, type: "private" });
+  assert.equal(await tap(OWNER, { id: CHAT, type: "supergroup" }), false, "not from the group itself");
+  assert.equal(store.get<PendingGroupApproval>(pendingGroupKey(BOT, CHAT))?.status, "pending", "nobody but the owner in his private chat approves");
+  await tap(OWNER, { id: OWNER, type: "private" });
+  assert.equal(store.get<PendingGroupApproval>(pendingGroupKey(BOT, CHAT))?.status, "configuring");
+  await handleSetupUpdate(ctx, { callback_query: { id: "cq2", data: `rs:cf:${CHAT}:w`, from: { id: OWNER },
+    message: { message_id: 1, chat: { id: OWNER, type: "private" } } } });
+  assert.equal(approved.length, 1, "approved: the group is bound and introduced");
+  assert.equal(store.get(pendingGroupKey(BOT, CHAT)), undefined);
+});

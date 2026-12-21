@@ -1,7 +1,8 @@
 import {closeSync,constants,fstatSync,openSync,readSync} from "node:fs";
 import {isAbsolute,join} from "node:path";
 import type {Store,Telegram} from "./model";
-import {prepareOutboundFile,sendFormattedText,sendOutboundMessage,type OutboundFile} from "./outbound-message";
+import {formattedCaption,plainFromHtml,prepareOutboundFile,sendFormattedFile,sendFormattedText,sendOutboundMessage,type OutboundFile} from "./outbound-message";
+import {TelegramFailure} from "./model";
 
 /**
  * С113: how the agent introduces itself when it is added to a group, and its «Что я умею» PDF. The texts and the PDF are
@@ -15,6 +16,14 @@ export type IntroMode = "work" | "general";
 export const INTRO_FILES: Record<IntroMode, string> = {work: "intro-work.md", general: "intro-general.md"};
 export const WHAT_I_CAN_FILE = "what-i-can.pdf";
 export const WHAT_I_CAN_DATA = "wi";
+/**
+ * 21.12 (владелец): a short card first — intro-card.png with intro-short.md as its caption and the button «Основные
+ * возможности»; the long intro-work.md and the PDF come by the button. Optional: without both files, as before.
+ */
+export const INTRO_CARD_FILE = "intro-card.png";
+export const INTRO_SHORT_FILE = "intro-short.md";
+export const MAIN_ABILITIES_DATA = "wm";
+const maxCardBytes = 10_000_000;
 export const maxIntroChars = 3500;
 const maxPdfBytes = 20 * 1024 * 1024;
 const pdfCooldownMs = 60_000;
@@ -64,6 +73,17 @@ export function presentationPdf(dir: string | undefined): OutboundFile | undefin
 }
 
 export const whatICanMarkup = () => ({inline_keyboard: [[{text: "Что я умею", callback_data: WHAT_I_CAN_DATA}]]});
+export const mainAbilitiesMarkup = () => ({inline_keyboard: [[{text: "Основные возможности", callback_data: MAIN_ABILITIES_DATA}]]});
+
+/** The short card: the picture and its text, both present; undefined otherwise. */
+export function presentationCard(dir: string | undefined): {photo: OutboundFile; text: string} | undefined {
+  const root = usableDir(dir);
+  if (!root) return undefined;
+  const text = readRegular(join(root, INTRO_SHORT_FILE), maxIntroChars * 4)?.toString("utf8").replace(/^\uFEFF/, "").trim();
+  const bytes = text && text.length <= maxIntroChars ? readRegular(join(root, INTRO_CARD_FILE), maxCardBytes) : undefined;
+  if (!text || !bytes) return undefined;
+  try { return {photo: prepareOutboundFile(bytes, INTRO_CARD_FILE, "photo"), text}; } catch { return undefined; }
+}
 
 /** One line on how to reach the agent here, when people cannot just write: privacy mode, or answers only on a mention
  * (by the name set for the group — «Валя, …» — when there is one). */
@@ -82,9 +102,18 @@ export function howToReachLine(a: {seesAll: boolean; reply: "mention" | "auto"; 
  */
 export async function sendPresentation(tg: Telegram, a: {chatId: number; dir: string | undefined; mode: IntroMode;
   seesAll: boolean; reply: "mention" | "auto"; botUsername?: string; addressName?: string}) {
+  const how = howToReachLine(a);
+  const card = a.mode === "work" ? presentationCard(a.dir) : undefined;
+  if (card) {
+    // The card in one message (the picture, its text and how to reach me); the long text and the PDF by the button.
+    const more = presentationText(a.dir, "work") !== undefined || presentationPdf(a.dir) !== undefined;
+    const ids: number[] = [];
+    await sendFormattedFile(tg, {chatId: a.chatId, topicId: 0, markdown: how ? `${card.text}\n\n${how}` : card.text, file: card.photo,
+      ...(more && {replyMarkup: mainAbilitiesMarkup()})}, ids);
+    return ids;
+  }
   const text = presentationText(a.dir, a.mode);
   if (!text) return undefined;
-  const how = howToReachLine(a);
   // «Общий вид» is for chats where the list of skills is not shown (e.g. suppliers): no «Что я умею» there.
   const pdf = a.mode === "work" ? presentationPdf(a.dir) : undefined;
   return sendFormattedText(tg, {chatId: a.chatId, topicId: 0, markdown: how ? `${text}\n\n${how}` : text,
@@ -98,25 +127,43 @@ export async function sendPresentation(tg: Telegram, a: {chatId: number; dir: st
 export async function acceptWhatICanCallback(a: {store: Store; bot: number; dir: () => string | undefined;
   tgFor: (chat: number) => Telegram; now?: () => number}, u: any): Promise<boolean> {
   const cb = u?.callback_query;
-  if (!cb || cb.data !== WHAT_I_CAN_DATA) return false;
+  if (!cb || (cb.data !== WHAT_I_CAN_DATA && cb.data !== MAIN_ABILITIES_DATA)) return false;
+  const main = cb.data === MAIN_ABILITIES_DATA;
   const msg = cb.message;
   const chat = msg?.chat?.id;
   if (!Number.isSafeInteger(chat) || !Number.isSafeInteger(msg?.message_id)) return true;
   const tg = a.tgFor(chat);
   const answer = (text?: string) => tg("answerCallbackQuery", {callback_query_id: cb.id, ...(text && {text})}).catch(() => {});
   const pdf = (() => { try { return presentationPdf(a.dir()); } catch { return undefined; } })();
-  if (!pdf) { await answer("Описание сейчас недоступно."); return true; }
+  // «Основные возможности»: the long text with the PDF; «Что я умею» under an earlier introduction: the PDF.
+  const text = main ? (() => { try { return presentationText(a.dir(), "work"); } catch { return undefined; } })() : undefined;
+  if (!pdf && !text) { await answer("Описание сейчас недоступно."); return true; }
   const topic = msg.is_topic_message && Number.isSafeInteger(msg.message_thread_id) ? msg.message_thread_id as number : 0;
   const key = pdfSentKey(a.bot, chat, topic), now = (a.now ?? Date.now)();
   const last = a.store.get<number>(key);
   if (typeof last === "number" && now - last < pdfCooldownMs) { await answer("Только что отправил — описание выше."); return true; }
   a.store.put(key, now);
   await answer();
+  const send = async (replyTo: number | undefined) => {
+    if (!text) return void await sendOutboundMessage(tg, {chatId: chat, topicId: topic, replyTo, file: pdf!});
+    const caption = pdf ? formattedCaption(text) : undefined;
+    if (pdf && caption !== undefined) {
+      // One message: the PDF with the text as its caption (plain words if Telegram refuses the formatting).
+      return void await sendOutboundMessage(tg, {chatId: chat, topicId: topic, replyTo, file: pdf, text: caption, html: true}).catch(error => {
+        if (error instanceof TelegramFailure && error.code === "telegram_400")
+          return sendOutboundMessage(tg, {chatId: chat, topicId: topic, replyTo, file: pdf, text: plainFromHtml(caption)});
+        throw error;
+      });
+    }
+    // Longer than a caption: the text first, the PDF right after it as a reply to it.
+    const ids = await sendFormattedText(tg, {chatId: chat, topicId: topic, replyTo, markdown: text});
+    if (pdf) await sendOutboundMessage(tg, {chatId: chat, topicId: topic, replyTo: ids.at(-1), file: pdf});
+  };
   try {
-    await sendOutboundMessage(tg, {chatId: chat, topicId: topic, replyTo: msg.message_id, file: pdf});
+    await send(msg.message_id);
   } catch {
-    // The introduction may be gone: the PDF still goes to the chat.
-    await sendOutboundMessage(tg, {chatId: chat, topicId: topic, file: pdf}).catch(() => { a.store.del(key); });
+    // The introduction may be gone: the answer still goes to the chat.
+    await send(undefined).catch(() => { a.store.del(key); });
   }
   return true;
 }

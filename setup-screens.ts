@@ -245,7 +245,7 @@ function initNewGroupSettings(ctx: Pick<SetupContext, "store" | "bot">, chat: nu
   return d;
 }
 
-/** Д1 Step 1: an approved person (not the owner) added the bot — ask owner [Одобрить] [Отклонить]. */
+/** Д1 Step 1: someone else (a person with access or, 21.12, without it) added the bot — ask owner [Одобрить] [Отклонить]. */
 export async function requestGroupApproval(
   ctx: SetupContext,
   pending: Omit<PendingGroupApproval, "status">,
@@ -260,7 +260,8 @@ export async function requestGroupApproval(
   ctx.store.put(key, record);
   await ctx.tg(ctx.owner)("sendMessage", {
     chat_id: ctx.owner,
-    text: `${pending.inviterName} добавил меня в группу «${pending.title}»`,
+    text: `${pending.inviterName} добавил меня в группу «${pending.title}»` +
+      (hasAccess(ctx.store, ctx.bot, ctx.owner, pending.inviterId) ? "" : ". Доступа ко мне у него нет: без вашего одобрения я там не работаю."),
     reply_markup: {
       inline_keyboard: [[
         { text: "Одобрить", callback_data: `rs:ga:${pending.chat}` },
@@ -268,7 +269,8 @@ export async function requestGroupApproval(
       ]],
     },
   });
-  if (pending.inviterId !== ctx.owner) {
+  // Only someone who may talk to me gets a private note; a stranger is not written to.
+  if (pending.inviterId !== ctx.owner && hasAccess(ctx.store, ctx.bot, ctx.owner, pending.inviterId)) {
     await ctx.tg(pending.inviterId)("sendMessage", {
       chat_id: pending.inviterId,
       text: "Я на модерации у владельца, подключусь после одобрения. Если что — пишите.",
@@ -311,6 +313,15 @@ export async function notifyGroupsAdded(ctx: SetupContext) {
   const privacy = ctx.store.get<boolean>(privacyKey(ctx.bot));
   for (const g of memberships(ctx.store, ctx.bot)) {
     if (ctx.store.get<PendingGroupApproval>(pendingGroupKey(ctx.bot, g.chat))) continue;
+    // 21.12: an employee's group added before by someone without access was never bound: the owner gets the card now.
+    if (installKind(ctx.store) === "employee" && g.inviter && g.inviter !== ctx.owner && !hasAccess(ctx.store, ctx.bot, ctx.owner, g.inviter) &&
+        !ctx.store.list(`group:policy:${g.chat}:`).length) {
+      const who = await ctx.tg(g.chat)<{ user?: { first_name?: string; last_name?: string; username?: string } }>("getChatMember", { chat_id: g.chat, user_id: g.inviter }).catch(() => undefined);
+      const inviterName = [who?.user?.first_name, who?.user?.last_name].filter(Boolean).join(" ") || (who?.user?.username ? "@" + who.user.username : "Участник группы");
+      await requestGroupApproval(ctx, { chat: g.chat, title: g.title, inviterId: g.inviter, inviterName,
+        date: g.event ?? 0, seesAll: g.administrator || ctx.store.get<boolean>(privacyKey(ctx.bot)) === false }).catch(() => {});
+      continue;
+    }
     const key = `rights:${ctx.bot}:added:${g.chat}`;
     const visible = g.administrator || privacy === false;
     const signature = JSON.stringify([g.event, visible]);

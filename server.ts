@@ -4194,7 +4194,9 @@ export default async function plugin(bb: BbPluginApi) {
               if (cfg.chatEnabled && !legacyOperations && cfg.installKind==="employee" && privateOwner && privateBot &&
                   ["group","supergroup"].includes(ch.chat?.type) && ch.new_chat_member?.user?.id===privateBot &&
                   joined.includes(ch.new_chat_member?.status) && !joined.includes(ch.old_chat_member?.status) &&
-                  Number.isSafeInteger(ch.from?.id) && (ch.from.id===privateOwner || hasAccess(store,privateBot,privateOwner,ch.from.id))) {
+                  Number.isSafeInteger(ch.from?.id)) {
+                // 21.12: added by someone without access to the bot (e.g. the group's owner) — the same card to the owner:
+                // only his approval, in his private chat, opens the group; without it the group is not served.
                 const chat=ch.chat.id as number, title=String(ch.chat.title ?? chat);
                 const inviterName=[ch.from.first_name,ch.from.last_name].filter(Boolean).join(" ") || (ch.from.username ? "@"+ch.from.username : "участник");
                 const seesAll=ch.new_chat_member.status!=="member" || me.readsAllGroups;
