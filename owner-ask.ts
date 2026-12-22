@@ -1,8 +1,6 @@
 import type {Store, Telegram} from "./model";
-import {type Ask} from "./send-command";
+import {ownerForumPolicy, type Ask} from "./send-command";
 import {authorStatus} from "./rights";
-import {isSharedOwnerPolicy} from "./group-binding";
-import type {GroupTopicPolicy} from "./ingress";
 
 /**
  * A question to the owner from another conversation (С43, С67).
@@ -60,8 +58,7 @@ const OWNER_CARD_MS = 7 * 86400_000;
 const ownerRelayKey = (bot: number, thread: string) => `ask:owner-relay:${bot}:${thread}`;
 const ownerCardKey = (bot: number, chat: number, topic: number, message: number) => `ask:owner-card:${bot}:${chat}:${topic}:${message}`;
 export function questionToOwnerForum(store: Store, bot: number, owner: number, chat: number, topic: number) {
-  const policy = chat < 0 ? store.get<GroupTopicPolicy>(`group:policy:${chat}:${topic}`) : undefined;
-  return !!policy && policy.botId === bot && policy.ownerId === owner && isSharedOwnerPolicy(policy);
+  return ownerForumPolicy(store, bot, chat, topic)?.ownerId === owner;
 }
 
 /** A confirmed delivery back to the owner via --answer, with provenance from the current guest turn. */

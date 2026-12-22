@@ -952,7 +952,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const settings=activeGroupSettings(store,botId,r.chatId);
       const title=store.get<{title?:string}>(`visibility:${botId}:group:${r.chatId}`)?.title ?? "эта группа";
       const senderName=r.senderName ?? "участник";
-      const asks=askNotes(store,botId,r.chatId);
+      const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
         ? `Личный чат в Telegram: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
         : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId)});

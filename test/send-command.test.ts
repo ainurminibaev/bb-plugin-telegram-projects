@@ -69,6 +69,19 @@ test("a remembered question lets the answer go back where it was asked, once",as
   assert.match((await sendRefusal(s,BOT,OWNER,{kind:"person",subject:BOB},{chat:OWNER,topic:0},groupsOf,ask.id))!,/no_open_question/);
 });
 
+test("an ordinary owner forum message does not answer an open legacy question or copy it to the owner's DM", async ()=>{
+  const s=setup() as any;
+  const topic=68;
+  s.put(`group:policy:${TEAM}:${topic}`,{chatId:TEAM,topicId:topic,threadId:"topic",ownerId:OWNER,botId:BOT,
+    ownerSharedProject:true,ownerOnly:true});
+  const legacy=rememberAsk(s,BOT,TEAM,{chat:OWNER,topic:0},"Макет готов?");
+  assert.equal(askNotes(s,BOT,TEAM,topic),"");
+  assert.match((await sendRefusal(s,BOT,OWNER,{kind:"group",chat:TEAM,topic},{chat:OWNER,topic:0},groupsOf,legacy.id))!,
+    /owner_question_requires_card_reply/);
+  assert.equal(openAsks(s,BOT,TEAM)[0].id,legacy.id);
+  assert.match(askNotes(s,BOT,TEAM,topic+1),new RegExp(legacy.id),"normal group behavior stays available outside the owner forum");
+});
+
 test("names are found by the agent; ambiguity is refused",()=>{
   const s=setup() as any;
   assert.equal(findPerson(s,BOT,"алис"),ALICE);

@@ -6,6 +6,8 @@ import {accessList,hasAccess} from "./rights";
 import {forumName} from "./forum-defaults";
 import {privatePolicyKey} from "./employee-private";
 import {currentGroup} from "./group-migration";
+import {isSharedOwnerPolicy} from "./group-binding";
+import type {GroupTopicPolicy} from "./ingress";
 
 // The agent's ordinary send: a topic of any group the bot is in, or the private chat of a person
 // with access. No confirmation card: sending is a normal step of the agent's work.
@@ -152,6 +154,8 @@ export async function sendRefusal(store:Store,bot:number,owner:number,caller:Con
     const ask=store.get<Ask>(askPrefix(bot)+askId);
     const own=caller.kind==="person" ? caller.subject : caller.kind==="group" ? caller.chat : owner;
     if (!ask || ask.target!==own || ask.origin.chat!==target.chat || ask.origin.topic!==target.topic) return "no_open_question_for_this_answer";
+    if (caller.kind==="group" && target.chat===owner && ownerForumPolicy(store,bot,caller.chat,caller.topic ?? 0)?.ownerId===owner)
+      return "owner_question_requires_card_reply: ответы из личной темы идут в исходный тред по кнопке или ответу на карточку. Старый вопрос без привязки карточки нужно задать снова.";
     return;
   }
   if (target.chat<0) {
@@ -251,7 +255,14 @@ export function ownerAskNotes(store:Store,owner:number,now=Date.now(),replyTo?:n
   return "";
 }
 
-export function askNotes(store:Store,bot:number,target:number) {
+export function ownerForumPolicy(store: Store, bot: number, chat: number, topic: number) {
+  const policy = chat < 0 ? store.get<GroupTopicPolicy>(`group:policy:${chat}:${topic}`) : undefined;
+  return policy && policy.botId===bot && isSharedOwnerPolicy(policy) ? policy : undefined;
+}
+
+export function askNotes(store:Store,bot:number,target:number,topic=0) {
+  // Owner cards are resolved by ingress; an ordinary topic turn never inherits an open question.
+  if (ownerForumPolicy(store,bot,target,topic)) return "";
   return openAsks(store,bot,target).map(a=>
     `Открытый вопрос по просьбе другого разговора: «${a.question}». Когда получишь ответ, передай его туда: `+
     `bb telegram-projects send --answer ${a.id} --text "…"`).join("\n");
