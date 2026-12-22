@@ -41,17 +41,15 @@ test("schedule provenance: a BB automation must target the exact current thread"
   assert.equal((await automationInThread(sdk,"thr_demo","auto_first"))?.id,"auto_first");
 });
 
-test("С141: a schedule that followed its conversation from another project is found by its target", async () => {
+test("С141: another project's schedule is this thread's only when the bridge moved it here with the conversation", async () => {
   let target="thr_demo";
-  const row=()=>({id:"auto_moved",projectId:"proj_former",createdAt:101,createdByThreadId:"thr_former",
-    execution:{mode:"agent",targetThreadId:target}});
-  const sdk={threads:{get:async ()=>({projectId:"proj_demo"})}, plugins:{callRpc:async ({method,input}:any)=>{
-    if (method==="automations_get") throw Error("automation_not_found");
-    return input.targetThreadId==="thr_demo" ? [{problem:"invalid-stored-data"},row()] : [];
+  const sdk={threads:{get:async ()=>({projectId:"proj_demo"})}, plugins:{callRpc:async ({input}:any)=>{
+    if (input.projectId!=="proj_former") throw Error("automation_not_found");
+    return {id:"auto_moved",projectId:"proj_former",createdAt:101,createdByThreadId:"thr_former",execution:{mode:"agent",targetThreadId:target}};
   }}} as any;
-  assert.equal((await automationInThread(sdk,"thr_demo","auto_moved"))?.projectId,"proj_former");
-  assert.equal(await automationInThread(sdk,"thr_demo","auto_unknown"),undefined);
-  assert.equal(await automationInThread(sdk,"thr_other","auto_moved"),undefined);
+  assert.equal(await automationInThread(sdk,"thr_demo","auto_moved"),undefined,"aimed here from elsewhere, not moved by the bridge");
+  assert.equal((await automationInThread(sdk,"thr_demo","auto_moved",undefined,"proj_former"))?.projectId,"proj_former");
+  assert.equal(await automationInThread(sdk,"thr_demo","auto_moved",undefined,"proj_third"),undefined);
   target="thr_other";
-  assert.equal(await automationInThread(sdk,"thr_demo","auto_moved"),undefined,"the record itself must name this thread");
+  assert.equal(await automationInThread(sdk,"thr_demo","auto_moved",undefined,"proj_former"),undefined,"the record itself must name this thread");
 });

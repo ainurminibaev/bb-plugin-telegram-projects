@@ -1,3 +1,5 @@
+import {queueAnswerTurn} from "../owner-ask";
+import {rememberAsk} from "../send-command";
 import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
 import {existsSync} from "node:fs";
 import {tmpdir} from "node:os";
@@ -727,6 +729,44 @@ test("0.9.76: a turn the bridge started itself (deferred task) that already sent
  const tick=()=>processGroupInputs(store,sdk as any,7,5,id=>async <T>(_m:string,p:any)=>{if(_m==="setMessageReaction")return {} as T;sent.push([_m,p]);return {message_id:20} as T},new AbortController().signal);
  await tick(); await tick(); await tick();
  assert.equal(sent.filter(([m,p])=>m==="sendMessage" && /Отправил итог/.test(p.text)).length,synthetic ? 0 : 1,synthetic ? "deferred task" : "a person's message");
+ }
+});
+
+test("С137: the owner's answer to a question without a named request keeps the owner as the turn's author; a turn without a person has none",async()=>{
+ for (const [who,answer] of [["owner",true],["person",true],["bridge",false]] as const) {
+ const rows=new Map<string,any>();
+ const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
+   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
+ store.put("group:project:group-project",true);
+ store.put("group:thread:t","group:policy:-1001:3");
+ store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:false,allowedSenderIds:[42]});
+ const by=who==="person" ? 42 : 7;
+ store.put("rights:5:access",[{id:42,name:"Имя"}]);
+ if (answer) {
+  const ask=rememberAsk(store as never,5,by,{chat:-1001,topic:3},"Удалить сообщение?");
+  assert.equal(queueAnswerTurn(store as never,5,7,ask,"Ответ: да",{id:by,name:"Имя"}),true);
+ } else store.put("group:in:5:-20",{ownerId:7,state:"pending",route:{kind:"group",chatId:-1001,topicId:3,senderId:7,threadId:"t",messageId:0,updateId:-20,text:"Представься"}});
+ const [{value:{route}}]=store.list<any>("group:in:5:");
+ assert.equal(route.messageId,0);
+ const events:any[]=[]; let turns=0;
+ const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
+ send:async(q:any)=>{
+   turns++;
+   const event=(type:string,data:any)=>events.push({type,data,seq:events.length+1,scope:{kind:"turn",turnId:"g"}});
+   event("client/turn/requested",{requestId:"g",originPluginId:"telegram-projects",input:q.input});
+   event("turn/input/accepted",{clientRequestId:"g"});
+   event("item/completed",{item:{type:"agentMessage",text:"Удалил."}});
+   event("turn/completed",{status:"completed"});
+ }}};
+ const sent:any[]=[];
+ const tick=()=>processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{sent.push([m,p]);return {message_id:20} as T},new AbortController().signal);
+ await tick(); await tick(); await tick();
+ assert.equal(turns,1,"one turn");
+ assert.equal(authorOfTurn(store as never,"t","g"),answer ? by : undefined,who);
+ const posts=sent.filter(([m])=>m==="sendMessage");
+ assert.equal(posts.length,1); assert.match(posts[0][1].text,/Удалил/);
+ assert.equal(posts[0][1].reply_parameters,undefined,"not tied to a message");
+ assert.equal(sent.some(([m])=>m==="setMessageReaction"),false);
  }
 });
 

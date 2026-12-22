@@ -55,21 +55,21 @@ export const agentScheduleRecord = z.object({
 });
 
 /**
- * BB's persisted record proves the ID targets this exact conversation. It usually lies in the thread's own project; a
- * schedule that followed its conversation from another project (С141) stays stored there and is found by its target.
+ * BB's persisted record proves the ID targets this exact conversation and lies in the thread's own project — or in the
+ * one the bridge itself recorded when it moved the schedule here with its conversation (С141). Any other project's
+ * schedule aimed at this thread is not this conversation's.
  */
 export async function automationInThread(sdk: Pick<BbPluginApi["sdk"],"threads"|"plugins">,
-  threadId: string, automationId: string, signal?: AbortSignal) {
+  threadId: string, automationId: string, signal?: AbortSignal, movedFrom?: string) {
   if (!automationIdPattern.test(automationId)) return undefined;
   try {
     const thread = await sdk.threads.get({threadId, signal});
-    if (!thread.projectId) return undefined;
-    const own = await sdk.plugins.callRpc({pluginId:"automations", method:"automations_get",
-      input:{projectId:thread.projectId, automationId}, outputSchema:agentScheduleRecord, signal})
-      .then(s => s.projectId === thread.projectId ? s : undefined, () => undefined);
-    const schedule = own ?? agentScheduleRecord.parse((await sdk.plugins.callRpc({pluginId:"automations", method:"automations_list",
-      input:{targetThreadId:threadId}, outputSchema:z.array(z.object({id:z.string().optional()}).passthrough()), signal}))
-      .find(row => row.id === automationId));
-    return schedule.id === automationId && schedule.execution.targetThreadId === threadId ? schedule : undefined;
+    for (const projectId of new Set([thread.projectId, movedFrom])) {
+      if (!projectId) continue;
+      const schedule = await sdk.plugins.callRpc({pluginId:"automations", method:"automations_get",
+        input:{projectId, automationId}, outputSchema:agentScheduleRecord, signal}).catch(() => undefined);
+      if (schedule?.id === automationId && schedule.projectId === projectId && schedule.execution.targetThreadId === threadId) return schedule;
+    }
+    return undefined;
   } catch { return undefined; }
 }

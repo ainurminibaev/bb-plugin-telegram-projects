@@ -6,6 +6,7 @@ import {beginTopicSend,isTopicPaused} from "./topic-lifecycle";
 import {groupThreadMatches,isSharedOwnerPolicy,sharedGroupScopeKey,sharedGroupThreadKey} from "./group-binding";
 import {isolatedFile,localFileInput,maxEncodedImages,maxGroupAttachments,readSavedImage,opaqueAttachmentInput,opaqueFileReference,readOpaqueAttachment,type ImageAttachment,type IsolatedAttachment} from "./group-attachments";
 import {awaitProjectProposal} from "./owner-selection";
+import {answerOfUpdate} from "./owner-ask";
 import {NO_REPLY} from "./group-result";
 import {sourcesVisible} from "./source-access";
 import {randomUUID} from "node:crypto";
@@ -940,7 +941,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const role=senderRole(store,botId,owner,r.chatId,r.senderId,provider);
       if (role==="none") {finish("revoked");continue;}
       // Whose word this message's turn carries; a turn the bridge gives without a message (the bot added) has none.
-      if (r.messageId>0) store.put(turnAuthorKey(r.threadId,r.updateId),r.senderId);
+      // An answer to this conversation's question is its answerer's word even with no message to reply to (С137).
+      if (r.messageId>0 || answerOfUpdate(store,r.threadId,r.updateId)) store.put(turnAuthorKey(r.threadId,r.updateId),r.senderId);
       job.guest=role==="member" || !!policy.isolated;
       const settings=activeGroupSettings(store,botId,r.chatId);
       const title=store.get<{title?:string}>(`visibility:${botId}:group:${r.chatId}`)?.title ?? "эта группа";

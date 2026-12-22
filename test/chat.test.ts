@@ -710,12 +710,15 @@ test("a final cancels progress still waiting later in the same flush", async () 
     f.acceptTelegramTurn("race");
     f.thread.status = "active";
     await f.bridge.observe();
-    assert.ok(f.store.list("chat:out:progress:").length > 0);
+    const waiting = f.store.list<any>("chat:out:progress:");
+    assert.ok(waiting.length > 0);
     f.setEvents([
       {seq:1,type:"item/completed",scope:{kind:"turn",turnId:"race"},data:{item:{type:"agentMessage",text:"Finished"}}},
       {seq:2,type:"turn/completed",scope:{kind:"turn",turnId:"race"},data:{status:"completed"}}
     ]);
     await f.bridge.observe();
+    // The same flush holds both, as when a subthread's progress was queued together with the final.
+    for (const {key, value} of waiting) f.store.put(key, {...value, at: Date.now() + 1000});
     await f.bridge.flush();
     assert.equal(f.sent.filter(x => x.text === "Finished").length, 1);
     assert.equal(f.sent.filter(x => x.text?.startsWith("⏳")).length, 0);

@@ -36,7 +36,7 @@ export async function presentProposal(store:Store,actor:number,bot:number,args:P
   if(old?.revision===row.revision && old.messageId) return {messageId:old.messageId,draftHash};
   store.put(key(args.taskId),row);
   const context=showOrigin && /^-100[1-9]\d*$/.test(String(origin.chatId)) && origin.topicId>0
-    ? [`Источник: https://t.me/c/${String(origin.chatId).slice(4)}/${origin.topicId}/${origin.messageId}`,
+    ? [`Источник: https://t.me/c/${String(origin.chatId).slice(4)}/${origin.topicId}${origin.messageId>0 ? "/"+origin.messageId : ""}`,
        `Поручение: ${args.taskId} (версия ${args.revision})`] : [];
   const text=["Что выполнить?",...context,...args.items.map((s,i)=>`${i+1}. ${s}`),
     args.items.length===1 ? "Можно ответить «да, сделай» или предложить правку." : "Можно выбрать пункты по номерам или словами, одобрить всё или предложить правку."].join("\n");

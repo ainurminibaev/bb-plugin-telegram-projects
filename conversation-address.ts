@@ -1,5 +1,5 @@
 import type { Store } from "./model";
-import { moveSchedulePermissions } from "./legacy-group-schedules";
+import { expectScheduleMove, moveSchedulePermissions, recoverSchedulePermissions } from "./legacy-group-schedules";
 
 /**
  * С141: a conversation's address does not depend on the thread that leads it — channel + chat + topic. A schedule that
@@ -43,6 +43,8 @@ export type FollowDeps = {
   current: (address: ConversationAddress) => string | undefined;
   schedulesOf: (threadId: string) => Promise<Schedule[]>;
   retarget: (schedule: Schedule, to: string) => Promise<boolean>;
+  /** The project of a thread: a schedule from elsewhere aimed at the former thread is not recognized in the new one. */
+  projectOf?: (threadId: string) => Promise<string | undefined>;
   notice?: (from: string, to: string, moved: Schedule[], left: Schedule[]) => void;
   now?: number;
 };
@@ -65,12 +67,16 @@ export async function followConversations(d: FollowDeps) {
     let list: Schedule[];
     try { list = await d.schedulesOf(former.threadId); } catch { continue; }
     const moved: Schedule[] = [], left: Schedule[] = [];
+    const home = list.length ? await d.projectOf?.(former.threadId).catch(() => undefined) : undefined;
     for (const schedule of list) {
+      if (d.bot) expectScheduleMove(d.store, d.bot, former.threadId, to, schedule, home);
       if (!(await d.retarget(schedule, to).catch(() => false))) { left.push(schedule); continue; }
       moved.push(schedule);
       if (d.bot) moveSchedulePermissions(d.store, d.bot, former.threadId, to, schedule);
     }
-    if (!left.length) d.store.del(key);
+    // An earlier pass may have moved a schedule in BB without hearing of it: its permissions are still under the former thread.
+    const recovered = !d.bot || await recoverSchedulePermissions(d.store, d.bot, former.threadId, to, d.schedulesOf).then(() => true, () => false);
+    if (!left.length && recovered) d.store.del(key);
     // A schedule that would not move is named once, not on every pass.
     const tell = moved.length > 0 || (left.length > 0 && !former.leftNoticed);
     if (left.length && !former.leftNoticed) d.store.put(key, { ...d.store.get<Former>(key)!, leftNoticed: true });

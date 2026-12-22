@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import type {Store} from "../model";
-import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,moveSchedulePermissions,
+import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,moveSchedulePermissions,movedScheduleProject,
   scheduleBindingCutoff,scheduleRequesterRefusal} from "../legacy-group-schedules";
 import {recordScheduleRequester,resolveScheduleRequester,scheduleRequesterKey,sendRefusal} from "../send-command";
 import {pendingGroupKey} from "../rights";
@@ -144,5 +144,6 @@ test("С141: a schedule without any permission gets none by moving; the requeste
   assert.deepEqual(store.list("schedule:"),[]);
   store.put(scheduleRequesterKey(bot,thread,"auto_bound"),55);
   moveSchedulePermissions(store,bot,thread,"thr_next",{id:"auto_bound",projectId:project});
-  assert.deepEqual(store.list<number>("schedule:").map(r=>[r.key.includes("thr_next"),r.value]),[[true,55]]);
+  assert.equal(movedScheduleProject(store,bot,"thr_next","auto_bound"),project);
+  assert.deepEqual(store.list<number>("schedule:req:").map(r=>[r.key.includes("thr_next"),r.value]),[[true,55]]);
 });

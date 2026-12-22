@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {scheduleNames,conversationMoved,followConversations,formerThreads,followFormerMs,type ConversationAddress} from "../conversation-address";
 import {bindGroupTopic} from "../group-worker";
 import {scheduleRequesterKey} from "../send-command";
+import {movedScheduleProject,permissionThreads,recoverSchedulePermissions} from "../legacy-group-schedules";
 
 function memoryStore(){
   const rows=new Map<string,any>();
@@ -87,4 +88,54 @@ test("С141: binding a group topic to another thread remembers the former one by
   bindGroupTopic(store,{...policy,threadId:"thr_two",revision:"two"},"group-project");
   assert.deepEqual(formerThreads(store).map(({threadId,channel,chat,topic})=>({threadId,channel,chat,topic})),
     [{threadId:"thr_one",channel:"telegram",chat:-1001,topic:3}]);
+});
+
+test("С141: BB moved the schedule but the answer was lost — the next pass brings its permissions, and only then forgets the former thread", async () => {
+  const store=memoryStore();
+  conversationMoved(store,group,"thr_old","thr_new",1000);
+  store.put(scheduleRequesterKey(BOT,"thr_old","auto_digest"),22);
+  store.put(`schedule:legacy-group:${BOT}:thr_old:auto_report`,{owner:7,chat:-1001,topic:3,createdAt:1});
+  const bb=bbSchedules({thr_old:["auto_digest","auto_report"]});
+  let offline=true;
+  const pass=()=>followConversations({store,bot:BOT,now:2000,current:()=>"thr_new",projectOf:async()=>"proj",
+    schedulesOf:async(t)=>{if (offline && t==="thr_new") throw Error("offline");return bb.schedulesOf(t);},
+    retarget:async(s,to)=>{await bb.retarget(s,to);return false;}});
+  await pass();
+  assert.deepEqual([...bb.target.values()],["thr_new","thr_new"]);
+  await pass();
+  assert.equal(formerThreads(store).length,1,"not forgotten while the permissions are not checked");
+  offline=false; await pass();
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_new","auto_digest")),22);
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_old","auto_digest")),undefined);
+  assert.equal((store.get(`schedule:legacy-group:${BOT}:thr_new:auto_report`) as any).createdBy,"thr_old");
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_digest"),"proj");
+  assert.deepEqual(formerThreads(store),[]);
+});
+
+test("С141: the bridge restarted between the move and its record; a schedule from elsewhere is not recognized after a move", async () => {
+  const store=memoryStore();
+  conversationMoved(store,owner,"thr_old","thr_new",1000);
+  const target=new Map([["auto_own","thr_old"],["auto_guest","thr_old"]]);
+  await followConversations({store,bot:BOT,now:2000,current:()=>"thr_new",projectOf:async()=>"proj",
+    schedulesOf:async(t)=>[...target].filter(([,x])=>x===t).map(([id])=>({id,projectId:id==="auto_guest" ? "proj_guest" : "proj"})),
+    retarget:async(s)=>{
+      if (s.id==="auto_own") assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_own"),"proj","recorded before BB is asked");
+      target.set(s.id,"thr_new"); return true;
+    }});
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_own"),"proj");
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_guest"),undefined);
+});
+
+test("С141: permissions an earlier version left under a former thread are found once; BB is asked only for such a thread", async () => {
+  const store=memoryStore();
+  store.put(scheduleRequesterKey(BOT,"thr_old","auto_digest"),22);
+  store.put(scheduleRequesterKey(BOT,"thr_old","auto_deleted"),23);
+  assert.deepEqual(permissionThreads(store as never,BOT),["thr_old"]);
+  const bb=bbSchedules({thr_new:["auto_digest","auto_other"]});
+  await recoverSchedulePermissions(store as never,BOT,"thr_old","thr_new",bb.schedulesOf);
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_new","auto_digest")),22);
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_new","auto_other")),undefined);
+  bb.calls.length=0;
+  await recoverSchedulePermissions(store as never,BOT,"thr_clean","thr_new",bb.schedulesOf);
+  assert.deepEqual(bb.calls,[]);
 });

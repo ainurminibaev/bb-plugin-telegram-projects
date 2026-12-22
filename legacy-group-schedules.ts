@@ -17,7 +17,8 @@ export const scheduleRequesterRefusal = "schedule_requester_not_allowed: рас�
   "По новому запросу владельца или того, кто поручил доставку и имеет право на неё, в этом же Telegram-разговоре создай новое расписание " +
   "и в том же ходе сразу выполни `bb telegram-projects bind-schedule --automation <новый id>`. " +
   "Только после успешной привязки удали старое расписание; если нет права удалить его отсюда, попроси владельца удалить его в BB. " +
-  "Старое расписание задним числом не привязывается.";
+  "Старое расписание задним числом не привязывается. " +
+  "Сообщить об этом владельцу из планового хода группы можно: `bb telegram-projects send --person owner --text \"…\"` (только текст); в сам чат об этом не пиши.";
 
 function approvedGroup(store:Store,bot:number,owner:number,thread:string) {
   const caller=conversationOfThread(store,thread);
@@ -83,6 +84,39 @@ export function legacyScheduleChat(store:Store,bot:number,owner:number,caller:Co
   if (p?.chatId===grant.chat && p.topicId===grant.topic && (!p.projectId || p.projectId===schedule.projectId || grant.project===schedule.projectId)) return grant.chat;
 }
 
+const movedKey = (bot:number,thread:string,id:string) => `schedule:moved:${bot}:${thread}:${id}`;
+/** The other project a schedule of this thread is stored in, when the bridge itself moved it here with its conversation. */
+export const movedScheduleProject = (store:Store,bot:number,thread:string,id:string) => store.get<string>(movedKey(bot,thread,id));
+
+/**
+ * Written before BB is asked to aim the schedule at the new thread: an interrupted move loses nothing. Only a schedule
+ * that was at home in the former thread (its project, or moved there by the bridge) is recognized in the new one.
+ */
+export function expectScheduleMove(store:Store,bot:number,from:string,to:string,schedule:{id:string;projectId?:string},fromProject?:string) {
+  if (from!==to && schedule.projectId && (schedule.projectId===fromProject || movedScheduleProject(store,bot,from,schedule.id)===schedule.projectId))
+    store.put(movedKey(bot,to,schedule.id),schedule.projectId);
+}
+
+const permissionPrefixes = (bot:number,thread="") => [`schedule:req:${bot}:`,`schedule:legacy-group:${bot}:`].map(p=>thread ? p+thread+":" : p);
+/** Schedules whose permissions are still recorded under this thread. */
+export function strandedSchedules(store:Store,bot:number,thread:string) {
+  return [...new Set(permissionPrefixes(bot,thread).flatMap(prefix=>store.list(prefix).map(({key})=>key.slice(prefix.length))))];
+}
+/** Threads that have any schedule permission recorded. */
+export function permissionThreads(store:Store,bot:number) {
+  return [...new Set(permissionPrefixes(bot).flatMap(prefix=>store.list(prefix).map(({key})=>key.slice(prefix.length).split(":")[0])))];
+}
+/**
+ * Permissions left behind under the former thread (BB moved the schedule but the bridge did not hear of it, or an older
+ * version did not move them) join their schedules, if those run in the current thread. BB is asked only if any are left.
+ */
+export async function recoverSchedulePermissions(store:Store,bot:number,from:string,to:string,
+  schedulesOf:(thread:string)=>Promise<{id:string;projectId?:string}[]>) {
+  const stranded=strandedSchedules(store,bot,from);
+  if (from===to || !stranded.length) return;
+  for (const schedule of await schedulesOf(to)) if (stranded.includes(schedule.id)) moveSchedulePermissions(store,bot,from,to,schedule);
+}
+
 /**
  * С141: the conversation is led by another thread now, and its schedule was aimed there. What the schedule may do goes
  * with it — who asked for it (bind-schedule) or its same-group permission from before 0.9.88. BB does not move a
@@ -91,6 +125,10 @@ export function legacyScheduleChat(store:Store,bot:number,owner:number,caller:Co
 export function moveSchedulePermissions(store:Store,bot:number,from:string,to:string,schedule:{id:string;projectId?:string}) {
   if (from===to) return;
   store.atomic(()=>{
+    // A schedule that had a permission in the former thread belonged to its conversation: it may stay in its project.
+    if (schedule.projectId && strandedSchedules(store,bot,from).includes(schedule.id))
+      store.put(movedKey(bot,to,schedule.id),schedule.projectId);
+    store.del(movedKey(bot,from,schedule.id));
     const fromKey=scheduleRequesterKey(bot,from,schedule.id);
     const requester=store.get<number>(fromKey);
     if (requester!==undefined) { store.put(scheduleRequesterKey(bot,to,schedule.id),requester); store.del(fromKey); }

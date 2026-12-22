@@ -457,6 +457,15 @@ test("С141: a scheduled group run without permission may only report to the own
     assert.equal(report.exitCode,0,report.stderr);
     assert.equal(sent.length,1); assert.equal(sent[0][0],owner);
     assert.match(sent[0][1],/Итог по делу не доставлен/);
+    // The same with a permission of the old kind: the report is allowed there too.
+    put(`visibility:${bot}:group:${origin}`,{chat:origin,title:"Demo"});
+    put(`group:policy:${origin}:0`,{chatId:origin,topicId:0,threadId,botId:bot,ownerId:owner,projectId});
+    put(`schedule:legacy-group:${bot}:${threadId}:auto_demo`,{owner,chat:origin,topic:0,createdAt:105,createdBy:"thr_former",project:projectId});
+    for (const key of ["send:owner-report","owner-report"]) bb.storage.database().prepare("DELETE FROM state WHERE key LIKE ?").run(key+"%");
+    const allowedPost=await send("--text","В чат","--chat",String(origin));
+    assert.equal(allowedPost.exitCode,0,allowedPost.stderr);
+    const second=await send("--person","owner","--text","Ещё один итог");
+    assert.doesNotMatch(second.stderr ?? "",/schedule_requester_not_allowed/);
   } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
 });
 
@@ -468,9 +477,9 @@ test("a question asked by a scheduled run of the owner's chat: the answer starts
     {seq:6,scope:{kind:"turn",turnId},type:"turn/started",createdAt:200},
     {seq:7,scope:{kind:"turn",turnId},type:"turn/input/accepted",data:{clientRequestId:"req_"+turnId}}];
   const events:Record<string,any[]>={[ownerThread]:turnEvents("turn_schedule","automations"),[personThread]:turnEvents("turn_person")};
-  const turns:any[]=[];
+  const turns:any[]=[]; let gone=false;
   const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,botToken:"201:fixture"},
-    sdk:{threads:{get:async()=>({projectId,title:"Demo"}),send:async(input:any)=>{turns.push(input);return {};},
+    sdk:{threads:{get:async({threadId}:any)=>({projectId,title:"Demo",...(gone && threadId===ownerThread && {archivedAt:1})}),send:async(input:any)=>{turns.push(input);return {};},
       events:{list:async ({threadId,types,order,limit,afterSeq,beforeSeq}:any)=>events[threadId]
         .filter(e=>types.includes(e.type) && (afterSeq===undefined || e.seq>Number(afterSeq)) &&
           (beforeSeq===undefined || e.seq<Number(beforeSeq))).sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}},
@@ -513,6 +522,23 @@ test("a question asked by a scheduled run of the owner's chat: the answer starts
     assert.doesNotMatch(turns[0].input[0].text,/самого владельца/);
     assert.notEqual((await send(personThread,"--answer",ask.id,"--text","Завтра к обеду")).exitCode,0,"answered once");
     assert.equal(turns.length,1);
+    // The turn begun by that person's answer: no group by their words; a further question comes back to it, not to the chat.
+    const [,hidden]=turns[0].input;
+    events[ownerThread]=[
+      {seq:5,type:"client/turn/requested",data:{requestId:"req_answer",originPluginId:"telegram-projects",input:turns[0].input}},
+      {seq:6,scope:{kind:"turn",turnId:"turn_answer"},type:"turn/started",createdAt:300},
+      {seq:7,scope:{kind:"turn",turnId:"turn_answer"},type:"turn/input/accepted",data:{clientRequestId:"req_answer"}}];
+    assert.equal(hidden.visibility,"agent-only");
+    put(`visibility:${bot}:group:-903`,{chat:-903,title:"Другая группа"});
+    assert.match((await send(ownerThread,"--chat","-903","--text","Отчёт завтра")).stderr!,/group_not_allowed_from_forward/);
+    const again=await send(ownerThread,"--person",String(person),"--ask","--text","Точно завтра?");
+    assert.equal(again.exitCode,0,again.stderr);
+    assert.equal(asks()[0].originThread,ownerThread);
+    gone=true; put("chat:binding:0",{topicId:0,threadId:"thr_owner_next",projectId,revision:"r1"});
+    assert.equal((await send(personThread,"--answer",asks()[0].id,"--text","Точно")).exitCode,0);
+    assert.deepEqual(turns.map(t=>t.threadId),[ownerThread,"thr_owner_next"],"the asking thread is gone: the thread that leads the owner's chat now");
+    assert.deepEqual(sent.map(([chat])=>chat),[person,person],"and still nothing in the owner's chat");
+    gone=false; put("chat:binding:0",{topicId:0,threadId:ownerThread,projectId,revision:"r2"}); sent.pop(); turns.pop();
     // The same question from an ordinary turn of the owner's chat works as before: the answer is posted there.
     events[ownerThread]=turnEvents("turn_owner");
     put(`reply:turn:${JSON.stringify([ownerThread,"turn_owner"])}`,{requestIds:["request_owner"]});
