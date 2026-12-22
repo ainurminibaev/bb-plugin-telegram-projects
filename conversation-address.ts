@@ -1,5 +1,5 @@
 import type { Store } from "./model";
-import { scheduleRequesterKey } from "./send-command";
+import { moveSchedulePermissions } from "./legacy-group-schedules";
 
 /**
  * С141: a conversation's address does not depend on the thread that leads it — channel + chat + topic. A schedule that
@@ -32,6 +32,10 @@ export function formerThreads(store: Store) {
 }
 
 export type Schedule = { id: string; projectId?: string };
+/** «auto_x (--project proj_a)»: a schedule stays stored in the project it was made in, commands about it need that project. */
+export const scheduleNames = (list: Schedule[]) =>
+  list.map(s => s.projectId ? `${s.id} (--project ${s.projectId})` : s.id).join(", ");
+
 export type FollowDeps = {
   store: Store;
   bot: number | undefined;
@@ -39,7 +43,7 @@ export type FollowDeps = {
   current: (address: ConversationAddress) => string | undefined;
   schedulesOf: (threadId: string) => Promise<Schedule[]>;
   retarget: (schedule: Schedule, to: string) => Promise<boolean>;
-  notice?: (from: string, to: string, moved: string[], left: string[]) => void;
+  notice?: (from: string, to: string, moved: Schedule[], left: Schedule[]) => void;
   now?: number;
 };
 
@@ -60,26 +64,18 @@ export async function followConversations(d: FollowDeps) {
     if (to === former.threadId) { d.store.del(key); continue; }
     let list: Schedule[];
     try { list = await d.schedulesOf(former.threadId); } catch { continue; }
-    const moved: string[] = [], left: string[] = [];
+    const moved: Schedule[] = [], left: Schedule[] = [];
     for (const schedule of list) {
-      if (!(await d.retarget(schedule, to).catch(() => false))) { left.push(schedule.id); continue; }
-      moved.push(schedule.id);
-      // Who asked for the schedule goes with it: the protection of its edits stays (bind-schedule).
-      if (d.bot) {
-        const fromKey = scheduleRequesterKey(d.bot, former.threadId, schedule.id);
-        const requester = d.store.get<number>(fromKey);
-        if (requester !== undefined) d.store.atomic(() => {
-          d.store.put(scheduleRequesterKey(d.bot!, to, schedule.id), requester);
-          d.store.del(fromKey);
-        });
-      }
+      if (!(await d.retarget(schedule, to).catch(() => false))) { left.push(schedule); continue; }
+      moved.push(schedule);
+      if (d.bot) moveSchedulePermissions(d.store, d.bot, former.threadId, to, schedule);
     }
     if (!left.length) d.store.del(key);
     // A schedule that would not move is named once, not on every pass.
     const tell = moved.length > 0 || (left.length > 0 && !former.leftNoticed);
     if (left.length && !former.leftNoticed) d.store.put(key, { ...d.store.get<Former>(key)!, leftNoticed: true });
     if (tell) d.notice?.(former.threadId, to, moved, left);
-    if (moved.length || left.length) result.push({ from: former.threadId, to, moved, left });
+    if (moved.length || left.length) result.push({ from: former.threadId, to, moved: moved.map(s => s.id), left: left.map(s => s.id) });
   }
   return result;
 }

@@ -709,14 +709,34 @@ test("a final cancels progress still waiting later in the same flush", async () 
     await f.bridge.handle(f.input("Run"));
     f.acceptTelegramTurn("race");
     f.thread.status = "active";
+    await f.bridge.observe();
+    assert.ok(f.store.list("chat:out:progress:").length > 0);
     f.setEvents([
       {seq:1,type:"item/completed",scope:{kind:"turn",turnId:"race"},data:{item:{type:"agentMessage",text:"Finished"}}},
       {seq:2,type:"turn/completed",scope:{kind:"turn",turnId:"race"},data:{status:"completed"}}
     ]);
     await f.bridge.observe();
-    assert.ok(f.store.list("chat:out:progress:").length > 0);
     await f.bridge.flush();
     assert.equal(f.sent.filter(x => x.text === "Finished").length, 1);
+    assert.equal(f.sent.filter(x => x.text?.startsWith("⏳")).length, 0);
+  } finally { f.cleanup(); }
+});
+test("a finished Telegram turn shows no progress for work started elsewhere (a schedule) in the same thread", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("Run"));
+    f.acceptTelegramTurn("mine");
+    f.setEvents([
+      {seq:1,type:"item/completed",scope:{kind:"turn",turnId:"mine"},data:{item:{type:"agentMessage",text:"Finished"}}},
+      {seq:2,type:"turn/completed",scope:{kind:"turn",turnId:"mine"},data:{status:"completed"}}
+    ]);
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.equal(f.sent.filter(x => x.text === "Finished").length, 1);
+    // The schedule's run has made the thread busy; its turn/started is not seen here yet.
+    const [{key, value}] = f.store.list<any>("chat:binding:");
+    f.store.put(key, {...value, lastProgress: 0});
+    f.thread.status = "active";
+    await f.bridge.observe(); await f.bridge.flush();
     assert.equal(f.sent.filter(x => x.text?.startsWith("⏳")).length, 0);
   } finally { f.cleanup(); }
 });

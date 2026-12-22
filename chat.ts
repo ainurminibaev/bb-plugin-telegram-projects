@@ -3232,8 +3232,10 @@ export class ChatBridge {
             this.s.put("reply:active-turn:" + b.threadId, event.scope.turnId);
             b.activity = undefined; b.toolActivity = undefined; b.turnStartedAt = Date.now();
           }
-          if (event.type === "turn/completed" && event.scope.kind === "turn" &&
-              this.s.get(observingKey) === event.scope.turnId) this.s.del(observingKey);
+          if (event.type === "turn/completed" && event.scope.kind === "turn") {
+            this.s.put("reply:ended-turn:" + b.threadId, event.scope.turnId);
+            if (this.s.get(observingKey) === event.scope.turnId) this.s.del(observingKey);
+          }
           // Уведомление владельцу из ленты (owner-notice.ts): только от треда, привязанного к теме сейчас,
           // и только от разрешённого источника. Отметка и исходящая запись — одна запись состояния.
           if (event.type === "item/completed" && bound) {
@@ -3447,7 +3449,10 @@ export class ChatBridge {
         const progress = delegated.length
           ? delegated.join("\n\n")
           : live && live !== THINKING ? live : this.tr(THINKING);
-        const isWorking = deliverActive && (["active", "starting", "pending"].includes(t.status) || delegated.length > 0);
+        // The thread may already be busy with the next turn (a schedule) while the last one seen here has ended:
+        // its Telegram task is over and says nothing about work started from elsewhere.
+        const ended = !!activeTurn && this.s.get<string>("reply:ended-turn:" + b.threadId) === activeTurn;
+        const isWorking = deliverActive && ((!ended && ["active", "starting", "pending"].includes(t.status)) || delegated.length > 0);
         // A late child notice may start an empty acknowledgement turn after
         // the result was already delivered. Show progress only if that turn
         // actually produces public activity or starts more work.

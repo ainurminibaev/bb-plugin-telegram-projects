@@ -417,6 +417,49 @@ test("Д4: group CLI binds its current Telegram request and a BB-started schedul
   } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
 });
 
+test("С141: a scheduled group run without permission may only report to the owner in words, never post to the chat", async () => {
+  const threadId="thr_report_demo", projectId="proj_demo", bot=201, owner=101, origin=-902;
+  const task={kind:"turn",turnId:"turn_schedule"};
+  const events:any[]=[
+    {seq:5,type:"client/turn/requested",data:{requestId:"req_schedule",originPluginId:"automations",
+      input:[{type:"text",text:"[bb automation due:auto_demo]\n\nReport"}]}},
+    {seq:6,scope:task,type:"turn/started",createdAt:200},
+    {seq:7,scope:task,type:"turn/input/accepted",data:{clientRequestId:"req_schedule"}}];
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,botToken:"201:fixture"},
+    sdk:{threads:{get:async()=>({projectId,title:"Demo"}),events:{list:async ({types,order,limit,afterSeq,beforeSeq}:any)=>events
+      .filter(e=>types.includes(e.type) && (afterSeq===undefined || e.seq>Number(afterSeq)) &&
+        (beforeSeq===undefined || e.seq<Number(beforeSeq))).sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}},
+    plugins:{callRpc:async()=>({id:"auto_demo",projectId,createdAt:105,createdByThreadId:"thr_former",
+      execution:{mode:"agent",targetThreadId:threadId}})}}} as any);
+  const prior=globalThis.fetch;
+  try {
+    await plugin(bb);
+    const write=bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put=(key:string,value:unknown)=>write.run(key,JSON.stringify(value));
+    put("bot:id",bot); put("owner:id",owner);
+    put(`group:thread:${threadId}`,`group:policy:${origin}:0`);
+    put(`group:policy:${origin}:0`,{chatId:origin,topicId:0,threadId,botId:bot});
+    const sent:[number,string][]=[];
+    globalThis.fetch=async (url,init)=>{
+      const body=JSON.parse(String(init?.body));
+      assert.ok(String(url).endsWith("/sendMessage"),String(url));
+      sent.push([body.chat_id,body.text]);
+      return Response.json({ok:true,result:{chat:{id:body.chat_id},message_id:4,text:body.text}});
+    };
+    const send=(...args:string[])=>harness.behavior.runCli(["send",...args],{threadId,projectId} as any);
+    for (const args of [["--text","Отчёт"],["--chat",String(origin),"--text","Отчёт"],["--person","owner","--ask","--text","Можно?"],
+      ["--person","102","--text","Отчёт"],["--person","owner","--text","Отчёт","--button","Да"],["--targets"]]) {
+      const refused=await send(...args);
+      assert.notEqual(refused.exitCode,0,args.join(" "));
+    }
+    assert.deepEqual(sent,[],"nothing reached any chat");
+    const report=await send("--person","owner","--text","Итог по делу не доставлен");
+    assert.equal(report.exitCode,0,report.stderr);
+    assert.equal(sent.length,1); assert.equal(sent[0][0],owner);
+    assert.match(sent[0][1],/Итог по делу не доставлен/);
+  } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
+});
+
 test("integration attachment reads outputs of the calling thread, not its shared checkout", async () => {
   const {mkdtemp, mkdir, writeFile, rm}=await import("node:fs/promises");
   const {join}=await import("node:path");

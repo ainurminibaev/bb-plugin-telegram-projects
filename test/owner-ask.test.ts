@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+import {askedFor, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
   acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
@@ -202,7 +202,6 @@ test("the answer becomes a request of the asking conversation under the original
   assert.equal(job.route.threadId, "dm");
   assert.ok(job.route.updateId < 0, "no reaction on the owner's chat message");
   assert.match(job.route.text, /уйдёт сюда сам/);
-  assert.equal(queueAnswerTurn(s as never, BOT, OWNER, {...ask, replyTo: undefined}, "x", {id: OWNER, name: "В"}), false);
   // 21.12: that turn carries the answerer's own word, as a reply written in this chat would.
   assert.equal(answerOfUpdate(s as never, "dm", job.route.updateId)?.by, OWNER);
   assert.equal(answerOfUpdate(s as never, "other", job.route.updateId), undefined, "only for the asking conversation");
@@ -298,4 +297,48 @@ test("С137: a «да» whose turn ended without an outcome gets the bridge's li
   await sweepOutcomes(s as never, BOT, () => tg, async () => idle, later);
   await sweepOutcomes(s as never, BOT, () => tg, async () => idle, later);
   assert.deepEqual(calls.map(([, b]) => [b.reply_parameters.message_id, b.text]), [[20, NO_OUTCOME]], "once, only under the «да»");
+});
+
+test("С137: the asker is named by the agent — a message of this chat or words — and never guessed", () => {
+  const s = memory();
+  setAccess(s as never, BOT, [{id: VIKTOR, name: "Виктор"}]);
+  const CHAT = -1001234567890;
+  const rows: Record<string, any> = {
+    [`${CHAT}:585`]: {topic: 68, authorId: VIKTOR, author: "Виктор", text: "создайте репозиторий"},
+    [`${CHAT}:586`]: {topic: 68, authorId: MEMBER, author: "Олег", text: "", transcript: "а мне доступ"},
+    [`${CHAT}:587`]: {topic: 68, authorId: BOT, author: "Бот", text: "принял"},
+  };
+  const find = (chat: number, message: number) => rows[`${chat}:${message}`];
+  const card = (named: {request?: string; askedBy?: string}) => {
+    const got = askedFor(named, BOT, CHAT, find);
+    assert.ok(!("error" in got), JSON.stringify(got));
+    return ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: "группы «Пилот»", ...got as object, body: "Можно?"});
+  };
+  // Nothing named (the last message here was somebody's other request): neither line.
+  assert.equal(card({}), "Вопрос из группы «Пилот».\nМожно?\nОтветьте кнопкой или ответом на это сообщение.");
+  assert.match(card({request: "585"}), /Просит: Виктор — одобренный собеседник\.\nИсходная просьба: https:\/\/t\.me\/c\/1234567890\/68\/585\n/);
+  assert.match(card({request: "586"}), /Просит: Олег — участник группы/);
+  const words = card({askedBy: " координатор  проекта. "});
+  assert.match(words, /Вопрос из группы «Пилот»\. Просит: координатор проекта\.\n/);
+  assert.doesNotMatch(words, /Исходная просьба/);
+  const refused = (named: {request?: string; askedBy?: string}, chat = CHAT) => (askedFor(named, BOT, chat, find) as {error?: string}).error ?? "";
+  assert.match(refused({request: "999"}), /^request_message_not_in_this_chat/);
+  assert.match(refused({request: "585"}, -1007), /^request_message_not_in_this_chat/, "another chat's message is not looked up");
+  assert.match(refused({request: "Виктор"}), /^request_message_not_in_this_chat/);
+  assert.match(refused({request: "587"}), /^request_message_is_your_own/);
+  assert.match(refused({request: "585", askedBy: "Виктор"}), /^request_or_asked_by/);
+  assert.match(refused({askedBy: " . "}), /^asked_by_empty/);
+});
+
+test("С137: without a named request the owner's answer is still an ordinary turn of the asking chat, not a reply", () => {
+  const s = memory();
+  s.put("group:policy:-1001:3", {threadId: "g", revision: "r", botId: BOT, chatId: -1001, topicId: 3});
+  const ask = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 3}, "Можно?");
+  const text = answerTurnText(ask, "да", "button");
+  assert.match(text, /уйдёт сюда сам — одним/);
+  assert.equal(queueAnswerTurn(s as never, BOT, OWNER, ask, text, {id: OWNER, name: "Владелец"}), true);
+  const [job] = s.list<any>(`group:in:${BOT}:`).map(r => r.value);
+  assert.equal(job.route.messageId, 0);
+  assert.equal(answerOfUpdate(s as never, "g", job.route.updateId)?.by, OWNER, "the owner's word, as before");
+  assert.equal(queueAnswerTurn(s as never, BOT, OWNER, {...ask, origin: {chat: -1009, topic: 0}}, text, {id: OWNER, name: "В"}), false);
 });

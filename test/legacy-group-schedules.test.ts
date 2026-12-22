@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import type {Store} from "../model";
-import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,
+import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,moveSchedulePermissions,
   scheduleBindingCutoff,scheduleRequesterRefusal} from "../legacy-group-schedules";
-import {recordScheduleRequester,resolveScheduleRequester,sendRefusal} from "../send-command";
+import {recordScheduleRequester,resolveScheduleRequester,scheduleRequesterKey,sendRefusal} from "../send-command";
 import {pendingGroupKey} from "../rights";
 
 const bot=11,owner=22,chat=-333,topic=0,thread="thr_group",project="proj_group";
@@ -115,4 +115,34 @@ test("RPC failure or identity change does not seal a partial migration",async()=
 test("refusal describes recreation in the same Telegram conversation, binding and removing the old schedule",()=>{
   assert.match(scheduleRequesterRefusal,/^schedule_requester_not_allowed:/);
   assert.match(scheduleRequesterRefusal,/в этом же Telegram-разговоре.*bind-schedule.*после успешной привязки удали старое/);
+});
+
+test("С141: the permission of an old schedule goes with the conversation to a thread of another project",async()=>{
+  const {store,migrate}=fixture();
+  await migrate();
+  const next="thr_next", moved={...schedule,execution:{mode:"agent",targetThreadId:next}} as AgentSchedule;
+  const nextPolicy={...policy,threadId:next,projectId:"proj_next"};
+  store.put(policyKey,nextPolicy); store.put("group:thread:"+next,policyKey);
+  const scope=(a:AgentSchedule=moved)=>legacyScheduleChat(store,bot,owner,caller,next,a);
+  assert.equal(scope(),undefined,"before the move it has no permission in the new thread");
+  moveSchedulePermissions(store,bot,thread,next,moved);
+  assert.equal(scope(),chat);
+  assert.equal(legacyScheduleChat(store,bot,owner,caller,thread,schedule),undefined,"the former thread keeps none");
+  assert.equal(scope({...moved,id:"auto_other"}),undefined,"only the schedule that had it");
+  assert.equal(scope({...moved,createdAt:moved.createdAt!-1}),undefined);
+  assert.equal(scope({...moved,projectId:"proj_foreign"}),undefined);
+  assert.equal(scope({...moved,createdByThreadId:"thr_foreign"}),undefined);
+  // A second move still knows the thread and the project the schedule was made in.
+  store.put(policyKey,{...nextPolicy,threadId:"thr_third",projectId:"proj_third"}); store.put("group:thread:thr_third",policyKey);
+  moveSchedulePermissions(store,bot,next,"thr_third",moved);
+  assert.equal(legacyScheduleChat(store,bot,owner,caller,"thr_third",{...moved,execution:{mode:"agent",targetThreadId:"thr_third"}} as AgentSchedule),chat);
+});
+
+test("С141: a schedule without any permission gets none by moving; the requester moves as recorded",()=>{
+  const {store}=fixture([]);
+  moveSchedulePermissions(store,bot,thread,"thr_next",{id:"auto_plain",projectId:project});
+  assert.deepEqual(store.list("schedule:"),[]);
+  store.put(scheduleRequesterKey(bot,thread,"auto_bound"),55);
+  moveSchedulePermissions(store,bot,thread,"thr_next",{id:"auto_bound",projectId:project});
+  assert.deepEqual(store.list<number>("schedule:").map(r=>[r.key.includes("thr_next"),r.value]),[[true,55]]);
 });

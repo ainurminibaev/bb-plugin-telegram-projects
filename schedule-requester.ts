@@ -54,16 +54,22 @@ export const agentScheduleRecord = z.object({
   execution:z.object({mode:z.literal("agent"), targetThreadId:z.string()}),
 });
 
-/** BB's persisted record proves the ID belongs to this project and targets this exact conversation. */
+/**
+ * BB's persisted record proves the ID targets this exact conversation. It usually lies in the thread's own project; a
+ * schedule that followed its conversation from another project (С141) stays stored there and is found by its target.
+ */
 export async function automationInThread(sdk: Pick<BbPluginApi["sdk"],"threads"|"plugins">,
   threadId: string, automationId: string, signal?: AbortSignal) {
   if (!automationIdPattern.test(automationId)) return undefined;
   try {
     const thread = await sdk.threads.get({threadId, signal});
     if (!thread.projectId) return undefined;
-    const schedule = await sdk.plugins.callRpc({pluginId:"automations", method:"automations_get",
-      input:{projectId:thread.projectId, automationId}, outputSchema:agentScheduleRecord, signal});
-    return schedule.id === automationId && schedule.projectId === thread.projectId && schedule.execution.targetThreadId === threadId
-      ? schedule : undefined;
+    const own = await sdk.plugins.callRpc({pluginId:"automations", method:"automations_get",
+      input:{projectId:thread.projectId, automationId}, outputSchema:agentScheduleRecord, signal})
+      .then(s => s.projectId === thread.projectId ? s : undefined, () => undefined);
+    const schedule = own ?? agentScheduleRecord.parse((await sdk.plugins.callRpc({pluginId:"automations", method:"automations_list",
+      input:{targetThreadId:threadId}, outputSchema:z.array(z.object({id:z.string().optional()}).passthrough()), signal}))
+      .find(row => row.id === automationId));
+    return schedule.id === automationId && schedule.execution.targetThreadId === threadId ? schedule : undefined;
   } catch { return undefined; }
 }

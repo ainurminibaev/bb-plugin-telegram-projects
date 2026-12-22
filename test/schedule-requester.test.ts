@@ -40,3 +40,18 @@ test("schedule provenance: a BB automation must target the exact current thread"
   target="thr_demo";
   assert.equal((await automationInThread(sdk,"thr_demo","auto_first"))?.id,"auto_first");
 });
+
+test("С141: a schedule that followed its conversation from another project is found by its target", async () => {
+  let target="thr_demo";
+  const row=()=>({id:"auto_moved",projectId:"proj_former",createdAt:101,createdByThreadId:"thr_former",
+    execution:{mode:"agent",targetThreadId:target}});
+  const sdk={threads:{get:async ()=>({projectId:"proj_demo"})}, plugins:{callRpc:async ({method,input}:any)=>{
+    if (method==="automations_get") throw Error("automation_not_found");
+    return input.targetThreadId==="thr_demo" ? [{problem:"invalid-stored-data"},row()] : [];
+  }}} as any;
+  assert.equal((await automationInThread(sdk,"thr_demo","auto_moved"))?.projectId,"proj_former");
+  assert.equal(await automationInThread(sdk,"thr_demo","auto_unknown"),undefined);
+  assert.equal(await automationInThread(sdk,"thr_other","auto_moved"),undefined);
+  target="thr_other";
+  assert.equal(await automationInThread(sdk,"thr_demo","auto_moved"),undefined,"the record itself must name this thread");
+});

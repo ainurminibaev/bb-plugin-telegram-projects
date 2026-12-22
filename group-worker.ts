@@ -22,7 +22,6 @@ import {ReplyRoutes, routeMarker, busyAnswerText, splitBusyAnswers, stripTelegra
 import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promiseWatchKey, recordPromiseLabel, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
-import {turnMessageKey} from "./owner-ask";
 import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
 import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
@@ -942,12 +941,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (role==="none") {finish("revoked");continue;}
       // Whose word this message's turn carries; a turn the bridge gives without a message (the bot added) has none.
       if (r.messageId>0) store.put(turnAuthorKey(r.threadId,r.updateId),r.senderId);
-      // С67: the message this turn answers, for a question to the owner (a link to it, or the message itself forwarded).
-      // A turn the bridge gives itself (the owner's answer, a deferred task) keeps the person's original request: the
-      // next question names that person, not «Владелец».
-      if (r.messageId>0 && (r.updateId>0 || !store.get(turnMessageKey(r.threadId))))
-        store.put(turnMessageKey(r.threadId),{chat:r.chatId,topic:r.topicId,message:r.messageId,sender:r.senderId,
-          ...(r.senderName && {senderName:r.senderName}),text:String(r.ownText ?? r.text ?? "").slice(0,1500)});
       job.guest=role==="member" || !!policy.isolated;
       const settings=activeGroupSettings(store,botId,r.chatId);
       const title=store.get<{title?:string}>(`visibility:${botId}:group:${r.chatId}`)?.title ?? "эта группа";

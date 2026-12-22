@@ -9,7 +9,6 @@ import {authorStatus} from "./rights";
  * conversation as a turn, so the agent there carries on with the work.
  */
 const askMessageKey = (bot: number, messageId: number) => `send:ask-msg:${bot}:${messageId}`;
-export const turnMessageKey = (threadId: string) => `group:turn-message:${threadId}`;
 export type TurnMessage = {chat: number; topic: number; message: number; sender: number; senderName?: string; text?: string};
 
 export function askButtons(id: string) {
@@ -31,10 +30,31 @@ export function messageLink(chat: number, topic: number, message: number) {
 
 const STATUS = {owner: "владелец", approved: "одобренный собеседник", member: "участник группы", agent: "коллега-агент"} as const;
 
+/**
+ * С137: whose request a question is about is named by the agent, never guessed from the last message here: a message
+ * number of this chat (its author and link are taken from the bridge's own record) or words, when the request did not
+ * come from the chat. Neither changes any rights. Nothing named — the card has no such lines.
+ */
+export type AskedFor = {turn?: TurnMessage; by?: string};
+export function askedFor(named: {request?: string; askedBy?: string}, bot: number, chat: number,
+  find: (chat: number, message: number) => {topic: number; authorId: number; author: string; text: string; transcript?: string} | undefined): AskedFor | {error: string} {
+  if (named.request !== undefined && named.askedBy !== undefined) return {error: "request_or_asked_by: назови что-то одно — номер сообщения или словами, от кого просьба"};
+  if (named.askedBy !== undefined) {
+    const by = named.askedBy.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "").slice(0, 120);
+    return by ? {by} : {error: "asked_by_empty: напиши, от кого просьба, или убери --asked-by"};
+  }
+  if (named.request === undefined) return {};
+  const message = /^\d+$/.test(named.request) ? Number(named.request) : 0;
+  const row = message > 0 ? find(chat, message) : undefined;
+  if (!row) return {error: "request_message_not_in_this_chat: такого сообщения в этом чате нет; номер — из `bb telegram-projects search-history`, просьба не из чата — --asked-by \"<от кого>\", не знаешь — без обоих"};
+  if (row.authorId === bot) return {error: "request_message_is_your_own: это твоё сообщение, назови сообщение того, кто просит"};
+  return {turn: {chat, topic: row.topic, message, sender: row.authorId, ...(row.author && {senderName: row.author}), text: (row.text || row.transcript || "").slice(0, 1500)}};
+}
+
 /** The question text the owner gets: place, who and their status, the original request, then the question. */
-export function ownerQuestion(args: {store: Store; bot: number; owner: number; place: string; turn?: TurnMessage; body: string}) {
+export function ownerQuestion(args: {store: Store; bot: number; owner: number; place: string; turn?: TurnMessage; by?: string; body: string}) {
   const {turn} = args;
-  const who = turn ? `${turn.senderName ?? turn.sender} — ${STATUS[authorStatus(args.store, args.bot, args.owner, turn.sender)]}` : undefined;
+  const who = turn ? `${turn.senderName ?? turn.sender} — ${STATUS[authorStatus(args.store, args.bot, args.owner, turn.sender)]}` : args.by;
   const link = turn && turn.chat < 0 ? messageLink(turn.chat, turn.topic, turn.message) : undefined;
   const body = cleanQuestion(args.body);
   return [
@@ -212,7 +232,7 @@ export function answerTurnText(ask: Ask, answer: string, via: "button" | "text",
   const outcome = answerOutcomeLine(answer, via);
   return [
     ...answerIntro(ask, answer, via, who),
-    `Это ответ ${who === "Владелец" ? "самого владельца" : "этого человека"}. Продолжи дело по нему; твой ответ уйдёт сюда сам, под исходной просьбой — одним сообщением человеку: что решено и что сделано.`,
+    `Это ответ ${who === "Владелец" ? "самого владельца" : "этого человека"}. Продолжи дело по нему; твой ответ уйдёт сюда сам${ask.replyTo ? ", под исходной просьбой" : ""} — одним сообщением человеку: что решено и что сделано.`,
     outcome,
     who === "Владелец" && ask.origin.chat > 0 && ask.origin.chat !== ask.target && via === "button"
       ? "Если мост отклонит действие из этой переписки, объясни причину под вопросом и попроси отдельное поручение прямо в чате с карточкой. Владелец уже ответил тебе из своей лички."
@@ -264,12 +284,12 @@ function fresh(a: AnswerAuthor | undefined) {
 export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: Ask, text: string, sender: {id: number; name: string}) {
   const key = `group:policy:${ask.origin.chat}:${ask.origin.topic}`;
   const policy = store.get<{threadId?: string; revision?: string; botId?: number}>(key);
-  if (!policy?.threadId || policy.botId !== bot || !ask.replyTo) return false;
+  if (!policy?.threadId || policy.botId !== bot) return false;
   const updateId = -Date.now();
   recordAnswer(store, policy.threadId, sender.id, ask.id, answerUpdate(updateId));
   store.put(`group:in:${bot}:${updateId}`, {ownerId: owner, revision: policy.revision, state: "pending", route: {
     kind: "group", chatId: ask.origin.chat, topicId: ask.origin.topic, senderId: sender.id, senderName: sender.name,
-    threadId: policy.threadId, messageId: ask.replyTo, updateId, text}});
+    threadId: policy.threadId, messageId: ask.replyTo ?? 0, updateId, text}});   // 0: no request was named, a plain message (С137)
   return true;
 }
 

@@ -186,7 +186,7 @@ export async function sendRefusal(store:Store,bot:number,owner:number,caller:Con
   // Any conversation may ask the owner (С43): a question whose answer comes back here. A group's conversation may also
   // send the owner a short report («отпиши мне потом»): text only, marked with the group, see OWNER_REPORT_GAP_MS.
   if (target.chat===owner) return caller.kind==="owner" || ask || caller.kind==="group" ? undefined :
-    "owner_only_with_a_question: send --person owner --ask --text '<what is asked, who asks, yes or no; what you can do yourself — «Разрешите сделать X?»>'; the answer comes back here";
+    "owner_only_with_a_question: send --person owner --ask --text '<what is asked, yes or no; what you can do yourself — «Разрешите сделать X?»>' [--request <number of the request message in this chat> | --asked-by '<who, in words>']; the answer comes back here";
   if (!reachable(store,bot,owner,target.chat))
     return "person_has_not_started_the_bot: mention them in a group instead and tell who asked why";
   if (caller.kind==="owner") return;

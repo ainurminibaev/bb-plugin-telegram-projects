@@ -29,9 +29,10 @@ function approvedGroup(store:Store,bot:number,owner:number,thread:string) {
 }
 
 type AgentSchedule = z.infer<typeof agentScheduleRecord>;
-type Grant = {owner:number;chat:number;topic:number;createdAt:number};
-function isLegacy(schedule:AgentSchedule,thread:string) {
-  return automationIdPattern.test(schedule.id) && schedule.createdByThreadId===thread &&
+/** createdBy and project are kept once the conversation moved: the schedule still names its first thread and project. */
+type Grant = {owner:number;chat:number;topic:number;createdAt:number;createdBy?:string;project?:string};
+function isLegacy(schedule:AgentSchedule,thread:string,creator=thread) {
+  return automationIdPattern.test(schedule.id) && schedule.createdByThreadId===creator &&
     schedule.execution.targetThreadId===thread && schedule.createdAt>0 && schedule.createdAt<scheduleBindingCutoff;
 }
 
@@ -75,13 +76,31 @@ export async function migrateLegacyGroupSchedules(store:Store,sdk:Pick<BbPluginA
 
 /** An old schedule has a same-group capability, not a requester identity. Never pretend the owner wrote a message. */
 export function legacyScheduleChat(store:Store,bot:number,owner:number,caller:Conversation|undefined,thread:string,schedule:AgentSchedule) {
-  if (caller?.kind!=="group" || !isLegacy(schedule,thread) || store.get(scheduleRequesterKey(bot,thread,schedule.id))!==undefined) return;
+  if (caller?.kind!=="group" || store.get(scheduleRequesterKey(bot,thread,schedule.id))!==undefined) return;
   const grant=store.get<Grant>(legacyKey(bot,thread,schedule.id));
-  if (!grant || grant.owner!==owner || grant.chat!==caller.chat || grant.topic!==(caller.topic ?? 0) || grant.createdAt!==schedule.createdAt) return;
+  if (!grant || !isLegacy(schedule,thread,grant.createdBy) || grant.owner!==owner || grant.chat!==caller.chat || grant.topic!==(caller.topic ?? 0) || grant.createdAt!==schedule.createdAt) return;
   const p=approvedGroup(store,bot,owner,thread);
-  if (p?.chatId===grant.chat && p.topicId===grant.topic && (!p.projectId || p.projectId===schedule.projectId)) return grant.chat;
+  if (p?.chatId===grant.chat && p.topicId===grant.topic && (!p.projectId || p.projectId===schedule.projectId || grant.project===schedule.projectId)) return grant.chat;
 }
 
+/**
+ * С141: the conversation is led by another thread now, and its schedule was aimed there. What the schedule may do goes
+ * with it — who asked for it (bind-schedule) or its same-group permission from before 0.9.88. BB does not move a
+ * schedule to another project, so its own project and first thread are remembered in the permission.
+ */
+export function moveSchedulePermissions(store:Store,bot:number,from:string,to:string,schedule:{id:string;projectId?:string}) {
+  if (from===to) return;
+  store.atomic(()=>{
+    const fromKey=scheduleRequesterKey(bot,from,schedule.id);
+    const requester=store.get<number>(fromKey);
+    if (requester!==undefined) { store.put(scheduleRequesterKey(bot,to,schedule.id),requester); store.del(fromKey); }
+    const grant=store.get<Grant>(legacyKey(bot,from,schedule.id));
+    if (!grant) return;
+    const project=grant.project ?? schedule.projectId;
+    store.put(legacyKey(bot,to,schedule.id),{...grant,createdBy:grant.createdBy ?? from,...(project && {project})});
+    store.del(legacyKey(bot,from,schedule.id));
+  });
+}
 export function legacyScheduleTargetAllowed(chat:number,target:{chat:number},answer?:string) {
   return target.chat===chat && !answer;
 }

@@ -730,21 +730,6 @@ test("0.9.76: a turn the bridge started itself (deferred task) that already sent
  }
 });
 
-test("0.9.76: the owner's answer given to a person's conversation keeps that person as the author of the request for the next question",async()=>{
- const rows=new Map<string,any>();
- const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
-   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
- store.put("group:project:group-project",true);
- store.put("group:thread:t","group:policy:-1001:3");
- store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:false,allowedSenderIds:[42]});
- store.put("group:turn-message:t",{chat:-1001,topic:3,message:10,sender:42,senderName:"Тестовый Иван",text:"дай доступ"});
- store.put("group:in:5:-1795600000000",{ownerId:7,state:"pending",route:{kind:"group",chatId:-1001,topicId:3,senderId:7,threadId:"t",messageId:10,updateId:-1795600000000,text:"Ответ владельца: да"}});
- const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible",status:"idle"}),
-   events:{list:async()=>[]},send:async()=>{}}};
- await processGroupInputs(store,sdk as any,7,5,()=>async <T>()=>({message_id:1} as T),new AbortController().signal);
- assert.equal((store.get("group:turn-message:t") as any).sender,42,"still the person, not the owner");
-});
-
 test("0.9.76: a voice gets 👀 at once and its reaction by meaning from the transcript, not from empty text",async()=>{
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},

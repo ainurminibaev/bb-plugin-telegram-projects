@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {conversationMoved,followConversations,formerThreads,followFormerMs,type ConversationAddress} from "../conversation-address";
+import {scheduleNames,conversationMoved,followConversations,formerThreads,followFormerMs,type ConversationAddress} from "../conversation-address";
 import {bindGroupTopic} from "../group-worker";
 import {scheduleRequesterKey} from "../send-command";
 
@@ -32,10 +32,10 @@ test("С141: a group's and the owner's schedules follow the conversation to its 
   const bb=bbSchedules({thr_group_old:["auto_digest"],thr_owner_old:["auto_morning"],thr_work:["auto_build"]});
   const notices:any[]=[];
   const moved=await followConversations({store,bot:BOT,now:2000,current:a=>current.get(a.chat+":"+a.topic),
-    schedulesOf:bb.schedulesOf,retarget:bb.retarget,notice:(from,to,m,l)=>notices.push([from,to,m,l])});
+    schedulesOf:bb.schedulesOf,retarget:bb.retarget,notice:(from,to,m,l)=>notices.push([from,to,scheduleNames(m),scheduleNames(l)])});
   assert.deepEqual(Object.fromEntries(bb.target),{auto_digest:"thr_group_new",auto_morning:"thr_owner_new",auto_build:"thr_work"});
   assert.equal(moved.length,2);
-  assert.deepEqual(notices.sort(),[["thr_group_old","thr_group_new",["auto_digest"],[]],["thr_owner_old","thr_owner_new",["auto_morning"],[]]]);
+  assert.deepEqual(notices.sort(),[["thr_group_old","thr_group_new","auto_digest (--project proj)",""],["thr_owner_old","thr_owner_new","auto_morning (--project proj)",""]]);
   // Who asked for the schedule moves with it: edits stay protected (bind-schedule).
   assert.equal(store.get(scheduleRequesterKey(BOT,"thr_group_new","auto_digest")),22);
   assert.equal(store.get(scheduleRequesterKey(BOT,"thr_group_old","auto_digest")),undefined);
@@ -53,7 +53,7 @@ test("С141: after /new the schedules wait for the next thread; a schedule that 
   const bb=bbSchedules({thr_owner_old:["auto_a","auto_b"]},["auto_b"]);
   const notices:any[]=[];
   const pass=()=>followConversations({store,bot:BOT,now:2000,current:()=>current,schedulesOf:bb.schedulesOf,retarget:bb.retarget,
-    notice:(from,to,m,l)=>notices.push([m,l])});
+    notice:(from,to,m,l)=>notices.push([scheduleNames(m),scheduleNames(l)])});
   await pass();
   assert.deepEqual(bb.calls,[]);   // no thread leads the chat yet: nothing moves
   current="thr_owner_new";
@@ -62,7 +62,7 @@ test("С141: after /new the schedules wait for the next thread; a schedule that 
   assert.equal(bb.target.get("auto_a"),"thr_owner_new");
   assert.equal(bb.target.get("auto_b"),"thr_owner_old");
   await pass();
-  assert.deepEqual(notices,[[["auto_a"],["auto_b"]]]);
+  assert.deepEqual(notices,[["auto_a (--project proj)","auto_b (--project proj)"]]);
   assert.equal(formerThreads(store).length,1);
   // A week later the former thread is no longer followed.
   await followConversations({store,bot:BOT,now:1000+followFormerMs+1,current:()=>current,schedulesOf:bb.schedulesOf,retarget:bb.retarget});

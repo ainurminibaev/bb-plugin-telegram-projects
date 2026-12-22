@@ -6,7 +6,7 @@ import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,L
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
 import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn, startingRequest} from "./schedule-requester";
-import {legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
+import {moveSchedulePermissions,legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
 import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy,inheritableForumTopic,forumDefaults,forumDefaultsKey,forumOptOutKey,forumAutoOffKey,forumAutoKey,reviveArchivedForumTopic,type ForumDefaults} from "./forum-defaults";
@@ -24,9 +24,9 @@ import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTop
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
-import {followConversations,formerThreads} from "./conversation-address";
+import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {acceptOwnerAskCallback,acceptOwnerAskReply,answerIntro,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn,turnMessageKey} from "./owner-ask";
+import {askedFor,acceptOwnerAskCallback,acceptOwnerAskReply,answerIntro,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -1469,7 +1469,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (queued) closeAsk(store,bot,ask.id);
     });
     if (queued) { chatWake?.(); return true; }
-    // Without the original message (an older question) the answer still reaches the conversation as a turn.
+    // The place has no binding of this bot any more: the answer still reaches its conversation as a turn.
     const threadId=store.get<GroupTopicPolicy>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
     if (!threadId) return false;
     const marker=crypto.randomUUID();
@@ -1528,6 +1528,9 @@ export default async function plugin(bb: BbPluginApi) {
     ].join("\n")}]});
     return true;
   }
+  /** С141: where a moved schedule is stored (its own project), for the words about it. */
+  const scheduleProjects=new Map<string,string>();
+  const namesOf=(ids:string[])=>scheduleNames(ids.map(id=>({id,projectId:scheduleProjects.get(id)})));
   async function handOverNotices(from:string,to:string,chatId:number,topicId:number,
     schedules?:{moved:string[];left:string[]},label?:string) {
     // The thread's own title already names the place («<тема> — группа «…»»); otherwise the group's remembered title.
@@ -1536,10 +1539,11 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
       `Разговор ${place} теперь ведёт тред ${to}. Отсюда отправка в этот чат и список адресатов недоступны. `+
       `Незаконченное по этому чату передай туда: bb thread tell ${to} '…' (что сделать и где лежит результат).`+
-      (schedules?.moved.length ? ` Расписания этого треда перенесены туда: ${schedules.moved.join(", ")}.` : "")+
-      (schedules?.left.length ? ` Расписания ${schedules.left.join(", ")} перенести не удалось — перенеси сам: bb automation update <id> --target-thread ${to}.` : ""))}).catch(()=>undefined);
+      (schedules?.moved.length ? ` Расписания этого треда перенесены туда: ${namesOf(schedules.moved)}.` : "")+
+      (schedules?.left.length ? ` Расписания ${namesOf(schedules.left)} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.` : ""))}).catch(()=>undefined);
     await bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
-      `Этот тред теперь ведёт разговор ${place}. Прежний тред — ${from}: в нём история и, возможно, незаконченные дела и результаты этого чата; при необходимости сверься с ним (bb thread show ${from}).`)}).catch(()=>undefined);
+      `Этот тред теперь ведёт разговор ${place}. Прежний тред — ${from}: в нём история и, возможно, незаконченные дела и результаты этого чата; при необходимости сверься с ним (bb thread show ${from}).`+
+      (schedules?.moved.length ? ` Его расписания теперь запускаются здесь: ${namesOf(schedules.moved)}. Проект из скобок указывай в командах bb automation; следующую проверку дела ставь ими же.` : ""))}).catch(()=>undefined);
   }
   const movedTitle=(chat:number)=>store.get<{title?:string}>(`visibility:${botId()}:group:${chat}`)?.title;
   // С76: the enabled schedules aimed at one thread are aimed at another (a move into a folder and its way back).
@@ -1552,6 +1556,9 @@ export default async function plugin(bb: BbPluginApi) {
               input:{projectId:a.projectId ?? fallbackProject,automationId:a.id,agent:{target:{type:"target-thread",threadId:to}}},
               outputSchema:z.unknown()}).then(()=>true,()=>false);
             (ok ? out.moved : out.left).push(a.id);
+            scheduleProjects.set(a.id,a.projectId ?? fallbackProject);
+            const bot=botId();
+            if (ok && bot) moveSchedulePermissions(store,bot,from,to,{id:a.id,projectId:a.projectId ?? fallbackProject});
           }
           return out;
         }
@@ -1576,17 +1583,17 @@ export default async function plugin(bb: BbPluginApi) {
           input:{projectId,automationId:a.id,agent:{target:{type:"target-thread",threadId:to}}},outputSchema:z.unknown()}).then(()=>true,()=>false);
       },
       notice:(from,to,moved,left)=>{
-        bb.log.info(`Telegram Projects: schedules followed the conversation ${from} → ${to}: moved ${moved.join(", ") || "—"}`+
-          (left.length ? `; not moved ${left.join(", ")}` : ""));
+        bb.log.info(`Telegram Projects: schedules followed the conversation ${from} → ${to}: moved ${scheduleNames(moved) || "—"}`+
+          (left.length ? `; not moved ${scheduleNames(left)}` : ""));
         const service=(text:string)=>[{type:"text" as const,mentions:[],text:"[Мост Telegram] "+text+" Отвечать на это не нужно."}];
         if (moved.length) {
           void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
-            `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${moved.join(", ")}.`)}).catch(()=>undefined);
+            `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${scheduleNames(moved)}. Права на них перешли вместе с разговором; проект из скобок указывай в командах bb automation.`)}).catch(()=>undefined);
           void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
-            `Разговор ведёт тред ${to}; расписания ${moved.join(", ")} перенесены туда.`)}).catch(()=>undefined);
+            `Разговор ведёт тред ${to}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
         }
         if (left.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
-          `Расписания ${left.join(", ")} прежнего треда ${from} перенести не удалось — перенеси сам: bb automation update <id> --target-thread ${to}.`)}).catch(()=>undefined);
+          `Расписания ${scheduleNames(left)} прежнего треда ${from} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.`)}).catch(()=>undefined);
       },
     }).catch(()=>undefined).finally(()=>{following=undefined;});
   }
@@ -2993,7 +3000,7 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name:"send",
         summary:"Send a message or file to a group topic or a person with access; --ask remembers the question so the answer comes back",
-        usage:"bb telegram-projects send --targets | send ([--chat GROUP] [--topic TOPIC] | --person PERSON|owner | --answer ASK) (--text TEXT | --text-file PATH, not stdin) [--file PATH …] [--reply-to MESSAGE] [--ask] [--button \"Подпись[=данные]\"]",
+        usage:"bb telegram-projects send --targets | send ([--chat GROUP] [--topic TOPIC] | --person PERSON|owner | --answer ASK) (--text TEXT | --text-file PATH, not stdin) [--file PATH …] [--reply-to MESSAGE] [--ask [--request MESSAGE | --asked-by \"от кого\"]] [--button \"Подпись[=данные]\"]",
       },
       {
         name:"topic",
@@ -3423,9 +3430,12 @@ export default async function plugin(bb: BbPluginApi) {
           const author=turnAuthor ?? (schedule ? resolveScheduleRequester(store,bot,owner,caller,ctx.threadId,automationId) : undefined);
           const legacyChat=scheduledTurn && author===undefined && schedule && !stateTransferBusy && botId()===bot && ownerId()===owner
             ? legacyScheduleChat(store,bot,owner,caller,ctx.threadId,schedule) : undefined;
-          if (scheduledTurn && caller && author===undefined && legacyChat===undefined)
+          // С141: a run that may not deliver to its chat still tells the owner about it — a report in words, never a chat post.
+          const ownerReportOnly=scheduledTurn && author===undefined && caller?.kind==="group" && !ask && !opt.answer && !opt.chat &&
+            !opt.topic && !opt.targets && !files.length && !rawButtons.length && !!opt.person && ["owner","владелец"].includes(opt.person.trim().toLowerCase());
+          if (scheduledTurn && caller && author===undefined && legacyChat===undefined && !ownerReportOnly)
             return {exitCode:1,stderr:scheduleRequesterRefusal};
-          if (legacyChat!==undefined && (opt.person || opt.answer))
+          if (legacyChat!==undefined && (opt.person || opt.answer) && !ownerReportOnly)
             return {exitCode:1,stderr:scheduleRequesterRefusal};
           const forwarded=new ReplyRoutes(store).hasForwardedInput(ctx.threadId,turn);
           const ownMessage=caller?.kind==="owner" ? !forwarded :
@@ -3444,6 +3454,10 @@ export default async function plugin(bb: BbPluginApi) {
             chat:legacyChat,title:movedTitle(legacyChat) ?? String(legacyChat),topics:groupTopics(store,bot,legacyChat),
           }]})};
           if (opt.targets) return {exitCode:0,stdout:JSON.stringify(await sendTargets(store,bot,owner,caller,p=>archive?.groupsOf(bot,p) ?? [],author,ownMessage,lookup,participants))};
+          if (!ask && (opt.request!==undefined || opt["asked-by"]!==undefined)) return {exitCode:2,stderr:"request_only_with_ask: --request и --asked-by — только вместе с --ask"};
+          const named=askedFor({request:opt.request,askedBy:opt["asked-by"]},bot,
+            caller?.kind==="group" ? caller.chat : caller?.kind==="person" ? caller.subject : owner,(chat,message)=>archive?.message(bot,chat,message));
+          if ("error" in named) return {exitCode:1,stderr:named.error};
           let target:{chat:number;topic:number}; let curatorAsked=false;
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
           if (opt.answer) { if (!answer) return {exitCode:1,stderr:"no_open_question_for_this_answer"}; target=answer.origin; }
@@ -3479,6 +3493,8 @@ export default async function plugin(bb: BbPluginApi) {
           let ownerAsk:{turn?:import("./owner-ask").TurnMessage;thread?:string}|undefined;
           // С83: an ordinary thread doing work handed over by a group's conversation writes to the owner there, in that topic.
           let handedBy:{chat:number;topic:number}|undefined;
+          if ((named.turn || named.by) && !(target.chat===owner && caller && caller.kind!=="owner"))
+            return {exitCode:2,stderr:"request_only_for_the_owner: --request и --asked-by — для вопроса владельцу из группы или лички человека; здесь напиши об этом в самом тексте"};
           if (!caller && target.chat===owner && !opt.answer && ctx.threadId) {
             const asked=(await bb.sdk.threads.events.list({threadId:ctx.threadId,order:"desc",limit:"30",types:["client/turn/requested"],signal:lifetime.signal}))
               .find(e=>e.type==="client/turn/requested" && e.data.initiator==="agent" && e.data.senderThreadId);
@@ -3507,8 +3523,8 @@ export default async function plugin(bb: BbPluginApi) {
             const place=caller?.kind==="person" ? "лички «"+(accessList(store,bot).find(p=>p.id===caller.subject)?.name ?? caller.subject)+"»"
               : "группы «"+(store.get<{title?:string}>(`visibility:${bot}:group:${caller?.kind==="group" ? caller.chat : 0}`)?.title ?? "группа")+"»";
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
-            const turn=ctx.threadId ? store.get<import("./owner-ask").TurnMessage>(turnMessageKey(ctx.threadId)) : undefined;
-            opt.text=ownerQuestion({store,bot,owner,place,turn,body});
+            const turn=named.turn;
+            opt.text=ownerQuestion({store,bot,owner,place,...named,body});
             delete opt["text-file"];
             ownerAsk={turn};
           }
@@ -3560,8 +3576,8 @@ export default async function plugin(bb: BbPluginApi) {
             const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "",{
               ...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),...(ownerThreadAsk && {originThread:ctx.threadId})});
             remembered=asked.id;
-            // The answer will go under the request this question came from.
-            const source=store.get<import("./owner-ask").TurnMessage>(turnMessageKey(ctx.threadId));
+            // The answer will go under the request the agent named; without one it goes to the chat on its own.
+            const source=named.turn;
             const sourceMessage=source && source.chat===origin.chat && source.topic===origin.topic ? source.message : undefined;
             if (sourceMessage) store.put(`send:ask:${bot}:${asked.id}`,{...asked,replyTo:sourceMessage});
           }
