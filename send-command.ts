@@ -21,8 +21,10 @@ export type SendTarget={chat:number;topic:number};
 export type Ask={id:string;target:number;origin:SendTarget;question:string;at:number;
   /** The message in the asking conversation the answer goes under (the request this question came from). */
   replyTo?:number;
-  /** П28: an ordinary BB thread (not a Telegram conversation) that asked the owner; the answer comes back to it. */
-  originThread?:string};
+  /** Exact asking thread when the owner receives the question in another Telegram conversation. */
+  originThread?:string;
+  postedChat?:number;
+  postedTopic?:number};
 const ASK_DAYS=7;
 const askPrefix=(bot:number)=>`send:ask:${bot}:`;
 
@@ -221,12 +223,13 @@ export async function sendTargets(store:Store,bot:number,owner:number,caller:Con
   return {groups,people};
 }
 
-export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarget,question:string) {
+export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarget,question:string,
+  route:Pick<Ask,"originThread" | "postedChat" | "postedTopic"> = {}) {
   // The same question to the same person from the same place stays one open question: one answer comes back once.
   const same=openAsks(store,bot,target).find(a=>a.origin.chat===origin.chat && a.origin.topic===origin.topic &&
-    a.question===question);
+    a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic);
   if (same) { store.put(askPrefix(bot)+same.id,{...same,at:Date.now()}); return same; }
-  const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now()};
+  const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};
   store.put(askPrefix(bot)+ask.id,ask);
   return ask;
 }

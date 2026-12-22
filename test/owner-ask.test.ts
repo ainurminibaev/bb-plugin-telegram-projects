@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage} from "../owner-ask";
-import {ownerAskNotes, rememberAsk} from "../send-command";
+import {takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+  acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum} from "../owner-ask";
+import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
 
 const OWNER = 7, BOT = 5, VIKTOR = 21, MEMBER = 22;
@@ -60,6 +61,116 @@ test("0.9.77: open questions of other conversations are never glued to the owner
   const replied = ownerAskNotes(s as never, OWNER, Date.now(), 840);
   assert.match(replied, new RegExp(`--answer ${b.id}`));
   assert.doesNotMatch(replied, new RegExp(a.id));
+});
+
+function ownerCardUpdate(chat: number, topic: number, replyTo: number, text: string) {
+  const place = {chat: {id: chat}, ...(topic && {message_thread_id: topic})};
+  return {update_id: 50, message: {...place, from: {id: OWNER}, message_id: 43, text,
+    reply_to_message: {...place, message_id: replyTo, from: {id: BOT, is_bot: true}}}};
+}
+
+test("a reply to the relayed answer or its approval card and a button start one asking conversation turn", async () => {
+  for (const first of ["text", "button"] as const) {
+    for (const replyTo of [41, 42]) {
+      const s = memory();
+      const store = s as never;
+      const guestThread = "guest";
+      const guestTurn = "turn-a";
+      s.put(`group:policy:${VIKTOR}:0`, {threadId: guestThread, botId: BOT});
+      rememberOwnerRelay(store, BOT, guestThread, guestTurn, 41);
+      assert.equal(ownerRelayForTurn(store, BOT, guestThread, guestTurn), 41);
+      const ask = rememberAsk(store, BOT, OWNER, {chat: VIKTOR, topic: 0}, "Разрешите попросить прислать макет?");
+      s.put(`send:ask:${BOT}:${ask.id}`, {...ask, replyTo: 39});
+      rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 42}, ask.id,
+        {thread: guestThread, turn: guestTurn, message: 41});
+      assert.equal(ownerRelayForTurn(store, BOT, guestThread, guestTurn), undefined);
+      const tg = (async () => ({})) as any;
+      const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
+        deliver: async (question: typeof ask, answer: string, via: "button" | "text") => {
+          assert.equal(queueAnswerTurn(store, BOT, OWNER, question, answerTurnText(question, answer, via),
+            {id: OWNER, name: "Владелец"}), true);
+          closeAsk(store, BOT, question.id);
+          return true;
+        }};
+      const press = () => acceptOwnerAskCallback(deps, {callback_query: {
+        id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 42, chat: {id: OWNER}},
+      }});
+      const update = ownerCardUpdate(OWNER, 0, replyTo, "Да, попроси прислать макет");
+      const reply = () => acceptOwnerAskReply(deps, update);
+      assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(OWNER, 0, 40, "Отдельное поручение")), false);
+      if (first === "text") {
+        assert.equal(await reply(), true);
+        assert.equal(await press(), true);
+      } else {
+        assert.equal(await press(), true);
+        assert.equal(await reply(), true);
+      }
+      assert.equal(await reply(), true, "replaying the update cannot enter ordinary chat ingress");
+      const jobs = s.list<any>(`group:in:${BOT}:`).map(({value}) => value);
+      assert.equal(jobs.length, 1);
+      assert.equal(jobs[0].route.threadId, guestThread);
+      assert.equal(jobs[0].route.messageId, 39);
+      assert.match(jobs[0].route.text, first === "text" ? /Да, попроси прислать макет/ : /кнопкой в Telegram: «да»/);
+    }
+  }
+});
+
+test("a text reply in an owner's forum goes straight to the exact asking thread", async () => {
+  const s = memory();
+  const store = s as never;
+  const askingThread = "asking";
+  const chat = -1001, topic = 68;
+  s.put(`group:policy:${chat}:${topic}`, {chatId:chat, topicId:topic, botId:BOT, ownerId:OWNER,
+    ownerSharedProject:true, ownerOnly:true, threadId:"topic"});
+  assert.equal(questionToOwnerForum(store, BOT, OWNER, chat, topic), true);
+  assert.equal(questionToOwnerForum(store, BOT, OWNER, chat, topic + 1), false);
+  assert.equal(questionToOwnerForum(store, BOT, MEMBER, chat, topic), false);
+  const route = {originThread:askingThread, postedChat:chat, postedTopic:topic};
+  const ask = rememberAsk(store, BOT, OWNER, {chat: OWNER, topic: 0}, "Документ готов?", route);
+  assert.notEqual(rememberAsk(store, BOT, OWNER, ask.origin, ask.question, {...route, originThread:"another-thread"}).id, ask.id);
+  assert.notEqual(rememberAsk(store, BOT, OWNER, ask.origin, ask.question, {...route, postedTopic:topic + 1}).id, ask.id);
+  rememberOwnerCard(store, BOT, OWNER, {chat, topic, message: 42}, ask.id);
+  const started: {thread: string | undefined; text: string}[] = [];
+  const tg = (async () => ({})) as any;
+  const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
+    deliver: async (a: typeof ask, text: string) => {
+      started.push({thread: a.originThread, text});
+      closeAsk(store, BOT, a.id);
+      return true;
+    }};
+  const update = ownerCardUpdate(chat, topic, 42, "готово");
+  assert.equal(await acceptOwnerAskReply(deps, {...update, message: {...update.message, from: {id: MEMBER}}}), false);
+  assert.equal(await acceptOwnerAskReply(deps, {...update, message: {...update.message, forward_origin: {type:"user"}}}), false);
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(chat, topic + 1, 42, "готово")), false);
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(-1002, topic, 42, "готово")), false);
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(chat, topic, 41, "готово")), false);
+  assert.equal(await acceptOwnerAskReply({...deps, deliver: async () => false}, update), true, "a delivery failure does not fall through");
+  assert.equal(await acceptOwnerAskReply(deps, update), true);
+  assert.equal(await acceptOwnerAskReply(deps, update), true);
+  assert.deepEqual(started, [{thread: askingThread, text: "готово"}]);
+
+  const second = rememberAsk(store, BOT, OWNER, ask.origin, "Запускать проверку?", route);
+  rememberOwnerCard(store, BOT, OWNER, {chat, topic, message: 44}, second.id);
+  const press = (messageTopic: number) => acceptOwnerAskCallback(deps, {callback_query: {
+    id:"c", from:{id:OWNER}, data:`oa:y:${second.id}`,
+    message:{chat:{id:chat}, message_id:44, message_thread_id:messageTopic, is_topic_message:true},
+  }});
+  await press(topic + 1);
+  assert.equal(started.length, 1, "the owner cannot answer a card from another topic");
+  await press(topic);
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(chat, topic, 44, "да")), true);
+  assert.deepEqual(started.at(-1), {thread: askingThread, text: "да"});
+  assert.equal(started.length, 2, "text after the button is consumed without starting the topic");
+});
+
+test("an owner relay is only linked by an unambiguous answer from the same guest turn", () => {
+  const store = memory() as never;
+  rememberOwnerRelay(store, BOT, "guest", "turn-a", 41);
+  assert.equal(ownerRelayForTurn(store, BOT, "guest", "turn-b"), undefined);
+  assert.equal(ownerRelayForTurn(store, BOT, "another-guest", "turn-a"), undefined);
+  assert.equal(ownerRelayForTurn(store, BOT + 1, "guest", "turn-a"), undefined);
+  rememberOwnerRelay(store, BOT, "guest", "turn-a", 42);
+  assert.equal(ownerRelayForTurn(store, BOT, "guest", "turn-a"), undefined);
 });
 
 test("the answer comes to the asking conversation as the owner's own words; a person's message is forwarded or quoted", async () => {

@@ -1,6 +1,8 @@
 import type {Store, Telegram} from "./model";
-import type {Ask} from "./send-command";
+import {type Ask} from "./send-command";
 import {authorStatus} from "./rights";
+import {isSharedOwnerPolicy} from "./group-binding";
+import type {GroupTopicPolicy} from "./ingress";
 
 /**
  * A question to the owner from another conversation (С43, С67).
@@ -52,6 +54,85 @@ export function askOfMessage(store: Store, bot: number, messageId: number | unde
   return messageId === undefined ? undefined : store.get<string>(askMessageKey(bot, messageId));
 }
 
+type OwnerRelay = {turn: string; message?: number};
+type OwnerCard = {owner: number; ask: string; message: number; at: number; acceptedUpdate?: number};
+const OWNER_CARD_MS = 7 * 86400_000;
+const ownerRelayKey = (bot: number, thread: string) => `ask:owner-relay:${bot}:${thread}`;
+const ownerCardKey = (bot: number, chat: number, topic: number, message: number) => `ask:owner-card:${bot}:${chat}:${topic}:${message}`;
+export function questionToOwnerForum(store: Store, bot: number, owner: number, chat: number, topic: number) {
+  const policy = chat < 0 ? store.get<GroupTopicPolicy>(`group:policy:${chat}:${topic}`) : undefined;
+  return !!policy && policy.botId === bot && policy.ownerId === owner && isSharedOwnerPolicy(policy);
+}
+
+/** A confirmed delivery back to the owner via --answer, with provenance from the current guest turn. */
+export function rememberOwnerRelay(store: Store, bot: number, thread: string, turn: string, message: number) {
+  const key = ownerRelayKey(bot, thread);
+  const previous = store.get<OwnerRelay>(key);
+  // If two answers went out in one turn, there is no unambiguous message to attach the question to.
+  if (previous?.turn === turn && previous.message !== message) store.put(key, {turn});
+  else store.put(key, {turn, message} satisfies OwnerRelay);
+}
+
+export function ownerRelayForTurn(store: Store, bot: number, thread: string, turn: string | undefined) {
+  if (!turn) return undefined;
+  const relay = store.get<OwnerRelay>(ownerRelayKey(bot, thread));
+  return relay?.turn === turn ? relay.message : undefined;
+}
+
+/** Index the actual card and, where applicable, the notice it replies to. Telegram numbers are scoped to a chat. */
+export function rememberOwnerCard(store: Store, bot: number, owner: number, card: {chat: number; topic: number; message: number},
+  ask: string, relay?: {thread: string; turn: string; message: number}, now = Date.now()) {
+  store.atomic(() => {
+    for (const {key, value} of store.list<OwnerCard>(`ask:owner-card:${bot}:`))
+      if (now - value.at >= OWNER_CARD_MS) store.del(key);
+    const ref: OwnerCard = {owner, ask, message: card.message, at: now};
+    store.put(ownerCardKey(bot, card.chat, card.topic, card.message), ref);
+    if (relay && ownerRelayForTurn(store, bot, relay.thread, relay.turn) === relay.message) {
+      store.put(ownerCardKey(bot, card.chat, card.topic, relay.message), ref);
+      store.put(ownerRelayKey(bot, relay.thread), {turn: relay.turn} satisfies OwnerRelay);
+    }
+  });
+}
+
+/** Consume an owner's literal reply before the receiving chat can queue an ordinary turn. */
+export async function acceptOwnerAskReply(d: {store: Store; bot: number; owner: number; tgFor: (chat: number) => Telegram;
+  deliver: DeliverAnswer}, update: any, now = Date.now()) {
+  const m = update?.message, parent = m?.reply_to_message;
+  const text = typeof m?.text === "string" ? m.text.trim() : "";
+  if (m?.from?.id !== d.owner || m.sender_chat || m.via_bot || m.forward_origin || m.forward_date ||
+      m.is_automatic_forward || !text || text.startsWith("/") || parent?.from?.id !== d.bot) return false;
+  const chat = m.chat?.id, topic = m.message_thread_id ?? 0;
+  if (!Number.isSafeInteger(chat) || parent.chat?.id !== chat || (parent.message_thread_id ?? 0) !== topic ||
+      !Number.isSafeInteger(parent.message_id)) return false;
+  const key = ownerCardKey(d.bot, chat, topic, parent.message_id);
+  const stored = d.store.get<OwnerCard>(key);
+  const card = stored?.owner === d.owner && now - stored.at < OWNER_CARD_MS ? stored : undefined;
+  if (card?.acceptedUpdate !== undefined && card.acceptedUpdate === update.update_id) return true;
+  // Cards sent to the owner's DM before this index existed can still be answered by their original message.
+  const legacy = !stored && chat === d.owner && topic === 0 ? askOfMessage(d.store, d.bot, parent.message_id) : undefined;
+  const id = card?.ask ?? legacy;
+  if (!id) return false;
+  const ask = d.store.get<Ask>(`send:ask:${d.bot}:${id}`);
+  if (!card && (!ask || now - ask.at >= OWNER_CARD_MS)) return false;
+  const tg = d.tgFor(chat);
+  if (!ask || ask.target !== d.owner || now - ask.at >= OWNER_CARD_MS) {
+    await replyUnder(tg, {chat, topic, message: m.message_id},
+      "Ответ на этот вопрос уже принят или срок вопроса истёк. Новое поручение можно написать отдельным сообщением.").catch(() => {});
+    return true;
+  }
+  const ok = await d.deliver(ask, text, "text").catch(() => false);
+  if (ok) {
+    d.store.put(key, {owner:d.owner, ask:id, message:parent.message_id, at:now, ...card,
+      acceptedUpdate:update.update_id} satisfies OwnerCard);
+    if (chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил: «${text.slice(0, 300)}»`);
+    await tg("editMessageReplyMarkup", {chat_id: chat, message_id: card?.message ?? parent.message_id,
+      reply_markup: {inline_keyboard: []}}).catch(() => {});
+  } else {
+    await replyUnder(tg, {chat, topic, message: m.message_id}, "Ответ сохранён в чате. Передать его в исходный разговор пока не удалось. Попробуйте ещё раз.").catch(() => {});
+  }
+  return true;
+}
+
 /** The person's own message goes to the owner as it is; if Telegram does not forward it, a marked quote. */
 export async function forwardOriginal(tg: (chat: number) => Telegram, owner: number, turn: TurnMessage, store?: Store) {
   // Once per original message: a second question about the same request does not bring the same message again.
@@ -69,6 +150,10 @@ export async function forwardOriginal(tg: (chat: number) => Telegram, owner: num
 }
 
 export type DeliverAnswer = (ask: Ask, answer: string, via: "button" | "text") => Promise<boolean>;
+export const answerIntro = (ask: Ask, answer: string, via: "button" | "text", who: string) => [
+  `[Мост Telegram] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой в Telegram" : "текстом в Telegram"}: «${answer}».`,
+  `Вопрос был: «${ask.question.slice(0, 4000)}».`,
+];
 
 /** The owner pressed «Да» or «Нет» under a question. Returns true when the update was this kind of button. */
 /** Lines of the owner's chat the conversation did not take part in (a card of another conversation and its answer). */
@@ -89,17 +174,19 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
   if (cq?.data === "oa:done") { await d.tg("answerCallbackQuery", {callback_query_id: cq.id}).catch(() => {}); return true; }
   const m = /^oa:(y|n):([a-f0-9]{8})$/.exec(cq?.data ?? "");
   if (!cq || !m) return false;
-  const ask = d.store.get<Ask & {postedChat?: number}>(`send:ask:${d.bot}:${m[2]}`);
+  const ask = d.store.get<Ask>(`send:ask:${d.bot}:${m[2]}`);
   const chat = cq.message?.chat?.id;
   // С83: a question posted into the topic the work came from is answered there, by the owner himself.
-  const here = chat === d.owner || (!!ask?.postedChat && chat === ask.postedChat);
+  const here = ask?.postedChat !== undefined
+    ? chat === ask.postedChat && (ask.postedTopic === undefined || (cq.message?.message_thread_id ?? 0) === ask.postedTopic)
+    : chat === d.owner;
   if (cq.from?.id !== d.owner || !here) {
     await d.tg("answerCallbackQuery", {callback_query_id: cq.id}).catch(() => {});
     return true;
   }
   const tgHere = chat === d.owner || !d.tgFor ? d.tg : d.tgFor(chat);
   const answer = m[1] === "y" ? "да" : "нет";
-  if (!ask || ask.target !== d.owner) {
+  if (!ask || ask.target !== d.owner || Date.now() - ask.at >= OWNER_CARD_MS) {
     await d.tg("answerCallbackQuery", {callback_query_id: cq.id, text: "Этот вопрос уже закрыт."}).catch(() => {});
     await tgHere("editMessageReplyMarkup", {chat_id: chat, message_id: cq.message.message_id, reply_markup: {inline_keyboard: []}}).catch(() => {});
     return true;
@@ -127,10 +214,12 @@ export function answerOutcomeLine(answer: string, via: "button" | "text") {
 export function answerTurnText(ask: Ask, answer: string, via: "button" | "text", who = "Владелец") {
   const outcome = answerOutcomeLine(answer, via);
   return [
-    `[Мост Telegram] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой в Telegram" : "в своей личке"}: «${answer}».`,
-    `Вопрос был: «${ask.question.slice(0, 400)}».`,
+    ...answerIntro(ask, answer, via, who),
     `Это ответ ${who === "Владелец" ? "самого владельца" : "этого человека"}. Продолжи дело по нему; твой ответ уйдёт сюда сам, под исходной просьбой — одним сообщением человеку: что решено и что сделано.`,
     outcome,
+    who === "Владелец" && ask.origin.chat > 0 && ask.origin.chat !== ask.target && via === "button"
+      ? "Если мост отклонит действие из этой переписки, объясни причину под вопросом и попроси отдельное поручение прямо в чате с карточкой. Владелец уже ответил тебе из своей лички."
+      : "",
   ].filter(Boolean).join("\n");
 }
 

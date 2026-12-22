@@ -26,7 +26,7 @@ import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
 import {followConversations,formerThreads} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {acceptOwnerAskCallback,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,queueAnswerTurn,rememberAskMessage,turnMessageKey} from "./owner-ask";
+import {acceptOwnerAskCallback,acceptOwnerAskReply,answerIntro,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn,turnMessageKey} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -1436,30 +1436,46 @@ export default async function plugin(bb: BbPluginApi) {
     return bb.sdk.plugins.callRpc({pluginId:"personal-assistant",method:"turnRules",input:{projectId},
       outputSchema:z.object({version:z.string(),text:z.string()}).nullable()}).catch(()=>null);
   }
-  // С43/С67: the owner's answer to a question from another conversation comes to that conversation as a turn.
+  const deliveringAnswers = new Set<string>();
+  // С43/С67: a button, a text reply or a manual relay all complete the same open question.
   async function deliverOwnerAnswer(ask:import("./send-command").Ask,answer:string,via:"button"|"text",who?:string) {
     const bot=botId(), owner=ownerId();
     if (!bot || !owner || !answer.trim()) return false;
+    const key=`send:ask:${bot}:${ask.id}`;
+    if (deliveringAnswers.has(key) || !store.get(key)) return false;
+    deliveringAnswers.add(key);
+    try { return await deliverAnswerTurn(bot,owner,ask,answer.trim(),via,who); }
+    finally { deliveringAnswers.delete(key); }
+  }
+  async function deliverAnswerTurn(bot:number,owner:number,ask:import("./send-command").Ask,answer:string,via:"button"|"text",who?:string) {
     if (ask.target===owner) store.waiting?.clear(ask.origin.chat,ask.origin.topic);
-    // П28: an ordinary thread asked — the answer comes to it as a turn.
+    // The question may have been posted in a different topic; deliver to the recorded asking thread.
     if (ask.originThread) {
+      const marker=crypto.randomUUID();
+      recordAnswer(store,ask.originThread,ask.target,ask.id,marker);
+      const topic=ask.postedChat && ask.postedChat<0 && ask.postedTopic!==undefined
+        ? `Ответ пришёл из темы Telegram ${ask.postedTopic} в группе ${ask.postedChat}. Если нужен ответ или итог владельцу, отправь его в эту тему.` : "";
       await bb.sdk.threads.send({threadId:ask.originThread,mode:"queue-if-active",input:[{type:"text",mentions:[],
-        text:[...answerTurnText(ask,answer.trim(),via,who).split("\n").slice(0,2),"Это ответ самого владельца. Продолжи дело по нему.",
-          answerOutcomeLine(answer.trim(),via)].filter(Boolean).join("\n")}]});
+        text:[...answerIntro(ask,answer,via,who ?? "Владелец"),"Это ответ самого владельца. Продолжи дело по нему.",
+          topic,answerOutcomeLine(answer,via)].filter(Boolean).join("\n")},
+        {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
       closeAsk(store,bot,ask.id);
       return true;
     }
     const sender=ask.target===owner ? {id:owner,name:"Владелец"} : {id:ask.target,name:who ?? "Собеседник"};
-    if (queueAnswerTurn(store,bot,owner,ask,answerTurnText(ask,answer.trim(),via,who),sender)) {
-      closeAsk(store,bot,ask.id); chatWake?.(); return true;
-    }
+    let queued=false;
+    store.atomic(()=>{
+      queued=queueAnswerTurn(store,bot,owner,ask,answerTurnText(ask,answer,via,who),sender);
+      if (queued) closeAsk(store,bot,ask.id);
+    });
+    if (queued) { chatWake?.(); return true; }
     // Without the original message (an older question) the answer still reaches the conversation as a turn.
     const threadId=store.get<GroupTopicPolicy>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
     if (!threadId) return false;
     const marker=crypto.randomUUID();
     recordAnswer(store,threadId,sender.id,ask.id,marker);
     await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
-      text:answerTurnText(ask,answer.trim(),via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."},
+      text:answerTurnText(ask,answer,via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."},
       {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
     closeAsk(store,bot,ask.id);
     return true;
@@ -3525,23 +3541,29 @@ export default async function plugin(bb: BbPluginApi) {
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
           const tg=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
           // С56: a PDF as a reply to the scheme picture sent just before (its messageId from the first send).
-          const replyTo=opt["reply-to"] && /^\d+$/.test(opt["reply-to"]) ? Number(opt["reply-to"]) : undefined;
+          const explicitReply=opt["reply-to"] && /^\d+$/.test(opt["reply-to"]) ? Number(opt["reply-to"]) : undefined;
+          const previousRelay=ask && ownerAsk && caller?.kind==="person" && target.chat===owner && !opt.answer && !file
+            ? ownerRelayForTurn(store,bot,ctx.threadId,turn) : undefined;
+          const linkedRelay=explicitReply===undefined || explicitReply===previousRelay ? previousRelay : undefined;
+          const replyTo=explicitReply ?? linkedRelay;
           let remembered:string|undefined;
           if (ask && !caller && ownerAsk?.thread && !opt.answer) {
-            const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "");
-            store.put(`send:ask:${bot}:${asked.id}`,{...asked,originThread:ownerAsk.thread,...(handedBy && {postedChat:handedBy.chat})});
+            const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "",{originThread:ownerAsk.thread,
+              ...(handedBy && {postedChat:handedBy.chat,postedTopic:handedBy.topic})});
             remembered=asked.id;
           }
-          const topicAsk=ask && caller?.kind==="group" && caller.chat===target.chat && caller.topic===target.topic &&
-            !!store.waiting?.own(target.chat,target.topic) && target.topic>=2 && !opt.answer;
+          const ownerThreadAsk=caller?.kind==="owner" && (target.chat===owner || questionToOwnerForum(store,bot,owner,target.chat,target.topic));
+          const topicAsk=ask && !opt.answer && (ownerThreadAsk || (caller?.kind==="group" && caller.chat===target.chat &&
+            caller.topic===target.topic && !!store.waiting?.own(target.chat,target.topic) && target.topic>=2));
           if (ask && caller && !opt.answer) {
             const origin=caller.kind==="owner" ? {chat:owner,topic:0} : caller.kind==="group" ? {chat:caller.chat,topic:caller.topic ?? 0} : {chat:caller.subject,topic:0};
-            const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "");
-            if (topicAsk) store.put(`send:ask:${bot}:${asked.id}`,{...asked,postedChat:target.chat});
+            const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "",{
+              ...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),...(ownerThreadAsk && {originThread:ctx.threadId})});
             remembered=asked.id;
             // The answer will go under the request this question came from.
-            const turn=ctx.threadId ? store.get<import("./owner-ask").TurnMessage>(turnMessageKey(ctx.threadId)) : undefined;
-            if (turn && turn.chat===origin.chat && turn.topic===origin.topic) store.put(`send:ask:${bot}:${asked.id}`,{...asked,...(topicAsk && {postedChat:target.chat}),replyTo:turn.message});
+            const source=store.get<import("./owner-ask").TurnMessage>(turnMessageKey(ctx.threadId));
+            const sourceMessage=source && source.chat===origin.chat && source.topic===origin.topic ? source.message : undefined;
+            if (sourceMessage) store.put(`send:ask:${bot}:${asked.id}`,{...asked,replyTo:sourceMessage});
           }
           // A person's own message goes to the owner as it is, before the question (С67).
           if (ownerAsk?.turn && ownerAsk.turn.chat>0) await forwardOriginal(chat=>telegram(botToken,lifetime.signal,60_000,()=>chat,apiRoot),owner,ownerAsk.turn,store);
@@ -3658,8 +3680,12 @@ export default async function plugin(bb: BbPluginApi) {
               waiting.delivered(target.chat,target.topic,messageId,text,ctx.threadId,deliveredTurn);
             }
           }
-          if (ownerAsk && remembered && messageId) rememberAskMessage(store,bot,messageId,remembered);
+          if ((ownerAsk || topicAsk) && remembered && messageId && !unverified)
+            rememberOwnerCard(store,bot,owner,{...target,message:messageId},remembered,
+              turn && linkedRelay ? {thread:ctx.threadId,turn,message:linkedRelay} : undefined);
           if (actionButtons && actionToken && messageId) rememberActionButtons(store,{token:actionToken,botId:bot,ownerId:owner,chatId:target.chat,topicId:target.topic,messageId,buttons:actionButtons,text:text || opt.file || ""});
+          if (turn && caller?.kind==="person" && opt.answer && target.chat===owner && target.topic===0 && !file && messageId && !unverified)
+            rememberOwnerRelay(store,bot,ctx.threadId,turn,messageId);
           if (opt.answer) closeAsk(store,bot,opt.answer);
           // A group conversation wrote into its own chat during the turn: the turn's final answer is not posted again.
           if (caller?.kind==="group" && caller.chat===target.chat && (caller.topic ?? 0)===target.topic && !ask && text?.trim()) {
@@ -4341,6 +4367,12 @@ export default async function plugin(bb: BbPluginApi) {
             if (privateOwner && privateBot && cfg.chatEnabled && bridge && await acceptOwnerAskCallback({store,bot:privateBot,owner:privateOwner,
                 tg:telegram(botToken,signal,15000,()=>privateOwner,apiRoot),deliver:deliverOwnerAnswer,
                 tgFor:chat=>telegram(botToken,signal,15000,()=>chat,apiRoot)},u)) {
+              store.put("ingress:offset",u.update_id+1);
+              continue;
+            }
+            if (privateOwner && privateBot && cfg.chatEnabled && bridge && await acceptOwnerAskReply({
+              store,bot:privateBot,owner:privateOwner,deliver:deliverOwnerAnswer,
+              tgFor:chat=>telegram(botToken,signal,15000,()=>chat,apiRoot)},u)) {
               store.put("ingress:offset",u.update_id+1);
               continue;
             }
