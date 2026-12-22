@@ -460,6 +460,73 @@ test("С141: a scheduled group run without permission may only report to the own
   } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
 });
 
+test("a question asked by a scheduled run of the owner's chat: the answer starts one turn of that thread, nothing goes to the owner's chat", async () => {
+  const ownerThread="thr_owner_demo", personThread="thr_person_demo", projectId="proj_demo", bot=201, owner=101, person=102;
+  const turnEvents=(turnId:string,plugin?:string)=>[
+    {seq:5,type:"client/turn/requested",data:{requestId:"req_"+turnId,...(plugin && {originPluginId:plugin}),
+      input:[{type:"text",text:plugin ? "[bb automation due:auto_demo]\n\nСпроси" : "Напиши Анне"}]}},
+    {seq:6,scope:{kind:"turn",turnId},type:"turn/started",createdAt:200},
+    {seq:7,scope:{kind:"turn",turnId},type:"turn/input/accepted",data:{clientRequestId:"req_"+turnId}}];
+  const events:Record<string,any[]>={[ownerThread]:turnEvents("turn_schedule","automations"),[personThread]:turnEvents("turn_person")};
+  const turns:any[]=[];
+  const {bb,harness}=createFakePluginHost({pluginId:"telegram-projects",settings:{enabled:false,botToken:"201:fixture"},
+    sdk:{threads:{get:async()=>({projectId,title:"Demo"}),send:async(input:any)=>{turns.push(input);return {};},
+      events:{list:async ({threadId,types,order,limit,afterSeq,beforeSeq}:any)=>events[threadId]
+        .filter(e=>types.includes(e.type) && (afterSeq===undefined || e.seq>Number(afterSeq)) &&
+          (beforeSeq===undefined || e.seq<Number(beforeSeq))).sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}},
+    plugins:{callRpc:async()=>({id:"auto_demo",projectId,createdAt:105,createdByThreadId:ownerThread,
+      execution:{mode:"agent",targetThreadId:ownerThread}})}}} as any);
+  const prior=globalThis.fetch;
+  try {
+    await plugin(bb);
+    const db=bb.storage.database();
+    const write=db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put=(key:string,value:unknown)=>write.run(key,JSON.stringify(value));
+    put("bot:id",bot); put("owner:id",owner);
+    put(`rights:${bot}:access`,[{id:person,name:"Анна"}]);
+    put(`employee:private:access:${bot}:${owner}:${person}`,{state:"approved"});
+    put("chat:binding:0",{topicId:0,threadId:ownerThread,projectId,revision:"r0"});
+    put(`group:thread:${personThread}`,`group:policy:${person}:0`);
+    put(`group:policy:${person}:0`,{chatId:person,topicId:0,threadId:personThread,botId:bot,privateChat:true});
+    put(`reply:turn:${JSON.stringify([personThread,"turn_person"])}`,{requestIds:["request_person"]});
+    put(`reply:request:${JSON.stringify([personThread,"request_person"])}`,{kind:"telegram",chatId:person,topicId:0,updateId:1});
+    put(`group:turn-author:${personThread}:1`,person);
+    const sent:[number,string][]=[];
+    globalThis.fetch=async (url,init)=>{
+      const body=JSON.parse(String(init?.body));
+      if (String(url).endsWith("/sendMessage")) sent.push([body.chat_id,body.text]);
+      return Response.json({ok:true,result:{chat:{id:body.chat_id},message_id:4+sent.length,text:body.text}});
+    };
+    const send=(threadId:string,...args:string[])=>harness.behavior.runCli(["send",...args],{threadId,projectId} as any);
+    const asks=()=>(db.prepare("SELECT value FROM state WHERE key LIKE 'send:ask:201:%'").all() as {value:string}[]).map(r=>JSON.parse(r.value));
+    const asked=await send(ownerThread,"--person",String(person),"--ask","--text","Когда будет отчёт?");
+    assert.equal(asked.exitCode,0,asked.stderr);
+    assert.deepEqual(sent.map(([chat])=>chat),[person]);
+    const [ask]=asks();
+    assert.equal(ask.originThread,ownerThread);
+    const answered=await send(personThread,"--answer",ask.id,"--text","Завтра к обеду");
+    assert.equal(answered.exitCode,0,answered.stderr);
+    assert.deepEqual(sent.map(([chat])=>chat),[person],"the owner's chat got nothing");
+    assert.equal(turns.length,1); assert.equal(turns[0].threadId,ownerThread);
+    assert.match(turns[0].input[0].text,/Завтра к обеду/);
+    assert.match(turns[0].input[0].text,/слова этого человека, а не владельца/);
+    assert.doesNotMatch(turns[0].input[0].text,/самого владельца/);
+    assert.notEqual((await send(personThread,"--answer",ask.id,"--text","Завтра к обеду")).exitCode,0,"answered once");
+    assert.equal(turns.length,1);
+    // The same question from an ordinary turn of the owner's chat works as before: the answer is posted there.
+    events[ownerThread]=turnEvents("turn_owner");
+    put(`reply:turn:${JSON.stringify([ownerThread,"turn_owner"])}`,{requestIds:["request_owner"]});
+    put(`reply:request:${JSON.stringify([ownerThread,"request_owner"])}`,{kind:"telegram",chatId:owner,topicId:0,updateId:2});
+    const plain=await send(ownerThread,"--person",String(person),"--ask","--text","А смета?");
+    assert.equal(plain.exitCode,0,plain.stderr);
+    assert.equal(asks()[0].originThread,undefined);
+    const back=await send(personThread,"--answer",asks()[0].id,"--text","В среду");
+    assert.equal(back.exitCode,0,back.stderr);
+    assert.deepEqual(sent.map(([chat])=>chat),[person,person,owner]);
+    assert.equal(turns.length,1);
+  } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
+});
+
 test("integration attachment reads outputs of the calling thread, not its shared checkout", async () => {
   const {mkdtemp, mkdir, writeFile, rm}=await import("node:fs/promises");
   const {join}=await import("node:path");

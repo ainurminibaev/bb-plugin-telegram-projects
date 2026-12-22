@@ -26,7 +26,7 @@ import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {askedFor,acceptOwnerAskCallback,acceptOwnerAskReply,answerIntro,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
+import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -1456,8 +1456,7 @@ export default async function plugin(bb: BbPluginApi) {
       const topic=ask.postedChat && ask.postedChat<0 && ask.postedTopic!==undefined
         ? `Ответ пришёл из темы Telegram ${ask.postedTopic} в группе ${ask.postedChat}. Если нужен ответ или итог владельцу, отправь его в эту тему.` : "";
       await bb.sdk.threads.send({threadId:ask.originThread,mode:"queue-if-active",input:[{type:"text",mentions:[],
-        text:[...answerIntro(ask,answer,via,who ?? "Владелец"),"Это ответ самого владельца. Продолжи дело по нему.",
-          topic,answerOutcomeLine(answer,via)].filter(Boolean).join("\n")},
+        text:threadAnswerText(ask,answer,via,who,ask.target===owner,topic)},
         {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
       closeAsk(store,bot,ask.id);
       return true;
@@ -3574,7 +3573,8 @@ export default async function plugin(bb: BbPluginApi) {
           if (ask && caller && !opt.answer) {
             const origin=caller.kind==="owner" ? {chat:owner,topic:0} : caller.kind==="group" ? {chat:caller.chat,topic:caller.topic ?? 0} : {chat:caller.subject,topic:0};
             const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "",{
-              ...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),...(ownerThreadAsk && {originThread:ctx.threadId})});
+              ...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),// A schedule's run asked somebody else: nobody waits for it in the owner's chat, the answer goes back to the run's thread.
+              ...((ownerThreadAsk || (caller.kind==="owner" && scheduledTurn)) && {originThread:ctx.threadId})});
             remembered=asked.id;
             // The answer will go under the request the agent named; without one it goes to the chat on its own.
             const source=named.turn;

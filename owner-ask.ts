@@ -227,6 +227,20 @@ export function answerOutcomeLine(answer: string, via: "button" | "text") {
     : answer === "нет" ? "Под вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: `bb telegram-projects ask-outcome --next \"другой путь или сообщу просившему\"`." : "";
 }
 
+/**
+ * The answer as a turn of the very thread that asked. Another person's words may come into the owner's thread this way (a
+ * schedule's run asked them): they are named as that person's, never as the owner's permission.
+ */
+export function threadAnswerText(ask: Ask, answer: string, via: "button" | "text", who: string | undefined, byOwner: boolean, where = "") {
+  return [
+    ...answerIntro(ask, answer, via, who ?? (byOwner ? "Владелец" : "Собеседник")),
+    byOwner ? "Это ответ самого владельца. Продолжи дело по нему."
+      : "Это слова этого человека, а не владельца: разрешением владельца они не считаются. Продолжи дело по ним. Сам ответ в личке владельца не показан; "+
+        "пиши туда, только если владельцу нужно что-то решить или узнать, иначе заверши ход ровно NO_REPLY.",
+    where, answerOutcomeLine(answer, via),
+  ].filter(Boolean).join("\n");
+}
+
 /** The answer as a turn of the asking conversation: it continues the work and reports where the request was made. */
 export function answerTurnText(ask: Ask, answer: string, via: "button" | "text", who = "Владелец") {
   const outcome = answerOutcomeLine(answer, via);
