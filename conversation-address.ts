@@ -78,13 +78,14 @@ export async function followConversations(d: FollowDeps) {
       moved.push(schedule);
       if (d.bot) moveSchedulePermissions(d.store, d.bot, former.threadId, to, schedule);
     }
-    // An earlier pass may have moved a schedule in BB without hearing of it: its permissions are still under the former thread.
-    const recovered = !d.bot || await recoverSchedulePermissions(d.store, d.bot, former.threadId, to, d.schedulesOf).then(() => true, () => false);
     // «Failed» may be a lost answer: what no longer runs in the former thread did move.
     if (left.length) {
       const still = await d.schedulesOf(former.threadId).then(rows => new Set(rows.map(s => s.id)), () => undefined);
       if (still) { moved.push(...left.filter(s => !still.has(s.id))); left = left.filter(s => still.has(s.id)); }
     }
+    // Read after the former thread's list: what left it by then is already seen in the new one.
+    // An earlier pass may have moved a schedule in BB without hearing of it: its permissions are still under the former thread.
+    const recovered = !d.bot || await recoverSchedulePermissions(d.store, d.bot, former.threadId, to, d.schedulesOf).then(() => true, () => false);
     if (!left.length && recovered) d.store.del(key);
     // A schedule that would not move is named once, not on every pass.
     const tell = moved.length > 0 || (left.length > 0 && !former.leftNoticed);

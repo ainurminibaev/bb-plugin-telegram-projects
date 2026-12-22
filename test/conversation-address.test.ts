@@ -175,3 +175,19 @@ test("С141: a schedule 0.9.107 moved with its requester is recognized in its fo
   assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_bound"),"proj_former");
   assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_foreign"),undefined);
 });
+
+test("С141: BB finishes a move between the two list reads — the permissions still follow or the former thread is kept", async () => {
+  const store=memoryStore();
+  conversationMoved(store,group,"thr_old","thr_new",1000);
+  store.put(scheduleRequesterKey(BOT,"thr_old","auto_slow"),22);
+  let at="thr_old", asked=false, reads=0;
+  const pass=()=>followConversations({store,bot:BOT,now:2000,current:()=>"thr_new",projectOf:async()=>"proj",
+    schedulesOf:async(t)=>{
+      const rows=t===at ? [{id:"auto_slow",projectId:"proj"}] : [];
+      if (asked && ++reads===1) at="thr_new";   // applied right after the first read that follows the timeout
+      return rows;
+    },retarget:async()=>{asked=true;return false;}});
+  await pass(); await pass();
+  assert.equal(store.get(scheduleRequesterKey(BOT,"thr_new","auto_slow")),22);
+  assert.deepEqual(formerThreads(store),[]);
+});
