@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {scheduleNames,conversationMoved,followConversations,formerThreads,followFormerMs,type ConversationAddress} from "../conversation-address";
 import {bindGroupTopic} from "../group-worker";
 import {scheduleRequesterKey} from "../send-command";
-import {movedScheduleProject,permissionThreads,recoverSchedulePermissions} from "../legacy-group-schedules";
+import {noteScheduleHomes,movedScheduleProject,permissionThreads,recoverSchedulePermissions} from "../legacy-group-schedules";
 
 function memoryStore(){
   const rows=new Map<string,any>();
@@ -138,4 +138,40 @@ test("С141: permissions an earlier version left under a former thread are found
   bb.calls.length=0;
   await recoverSchedulePermissions(store as never,BOT,"thr_clean","thr_new",bb.schedulesOf);
   assert.deepEqual(bb.calls,[]);
+});
+
+test("С141: the former thread's project is not known now — nothing moves until it is; a deleted thread keeps what it created itself", async () => {
+  const store=memoryStore();
+  conversationMoved(store,owner,"thr_old","thr_new",1000);
+  const target=new Map([["auto_own","thr_old"],["auto_guest","thr_old"]]);
+  let answer:()=>Promise<string|null>=async()=>{throw Error("timeout");};
+  const pass=()=>followConversations({store,bot:BOT,now:2000,current:()=>"thr_new",projectOf:()=>answer(),
+    schedulesOf:async(t)=>[...target].filter(([,x])=>x===t).map(([id])=>({id,projectId:"proj_former",createdByThreadId:id==="auto_own" ? "thr_old" : "thr_guest"})),
+    retarget:async(s)=>{target.set(s.id,"thr_new");return true;}});
+  await pass();
+  assert.deepEqual([...target.values()],["thr_old","thr_old"]);
+  assert.equal(formerThreads(store).length,1);
+  answer=async()=>null; await pass();
+  assert.deepEqual([...target.values()],["thr_new","thr_new"]);
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_own"),"proj_former");
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_guest"),undefined);
+  assert.deepEqual(formerThreads(store),[]);
+});
+
+test("С141: a move whose answer was lost is told as done, a refused one as left", async () => {
+  const store=memoryStore();
+  conversationMoved(store,group,"thr_old","thr_new",1000);
+  const bb=bbSchedules({thr_old:["auto_lost","auto_refused"]},["auto_refused"]);
+  const notices:any[]=[];
+  await followConversations({store,bot:BOT,now:2000,current:()=>"thr_new",projectOf:async()=>"proj",schedulesOf:bb.schedulesOf,
+    retarget:async(s,to)=>{await bb.retarget(s,to);return false;},notice:(_f,_t,m,l)=>notices.push([m.map(s=>s.id),l.map(s=>s.id)])});
+  assert.deepEqual(notices,[[["auto_lost"],["auto_refused"]]]);
+});
+
+test("С141: a schedule 0.9.107 moved with its requester is recognized in its former project; one without a permission is not", () => {
+  const store=memoryStore();
+  store.put(scheduleRequesterKey(BOT,"thr_new","auto_bound"),22);
+  noteScheduleHomes(store as never,BOT,"thr_new","proj_new",[{id:"auto_bound",projectId:"proj_former"},{id:"auto_foreign",projectId:"proj_guest"}]);
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_bound"),"proj_former");
+  assert.equal(movedScheduleProject(store as never,BOT,"thr_new","auto_foreign"),undefined);
 });

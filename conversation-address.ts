@@ -31,7 +31,7 @@ export function formerThreads(store: Store) {
   return store.list<Former>(formerPrefix).map(({ key, value }) => ({ threadId: key.slice(formerPrefix.length), ...value }));
 }
 
-export type Schedule = { id: string; projectId?: string };
+export type Schedule = { id: string; projectId?: string; createdByThreadId?: unknown };
 /** «auto_x (--project proj_a)»: a schedule stays stored in the project it was made in, commands about it need that project. */
 export const scheduleNames = (list: Schedule[]) =>
   list.map(s => s.projectId ? `${s.id} (--project ${s.projectId})` : s.id).join(", ");
@@ -43,8 +43,11 @@ export type FollowDeps = {
   current: (address: ConversationAddress) => string | undefined;
   schedulesOf: (threadId: string) => Promise<Schedule[]>;
   retarget: (schedule: Schedule, to: string) => Promise<boolean>;
-  /** The project of a thread: a schedule from elsewhere aimed at the former thread is not recognized in the new one. */
-  projectOf?: (threadId: string) => Promise<string | undefined>;
+  /**
+   * The project of a thread, null when BB has no such thread any more: a schedule from elsewhere aimed at the former
+   * thread is not recognized in the new one. Not known now (it throws) — nothing moves in this pass.
+   */
+  projectOf?: (threadId: string) => Promise<string | null | undefined>;
   notice?: (from: string, to: string, moved: Schedule[], left: Schedule[]) => void;
   now?: number;
 };
@@ -66,8 +69,9 @@ export async function followConversations(d: FollowDeps) {
     if (to === former.threadId) { d.store.del(key); continue; }
     let list: Schedule[];
     try { list = await d.schedulesOf(former.threadId); } catch { continue; }
-    const moved: Schedule[] = [], left: Schedule[] = [];
-    const home = list.length ? await d.projectOf?.(former.threadId).catch(() => undefined) : undefined;
+    const moved: Schedule[] = [];
+    let left: Schedule[] = [], home: string | null | undefined;
+    try { home = list.length ? await d.projectOf?.(former.threadId) : undefined; } catch { continue; }
     for (const schedule of list) {
       if (d.bot) expectScheduleMove(d.store, d.bot, former.threadId, to, schedule, home);
       if (!(await d.retarget(schedule, to).catch(() => false))) { left.push(schedule); continue; }
@@ -76,6 +80,11 @@ export async function followConversations(d: FollowDeps) {
     }
     // An earlier pass may have moved a schedule in BB without hearing of it: its permissions are still under the former thread.
     const recovered = !d.bot || await recoverSchedulePermissions(d.store, d.bot, former.threadId, to, d.schedulesOf).then(() => true, () => false);
+    // «Failed» may be a lost answer: what no longer runs in the former thread did move.
+    if (left.length) {
+      const still = await d.schedulesOf(former.threadId).then(rows => new Set(rows.map(s => s.id)), () => undefined);
+      if (still) { moved.push(...left.filter(s => !still.has(s.id))); left = left.filter(s => still.has(s.id)); }
+    }
     if (!left.length && recovered) d.store.del(key);
     // A schedule that would not move is named once, not on every pass.
     const tell = moved.length > 0 || (left.length > 0 && !former.leftNoticed);

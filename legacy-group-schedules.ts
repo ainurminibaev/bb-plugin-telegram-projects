@@ -92,8 +92,11 @@ export const movedScheduleProject = (store:Store,bot:number,thread:string,id:str
  * Written before BB is asked to aim the schedule at the new thread: an interrupted move loses nothing. Only a schedule
  * that was at home in the former thread (its project, or moved there by the bridge) is recognized in the new one.
  */
-export function expectScheduleMove(store:Store,bot:number,from:string,to:string,schedule:{id:string;projectId?:string},fromProject?:string) {
-  if (from!==to && schedule.projectId && (schedule.projectId===fromProject || movedScheduleProject(store,bot,from,schedule.id)===schedule.projectId))
+export function expectScheduleMove(store:Store,bot:number,from:string,to:string,
+  schedule:{id:string;projectId?:string;createdByThreadId?:unknown},fromProject:string|null|undefined) {
+  // null: the former thread is gone from BB; then only what it created itself was surely its own.
+  if (from!==to && schedule.projectId && (schedule.projectId===fromProject || (fromProject===null && schedule.createdByThreadId===from) ||
+      movedScheduleProject(store,bot,from,schedule.id)===schedule.projectId))
     store.put(movedKey(bot,to,schedule.id),schedule.projectId);
 }
 
@@ -115,6 +118,15 @@ export async function recoverSchedulePermissions(store:Store,bot:number,from:str
   const stranded=strandedSchedules(store,bot,from);
   if (from===to || !stranded.length) return;
   for (const schedule of await schedulesOf(to)) if (stranded.includes(schedule.id)) moveSchedulePermissions(store,bot,from,to,schedule);
+}
+
+/**
+ * 0.9.107 moved a schedule with its requester but did not note the project it stays in. A permission recorded under the
+ * thread that runs the schedule now is the proof that it belongs here.
+ */
+export function noteScheduleHomes(store:Store,bot:number,thread:string,project:string,schedules:{id:string;projectId?:string}[]) {
+  const permitted=strandedSchedules(store,bot,thread);
+  for (const s of schedules) if (s.projectId && s.projectId!==project && permitted.includes(s.id)) store.put(movedKey(bot,thread,s.id),s.projectId);
 }
 
 /**

@@ -6,7 +6,7 @@ import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,L
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
 import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn, startingRequest} from "./schedule-requester";
-import {expectScheduleMove,movedScheduleProject,permissionThreads,recoverSchedulePermissions,moveSchedulePermissions,legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
+import {noteScheduleHomes,expectScheduleMove,movedScheduleProject,permissionThreads,recoverSchedulePermissions,moveSchedulePermissions,legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
 import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy,inheritableForumTopic,forumDefaults,forumDefaultsKey,forumOptOutKey,forumAutoOffKey,forumAutoKey,reviveArchivedForumTopic,type ForumDefaults} from "./forum-defaults";
@@ -1546,11 +1546,15 @@ export default async function plugin(bb: BbPluginApi) {
       (schedules?.left.length ? ` Расписания ${namesOf(schedules.left)} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.` : ""))}).catch(()=>undefined);
     await bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
       `Этот тред теперь ведёт разговор ${place}. Прежний тред — ${from}: в нём история и, возможно, незаконченные дела и результаты этого чата; при необходимости сверься с ним (bb thread show ${from}).`+
-      (schedules?.moved.length ? ` Его расписания теперь запускаются здесь: ${namesOf(schedules.moved)}. Проект из скобок указывай в командах bb automation; следующую проверку дела ставь ими же.` : ""))}).catch(()=>undefined);
+      (schedules?.moved.length ? ` Его расписания теперь запускаются здесь: ${namesOf(schedules.moved)}. Чтобы изменить такое расписание (например, перенести следующую проверку дела), указывай в bb automation проект из скобок. Новое расписание создавай без него, в своём проекте.` : ""))}).catch(()=>undefined);
   }
   const movedTitle=(chat:number)=>store.get<{title?:string}>(`visibility:${botId()}:group:${chat}`)?.title;
   // С76: the enabled schedules aimed at one thread are aimed at another (a move into a folder and its way back).
-  const projectOfThread=(threadId:string)=>bb.sdk.threads.get({threadId}).then(t=>t.projectId ?? undefined,()=>undefined);
+  /** null: BB has no such thread any more; any other failure is thrown — the project is unknown, not absent. */
+  const projectOfThread=(threadId:string):Promise<string|null|undefined>=>bb.sdk.threads.get({threadId}).then(t=>t.projectId ?? undefined,(e:any)=>{
+    if (e?.code==="thread_not_found" || /\b404\b|thread not found/i.test(String(e?.message))) return null;
+    throw e;
+  });
   const schedulesOfThread=(threadId:string)=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_list",input:{targetThreadId:threadId},
     outputSchema:z.array(z.object({id:z.string(),projectId:z.string().optional()}).passthrough())});
   /** Once per start: permissions an earlier version left under a group's or person's former thread (no BB call without them). */
@@ -1560,14 +1564,29 @@ export default async function plugin(bb: BbPluginApi) {
       const to=movedConversationOfThread(store,thread)?.threadId;
       if (to && !lifetime.signal.aborted) await recoverSchedulePermissions(store,bot,thread,to,schedulesOfThread).catch(()=>undefined);
     }
+    // Schedules 0.9.107 moved here from another project: noted once, retried on the next start if BB did not answer.
+    const noted=`schedule:homes-noted:${bot}`;
+    if (!bot || store.get(noted)) return;
+    try {
+      for (const thread of permissionThreads(store,bot)) {
+        if (lifetime.signal.aborted) return;
+        const project=await projectOfThread(thread);
+        if (project) noteScheduleHomes(store,bot,thread,project,await schedulesOfThread(thread));
+      }
+      store.put(noted,true);
+    } catch { /* the next start tries again */ }
   }
   async function moveThreadSchedules(from:string,to:string,fallbackProject:string) {
           const list=await bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_list",input:{targetThreadId:from},
             outputSchema:z.array(z.object({id:z.string(),projectId:z.string().optional(),enabled:z.boolean().optional()}).passthrough())});
           const out={moved:[] as string[],left:[] as string[]};
-          const bot=botId(), home=list.length ? await projectOfThread(from) : undefined;
+          const bot=botId();
+          let home:string|null|undefined;
+          // The project is unknown right now: nothing moves here, the follow-up pass moves them (С141).
+          try { home=list.length ? await projectOfThread(from) : undefined; }
+          catch { for (const a of list) {out.left.push(a.id); scheduleProjects.set(a.id,a.projectId ?? fallbackProject);} return out; }
           for (const a of list) {
-            if (bot) expectScheduleMove(store,bot,from,to,{id:a.id,projectId:a.projectId ?? fallbackProject},home);
+            if (bot) expectScheduleMove(store,bot,from,to,{...a,projectId:a.projectId ?? fallbackProject},home);
             const ok=await bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_update",
               input:{projectId:a.projectId ?? fallbackProject,automationId:a.id,agent:{target:{type:"target-thread",threadId:to}}},
               outputSchema:z.unknown()}).then(()=>true,()=>false);
@@ -1603,7 +1622,7 @@ export default async function plugin(bb: BbPluginApi) {
         const service=(text:string)=>[{type:"text" as const,mentions:[],text:"[Мост Telegram] "+text+" Отвечать на это не нужно."}];
         if (moved.length) {
           void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
-            `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; проект из скобок указывай в командах bb automation.`)}).catch(()=>undefined);
+            `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; чтобы изменить такое расписание, указывай в bb automation проект из скобок, а новое создавай без него, в своём проекте.`)}).catch(()=>undefined);
           void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
             `Разговор ведёт тред ${to}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
         }
