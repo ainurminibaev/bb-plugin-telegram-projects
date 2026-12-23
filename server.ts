@@ -1,7 +1,7 @@
 import { newThreadEnvironment } from "./thread-environment";
 import {homedir,tmpdir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
-import {ensureConversationProject,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
+import {ensureConversationProject,foldersTrouble,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
@@ -1752,7 +1752,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         console.warn("[telegram-projects] С76: conversation folder:",error?.message ?? error);
         return null;
       });
-      if (own===null) return false;
+      // A channel's setting is corrected by hand and looked at again at once; no thread was begun, so nothing is doubled.
+      if (own===null) { if (store.channel) store.del(reserve); return false; }
       const projectId=own ?? dm.projectId;
       const thread=await bb.sdk.threads.spawn({projectId,title:c.title,
         visibility:"visible",permissionMode:"accept-edits",
@@ -2535,7 +2536,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
         throw Error("personal_assistant_plugin_required");
       const owner=ownerId(),bot=botId();
-      if (stateTransferBusy || !owner || !bot) return null;
+      if (store.channel || stateTransferBusy || !owner || !bot) return null;   // the same for a channel's people
       const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
       const caller=conversationOfThread(store,threadId);
       if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return null;
@@ -2782,6 +2783,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       return bridge.bindOwnerChat(projectId);
     },
     conversationOf: async ({threadId})=>{
+      // The answer has no room for a channel, and its numbers would be read as Telegram's: a channel's place is not named.
+      if (store.channel) return null;
       const owner=ownerId();
       const found=await conversationOf(store,bb.sdk.threads,threadId).catch(()=>undefined);
       if (!found) return null;
@@ -4291,11 +4294,11 @@ export default async function plugin(rawBb: BbPluginApi) {
             chat:{id:owner,type:"private"},from:{id:owner,is_bot:false,first_name:""},text:a.text}}); }},update) ||
         await handleConsentCallback(consentContext(signal),update as never);
     },
+    // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
+    trouble:async folders=>foldersTrouble(folders || String((await settings.get()).conversationFoldersRoot ?? "").trim(),homedir(),process.env.CODEX_HOME),
     async open(port,c,signal) {
       const cfg=await channelReady();
       if (!cfg) return false;
-      // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
-      if (!store.channel?.folders && !String(cfg.conversationFoldersRoot ?? "").trim()) throw Error("channel_needs_conversation_folders");
       return bindConversation(port.ownerId()!,port.bot,{chatId:c.chatId,topicId:c.topicId,title:c.title,
         ...(c.privateChat ? {privateChat:true,allowedSenderIds:[c.senderId]} : {}),acceptAfterSecond:c.date-1},signal);
     },
@@ -4337,7 +4340,9 @@ export default async function plugin(rawBb: BbPluginApi) {
       const {plugin,setting}=await channelCaller(ctx);
       // The channel's records stay with the plugin that made them, also after a restart, while that one is in the settings.
       const nameKey="channel:plugin:"+hello.name, holder=telegramStore.get<string>(nameKey);
-      if (holder && holder!==plugin && readChannelSettings((await settings.get()).channels).list.some(s=>s.plugin===holder)) throw Error("channel_name_taken");
+      const named=readChannelSettings((await settings.get()).channels);
+      // An entry that cannot be read now still holds its name.
+      if (holder && holder!==plugin && (named.list.some(s=>s.plugin===holder) || named.broken.some(p=>p==="*" || p===holder))) throw Error("channel_name_taken");
       if (holder!==plugin) telegramStore.put(nameKey,plugin);
       channelPlugins.set(hello.name,plugin);
       channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);

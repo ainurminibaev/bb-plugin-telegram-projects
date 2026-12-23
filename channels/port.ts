@@ -6,6 +6,7 @@ import {fastDecideEnabledKey} from "../fast-decide";
 import {accessModeKey, agentChainLimitKey, installKindKey} from "../rights";
 import {leadsByDefaultKey} from "../topic-mode";
 import {windowCharsKey, windowSinceLastKey} from "../turn-window";
+import {withoutDeleted} from "../deleted";
 import {PartlySent, TelegramFailure, type Store, type Telegram} from "../model";
 import {plainFromHtml} from "../outbound-message";
 import {sentMessages} from "../adapters";
@@ -27,6 +28,8 @@ const SHARED = new Set([installKindKey, accessModeKey, agentChainLimitKey, leads
 const OWNER_CHAT = "chat:binding:";
 /** Bots of Telegram start far below; people of a channel are numbered far below too. */
 const BOT_BASE = 9_000_000_000_000_000;
+/** A message its author deleted. */
+const goneKey = (chat: number, message: number) => `gone:${chat}:${message}`;
 const SEEN_MS = 8 * 86400_000, CHOICE_MS = 7 * 86400_000;
 const partOf = (name: string) => `channel:${name}:`;
 export const channelThreadKey = (thread: string) => "channel:thread:" + thread;
@@ -41,7 +44,8 @@ export function channelStore(base: Store, channel: Pick<Channel, "name" | "title
   const hidden = (key: string) => { if (key === "ingress:offset") return true; const chat = /^(?:group:policy|visibility:\d+:group):(-?\d+)/.exec(key)?.[1]; return chat !== undefined && closed(Number(chat)); };
   const at = (key: string) => SHARED.has(key) || key.startsWith(OWNER_CHAT) ? key : prefix + key;
   return {
-    channel: {name: channel.name, title: channel.title, ownerChat: "conversation", ...(folders && {folders})},
+    channel: {name: channel.name, title: channel.title, ownerChat: "conversation", ...(folders && {folders}),
+      deleted: (chat, message) => base.get(partOf(channel.name) + goneKey(chat, message)) !== undefined},
     get: key => hidden(key) ? undefined : base.get(at(key)),
     put(key, value) {
       if (at(key) === key) throw Error("channel_setting_read_only");
@@ -201,20 +205,19 @@ export class ChannelPort implements ChannelScope {
       if (m?.chat.id === chat && m.message_id === message) this.store.del(key);
     }
     const key = `group:context:${chat}:${topic}`;
-    const lines = this.store.get<{id: number}[]>(key), line = lines?.find(l => l.id === message);
-    if (line) this.store.put(key, lines!.filter(l => l !== line));
+    const lines = this.store.get<{id: number}[]>(key);
+    if (lines?.some(l => l.id === message)) this.store.put(key, lines.filter(l => l.id !== message));
     this.store.del(`${historyPrefix(chat, topic)}${message}`);
     this.store.del(contextMediaPrefix(this.bot, chat, topic) + message);
-    type Files = {messageId: number}[] | undefined;
-    const others = (files: Files) => files?.filter(f => f.messageId !== message);
-    // The line may already stand in a question that has not been given yet: it goes from there word for word.
-    const shown = line && JSON.stringify(line);
-    const without = (text: string) => shown ? text.replace(shown + ",", () => "").replace("," + shown, () => "").replace(shown, () => "") : text;
-    for (const {key: job, value} of this.store.list<{state?: string; route?: {chatId: number; topicId: number; messageId: number; text: string; examples?: Files; precedingExamples?: Files}}>(`group:in:${this.bot}:`)) {
+    this.store.del(`reply:quote:${chat}:${message}`);
+    // The worker may hold a question in its hands right now: it looks at this mark before it gives it away.
+    this.store.put(goneKey(chat, message), Date.now());
+    for (const {key: job, value} of this.store.list<{state?: string; route?: {chatId: number; topicId: number; messageId: number; text: string; click?: true}}>(`group:in:${this.bot}:`)) {
       const route = value.route;
       if (value.state !== "pending" || route?.chatId !== chat || route.topicId !== topic) continue;
-      if (route.messageId === message) { this.store.del(job); continue; }
-      this.store.put(job, {...value, route: {...route, text: without(route.text), ...(route.examples && {examples: others(route.examples)}), ...(route.precedingExamples && {precedingExamples: others(route.precedingExamples)})}});
+      if (route.messageId === message && !route.click) { this.store.del(job); continue; }
+      const left = withoutDeleted(route, id => id === message);
+      if (left !== route) this.store.put(job, {...value, route: left});
     }
     this.o.erase?.(this.bot, chat, message);
   }
@@ -252,7 +255,7 @@ export class ChannelPort implements ChannelScope {
       for (const dir of readdirSync(this.o.spool)) if (dir.startsWith(this.name + "-") && now - statSync(join(this.o.spool, dir)).mtimeMs > 3600_000)
         rmSync(join(this.o.spool, dir), {recursive: true, force: true});
     } catch { /* no spool yet */ }
-    for (const {key, value} of this.store.list<number>("seen:")) if (now - value > SEEN_MS) this.store.del(key);
+    for (const prefix of ["seen:", "gone:"]) for (const {key, value} of this.store.list<number>(prefix)) if (now - value > SEEN_MS) this.store.del(key);
     for (const {key, value} of this.store.list<Choices>("choices:")) if (now - value.at > CHOICE_MS) this.store.del(key);
     for (const prefix of ["group:recent-files:", "group:context-media:"])
       for (const {key, value} of this.store.list<{expiresAt?: number}>(prefix)) if ((value.expiresAt ?? 0) <= now) this.store.del(key);

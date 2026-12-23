@@ -31,6 +31,7 @@ import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
 import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
+import {withoutDeleted} from "./deleted";
 import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
 import {DISCLOSURE,accessModeKey,agentBots,hasAccess,authorStatus,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
 import {forumName} from "./forum-defaults";
@@ -1055,6 +1056,12 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       // there, as in the owner's chat. If that turn ends without it, the message is sent again in turn order.
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
       const planned=(thread as {status?:string}).status==="active" && addressedRunActive(store,r.threadId);
+      // Deleted by its author while this was being prepared: the question is dropped, a line of it goes out of the question.
+      if (store.channel?.deleted) {
+        if (r.messageId>0 && !r.click && store.channel.deleted(r.chatId,r.messageId)) {finish("revoked"); continue;}
+        const left=withoutDeleted(r,id=>store.channel!.deleted!(r.chatId,id));
+        if (left!==r) {store.put(key,{...job,route:left}); continue;}
+      }
       if (planned && r.messageId>0 && !r.ownerUnaddressed && !r.leaderUnaddressed && !r.quietAck) holdForSchedule(store,{thread:r.threadId,chat:r.chatId,topic:r.topicId,message:r.messageId});
       const busy=(thread as {status?:string}).status==="active" && !job.busyOnce && !planned;
       const submission=destinationOf(r);

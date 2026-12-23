@@ -31,13 +31,13 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
   for (const [folder, file] of [[".codex", "hooks.json"], [".claude", "settings.json"]]) { mkdirSync(join(dir, "home", folder), {recursive: true}); writeFileSync(join(dir, "home", folder, file), '{"hooks":"guest-thread-guard.py"}'); }
   process.env.HOME = join(dir, "home");
-  const parents = new Map<string, string>(), unspawned = {on: false}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
+  const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
   let seq = 0, made = 0;
   const event = (thread: string, type: string, data: any, turn: string) =>
     events.set(thread, [...(events.get(thread) ?? []), {type, data, seq: ++seq, createdAt: Date.now(), scope: {kind: "turn", turnId: turn}}]);
   const sdk = {
     threads: {
-      get: async ({threadId}: any) => (asked.push(threadId), broken.has(threadId)) ? Promise.reject(Error("no answer")) : ({id: threadId, title: threadId, projectId: projectOf.get(threadId) ?? "proj_owner", visibility: "visible", environmentId: "env", providerId: "codex", status: "idle",
+      get: async ({threadId}: any) => (asked.push(threadId), slow.ms && await new Promise(r => setTimeout(r, slow.ms)), broken.has(threadId)) ? Promise.reject(Error("no answer")) : ({id: threadId, title: threadId, projectId: projectOf.get(threadId) ?? "proj_owner", visibility: "visible", environmentId: "env", providerId: "codex", status: "idle",
         parentThreadId: parents.get(threadId) ?? null}),
       spawn: async (q: any) => { if (unspawned.on) throw Error("BB does not answer"); spawned.push(q); const id = "thr_new" + ++made; projectOf.set(id, q.projectId); return {id, projectId: q.projectId}; },
       events: {list: async (q: any) => {
@@ -81,7 +81,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
   let service = harness.behavior.runService("channels");
-  return {turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+  return {slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
     async reload() { service.controller.abort(); await service.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
@@ -131,10 +131,13 @@ test("2: an installation without folders of conversations makes no thread, an as
     await b.harness.behavior.setSettings({conversationFoldersRoot: ""});
     await b.connect(c);
     await b.give(c, said("7", "7", "привет"));
-    await until(() => /channel_needs_conversation_folders/.test(JSON.stringify(b.harness.inspection.logEntries)), "причина в журнале");
+    const shown = async () => ((await b.harness.behavior.callRpc("status", null)) as any).channels[0];
+    await until(async () => /не задана папка для разговоров/.test((await shown()).error), "причина в состоянии");
+    await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "home", ".codex", "hooks.json", "talks")}])}); await b.connect(c);
+    await until(async () => /talks» недоступна \(ENOTDIR\)/.test((await shown()).error), "неверный путь виден"); assert.equal((await shown()).aside, 0);
     assert.equal(b.spawned.length, 0); assert.equal(b.turns.length, 0);
     await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])}); await b.connect(c);
-    await until(() => c.sent.length, "ответ, когда папка появилась", 20_000);
+    await until(() => c.sent.length, "ответ, когда папка появилась", 8000); assert.equal((await shown()).error, null);
     assert.equal(b.projects.find(p => p.id === b.spawned[0].projectId)!.sources[0].path, join(b.dir, "own", "training-person-7"));
   } finally { await b.close(); }
 });
@@ -437,7 +440,8 @@ test("3: a schedule of a closed chat or of a channel switched off does not start
     await until(() => c.sent.some(s => s.chat === "7"), "владелец узнал"); assert.equal(c.sent.filter(s => /Расписание в разговоре «Сводка» не запущено/.test(s.text ?? "") && s.chat === "7").length, 2, "по разу на тред");
     await b.harness.behavior.setSettings({channels: ""}); await b.connect(c).catch(() => {});
     await until(async () => (await fire(root)).action === "wait", "канал отключён: сначала ждёт", 8000);
-    Date.now = () => real() + 16 * 60_000; assert.equal((await fire(root)).action, "reject");
+    b.broken.add("thr_who"); assert.equal((await fire("thr_y", {}, "thr_who")).action, "wait");
+    Date.now = () => real() + 16 * 60_000; assert.equal((await fire(root)).action, "reject"); assert.equal((await fire("thr_y", {}, "thr_who")).action, "reject", "чей тред — неизвестно");
   } finally { Date.now = real; await b.close(); }
 });
 
@@ -514,6 +518,7 @@ test("a channel's name stays with its plugin after a restart, until that plugin 
   const steal = () => b.harness.behavior.callRpc("channelConnect", {hello: {...thief.hello(), name: "training"}, self: {id: "77"}}, {experimental_caller: {kind: "plugin", pluginId: "plugin-other"}});
   try {
     await b.connect(c); await b.reload(); await assert.rejects(steal(), /channel_name_taken/); await b.connect(c);
+    await b.harness.behavior.setSettings({channels: JSON.stringify([{plugin: "plugin-training"}, open(thief)])}); await assert.rejects(steal(), /channel_name_taken/, "запись владельца имени сломана");
     await b.harness.behavior.setSettings({channels: JSON.stringify([open(thief)])}); await steal();
   } finally { await b.close(); }
 });
@@ -561,5 +566,27 @@ test("a press is answered by a turn even though its confirmation stands under th
     await b.give(c, {type: "button", id: "press1", place: {chat: "42", topic: NO_TOPIC}, from: {id: "7", name: "Человек 7"}, messageId: card.id!, data: `ab:${token}:1`} as ChannelEvent);
     await until(() => b.turns.length === 2, "ход по нажатию"); assert.match(b.turns[1].words, /Зелёный/);
     await until(() => c.sent.filter(s => s.text === "Готово.").length === 2, "ответ на нажатие");
+  } finally { await b.close(); }
+});
+
+test("11: deleted while the question is being prepared, or after an edit, or quoted by somebody: the agent does not see it", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
+  type Said = Extract<ChannelEvent, {type: "message"}>;
+  const gone = (e: Said): ChannelEvent => ({type: "delete", place: e.place, id: e.id});
+  try {
+    await b.connect(c); await b.give(c, said("7", "42", "начни", mention(c))); await until(() => c.sent.length === 1, "разговор");
+    const root = b.turns[0].thread;
+    // BB answers slowly about the thread: the worker already holds the question when the deletion comes.
+    b.slow.ms = 700; b.asked.length = 0;
+    const wrong = said("7", "42", "ОШИБСЯ ЧАТОМ", mention(c)) as Said; await b.give(c, wrong); await until(() => b.asked.includes(root), "работник взялся"); await b.give(c, gone(wrong));
+    const line = said("9", "42", "ЧУЖОЕ") as Said; await b.give(c, line); b.asked.length = 0;
+    await b.give(c, said("7", "42", "что нового?", mention(c))); await until(() => b.asked.includes(root), "работник взялся"); await b.give(c, gone(line));
+    await until(() => b.turns.length === 2, "ход", 15_000); b.slow.ms = 0; assert.match(b.turns[1].words, /что нового/);
+    const old = said("9", "42", "ПАРОЛЬ старый") as Said; b.broken.add(root); await b.give(c, old, said("7", "42", "а теперь?", mention(c)));
+    await until(() => /а теперь/.test(JSON.stringify(Object.entries(b.rows()).filter(([k]) => /group:in:/.test(k)))), "вопрос ждёт");
+    await b.give(c, {type: "edit", place: old.place, id: old.id, at: Date.now() + 3000, from: old.from, text: "ПАРОЛЬ новый"} as ChannelEvent, said("9", "42", "вот", {replyTo: {id: old.id, from: "9", text: "ПАРОЛЬ старый"}}));
+    await until(() => Object.keys(b.rows()).some(k => k.includes("reply:quote:-42:" + old.id)), "цитата"); await b.give(c, gone(old)); b.broken.delete(root);
+    await until(() => b.turns.length === 3, "ход", 15_000);
+    assert.doesNotMatch(JSON.stringify(b.turns), /ОШИБСЯ|ЧУЖОЕ|ПАРОЛЬ/); assert.doesNotMatch(JSON.stringify(b.rows()), /ОШИБСЯ|ЧУЖОЕ|ПАРОЛЬ/);
   } finally { await b.close(); }
 });

@@ -60,7 +60,8 @@ export interface Store {
   waiting?: import("./waiting-mark").WaitingMarks;
   /** The part of another channel (channels/port.ts); absent in Telegram. ownerChat — the owner's private chat there is
    * an ordinary conversation, like any person's: ChatBridge serves only the one in Telegram. */
-  readonly channel?: {name: string; title: string; ownerChat: "conversation"; folders?: string};
+  readonly channel?: {name: string; title: string; ownerChat: "conversation"; folders?: string;
+    /** Was this message deleted by its author? A channel tells of it; Telegram does not. */ deleted?: (chat: number, message: number) => boolean};
   findTopicHistory?:(prefix:string,query:string,before:number)=>import("./topic-search").TopicRecord[];
   get<T>(key: string): T | undefined;
   put(key: string, value: unknown): void;

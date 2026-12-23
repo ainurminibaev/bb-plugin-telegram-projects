@@ -45,6 +45,8 @@ export type HostDeps = {
   work: (port: ChannelPort, signal: AbortSignal) => Promise<void>;
   /** The common handlers of buttons and of answers to questions; true — the update was theirs. */
   answers: (port: ChannelPort, update: Record<string, any>, signal: AbortSignal) => Promise<boolean>;
+  /** Why no conversation can be made with the settings as they are now, in words for people; nothing — it can. */
+  trouble?: (folders: string | undefined) => Promise<string | undefined>;
   /** Makes the conversation of a place that has none yet. */
   open: (port: ChannelPort, c: {chatId: number; topicId: number; title: string; privateChat: boolean; senderId: number; date: number}, signal: AbortSignal) => Promise<boolean>;
   record: (port: ChannelPort, update: Record<string, any>) => void;
@@ -53,7 +55,8 @@ export type HostDeps = {
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
 };
-type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string};
+type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
+  /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number};
 /** What has not gone in yet and when it is tried again. */
 type Tries = {n: number; first: number; next: number};
 const HOUR = 3600_000, NOT_CONNECTED_MS = 15 * 60_000;
@@ -65,7 +68,7 @@ export class ChannelHost {
   port(name: string) { return this.live.get(name)?.port; }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
-    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.error ?? null, aside: asideNow(l.port.store)}));
+    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.trouble ?? l.error ?? null, aside: asideNow(l.port.store)}));
     const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, error: r.error as string | null, aside: []}));
     const shown = [...live, ...refused];
     // A mistake in the entry of a channel that is not connected has no other line to be seen in.
@@ -156,7 +159,8 @@ export class ChannelHost {
       let woken = false;
       const pause = new Promise<void>(resolve => { l.wake = () => { woken = true; resolve(); }; });
       try {
-        await l.port.run(() => this.pass(l.port, signal));
+        await this.look(l);
+        await l.port.run(() => this.pass(l.port, signal, l.trouble));
         l.error = undefined;
       } catch (error) {
         if (signal.aborted) return;
@@ -173,11 +177,19 @@ export class ChannelHost {
       clearTimeout(timer);
     }
   }
+  /** A mistake that keeps new conversations from being made is seen at once, not when the first message has waited its hour. */
+  private async look(l: Live) {
+    if (!this.d.trouble || !l.trouble && Date.now() - (l.looked ?? 0) < 60_000) return;
+    l.looked = Date.now();
+    const trouble = await this.d.trouble(l.setting.folders);
+    if (trouble && trouble !== l.trouble) this.d.log(`${l.port.name}: ${trouble}`);
+    l.trouble = trouble;
+  }
   /**
    * What came in, then the work. A message that cannot go in now holds only its own conversation, where the order matters.
    * One that breaks its handling is put aside after a few tries; one without a conversation — after an hour.
    */
-  async pass(port: ChannelPort, signal: AbortSignal) {
+  async pass(port: ChannelPort, signal: AbortSignal, trouble?: string) {
     const held = new Set<string>();
     for (const {key, value: update} of port.inbox()) {
       if (signal.aborted) return;
@@ -187,7 +199,10 @@ export class ChannelHost {
       if (before && before.next > now) { held.add(place); continue; }
       let why = "разговор для сообщения не создан", patient = true;
       try {
-        if (await this.take(port, key, update, signal)) { port.store.del(key); port.store.del("tries:" + key); continue; }
+        const taken = await this.take(port, key, update, signal, trouble);
+        // Not the message's fault: it waits until the setting is corrected, however long that takes.
+        if (taken === "setting") { held.add(place); continue; }
+        if (taken) { port.store.del(key); port.store.del("tries:" + key); continue; }
       } catch (error) { why = String((error as Error)?.message ?? error).slice(0, 200); patient = messengerAway(error); }
       if (signal.aborted) return;
       const n = (before?.n ?? 0) + 1, first = before?.first ?? now;
@@ -213,7 +228,7 @@ export class ChannelHost {
   }
   private tell(said: string) { if (this.told.has(said)) return; if (this.told.size > 200) this.told.clear(); this.told.add(said); this.d.log(said); }
   private told = new Set<string>();
-  private async take(port: ChannelPort, key: string, update: Record<string, any>, signal: AbortSignal) {
+  private async take(port: ChannelPort, key: string, update: Record<string, any>, signal: AbortSignal, trouble?: string) {
     const m = update.message, chat = (m ?? update.edited_message ?? update.callback_query?.message)?.chat.id;
     if (port.closed(chat)) return true;   // closed since it came
     if (update.message || update.edited_message) this.d.record(port, update);
@@ -223,6 +238,7 @@ export class ChannelHost {
       const direct = m.chat.type === "private";
       if (!direct && !calls(m, port.bot)) return true;   // nobody asked the agent in this chat yet
       if (!direct) port.store.put(`visibility:${port.bot}:group:${m.chat.id}`, {chat: m.chat.id, title: m.chat.title ?? "чат", event: update.update_id, administrator: false});
+      if (trouble) return "setting" as const;
       const made = await this.open(port, {chatId: m.chat.id, topicId: messageTopic(m), privateChat: direct, senderId: m.from.id, date: m.date,
         title: `${port.title}: ${direct ? "личка " + m.from.first_name : m.chat.title ?? "чат"}`}, signal);
       if (!made) return false;
@@ -308,7 +324,11 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
           unknownSince.delete(id);
           return {action: "reject", message: "The channel of this conversation is not connected; its schedules do not run."};
         }
-        return Date.now() - unknownSince.get(id)! > 120_000 ? {action: "proceed"} : {action: "wait", reason: "Выясняю, из какого разговора этот тред", sendAt: Date.now() + 10_000};
+        // A person's message goes on after a while: the bridge's tools and commands refuse there by themselves. A schedule
+        // has nobody behind it to see what went wrong.
+        const waited = Date.now() - unknownSince.get(id)!;
+        if (scheduled && waited > NOT_CONNECTED_MS) { unknownSince.delete(id); return {action: "reject", message: "It is not known which conversation this thread belongs to; its schedule does not run."}; }
+        return waited > 120_000 && !scheduled ? {action: "proceed"} : {action: "wait", reason: "Выясняю, из какого разговора этот тред", sendAt: Date.now() + 10_000};
       }) : fn(ctx), ...rest)}),
   });
 }
