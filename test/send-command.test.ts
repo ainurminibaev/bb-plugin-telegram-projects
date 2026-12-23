@@ -284,3 +284,22 @@ test("С142: a subthread's result keeps the files the subthread made under its o
   assert.equal(await childMadeFile(file,"thr_talk",deps({mtime:async()=>500_000})),false);
   assert.equal(await childMadeFile(file,"thr_talk",deps({children:async()=>{throw Error("offline");}})),false);
 });
+
+// 23.12, stand: every address of api.telegram.org failed to connect within 0.35 s. Node reports ETIMEDOUT for the whole, so a
+// scheduled result was held as «may have arrived» though the request never left.
+test("a connection that was never made is certainly not sent; an answer that did not come is unknown",async()=>{
+  const {telegram}=await import("../adapters"), {sendOutcome}=await import("../send-outcome");
+  const at=(code:string,syscall?:string)=>Object.assign(new Error(code),{code,...(syscall && {syscall})});
+  const all=(...errors:Error[])=>Object.assign(new AggregateError(errors),{code:"ETIMEDOUT"});
+  const outcome=async(error:unknown)=>{
+    const original=globalThis.fetch; globalThis.fetch=async()=>{ throw error; };
+    try { await telegram(async()=>"token",new AbortController().signal,1000,()=>1)("sendMessage",{text:"x"}); }
+    catch (e) { return sendOutcome(e); } finally { globalThis.fetch=original; }
+  };
+  const failed=(cause?:unknown)=>Object.assign(new TypeError("fetch failed"),{cause});
+  for (const cause of [all(at("ETIMEDOUT","connect"),at("ENETUNREACH","connect")),at("ETIMEDOUT","connect"),at("ECONNREFUSED"),at("ENOTFOUND"),at("UND_ERR_CONNECT_TIMEOUT")])
+    assert.equal(await outcome(failed(cause)),"rejected",String((cause as any).code));
+  for (const cause of [at("ETIMEDOUT","read"),at("ETIMEDOUT"),at("ECONNRESET","read"),at("UND_ERR_SOCKET"),all(at("ETIMEDOUT","connect"),at("ECONNRESET","read")),all(),undefined])
+    assert.equal(await outcome(failed(cause)),"unknown",String((cause as any)?.code));
+  assert.equal(await outcome(new DOMException("timed out","TimeoutError")),"unknown");
+});

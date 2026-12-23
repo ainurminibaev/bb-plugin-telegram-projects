@@ -79,6 +79,12 @@ export async function receiveCloudTelegramDocument(token:TokenSource,file:CloudF
   }
 }
 
+/** No connection was made, on any of the host's addresses. ETIMEDOUT alone may also be an answer that did not come. */
+export function neverConnected(cause:any):boolean {
+  if (Array.isArray(cause?.errors) && cause.errors.length) return cause.errors.every(neverConnected);
+  return cause?.syscall==="connect" || ["ECONNREFUSED","ENOTFOUND","EAI_AGAIN","UND_ERR_CONNECT_TIMEOUT"].includes(String(cause?.code ?? ""));
+}
+
 /** Sent bot messages, for the conversation archive. Set once by the bridge. */
 export const sentMessages: { observe?: (message: any) => void } = {};
 
@@ -120,8 +126,7 @@ export function telegram(
       });
     } catch (error) {
       // No connection was made: the request did not leave, so it is not «possibly delivered».
-      const cause = String((error as any)?.cause?.code ?? "");
-      throw new TelegramFailure("telegram_network", 30, true, undefined, ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(cause));
+      throw new TelegramFailure("telegram_network", 30, true, undefined, neverConnected((error as any)?.cause));
     }
     let data: any;
     try {
