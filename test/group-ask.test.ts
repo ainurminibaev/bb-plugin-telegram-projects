@@ -217,3 +217,17 @@ test("Codex's question nobody answers after its turn wakes nobody; an old card's
   b.raw({callback_query: {id: "old", from: {id: MIRA, first_name: "Мира"}, data: "rc:y:ask-old", message: {message_id: 5, chat: {id: GROUP, type: "supergroup"}}}});
   await b.pass(2000); assert.match(alerts(b), /Запрос уже закрыт/);
 }));
+
+test("a place whose thread is deleted is not asked about again and again", async () => {
+  const b = await Bridge.open();
+  try {
+    b.start(); await b.pass(2000);
+    b.agent = () => [{after: 1000, ask: colour}, {after: 1000, say: "Понял."}];
+    b.say(MIRA, "@bot спроси", {}, GROUP); await b.pass(12_000);
+    assert.equal(question(b).length, 1);
+    b.threads.delete("thr_group"); await b.pass(60_000);
+    assert.deepEqual(b.rows("ask:native-thread:"), [], "no mark is left");
+    b.pressAs(MIRA, "Синий", GROUP); await b.pass(3000);
+    assert.match(alerts(b), /уже закрыт/);
+  } finally { await b.close(); }
+});

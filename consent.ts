@@ -251,6 +251,8 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
 }
 
 /** One pass: shows new questions and requests, tells BB what was decided, closes what nobody answered. False: not every place was seen. */
+const missing = (e: any) => e?.status === 404 || /\b404\b|not.found/i.test(String(e?.message ?? e));
+
 export async function watchConsents(ctx: ConsentContext) {
   const now = ctx.now ?? Date.now, places = new Map<string, GroupTopicPolicy>();
   for (const { value } of ctx.store.list<GroupTopicPolicy>("group:policy:"))
@@ -282,7 +284,8 @@ export async function watchConsents(ctx: ConsentContext) {
     try {
       let policy = places.get(threadId), above: string | null | undefined = threadId;
       for (let n = 0; !policy && above && n < 5; n++) {
-        above = (await ctx.sdk.threads.get({ threadId: above })).parentThreadId;
+        const at: string = above;
+        above = await ctx.sdk.threads.get({ threadId: at }).then((t) => t.parentThreadId, (e) => { if (at !== threadId && missing(e)) return null; throw e; });
         policy = above ? places.get(above) : undefined;
       }
       // Unbound while the turn waits: nothing new is shown, what was asked still ends by an answer or by its time.
@@ -307,7 +310,13 @@ export async function watchConsents(ctx: ConsentContext) {
           await refresh(ctx, c);
         }
       }
-    } catch { if (noticed) noticeAsked(ctx.store, threadId); /* BB did not answer: the next pass looks again */ }
+    } catch (e) {
+      // The thread is deleted: nobody waits there any more. Anything else — BB did not answer, the next pass looks again.
+      if (missing(e)) for (const c of rows().filter((c) => c.threadId === threadId && c.state !== "closed")) {
+        c.state = "closed"; ctx.store.put(key(c.interactionId), c); await refresh(ctx, c);
+      }
+      else if (noticed) noticeAsked(ctx.store, threadId);
+    }
   }
   return swept;
 }
