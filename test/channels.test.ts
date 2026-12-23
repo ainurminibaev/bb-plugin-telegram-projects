@@ -28,7 +28,7 @@ type Turn = {thread: string; words: string; hidden: string; files: string[]};
 async function bridge(channels: TrainingChannel[], setting: object[], agent: (t: Turn) => string = () => "Готово.") {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "channels-")));
   const events = new Map<string, any[]>(), turns: Turn[] = [], spawned: any[] = [], telegram: {method: string; body: any}[] = [];
-  const home = process.env.HOME, projects = [{id: "proj_owner", sources: [{hostId: "host_files", path: dir}]}];
+  const home = process.env.HOME, projects = [{id: "proj_owner", sources: [{hostId: "host_files", path: join(dir, "work")}]}];
   // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
   const path = process.env.PATH, guard = fakeGuard(dir); process.env.PATH = guard.path;
   process.env.HOME = join(dir, "home");

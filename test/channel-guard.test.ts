@@ -61,7 +61,7 @@ test("the owner's folder may hold hooks and settings of its own; a permission gi
   try {
     writeFileSync(join(a.installation, ".codex/hooks.json"), "{}"); writeFileSync(join(a.installation, ".claude/settings.json"), '{"hooks": {}}');
     writeFileSync(join(a.folder, ".claude/settings.local.json"), '{"$schema": "x", "permissions": {"allow": ["Read"]}}');
-    assert.equal(await a.check(a.installation), undefined); assert.equal(await a.check(a.folder), undefined);
+    assert.equal(await a.check(a.folder), undefined);
   } finally { a.end(); }
 });
 
@@ -105,5 +105,28 @@ test("the closed folder is the owner's present one or one it lies in, a link to 
   try {
     for (const root of [a.installation, a.dir, link, a.installation + "/"]) { a.closes(root); assert.equal(await a.check(), undefined, root); }
     for (const root of ["/usr", join(a.dir, "none"), join(a.installation, "inner"), a.installation + "-2", "installation", ""]) { a.closes(root); assert.match(String(await a.check()), /папка владельца не закрыта/, root); }
+  } finally { a.end(); }
+});
+
+test("a conversation inside the closed folder waits, and such a folder for conversations is named at once", async () => {
+  const a = account(), inner = join(a.installation, "talks"); mkdirSync(inner);
+  try {
+    assert.equal(await a.check(a.folder), undefined); assert.equal(await a.check.folders(a.folder), undefined); assert.equal(await a.check.folders(join(a.dir, "new")), undefined);
+    for (const folder of [inner, a.installation]) assert.match(String(await a.check(folder)), /лежит внутри закрытой папки владельца/);
+    for (const folder of [inner, join(a.installation, "new")]) assert.match(String(await a.check.folders(folder)), /лежит внутри закрытой/);
+    for (const wide of [a.dir, "/"]) { a.closes(wide); assert.equal(await a.check(), undefined); assert.match(String(await a.check(a.folder)), /лежит внутри закрытой/, wide); }
+  } finally { a.end(); }
+});
+
+test("another owner's project is seen at once; BB that does not answer or fails is not known to be good", async () => {
+  const a = account(); let owner = "one", at: () => Promise<string | undefined> = async () => a.installation;
+  const check = guardWatch({...a, answerMs: 2000, owner: () => owner, installation: () => at()});
+  try {
+    assert.equal(await check(), undefined);
+    at = async () => join(a.dir, "talk"); assert.equal(await check(), undefined, "nothing has changed as far as the bridge knows");
+    owner = "two"; assert.match(String(await check()), /папка владельца не закрыта/);
+    for (const [name, silent] of [["three", () => new Promise<undefined>(() => {})], ["four", async () => { throw Error("BB is off"); }]] as const) {
+      owner = name; at = silent; const began = Date.now(); assert.equal(await check(), UNSURE, name); assert.ok(Date.now() - began < 9000);
+    }
   } finally { a.end(); }
 });

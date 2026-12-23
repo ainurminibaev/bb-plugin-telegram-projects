@@ -5,7 +5,7 @@ import {delimiter, join} from "node:path";
 export function fakeGuard(dir: string) {
   const script = join(dir, "guest-thread-guard.py"), home = join(dir, "home"), bin = join(dir, "bin"), said = join(dir, "codex-says.json");
   const closes = (channelPrivateRoot: string) => writeFileSync(join(dir, "guest-thread-guard.json"), JSON.stringify({channelPrivateRoot}));
-  closes(dir);
+  mkdirSync(join(dir, "work"), {recursive: true}); closes(join(dir, "work"));
   const codexHome = join(home, ".codex"), claudeHome = join(home, ".claude");
   for (const d of [codexHome, claudeHome, bin]) mkdirSync(d, {recursive: true});
   let writes = 0;

@@ -11,6 +11,8 @@ import {dirname, isAbsolute, join, relative} from "node:path";
 export type GuardPlaces = {home?: string; codexHome?: string; claudeHome?: string; codex?: string;
   /** The folder a conversation's own folder takes its connections from, by links (conversation-folder.ts). */
   installation?: () => Promise<string | undefined>;
+  /** Whose folder that is, from the bridge's own records: another one is seen at once. */
+  owner?: () => string | undefined;
   /** How long the guard may take to answer. */
   answerMs?: number};
 /** For the account, or for a turn in the folder of a conversation too: what lies there may switch the guard off as well. */
@@ -48,15 +50,26 @@ function codexHooks(codex: string, codexHome: string, cwds: string[], timeoutMs 
 }
 /** The guard's own settings, next to it; setup.py channel-folders names there the owner's folder, closed to a channel. */
 const settingsOf = (script: string) => join(dirname(script), "guest-thread-guard.json");
+/** Both as they really are: `folder` is `root` itself or lies in it. */
+const within = async (root: string, folder: string) => {
+  const rel = relative(await realpath(root), await realpath(folder));
+  return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
+};
+const closedRoot = async (script: string) => {
+  try { const root = JSON.parse(await readFile(settingsOf(script), "utf8"))?.channelPrivateRoot; return typeof root === "string" && isAbsolute(root) ? root : undefined; } catch { return undefined; }
+};
 /** The closed folder must be the owner's present one, or one it lies in: after a move the setting may still name the old place. */
 const closesOwner = async (script: string, installation: string) => {
-  try {
-    const root = JSON.parse(await readFile(settingsOf(script), "utf8"))?.channelPrivateRoot;
-    if (typeof root !== "string" || !isAbsolute(root)) return false;
-    const inside = relative(await realpath(root), await realpath(installation));
-    return inside !== ".." && !inside.startsWith("../") && !isAbsolute(inside);
-  } catch { return false; }
+  const root = await closedRoot(script);
+  return !!root && await within(root, installation).catch(() => false);
 };
+/** The guard does not close a folder to a conversation that works inside it. */
+const INSIDE = "папка разговоров канала лежит внутри закрытой папки владельца: назови в folders папку вне её";
+/** BB may neither answer nor fail: a check that waits for it for ever would stop nobody. */
+const inTime = <T>(asked: Promise<T> | undefined, ms: number) => new Promise<T | undefined>((resolve, reject) => {
+  const timer = setTimeout(() => reject(Error("bb_did_not_answer")), ms);
+  Promise.resolve(asked).then(resolve, reject).finally(() => clearTimeout(timer));
+});
 /** An older guard answers something else or nothing; one that was not started or did not manage in time has said nothing yet. */
 const knowsChannels = (script: string, timeout: number) => new Promise<boolean>((resolve, reject) => {
   execFile("python3", [script, "--channels"], {timeout}, (error, out) =>
@@ -98,7 +111,7 @@ async function folderTrouble(folder: string, installation: string): Promise<stri
 }
 
 /** The check for one account. It is asked before every turn, so an answer stands while none of its files has changed. */
-export function guardWatch(places: GuardPlaces = {}): Guard {
+export function guardWatch(places: GuardPlaces = {}) {
   const home = places.home ?? homedir(), codexHome = places.codexHome || join(home, ".codex"), claudeHome = places.claudeHome || join(home, ".claude");
   const codexFile = join(codexHome, "hooks.json"), claudeFile = join(claudeHome, "settings.json"), localFile = join(claudeHome, "settings.local.json");
   type Kept = {last?: {mark: string; at: number; trouble?: string}; asking?: Promise<string | undefined>};
@@ -114,22 +127,32 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
       .flatMap(g => g.hooks ?? []).map(h => String(h?.command).trim()).filter(c => c.includes("guest-thread-guard.py"));
   }
   const scriptsOf = (commands: (string[] | "off")[]) => [...new Set(commands.flatMap(c => c === "off" ? [] : c))].map(command => SCRIPT.exec(command)?.[1]);
+  /** A folder that is not there yet is judged by the one it will be made in. */
+  async function inClosed(folder: string) {
+    const real = await stat(folder).then(() => folder, () => dirname(folder));
+    for (const script of scriptsOf([await registered(codexFile), await registered(claudeFile)])) {
+      const root = script && await closedRoot(script);
+      if (root && await within(root, real).catch(() => true)) return true;
+    }
+    return false;
+  }
   /** Every file the answer rests on; a link is marked by what it leads to and by itself. */
   async function mark(folder: string) {
     const scripts = scriptsOf([await registered(codexFile), await registered(claudeFile)]).filter(s => s !== undefined);
     const files = [codexFile, join(codexHome, "config.toml"), claudeFile, localFile, ...scripts, ...scripts.map(settingsOf), ...folder ? [".claude", ".codex", ".vallis-conversation.json", ...FOLDER_FILES].map(rel => join(folder, rel)) : []];
     const line = (s: {ino: number; size: number; mtimeMs: number; ctimeMs: number}) => `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
-    return (await Promise.all(files.map(async path => `${path}:${await stat(path).then(line, () => "-")}:${await lstat(path).then(s => s.isSymbolicLink() ? line(s) : "", () => "-")}`))).join("\n");
+    return (await Promise.all(files.map(async path => `${path}:${await stat(path).then(line, () => "-")}:${await lstat(path).then(s => s.isSymbolicLink() ? line(s) : "", () => "-")}`))).join("\n") + "\n" + (places.owner?.() ?? "");
   }
   async function look(folder: string): Promise<string | undefined> {
     const codex = await registered(codexFile), claude = await registered(claudeFile), local = await registered(localFile);
     if (claude === "off" || local === "off") return "у Claude Code отключены проверки (disableAllHooks), и защита разговоров с гостями не работает";
     if (codex === "off" || !codex.length || !claude.length) return MISSING;
     for (const script of scriptsOf([codex, claude])) if (!script || !await knowsChannels(script, places.answerMs ?? 10_000)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
-    const installation = await places.installation?.();
+    const installation = await inTime(places.installation?.(), places.answerMs ?? 10_000);
     if (!installation) return NO_OWNER;
     for (const script of scriptsOf([codex, claude])) if (!await closesOwner(script!, installation)) return NOT_CLOSED;
     if (folder) {
+      if (await inClosed(folder)) return INSIDE;
       await followInstallation(folder, installation).catch(() => {});
       const trouble = await folderTrouble(folder, installation);
       if (trouble) return trouble;
@@ -140,7 +163,7 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
     if (!listed.every(runs)) return "Codex не запускает защиту разговоров с гостями: её нужно разрешить (карточка «Codex hooks» в BB или setup.py channel-folders)";
     return undefined;
   }
-  return function check(folder = "") {
+  function check(folder = "") {
     if (kept.size > 1000) for (const [key, k] of kept) if (key && !k.asking) kept.delete(key);
     let k = kept.get(folder); if (!k) kept.set(folder, k = {});
     const own = k;
@@ -158,5 +181,8 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
       }
       return UNSURE;
     })().finally(() => { own.asking = undefined; });
-  };
+  }
+  /** Why conversations must not be made in this folder. */
+  const folders = async (root: string) => await inClosed(root) ? INSIDE : undefined;
+  return Object.assign(check, {folders});
 }

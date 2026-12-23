@@ -461,9 +461,13 @@ export const rpcContract = defineRpcContract({
 });
 export default async function plugin(rawBb: BbPluginApi) {
   // Entries called from a conversation of another channel run in that channel's scope (channels/scope.ts).
-  const channelGuard = guardWatch({codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR, installation: async () => {
-    const projectId = telegramStore.get<{projectId?: string}>("chat:binding:0")?.projectId;
-    return projectId ? (await rawBb.sdk.projects.get({projectId}) as {sources?: {path?: string}[]} | undefined)?.sources?.[0]?.path : undefined;
+  const ownerProject = () => telegramStore.get<{projectId?: string}>("chat:binding:0")?.projectId;
+  const channelGuard = guardWatch({codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR, owner: ownerProject, installation: async () => {
+    const projectId = ownerProject();
+    if (!projectId) return undefined;
+    const path = (await rawBb.sdk.projects.get({projectId}) as {sources?: {path?: string}[]} | undefined)?.sources?.[0]?.path;
+    if (!path) throw Error("owner_project_unknown");   // bound, but BB does not say where: not known, not absent
+    return path;
   }});
   const bb = scopedEntries(rawBb, () => channels, () => telegramStore, channelGuard);
   let channels: ChannelHost | undefined;
@@ -4306,7 +4310,10 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
     unguarded:channelGuard,
     // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
-    trouble:async folders=>foldersTrouble(folders || String((await settings.get()).conversationFoldersRoot ?? "").trim(),homedir(),process.env.CODEX_HOME),
+    trouble:async folders=>{
+      const root=folders || String((await settings.get()).conversationFoldersRoot ?? "").trim();
+      return await foldersTrouble(root,homedir(),process.env.CODEX_HOME) ?? await channelGuard.folders(root);
+    },
     async open(port,c,signal) {
       const cfg=await channelReady();
       if (!cfg) return false;
