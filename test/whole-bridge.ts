@@ -236,7 +236,7 @@ export class Bridge {
     if (next) void this.turn(t, next.input, next.from);
   }
   private sdk() {
-    const find = (id: string) => { const t = this.threads.get(id); if (!t) throw Object.assign(Error("not found"), {status: 404}); return t; };
+    const find = (id: string) => { const t = this.threads.get(id); if (!t) throw Object.assign(Error("Thread not found"), {status: 404}); return t; };
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: "claude-code", visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});

@@ -218,15 +218,18 @@ test("Codex's question nobody answers after its turn wakes nobody; an old card's
   await b.pass(2000); assert.match(alerts(b), /Запрос уже закрыт/);
 }));
 
-test("a place whose thread is deleted is not asked about again and again", async () => {
+for (const answered of [false, true]) test(`a place whose thread is deleted is not asked about again and again${answered ? ", and what was decided stays seen" : ""}`, async () => {
   const b = await Bridge.open();
   try {
     b.start(); await b.pass(2000);
     b.agent = () => [{after: 1000, ask: colour}, {after: 1000, say: "Понял."}];
     b.say(MIRA, "@bot спроси", {}, GROUP); await b.pass(12_000);
     assert.equal(question(b).length, 1);
-    b.threads.delete("thr_group"); await b.pass(60_000);
+    if (answered) { b.pressAs(MIRA, "Синий", GROUP); await b.pass(8000); await b.stop(); }
+    b.threads.delete("thr_group"); if (answered) b.start(); await b.pass(60_000);
     assert.deepEqual(b.rows("ask:native-thread:"), [], "no mark is left");
+    const card = chat(b, GROUP).filter(m => m.method === "editMessageText").at(-1)!.text;
+    if (answered) { assert.match(card, /✓ Синий — /); return; }
     b.pressAs(MIRA, "Синий", GROUP); await b.pass(3000);
     assert.match(alerts(b), /уже закрыт/);
   } finally { await b.close(); }

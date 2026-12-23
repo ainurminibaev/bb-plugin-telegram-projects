@@ -250,9 +250,10 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   return show(ctx, c);
 }
 
-/** One pass: shows new questions and requests, tells BB what was decided, closes what nobody answered. False: not every place was seen. */
-const missing = (e: any) => e?.status === 404 || /\b404\b|not.found/i.test(String(e?.message ?? e));
+/** BB says the thread itself is gone; any other 404 may pass, and a question closed by mistake would hang for good. */
+const missing = (e: any) => e?.code === "thread_not_found" || /thread.not.found/i.test(String(e?.message ?? e));
 
+/** One pass: shows new questions and requests, tells BB what was decided, closes what nobody answered. False: not every place was seen. */
 export async function watchConsents(ctx: ConsentContext) {
   const now = ctx.now ?? Date.now, places = new Map<string, GroupTopicPolicy>();
   for (const { value } of ctx.store.list<GroupTopicPolicy>("group:policy:"))
@@ -312,7 +313,7 @@ export async function watchConsents(ctx: ConsentContext) {
       }
     } catch (e) {
       // The thread is deleted: nobody waits there any more. Anything else — BB did not answer, the next pass looks again.
-      if (missing(e)) for (const c of rows().filter((c) => c.threadId === threadId && c.state !== "closed")) {
+      if (missing(e)) for (const c of rows().filter((c) => c.threadId === threadId && !c.told && c.state !== "closed")) {
         c.state = "closed"; ctx.store.put(key(c.interactionId), c); await refresh(ctx, c);
       }
       else if (noticed) noticeAsked(ctx.store, threadId);
