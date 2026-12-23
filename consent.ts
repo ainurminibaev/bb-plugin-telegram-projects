@@ -180,6 +180,7 @@ async function show(ctx: ConsentContext, c: Asked) {
   const place = { chat_id: c.chatId, ...inTopic(c.topicId), ...underRequest(c) };
   const chat = c.kind === "question" ? c.chatId : ctx.owner;
   const now = (ctx.now ?? Date.now)();
+  if (ctx.signal?.aborted) return;   // shown by whoever looks next
   try {
     const sent = await ctx.tg(chat)<{ message_id: number }>("sendMessage", { ...(c.kind === "question" ? place : { chat_id: ctx.owner }),
       text: c.kind === "question" ? questionText(c) : permissionText(c, ctx), ...(keyboard.length && { reply_markup: { inline_keyboard: keyboard } }) });
@@ -200,7 +201,7 @@ async function show(ctx: ConsentContext, c: Asked) {
       c.nextAt = now + (e instanceof TelegramFailure ? e.retryAfter * 1000 : 0);
       ctx.store.put(key(c.interactionId), c); return;
     }
-    await refuse(ctx, c, `Вопрос не показан: ${messengerName()} его не принял. Напиши вопрос обычным сообщением и закончи ход.`);
+    await refuse(ctx, c, `${unsure ? "Не знаю, показан ли вопрос: связь обрывалась" : `Вопрос не показан: ${messengerName()} его не принял`}. Напиши вопрос обычным сообщением и закончи ход.`);
     if (c.kind === "permission" && c.chatId !== (channelScope() ? ctx.owner : 0)) await ctx.tg(c.chatId)("sendMessage", { ...place, text: "Не получилось спросить владельца, действие не выполнено." }).catch(() => {});
     return;
   }

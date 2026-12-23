@@ -4262,7 +4262,9 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelTyping=new WeakMap<ChannelPort,()=>Promise<void>>();
   const channelScheduled=new WeakMap<ChannelPort,number>();
   /** When the questions of a channel's conversations were looked at; seen — every place of it once since the start. */
-  const channelAsked=new WeakMap<ChannelPort,{at:number;seen:boolean;whole:number;busy?:boolean;said?:string}>();
+  const channelAsked=new WeakMap<ChannelPort,{at:number;seen:boolean;whole:number;said?:string}>();
+  /** By the channel's name: one connected anew waits for the looking the former one began, or a card would come twice. */
+  const channelAsking=new Set<string>();
   const channelConsents=(port:ChannelPort,signal:AbortSignal)=>({...consentContext(signal),tg:port.transport,
     placeName:({chat}:{chat:number;topic:number})=>chat>0 ? `личка «${personName(store,port.bot,chat)}»`
       : `«${store.get<{title?:string}>(`visibility:${port.bot}:group:${chat}`)?.title ?? "чат"}»`});
@@ -4316,12 +4318,16 @@ export default async function plugin(rawBb: BbPluginApi) {
       const current=()=>ownerId()===owner && !stateTransferBusy;
       // Beside the work, as in Telegram: BB answering slowly about questions holds neither messages nor answers.
       const asked=channelAsked.get(port) ?? {at:0,seen:false,whole:0};
-      if (!asked.busy && Date.now()-asked.at>=4000 && !stateTransferBusy) {
+      if (!channelAsking.has(port.name) && Date.now()-asked.at>=4000 && !stateTransferBusy) {
         const everywhere=!asked.seen && Date.now()-asked.whole>=60_000;
-        channelAsked.set(port,asked); asked.busy=true; if (everywhere) asked.whole=Date.now();
-        void watchConsents({...channelConsents(port,signal),everywhere}).then(seen=>{ if (everywhere && seen) asked.seen=true; asked.said=undefined; })
+        channelAsked.set(port,asked); channelAsking.add(port.name); if (everywhere) asked.whole=Date.now();
+        // A minute at most: BB that never answers does not end the looking for good.
+        const within=AbortSignal.any([signal,AbortSignal.timeout(60_000)]);
+        void Promise.race([watchConsents({...channelConsents(port,within),everywhere}),
+          new Promise<never>((_,no)=>within.addEventListener("abort",()=>setTimeout(()=>no(Error("BB did not answer in time")),5000).unref?.(),{once:true}))])
+          .then(seen=>{ if (everywhere && seen) asked.seen=true; asked.said=undefined; })
           .catch(error=>{ const said=String(error?.message ?? error).slice(0,200); if (!signal.aborted && asked.said!==said) bb.log.warn(`Channel ${port.name}: questions: ${asked.said=said}`); })
-          .finally(()=>{ asked.busy=false; asked.at=Date.now(); });
+          .finally(()=>{ channelAsking.delete(port.name); asked.at=Date.now(); });
       }
       await groupPass({cfg,owner,bot,transport:port.transport,verifyOwnerForum:async()=>false,signal,progress:port.o.channel.capabilities.cleanRemove,
         transcribe:voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,async()=>"http://127.0.0.1",
