@@ -149,7 +149,10 @@ export function conversationOfThread(store:Store,threadId:string):Conversation|u
 
 export async function conversationOf(store:Store,threads:Pick<BbPluginApi["sdk"]["threads"],"get">,threadId:string,signal?:AbortSignal) {
   let current:string|undefined=threadId;
-  for (let depth=0;current && depth<8;depth++) {
+  // A subthread is never taken for an ordinary thread (which may write to the owner) just for being deep.
+  for (const passed=new Set<string>();current;) {
+    if (passed.has(current) || passed.size>=200) throw Error("thread_origin_unknown");
+    passed.add(current);
     const found=conversationOfThread(store,current);
     if (found) return found;
     const thread=await threads.get({threadId:current,signal}) as {parentThreadId?:string|null};
@@ -185,7 +188,10 @@ export function movedConversationOfThread(store:Store,threadId:string):{chatId:n
 
 export async function movedConversationOf(store:Store,threads:Pick<BbPluginApi["sdk"]["threads"],"get">,threadId:string,signal?:AbortSignal) {
   let current:string|undefined=threadId;
-  for (let depth=0;current && depth<8;depth++) {
+  // A subthread is never taken for an ordinary thread (which may write to the owner) just for being deep.
+  for (const passed=new Set<string>();current;) {
+    if (passed.has(current) || passed.size>=200) throw Error("thread_origin_unknown");
+    passed.add(current);
     if (conversationOfThread(store,current)) return;
     const moved=movedConversationOfThread(store,current);
     if (moved) return moved;

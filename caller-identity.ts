@@ -21,7 +21,7 @@ export type ResolvedThreadCaller = {
   installKind: InstallKind;
 };
 
-const MAX_ANCESTOR_DEPTH = 8;
+const MAX_ANCESTOR_DEPTH = 200;   // as conversationOf: deep is not unknown
 
 const positiveInt = (n: unknown): n is number =>
   typeof n === "number" && Number.isSafeInteger(n) && n > 0;

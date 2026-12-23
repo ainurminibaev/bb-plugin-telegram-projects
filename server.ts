@@ -106,6 +106,7 @@ import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { createHash, randomInt } from "node:crypto";
+import {failedForGood,putAside} from "./intake";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -4532,6 +4533,7 @@ export default async function plugin(bb: BbPluginApi) {
           await pause(cfg.enabled ? 1000 : 5000);
           continue;
         }
+        let handling: any;
         try {
           let updates: any[];
           const forumCommandsBot=botId();
@@ -4549,6 +4551,7 @@ export default async function plugin(bb: BbPluginApi) {
           } finally { ingressPolling = false; }
           ingressError = null;
           for (const u of updates) {
+            handling = u;
             // Commands and callbacks may consume the update before group ingress.
             if (store.waiting) clearWaitingOnUpdate(store,u,ownerId());
             const moved=groupMigration(u);
@@ -4770,6 +4773,7 @@ export default async function plugin(bb: BbPluginApi) {
               }).catch(() => {});
             store.put("ingress:offset", u.update_id + 1);
           }
+          handling = undefined;
           if (botId() && Date.now()>=nextUpgradeCheck) {
             nextUpgradeCheck=Date.now()+10*60_000;
             // A basic group upgraded while the bridge was away: Telegram names the new ID on request.
@@ -4786,6 +4790,18 @@ export default async function plugin(bb: BbPluginApi) {
           if (signal.aborted) break;
           // telegram_409: another process still polls this bot.
           ingressError = safeError(e);
+          // One message that always fails must not hold everybody after it.
+          try {
+            if (handling && failedForGood(store, handling.update_id, e)) {
+              putAside(store, handling.update_id, handling, ingressError);
+              store.put("ingress:offset", handling.update_id + 1);
+              bb.log.warn(`Telegram Projects: message ${handling.update_id} put aside: ${ingressError}`);
+              const chat = (handling.message ?? handling.edited_message ?? handling.callback_query?.message)?.chat, to = ownerId();
+              if (to) await telegram(botToken,signal,15_000,ownerId,apiRoot)("sendMessage",{chat_id:to,
+                text:`⚠️ Не смог обработать сообщение${chat?.title ? ` из «${chat.title}»` : ""}: ошибка повторилась несколько раз. Остальные идут дальше. Если оно важное, пришлите его ещё раз.`}).catch(()=>{});
+              continue;
+            }
+          } catch { /* the store itself fails: held as before */ }
           await pause(10_000);
         }
       }

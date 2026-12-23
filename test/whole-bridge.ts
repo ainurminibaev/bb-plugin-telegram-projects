@@ -99,6 +99,8 @@ export class Bridge {
 
   // ---- Telegram
   private give(u: any) { this.updates.push({update_id: ++this.update, ...u}); this.poll?.(); }
+  /** An update as it is, of any form. */
+  raw(update: any) { this.give(update); }
   say(from: number, text: string | undefined, extra: any = {}, chat: number = from) {
     const id = ++this.message, group = chat < 0;
     const entities = text?.startsWith("@bot") ? [{type: "mention", offset: 0, length: 4}] : text?.startsWith("/") ? [{type: "bot_command", offset: 0, length: text.split(" ")[0].length}] : undefined;
