@@ -3120,9 +3120,9 @@ export class ChatBridge {
       if (hasAssistantReply(text)) this.s.put(mark(""), text);
     }
     if (event.type !== "turn/completed") return;
-    const written = this.s.get<string>(mark("")), interim = this.s.get(mark("-interim"));
+    const written = this.s.get<string>(mark("")), dropped = this.s.get(mark("-dropped"));
     for (const name of CANDIDATE_MARKS) this.s.del(mark(name));
-    if (event.data.status === "completed" && !interim && written && hasAssistantReply(written)) this.sayLost(b, route, event.seq);
+    if (event.data.status === "completed" && (dropped || (written && hasAssistantReply(written)))) this.sayLost(b, route, event.seq);
   }
   /** One line under the question, unless it has been answered some other way in this turn. */
   private sayLost(b: Binding, route: Extract<ReplyRoute, {kind: "telegram"}>, seq: number) {
@@ -3251,7 +3251,9 @@ export class ChatBridge {
             this.nativeBusyAccepted(b,event.data.clientRequestId,event.scope.turnId,event.seq);
             const written = b.revision + ":" + event.scope.turnId;
             if (this.s.get("chat:candidate:" + written) !== undefined && !this.s.get("chat:candidate-interim:" + written))
-              this.s.put("chat:candidate-joined:" + written, true);
+              // The person's own next message has its own answer; anything else joined to this one's.
+              this.s.put("chat:candidate-joined:" + written, this.s.get("chat:candidate-joined:" + written) === "other" ||
+                this.routes.routeOf(b.threadId, event.data.clientRequestId)?.kind !== "telegram" ? "other" : "person");
             if (this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId)) {
               // When the notice was taken into the turn: a send by command after it belongs to this turn.
               if (!this.s.get("reply:notification-turn:" + b.threadId + ":" + event.scope.turnId))
@@ -3288,7 +3290,7 @@ export class ChatBridge {
               // The agent worked on after it: a word between steps, not the answer. If something joined in between, it may have
               // been the answer after all: silence at the end is then reported.
               const written = b.revision + ":" + event.scope.turnId;
-              if (this.s.get("chat:candidate-joined:" + written) && hasAssistantReply(this.s.get<string>("chat:candidate:" + written) ?? ""))
+              if (this.s.get("chat:candidate-joined:" + written) === "other" && hasAssistantReply(this.s.get<string>("chat:candidate:" + written) ?? ""))
                 this.s.put("chat:candidate-dropped:" + written, true);
               this.s.del("chat:candidate:" + written);
               this.s.del("chat:candidate-joined:" + written);

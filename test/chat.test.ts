@@ -3997,6 +3997,8 @@ for (const [name, steps, expected] of [
   ["an unknown input, but the answer went by command", ["command:Ответ на вопрос", "unknown", "Готово"], []],
   ["an unknown input, but the answer went as a promised one", ["unknown", "[telegram-answer:LABEL]\nОтвет на вопрос\n[/telegram-answer]", "Готово"], ["Ответ на вопрос"]],
   ["an unknown input and a silent turn", ["unknown", "NO_REPLY"], []],
+  ["an unknown input, the answer and then more work", ["unknown", "Ответ на вопрос", "tool"], [LOST]],
+  ["the address lost after the text was taken for a word between steps", ["Ответ на вопрос", "joined", "tool", "NO_REPLY", "unknown"], [LOST]],
 ] as const) test(`lost answer: ${name}`, async () => {
   const f = fixture();
   try {

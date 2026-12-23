@@ -547,6 +547,14 @@ export class ReplyRoutes {
     const route = this.store.get<ReplyRoute>(this.requestKey(threadId, turn.requestIds[0]));
     return this.cancelled(route) ? route : undefined;
   }
+  /** Where the answer to this request goes, also before the turn was read here; undefined when the bridge has no route. */
+  requestedRoute(threadId: string, data: {requestId: string; originPluginId?: string; input?: readonly {type: string; text?: string; visibility?: string}[]}) {
+    const known = this.routeOf(threadId, data.requestId);
+    if (known || data.originPluginId !== "telegram-projects") return known;
+    const token = this.markerId(data.input ?? []);
+    const ingress = token ? this.store.get<{threadId: string; route: ReplyRoute}>("reply:ingress:" + token) : undefined;
+    return ingress?.threadId === threadId ? ingress.route : undefined;
+  }
   /** The person's message that began a turn which lost its address: its last message goes nowhere. */
   lostTask(threadId: string, turnId: string) {
     const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId));

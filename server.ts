@@ -744,8 +744,8 @@ export default async function plugin(bb: BbPluginApi) {
           const turn = await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal).catch(() => undefined);
           const request = turn && await startingRequest(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
           // A subthread's outcome or an answered question continues a person's task; a group's schedule writes to the group.
-          const goes = request && (request.originPluginId === "telegram-projects" || new ReplyRoutes(store).destination(threadId, turn!.id)?.kind === "telegram"
-            ? "chat" as const : !request.originPluginId && request.initiator !== "system" ? "nowhere" as const : undefined);
+          const goes = request && (new ReplyRoutes(store).requestedRoute(threadId, request as never)?.kind === "telegram" ? "chat" as const
+            : !request.originPluginId && !(request as {retryOfRequestId?: string}).retryOfRequestId && request.initiator !== "system" ? "nowhere" as const : undefined);
           await bb.sdk.threads.send({
             threadId, mode: "steer",
             input: [{type: "text", visibility: "agent-only", mentions: [],

@@ -949,6 +949,8 @@ for (const privateChat of [false,true]) for (const [name,steps,expected] of [
  ["NO_REPLY with nothing joined",["Здесь отвечать нечего","NO_REPLY"],[]],
  ["the same words already sent by command",["command:Ответ на вопрос","joined","note","Ответ на вопрос."],[]],
  ["the answer before another plugin's notice goes as it is",["Ответ на вопрос","plugin","NO_REPLY"],["Ответ на вопрос"]],
+ // The final is asked for once more; when that brings nothing either, the person sees the failure, never the remark.
+ ["a remark to a plugin's notice is not the answer",["plugin","Принял лимит, жду","joined","NO_REPLY"],["Не удалось получить итог по вашему сообщению."]],
 ] as const) test(`lost answer in ${privateChat ? "a person's private chat" : "a group"}: ${name}`,async()=>{
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},

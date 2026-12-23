@@ -133,6 +133,8 @@ type Job = {
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
   joined?:true;
+  /** Where in the thread's events the answer was written. */
+  answerSeq?:number;
   /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
   turnEndedAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
@@ -1101,7 +1103,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               const mine=own ?? (rest===text ? text : stripTelegramMarkers(rest).trim() ? rest : undefined);
               if (job.interim) {delete job.answer; delete job.interim; delete job.joined;}
               const silent=(answer:string|undefined)=>[NO_REPLY,""].includes(stripTelegramMarkers(answer ?? "").trim());
-              if (mine && !(job.joined && silent(mine) && !silent(job.answer))) {job.turnId=turn; job.answer=mine; delete job.joined;}
+              if (mine && !(job.joined && silent(mine) && !silent(job.answer))) {job.turnId=turn; job.answer=mine; job.answerSeq=e.seq; delete job.joined;}
             }
             if (e.type==="turn/completed") {
               const wrote=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(r.threadId));
@@ -1124,7 +1126,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // text outside other messages' answer blocks is taken above, so a mixed message never ends here.
               else if (job.turnId!==turn || !job.answer?.trim()) job.answer=NO_REPLY;
               // An answer written before the notice came is this message's own: it goes as it is.
-              else if (!job.joined && r.updateId>0 && job.answer.trim()!==NO_REPLY && await pluginJoined(r.threadId,turn,e.seq)) {
+              else if (r.updateId>0 && job.answer.trim()!==NO_REPLY && await pluginJoined(r.threadId,turn,job.answerSeq ?? e.seq)) {
                 store.put(key,{...requestFinal(job),progressId:job.progressId});
                 continue jobs;
               }
