@@ -5,7 +5,7 @@ import {ensureConversationProject,moveConversation,ownFolderProject,restoreConve
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
-import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn, startingRequest} from "./schedule-requester";
+import {activeTurn, automationIdPattern, automationInThread, automationStartingTurn, requestsOfTurn, startingRequest} from "./schedule-requester";
 import {noteScheduleHomes,expectScheduleMove,movedScheduleProject,permissionThreads,recoverSchedulePermissions,moveSchedulePermissions,legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
@@ -2494,8 +2494,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (!caller) return {conversation:false,people:[],owner:false};
       const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
       if (!started) return null;
-      const answer=turnStartedByMessage(store,threadId,started.id) ? undefined : await answerOfTurn(threadId,started);
-      const people=turnPeople(store,threadId,started.id,answer?.by,caller.kind==="owner" ? owner : undefined);
+      const requests=await requestsOfTurn(bb.sdk.threads.events,threadId,started,lifetime.signal);
+      const people=turnPeople(store,threadId,started.id,requests,caller.kind==="owner" ? owner : undefined);
       if (!people || ownerId()!==owner || botId()!==bot || stateTransferBusy) return null;
       return {conversation:true,people,owner:people.includes(owner)};
     },

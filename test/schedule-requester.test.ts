@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {activeTurn, automationInThread, automationOfRequest, automationStartingTurn} from "../schedule-requester";
+import {activeTurn, automationInThread, automationOfRequest, automationStartingTurn, requestsOfTurn} from "../schedule-requester";
 
 const legacy={originPluginId:"automations",input:[{type:"text",text:"[bb automation due:auto_first]\n\nReport"}]};
 
@@ -52,4 +52,23 @@ test("С141: another project's schedule is this thread's only when the bridge mo
   assert.equal(await automationInThread(sdk,"thr_demo","auto_moved",undefined,"proj_third"),undefined);
   target="thr_other";
   assert.equal(await automationInThread(sdk,"thr_demo","auto_moved",undefined,"proj_former"),undefined,"the record itself must name this thread");
+});
+
+test("the requests of a turn are read from BB: all of them, none, or it cannot tell", async () => {
+  const scope={kind:"turn",turnId:"now"};
+  const api=(events:any[])=>({list:async ({types,order,limit,afterSeq,beforeSeq}:any)=>events.filter(e=>types.includes(e.type)
+     && (afterSeq===undefined || e.seq>Number(afterSeq)) && (beforeSeq===undefined || e.seq<Number(beforeSeq)))
+      .sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}) as any;
+  const requested=(seq:number,requestId:string)=>({type:"client/turn/requested",seq,data:{requestId}});
+  const accepted=(seq:number,clientRequestId:string,turnId="now")=>({type:"turn/input/accepted",seq,scope:{kind:"turn",turnId},data:{clientRequestId}});
+  const before=[requested(1,"old"),accepted(2,"old","before"),{type:"turn/completed",seq:3,scope:{kind:"turn",turnId:"before"}}];
+  const read=async (...events:any[])=>{ const a=api([...before,...events]);
+    return (await requestsOfTurn(a,"thr_demo",(await activeTurn(a,"thr_demo"))!))?.map(r=>r.requestId); };
+  const start={type:"turn/started",seq:200,scope,createdAt:1};
+  assert.deepEqual(await read(requested(4,"first"),start,accepted(201,"first"),requested(202,"joined"),accepted(203,"joined"),requested(204,"waiting")),["first","joined"]);
+  assert.deepEqual(await read(start),[],"the provider began it on its own");
+  assert.equal(await read(requested(4,"first"),start),undefined,"handed over, not accepted yet");
+  assert.equal(await read(start,accepted(201,"lost")),undefined,"an accepted request that is not in the journal");
+  const many=Array.from({length:150},(_,i)=>[requested(300+2*i,`r${i}`),accepted(301+2*i,`r${i}`)]).flat();
+  assert.equal((await read(requested(4,"first"),start,accepted(201,"first"),...many))?.length,151,"more than one page");
 });

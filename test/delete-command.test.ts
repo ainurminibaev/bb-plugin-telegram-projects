@@ -4,6 +4,8 @@ import { telegram } from "../adapters";
 import { TelegramFailure } from "../model";
 import { authorOfTurn, deleteRefusal, turnAuthorKey, turnMixedKey, turnParticipantsKey, turnPeople, turnStartedByMessage } from "../delete-command";
 import { ReplyRoutes } from "../reply-routing";
+import { answerMarkerText, recordAnswer } from "../owner-ask";
+import { PROMISE_NOTE_MARKER } from "../promise-labels";
 import { missingRightRefusal } from "../forum-commands";
 
 const OWNER = 1001, BOT = 2002, TEAM = -100700, OTHER = -100800, PERSON = 3003;
@@ -72,17 +74,41 @@ test("С80: the owner's word lives only in a turn his Telegram message started",
   assert.equal(turnStartedByMessage(store, "t", "turn4"), false);
   assert.equal(turnStartedByMessage(store, "t", "turn1"), true);
   assert.equal(turnStartedByMessage(store, "t", "turn2"), false, "a turn from BB");
-  // Everyone whose words are in the turn, however it began.
-  assert.deepEqual(turnPeople(store, "t", "turn1"), [OWNER, 555], "a guest joined the owner's turn");
-  assert.deepEqual(turnPeople(store, "t", "turn2"), [], "a schedule or a subthread's outcome");
-  store.put(turnParticipantsKey("t", "turn2"), [555, 556]);
-  assert.deepEqual(turnPeople(store, "t", "turn2"), [555, 556], "people who wrote into it are named");
-  assert.deepEqual(turnPeople(store, "t", "turn4", OWNER), [OWNER], "an answer to the conversation's question");
-  routes.markForwardedTurn("t", "turn3");
-  assert.equal(turnStartedByMessage(store, "t", "turn3"), false);
-  assert.deepEqual(turnPeople(store, "t", "turn3"), [555, OWNER], "two mixed messages, one forwarded: both senders are named");
-  routes.record("t", "unrecorded", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 9 });
-  routes.accept("t", "turn5", "unrecorded");
-  assert.equal(turnPeople(store, "t", "turn5"), undefined, "a person's message without a recorded author");
-  assert.equal(turnPeople(store, "t", "turn4"), undefined, "a deferred task: whose words it carries is not recorded");
+});
+
+test("С65: everyone whose words are in a turn, or nobody can tell", () => {
+  const data = new Map<string, any>();
+  const store: any = { get: (k: string) => data.get(k), put: (k: string, v: unknown) => data.set(k, v), del: (k: string) => data.delete(k),
+    list: (p: string) => [...data].filter(([k]) => k.startsWith(p)).map(([key, value]) => ({ key, value })), atomic: (fn: () => void) => fn() };
+  const routes = new ReplyRoutes(store), bridge = (requestId: string, text = "x", extra = {}) =>
+    ({ requestId, originPluginId: "telegram-projects", input: [{ type: "text", text, ...extra }] });
+  const message = (id: string, updateId: number, author?: number) => {
+    routes.record("t", id, { kind: "telegram", chatId: TEAM, topicId: 0, updateId, messageId: 10 + Math.abs(updateId) } as any);
+    if (author) store.put(turnAuthorKey("t", updateId), author);
+    return bridge(id);
+  };
+  const anna = message("anna", 1, 555), boris = message("boris", 2, 556);
+  assert.deepEqual(turnPeople(store, "t", "a", [anna]), [555], "known before the bridge has recorded the turn itself");
+  assert.deepEqual(turnPeople(store, "t", "a", [anna, boris]), [555, 556], "two tasks mixed in one turn: it has no address, both spoke");
+  store.put(turnParticipantsKey("t", "b"), [557]); store.put(turnMixedKey("t", "b"), 558);
+  assert.deepEqual(turnPeople(store, "t", "b", [anna]), [555, 557, 558], "those who joined");
+  // No person's words: a schedule, a subthread's outcome, the bridge's note about promises, a turn the provider began.
+  const schedule = { requestId: "auto", originPluginId: "automations" }, note = bridge("note", PROMISE_NOTE_MARKER + " …");
+  assert.deepEqual(turnPeople(store, "t", "c", [schedule, { requestId: "child" }, note]), []);
+  assert.deepEqual(turnPeople(store, "t", "c", []), []);
+  // An answer to a question joins such a turn by its marker only: the place has no binding any more.
+  const marker = "00000000-0000-4000-8000-000000000001", answer = bridge("answer", answerMarkerText(marker), { visibility: "agent-only" });
+  assert.equal(turnPeople(store, "t", "c", [schedule, answer]), undefined, "an answer whose author is not recorded");
+  recordAnswer(store, "t", 556, "ask", marker);
+  assert.deepEqual(turnPeople(store, "t", "c", [schedule, answer]), [556]);
+  // The queued answer has a negative update; one known answerer does not cover for another request without an author.
+  const queued = message("queued", -4); recordAnswer(store, "t", 555, "ask", "update:-4");
+  assert.deepEqual(turnPeople(store, "t", "d", [queued]), [555]);
+  assert.equal(turnPeople(store, "t", "d", [queued, message("deferred", -5)]), undefined);
+  // A repeat after a failure is the same person's message.
+  assert.deepEqual(turnPeople(store, "t", "e", [{ requestId: "again", retryOfRequestId: "boris" }]), [556]);
+  assert.equal(turnPeople(store, "t", "e", [{ requestId: "again", retryOfRequestId: "lost" }]), undefined);
+  assert.equal(turnPeople(store, "t", "e", [bridge("unrouted")]), undefined, "the bridge's request without a route");
+  assert.equal(turnPeople(store, "t", "e", undefined), undefined, "BB did not tell the requests");
+  assert.deepEqual(turnPeople(store, "t", "f", [message("own", 9)], TEAM), [TEAM], "the owner's private chat");
 });

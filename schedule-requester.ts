@@ -43,6 +43,43 @@ export async function startingRequest(events: EventApi, threadId: string,
   return undefined;
 }
 
+/**
+ * Every request accepted into this very turn, read from BB itself: the bridge's own record of a turn lags behind it.
+ * Empty — the provider began the turn on its own (a finished background command); undefined — BB cannot tell all of them.
+ */
+export async function requestsOfTurn(events: EventApi, threadId: string,
+  turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, signal?: AbortSignal) {
+  const ids = new Set<string>();
+  let after = turn.afterSeq, last = 0;
+  for (let page = 0; ; page++) {
+    if (page === 10) return undefined;
+    const rows = await events.list({threadId, order:"asc", limit:"100", types:["turn/input/accepted"], signal,
+      ...(after !== undefined && {afterSeq:String(after)})});
+    for (const e of rows) if (e.type === "turn/input/accepted" && e.scope.kind === "turn" && e.scope.turnId === turn.id) {
+      if (!e.data.clientRequestId) return undefined;
+      ids.add(e.data.clientRequestId); last = e.seq;
+    }
+    if (rows.length < 100) break;
+    after = rows.at(-1)!.seq;
+  }
+  const found = new Map<string, Extract<Awaited<ReturnType<EventApi["list"]>>[number], {type:"client/turn/requested"}>["data"]>();
+  if (!ids.size) {
+    // A request handed over but not accepted by any turn yet may be the one that began this turn.
+    const [request] = await events.list({threadId, order:"desc", limit:"1", types:["client/turn/requested"], signal});
+    if (request?.type !== "client/turn/requested") return [];
+    const accepted = await events.list({threadId, order:"asc", limit:"100", types:["turn/input/accepted"], afterSeq:String(request.seq), signal});
+    return accepted.some(e => e.type === "turn/input/accepted" && e.data.clientRequestId === request.data.requestId) ? [] : undefined;
+  }
+  let before = last;
+  for (let page = 0; page < 6 && found.size < ids.size; page++) {
+    const rows = await events.list({threadId, order:"desc", limit:"100", beforeSeq:String(before), types:["client/turn/requested"], signal});
+    for (const e of rows) if (e.type === "client/turn/requested" && ids.has(e.data.requestId)) found.set(e.data.requestId, e.data);
+    if (rows.length < 100 || rows.at(-1)!.seq >= before) break;
+    before = rows.at(-1)!.seq;
+  }
+  return found.size === ids.size ? [...ids].map(id => found.get(id)!) : undefined;
+}
+
 export async function automationStartingTurn(events: EventApi, threadId: string,
   turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, signal?: AbortSignal) {
   const request = await startingRequest(events, threadId, turn, signal);
