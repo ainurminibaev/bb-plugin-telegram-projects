@@ -63,6 +63,12 @@ test("nobody answers: the turn is told so and ends", () => asks(colour, done, as
   b.pressAs(MIRA, "Синий", GROUP); await b.pass(3000);
   assert.equal(told(b).length, 1); assert.match(alerts(b), /уже закрыт/);
 }));
+for (const press of [false, true]) test(`the chat is unbound while the question waits: ${press ? "a press still answers" : "the turn ends by the time"}`, () => asks(colour, done, async b => {
+  for (const {key, value} of b.rows("group:policy:")) if (value.chatId === GROUP) b.put(key, {...value, threadId: null});
+  if (press) { b.pressAs(MIRA, "Синий", GROUP); await b.pass(10_000); assert.deepEqual(told(b)[0].answers, {q0: {selected: ["b"]}}); }
+  else { await b.pass(31 * 60_000); assert.match(told(b)[0].answers.q0.freeText, /никто не ответил/); }
+  assert.equal(told(b).length, 1);
+}));
 test("the owner does not answer: the permission is refused", () => asks(command, done, async b => {
   await b.pass(31 * 60_000);
   assert.deepEqual(told(b), [{decision: "deny"}]);

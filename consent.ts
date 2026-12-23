@@ -285,11 +285,13 @@ export async function watchConsents(ctx: ConsentContext) {
         above = (await ctx.sdk.threads.get({ threadId: above })).parentThreadId;
         policy = above ? places.get(above) : undefined;
       }
-      if (!policy) continue;
+      // Unbound while the turn waits: nothing new is shown, what was asked still ends by an answer or by its time.
+      if (!policy && !rows().some((c) => c.threadId === threadId)) continue;
       const open = (await ctx.sdk.threads.interactions.list({ threadId, signal: ctx.signal })).filter(interactionOpen);
       if (open.length) noticeAsked(ctx.store, threadId);
       for (const i of open) {
         const c = ctx.store.get<Asked>(key(i.id));
+        if (!policy) continue;
         if (c?.state === "sending") { if (now() >= (c.nextAt ?? 0)) await show(ctx, c); }
         // The owner's own chat already shows it, when this thread belongs to one of his conversations too.
         else if (!c && !ctx.store.list("chat:question-out:question:").some((r) => r.key.endsWith(":" + i.id))) await notice(ctx, policy, !places.has(threadId), i);
