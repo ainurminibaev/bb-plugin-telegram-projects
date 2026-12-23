@@ -44,10 +44,12 @@ const notReached = new Set(["not_found", "forbidden", "invalid_input", "invalid_
 export function remoteChannel(plugins: BbPluginApi["sdk"]["plugins"], pluginId: string, hello: {name: string; title: string; capabilities: Capabilities}, timeoutMs = 60_000): Channel {
   const call = async (op: (typeof channelCalls)[number], input: unknown): Promise<any> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // A big file goes for minutes; given up earlier, it would be «unknown» though it arrives.
+    const wait = op === "fetch" || op === "send" && (input as {file?: unknown}).file ? timeoutMs * 6 : timeoutMs;
     try {
       return await Promise.race([
         plugins.callRpc({pluginId, method: "channelCall", input: {op, input: input ?? {}} as never, outputSchema: replies[op]}),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(Error("channel_timeout")), timeoutMs); }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(Error("channel_timeout")), wait); }),
       ]);
     } catch (error) {
       const reason = String((error as Error)?.message ?? error).slice(0, 300);

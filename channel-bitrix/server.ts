@@ -1,12 +1,11 @@
-import {createHash} from "node:crypto";
 import {defineRpcContract, type BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
 import {channelCallInput, serveChannel} from "../channels/remote";
 import {BitrixChannel, type Open} from "./bitrix";
-import {Portal, PortalError} from "./portal";
+import {accountOf, Portal, PortalError} from "./portal";
 
 /** The Bitrix24 channel: an adapter only. Who may ask and what may be shown is decided by the bridge. */
-export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetch; idleMs?: number; gapMs?: number; connectMs?: number} = {}) {
+export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetch; idleMs?: number; gapMs?: number; connectMs?: number; refusedMs?: number} = {}) {
   const settings = bb.settings.define({
     receive: {type: "boolean", label: "Получать сообщения портала (включает накопление событий у учётной записи агента)", default: false},
     webhook: {type: "string", secret: true, label: "Входящий вебхук учётной записи агента (права: im, user, disk)"},
@@ -32,31 +31,34 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
         new Promise((_, reject) => { timer = setTimeout(() => reject(Error("bridge_timeout")), 30_000); })]);
     } finally { clearTimeout(timer); }
   };
-  /** The account behind the webhook, as a print of it: the address itself is a secret and is kept only in the settings. */
-  const account = async () => createHash("sha256").update((await webhook()).replace(/\/$/, "")).digest("hex").slice(0, 16);
   const kv = bb.storage.kv;
   bb.background.service("bitrix", {
     async start(signal) {
       portal.signal = signal;
-      let open: Open | undefined, connected = 0, tidied = Date.now(), failures = 0, told = "";
+      let open: Open | undefined, connected = 0, tidied = Date.now(), refused = 0, failures = 0, told = "";
       const pause = (ms: number) => new Promise<void>(resolve => {
         const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
         const timer = setTimeout(done, ms); signal.addEventListener("abort", done, {once: true});
       });
+      /** Another account behind the webhook; a new key of the same one changes nothing. */
+      const changed = async () => {
+        const now = accountOf(await webhook());
+        if (await kv.get("account") === now) return false;
+        if (await kv.get("subscribed")) warn("the webhook was changed while receiving was on: the former account keeps collecting events until it is unsubscribed");
+        await channel.forget(); await kv.set("account", now);
+        return true;
+      };
       while (!signal.aborted) {
         let more = false;
         try {
           if (!(await settings.get()).receive) {
-            open = undefined;
+            open = undefined; portal.account = undefined;
             // Switched off here, collecting stops on the portal too: nobody would take the events.
-            if (await kv.get("subscribed")) { await channel.unsubscribe(); await kv.delete("subscribed"); }
+            if (await kv.get("subscribed")) { if (!await changed()) await channel.unsubscribe(); await kv.delete("subscribed"); }
             failures = 0; await pause(test.idleMs ?? 5000); continue;
           }
-          const now = await account();
-          if (await kv.get("account") !== now) {
-            if (await kv.get("subscribed")) warn("the webhook was changed while receiving was on: the former account keeps collecting events until it is unsubscribed");
-            open = undefined; await channel.forget(); await kv.delete("subscribed"); await kv.set("account", now);
-          }
+          if (await changed()) { open = undefined; await kv.delete("subscribed"); }
+          portal.account = await kv.get<string>("account");
           // Often enough for a chat opened now not to lose its messages: events of places that are not open are gone.
           if (!open || Date.now() - connected > (test.connectMs ?? 10_000)) {
             const self = await channel.self();
@@ -65,7 +67,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
             // Only when the bridge has let this channel in: events are not collected for nobody. Marked before it is asked, so
             // that switching off undoes it even if the answer was lost; repeated, for the portal may have dropped it.
             if (!open) { await kv.set("subscribed", true); await channel.subscribe(); }
-            open = allowed; connected = Date.now();
+            open = allowed; connected = Date.now(); refused = 0;
           }
           more = await channel.take(open, events => ask("channelEvents", {name: channel.name, events}, z.object({taken: z.literal(true)})));
           if (Date.now() - tidied > 3600_000) { tidied = Date.now(); open = undefined; await channel.tidy(); }
@@ -77,6 +79,10 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           const code = error instanceof PortalError ? error.code : /^[a-z][a-z_]{2,60}/.exec(String((error as Error)?.message ?? ""))?.[0];
           const said = code ?? "bridge_error";
           if (said !== told) { told = said; warn(said); }
+          // The bridge does not know this channel any more, and not for a moment: the portal stops collecting for nobody.
+          refused = said !== "channel_not_allowed" ? 0 : refused || Date.now();
+          if (refused && Date.now() - refused >= (test.refusedMs ?? 600_000) && await kv.get("subscribed"))
+            await channel.unsubscribe().then(() => kv.delete("subscribed"), () => {});
         }
         if (!more) await pause(Math.min((test.idleMs ?? 2000) * 2 ** Math.min(failures, 5), 60_000));
       }

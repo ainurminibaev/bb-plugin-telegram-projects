@@ -16,7 +16,9 @@ export class FakePortal {
   /** Breaks the next call of a method: an error of the portal, or a break of the line before or after the work is done. */
   trouble: Record<string, {error?: string; status?: number; line?: "refused" | "lost"; always?: true}> = {};
   /** The key is in the link too, as on the live portal. */
-  redirect?: string;
+  redirect?: string; link?: string;
+  /** How many people the portal gives at once, whatever is asked. */
+  pageMax = 200;
   private last = 1000; private event = 0;
   private dialog(id: string) { const n = Number(id.replace(/^chat/, "")); return id.startsWith("chat") ? this.chats[n] : Object.values(this.chats).find(c => c.type === "private" && c.users.includes(n))!; }
   private happened(type: string, chat: number, data: object) {
@@ -54,11 +56,12 @@ export class FakePortal {
       }
       case "im.message.add": if (p.REPLY_ID && !this.messages.some(m => m.id === p.REPLY_ID)) throw "REPLY_ACCESS_ERROR"; return this.say(this.dialog(p.DIALOG_ID).id, 50, p.MESSAGE, {...(p.REPLY_ID && {REPLY_ID: String(p.REPLY_ID)}), ...(p.KEYBOARD && {KEYBOARD: p.KEYBOARD})});
       case "im.message.update": { const m = this.messages.find(x => x.id === p.MESSAGE_ID); if (!m || m.author !== 50) throw "CANT_EDIT_MESSAGE"; if (p.MESSAGE === "") { this.messages.splice(this.messages.indexOf(m), 1); return true; } if (p.MESSAGE) m.text = p.MESSAGE; if (p.KEYBOARD) m.params.KEYBOARD = p.KEYBOARD === "N" ? undefined : p.KEYBOARD; return true; }
-      case "im.message.delete": case "im.message.like": case "im.dialog.writing": return true;
-      case "im.dialog.users.list": return this.dialog(p.DIALOG_ID).users.filter(id => id > (p.LAST_ID ?? 0)).sort((a, b) => a - b).slice(0, Math.min(p.LIMIT || 50, 200)).map(id => ({id}));
+      case "im.message.delete": { const i = this.messages.findIndex(x => x.id === p.MESSAGE_ID); if (i < 0) throw "MESSAGE_NOT_FOUND"; this.messages.splice(i, 1); return true; }
+      case "im.message.like": case "im.dialog.writing": return true;
+      case "im.dialog.users.list": return this.dialog(p.DIALOG_ID).users.filter(id => id > (p.LAST_ID ?? 0)).sort((a, b) => a - b).slice(0, Math.min(p.LIMIT || 50, this.pageMax)).map(id => ({id}));
       case "im.dialog.messages.get": { const m = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id > p.FIRST_ID).slice(0, p.LIMIT); return {messages: m, files: m.flatMap(x => x.files ?? [])}; }
       case "im.v2.File.upload": { const id = String(900 + Object.keys(this.files).length); this.files[id] = {name: p.fields.name, body: Buffer.from(p.fields.content, "base64").toString()}; return {file: {id: Number(id)}, messageId: this.say(this.dialog(p.dialogId).id, 50, p.fields.message ?? "", {FILE_ID: [id]})}; }
-      case "im.v2.File.download": if (!this.files[p.fileId]) throw "FILE_NOT_FOUND"; return {downloadUrl: WEBHOOK + "download/?token=" + p.fileId};
+      case "im.v2.File.download": if (!this.files[p.fileId]) throw "FILE_NOT_FOUND"; return {downloadUrl: this.link ?? WEBHOOK + "download/?token=" + p.fileId};
       default: throw "ERROR_METHOD_NOT_FOUND";
     }
   }

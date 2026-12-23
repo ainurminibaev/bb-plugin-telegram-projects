@@ -15,11 +15,15 @@ type Pressable = {chat: string; message?: string; options: Record<string, string
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
   CHAT_NOT_FOUND: "missing", CHAT_ID: "missing", CHAT_ID_EMPTY: "missing", USER_NOT_FOUND: "missing", CANCELED: "rights", message_too_long: "format", buttons_with_file: "unsupported", no_local_file: "missing", MESSAGE_EMPTY: "format", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
-  FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", network: "unavailable", timeout: "unavailable"};
+  FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", webhook_changed: "unavailable", stopped: "unavailable", network: "unavailable", timeout: "unavailable"};
 const BUTTONS_MS = 7 * 86400_000, LIKES = new Set(["👍", "❤", "❤️"]);
 /** The portal cuts a longer message without a word. */
 const MESSAGE_MAX = 20_000;
-const TRANSIENT = new Set(["network", "timeout", "QUERY_LIMIT_EXCEEDED", "OPERATION_TIME_LIMIT"]);
+const TRANSIENT = new Set(["network", "timeout", "QUERY_LIMIT_EXCEEDED", "OPERATION_TIME_LIMIT", "webhook_not_set", "webhook_changed", "stopped"]);
+/** It may go otherwise in a while; a failure of the portal itself has various names, but always comes with a 5xx. */
+const passing = (error: unknown) => !(error instanceof PortalError) || error.left || TRANSIENT.has(error.code) || /^http_5/.test(error.code);
+/** How many times a portion of events is taken anew for the sake of its files' names. */
+const FILE_WAITS = 3;
 
 /**
  * Bitrix24, where the agent is an ordinary user of the portal. The portal collects the user's events itself; the adapter
@@ -44,6 +48,7 @@ export class BitrixChannel implements Channel {
     const offset = await this.kept.get<number>("offset");
     const got = await this.portal.call<{events: any[]; nextOffset: number; hasMore: boolean}>("im.v2.Event.get", {limit: 100, ...(offset && {offset})});
     const events: ChannelEvent[] = [];
+    this.nameless = false;
     for (const raw of got.events) {
       let event: ChannelEvent | undefined;
       try { event = await this.event(raw, open); }
@@ -55,13 +60,14 @@ export class BitrixChannel implements Channel {
     if (events.length) await give(events);
     // The next request with this number confirms the portion.
     if (got.nextOffset) await this.kept.set("offset", got.nextOffset);
+    this.waits = 0;
     return got.hasMore;
   }
   /** Safe to repeat: what was collected stays. */
   subscribe = () => this.portal.call("im.v2.Event.subscribe", {}, "write");
-  /** Stops the collecting; what was collected is deleted by the portal. */
   /** Another account or portal: nothing known of the former one is true for it. A foreign number would delete its events unread. */
   async forget() { this.me = undefined; for (const key of ["offset", ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:")]) await this.kept.delete(key); }
+  /** Stops the collecting; what was collected is deleted by the portal. */
   async unsubscribe() { await this.portal.call("im.v2.Event.unsubscribe", {}, "write"); await this.kept.delete("offset"); }
 
   async event(raw: any, open: Open): Promise<ChannelEvent | undefined> {
@@ -89,19 +95,19 @@ export class BitrixChannel implements Channel {
       ...(message.forward && {forwardedFrom: ""}),
       ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)})};
   }
-  private asked = new Map<string, number>();
+  /** Counted for the whole portion, not for a message: many files in it must not hold the queue longer than one. */
+  private waits = 0; private nameless = false;
   /** An event has only the numbers of its files; their names and kinds come with the message itself. */
   private async files(chat: string, message: string, ids: string[]): Promise<Attachment[]> {
     let found: {files?: any[]} | undefined;
-    try { found = await this.portal.call<{files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: chat, FIRST_ID: Number(message) - 1, LIMIT: 1}); }
+    if (!this.nameless) try { found = await this.portal.call<{files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: chat, FIRST_ID: Number(message) - 1, LIMIT: 1}); }
     catch (error) {
       // A short failure is waited out, or a voice note would stay a nameless file; a lasting one does not hold the queue.
-      const tries = (this.asked.get(message) ?? 0) + 1;
-      if (this.asked.size > 100) this.asked.clear();
-      this.asked.set(message, tries);
-      if (error instanceof PortalError && TRANSIENT.has(error.code) && tries < 4) throw error;
+      if (passing(error)) {
+        if (this.waits < FILE_WAITS) { this.waits++; throw error; }
+        this.nameless = true;   // the rest of this portion is not asked about either
+      }
     }
-    this.asked.delete(message);
     return ids.slice(0, 20).map(id => {
       const f = found?.files?.find(x => String(x.id) === id), ext = String(f?.extension ?? "").toLowerCase();
       const kind = f?.isVoiceNote ? "voice" : f?.type === "image" || f?.image ? "image" : f?.type === "video" ? "video" : "file";
@@ -123,12 +129,17 @@ export class BitrixChannel implements Channel {
       return {TEXT: label, ACTION: "SEND", ACTION_VALUE: said, DISPLAY: "LINE"};
     }));
     // Kept before it is sent: if the answer to the sending is lost, the number is learnt from the message itself (own()).
-    await this.kept.set("buttons:" + code, {chat, options, at: Date.now(), ...(message && {message})} satisfies Pressable);
+    await this.kept.set("buttons:" + code, {chat, options, at: Date.now()} satisfies Pressable);
+    if (message) await this.bind(code, message);
     return {code, BUTTONS: rows.flatMap((row, i) => i ? [{TYPE: "NEWLINE"}, ...row] : row)};
   }
+  /** More than one, while it is unknown which buttons the message has: an edit's answer was lost. */
+  private codes = async (message: string) => await this.kept.get<string[]>("keys-of:" + message) ?? [];
   private async bind(code: string, message: string) {
     const known = await this.kept.get<Pressable>("buttons:" + code);
-    if (known) { await this.kept.set("buttons:" + code, {...known, message}); await this.kept.set("keys-of:" + message, code); }
+    if (!known || known.message) return;
+    await this.kept.set("keys-of:" + message, [...await this.codes(message), code]);
+    await this.kept.set("buttons:" + code, {...known, message});
   }
   /** The agent's own message seen in the queue: its buttons get the number of their question. */
   private async own(chat: string, message: any) {
@@ -136,9 +147,16 @@ export class BitrixChannel implements Channel {
     const code = / · (\d{6})$/.exec(said ?? "")?.[1], known = code && await this.kept.get<Pressable>("buttons:" + code);
     if (known && known.chat === chat && !known.message) await this.bind(code, String(message.id));
   }
-  private async unkey(message: string) {
-    const code = await this.kept.get<string>("keys-of:" + message);
-    if (code) { await this.kept.delete("buttons:" + code); await this.kept.delete("keys-of:" + message); }
+  /** The message has no buttons any more, or only those of the code named. */
+  private async unkey(message: string, but?: string) {
+    for (const code of await this.codes(message)) if (code !== but) await this.drop(code);
+  }
+  private async drop(code: string) {
+    const message = (await this.kept.get<Pressable>("buttons:" + code))?.message;
+    await this.kept.delete("buttons:" + code);
+    if (!message) return;
+    const left = (await this.codes(message)).filter(c => c !== code);
+    await (left.length ? this.kept.set("keys-of:" + message, left) : this.kept.delete("keys-of:" + message));
   }
   private async pressed(chat: string, said: string) {
     const code = / · (\d{6})$/.exec(said)?.[1];
@@ -148,7 +166,7 @@ export class BitrixChannel implements Channel {
   async tidy(now = Date.now()) {
     for (const key of await this.kept.list("buttons:")) {
       const known = await this.kept.get<Pressable>(key);
-      if (now - (known?.at ?? 0) > BUTTONS_MS) { await this.kept.delete(key); if (known?.message) await this.kept.delete("keys-of:" + known.message); }
+      if (now - (known?.at ?? 0) > BUTTONS_MS) await this.drop(key.slice("buttons:".length));
     }
   }
 
@@ -177,6 +195,11 @@ export class BitrixChannel implements Channel {
     const sent = await this.portal.call<{messageId: number}>("im.v2.File.upload", {dialogId: o.place.chat, fields: {name: o.file!.name, content, ...(words && {message: words})}}, "upload");
     return String(sent.messageId);
   }
+  /** The buttons of what certainly did not go are not kept; of what may have gone they are. */
+  private async gone(error: unknown, code?: string): Promise<never> {
+    if (code && error instanceof PortalError && !error.left) await this.drop(code);
+    throw error;
+  }
   send: Channel["send"] = o => this.done(async () => {
     const words = this.words(o.body);
     if (o.file) return this.upload(o, words);
@@ -186,7 +209,7 @@ export class BitrixChannel implements Channel {
       // The message answered to is gone: the portal refused before sending, so the answer goes on its own.
       if (o.replyTo && error instanceof PortalError && !error.left && /^REPLY_/.test(error.code)) return add(false);
       throw error;
-    }));
+    }).catch(error => this.gone(error, keys?.code)));
     if (keys) await this.bind(keys.code, id);
     return id;
   });
@@ -194,12 +217,19 @@ export class BitrixChannel implements Channel {
     const words = this.words(o.body);
     if (o.body && !words.trim()) throw new PortalError("MESSAGE_EMPTY", false);   // for the portal an empty text is a deletion
     const keys = o.buttons?.length ? await this.keyboard(o.place.chat, o.buttons, o.id) : undefined;
-    await this.portal.call("im.message.update", {MESSAGE_ID: Number(o.id), ...(o.body && {MESSAGE: words}), ...(o.buttons && {KEYBOARD: keys ? {BUTTONS: keys.BUTTONS} : "N"})}, "write");
-    if (o.buttons) await this.unkey(o.id);
-    if (keys) await this.bind(keys.code, o.id);
+    await this.portal.call("im.message.update", {MESSAGE_ID: Number(o.id), ...(o.body && {MESSAGE: words}), ...(o.buttons && {KEYBOARD: keys ? {BUTTONS: keys.BUTTONS} : "N"})}, "write").catch(async error => {
+      if (o.buttons && !keys && error instanceof PortalError && error.left) await this.unkey(o.id);   // to be taken away: dead even if they are still seen
+      return this.gone(error, keys?.code);
+    });
+    if (o.buttons) await this.unkey(o.id, keys?.code);
     return o.id;
   });
-  remove: Channel["remove"] = o => this.done(async () => { await this.portal.call("im.message.delete", {MESSAGE_ID: Number(o.id)}, "write"); return o.id; });
+  remove: Channel["remove"] = o => this.done(async () => {
+    try { await this.portal.call("im.message.delete", {MESSAGE_ID: Number(o.id)}, "write"); }
+    catch (error) { if (error instanceof PortalError && error.left) await this.unkey(o.id); throw error; }
+    await this.unkey(o.id);
+    return o.id;
+  });
   /** The portal's old call has one reaction, «like». Another one is refused, not replaced by it. */
   react: Channel["react"] = async o => o.emoji !== null && !LIKES.has(o.emoji) ? {ok: false, code: "unsupported", reason: "only_like"} :
     this.done(async () => { await this.portal.call("im.message.like", {MESSAGE_ID: Number(o.id), ACTION: o.emoji === null ? "minus" : "plus"}, "write")
@@ -215,8 +245,9 @@ export class BitrixChannel implements Channel {
       await writeFile(path, bytes, {mode: 0o600});
       return {path, size: bytes.length};
     } catch (error) {
-      if (error instanceof PortalError && !TRANSIENT.has(error.code) && !/^http_5/.test(error.code)) return {refused: "missing"};
-      throw error;
+      if (passing(error)) throw error;
+      this.log("a file was not taken: " + (error as PortalError).code);
+      return {refused: "missing"};
     }
   };
   member: Channel["member"] = async o => {
@@ -225,7 +256,7 @@ export class BitrixChannel implements Channel {
       const users = await this.portal.call<{id: number}[]>("im.dialog.users.list", {DIALOG_ID: o.place.chat, LIMIT: 200, LAST_ID: last});
       if (users.some(u => String(u.id) === o.person)) return true;
       const next = Math.max(last, ...users.map(u => Number(u.id)));
-      if (users.length < 200 || next === last) return false;
+      if (next === last) return false;   // to the empty page: how many the portal gives at once is its own business
       last = next;
     }
     return false;

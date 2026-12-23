@@ -28,7 +28,7 @@ const entities = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").re
 export function fromBb(text: string): {text: string; mentions: string[]} {
   const mentions: string[] = [];
   const words = text
-    .replace(/\[USER=(\d+)[^\]]*\]([\s\S]*?)\[\/USER\]/gi, (_, id: string, name: string) => { if (!mentions.includes(id)) mentions.push(id); return "@" + name; })
+    .replace(/\[USER=(\d{1,20})(?!\d)[^\]]*\]([\s\S]*?)\[\/USER\]/gi, (_, id: string, name: string) => { if (!mentions.includes(id)) mentions.push(id); return "@" + name; })
     .replace(/\[(?:CHAT|CONTEXT|SEND|PUT|CALL)=[^\]]*\]([\s\S]*?)\[\/(?:CHAT|CONTEXT|SEND|PUT|CALL)\]/gi, "$1")
     .replace(/\[URL=([^\]]+)\]([\s\S]*?)\[\/URL\]/gi, (_, url: string, name: string) => name === url || !name ? url : `${name} (${url})`)
     .replace(/\[BR\]/gi, "\n")
