@@ -55,6 +55,9 @@ test("the quick decision chooses through vallis-decide; no service or an off-lis
   assert.equal(await decideChooser(fake("ok", '{"answers":[{"name":"reaction","choice":"🤣"}]}'))("x", options), "🤣");
   assert.equal(await decideChooser(fake("off", '{"answers":[{"name":"reaction","choice":"🦖"}]}'))("x", options), undefined);
   assert.equal(await decideChooser(join(dir, "absent"))("x", options), undefined);
+  // A program that ends without reading what it was given is just no answer, not a failure of the whole bridge.
+  const deaf = join(dir, "deaf"); writeFileSync(deaf, "#!/bin/sh\nexit 1\n", {mode: 0o755});
+  for (let i = 0; i < 5; i++) assert.equal(await decideChooser(deaf)("x".repeat(300_000) + i, options), undefined);
   assert.equal(decideRequest("x", options).questions[0].choices.length, options.length);
 
   const calls: string[] = [];

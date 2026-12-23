@@ -110,6 +110,7 @@ export function decideChooser(command = "vallis-decide", timeoutMs = 6000): Reac
           resolve(emoji && options.some(o => o.emoji === emoji) ? emoji : undefined);
         } catch { resolve(undefined); }
       });
+    child.stdin?.on("error", () => {});   // it ended without reading: the answer above says so
     child.stdin?.end(JSON.stringify(decideRequest(prompt, options)));
   });
 }
@@ -210,6 +211,7 @@ export function decideChoice(command = "vallis-decide", timeoutMs = 6000) {
             resolve(typeof value === "string" && choices.some(c => c.value === value) ? value : undefined);
           } catch { resolve(undefined); }
         });
+      child.stdin?.on("error", () => {});
       child.stdin?.end(JSON.stringify({ input, questions: [{ type: "choice", name: "choice", instructions, choices }] }));
     });
 }
