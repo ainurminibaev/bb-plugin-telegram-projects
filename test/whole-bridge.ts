@@ -52,6 +52,10 @@ export class Bridge {
   refuse: ((words: string) => boolean) | undefined;
   /** BB does not answer when asked about a thread. */
   silent = false;
+  /** BB does not take an answer to a question. */
+  deaf: (how: unknown) => boolean = () => false;
+  /** BB does not tell who is under a thread. */
+  blind = false;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -216,10 +220,13 @@ export class Bridge {
       if (s.run) await s.run();
       if (s.tool) this.event(t, "item/started", {item: s.tool}, turn);
       if (s.ask) {
-        const row = {id: "ask-" + ++this.n, threadId: t.id, status: "pending", payload: s.ask, createdAt: Date.now(), turnId: turn};
+        // Codex asks by its plugin's form: the turn goes on, and the form does not name it.
+        const {origin, ...payload} = s.ask;
+        const row = {id: "ask-" + ++this.n, threadId: t.id, status: "pending", payload, createdAt: Date.now(), ...(origin ? {origin} : {turnId: turn})};
         this.interactions.push(row);
-        for (const f of this.changed) f({id: t.id});
-        while (row.status === "pending") await new Promise(r => setTimeout(r, 500));
+        if (origin) this.event(t, "thread/extensionState/updated", {kind: "provider-codex/async-question", payload: payload.data}, turn);
+        for (const f of this.changed) f({id: t.id, changes: ["interactions-changed"]});
+        while (!origin && row.status === "pending") await new Promise(r => setTimeout(r, 500));
       }
       if (s.say !== undefined) this.event(t, "item/completed", {item: {id: `item-${++this.n}`, type: "agentMessage", text: s.say}}, turn);
       if (s.end || i === steps.length - 1) { ended = true; this.end(t, turn, s.end ?? "completed"); break; }
@@ -237,7 +244,7 @@ export class Bridge {
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: "claude-code", visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
-    const settle = (id: string, how: unknown) => { const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
+    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,
@@ -248,7 +255,11 @@ export class Bridge {
       system: {usageLimits: async () => ({providers: []}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
       threads: {
-        get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); return shown(find(threadId)); }, list: async () => [...this.threads.values()].map(shown),
+        get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); return shown(find(threadId)); },
+        experimental_listDescendants: async ({threadIds}: any) => { if (this.blind) throw Error("no tree"); if (threadIds.length > 200) throw Error("too many"); return ({threads: threadIds.map((id: string) => {
+          const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
+          return {threadId: id, descendantIds: below(id)}; })}); },
+        list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
@@ -271,9 +282,16 @@ export class Bridge {
           return structuredClone(rows.slice(0, Number(q.limit ?? 100)));
         }},
         interactions: {
-          list: async ({threadId}: any) => structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
+          list: async ({threadId}: any) => find(threadId) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
           get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
-          resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => settle(a.interactionId, a.value), cancel: async (a: any) => settle(a.interactionId, "отменён"),
+          resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
+            settle(a.interactionId, a.value);
+            const row = this.interactions.find(i => i.id === a.interactionId), t = this.threads.get(row.threadId)!;
+            if (!row.origin || !t.turn) return;   // Codex: the answer joins the running turn as a request of its plugin
+            const request = `request-${++this.n}`;
+            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input: [], originPluginId: "provider-codex", initiator: "user"});
+            this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+          }, cancel: async (a: any) => settle(a.interactionId, "отменён"),
         },
       },
     };
