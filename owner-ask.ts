@@ -402,7 +402,8 @@ export async function postWaiting(store: Store, bot: number, tg: (chat: number) 
   const who = waitedFor(text), line = `Жду ${who}.`, before = card.waiting, key = cardKey(bot, card.ask);
   if (before?.who === who && !before.unsent) return {line, posted: false};
   const waiting: NonNullable<AnswerCard["waiting"]> = {who, at: Date.now(), ...(before?.message && {message: before.message})};
-  const keep = () => store.put(key, {...card, waiting} satisfies AnswerCard);
+  // Only the waiting is ours to write: meanwhile the card may have moved to another thread or got its outcome.
+  const keep = () => store.put(key, {...(store.get<AnswerCard>(key) ?? card), waiting: {...waiting}} satisfies AnswerCard);
   const notPosted = (error: unknown) => error instanceof TelegramFailure && (error.notSent || !error.ambiguous);
   keep();
   try {
@@ -419,17 +420,22 @@ export async function postWaiting(store: Store, bot: number, tg: (chat: number) 
     if (Number.isSafeInteger(sent?.message_id)) { waiting.message = sent!.message_id; keep(); }
     return {line, posted: true};
   } catch (error) {
-    if (notPosted(error)) { waiting.unsent = true; keep(); }
+    // Changing a line may be repeated without harm; a second new line may not.
+    if (waiting.message || notPosted(error)) { waiting.unsent = true; keep(); }
     throw error;
   }
 }
 /** Whom the work waits for, without the agent's own «жду» and the final full stop. */
 export const waitedFor = (text: string) => text.trim().replace(/^жду(?=[\s:—-]|$)[\s:—-]*/iu, "").replace(/[.\s]+$/u, "").slice(0, 300);
 
-/** The conversation is led by another thread now: its answered questions still await their outcome, from that thread. */
-export function moveAnswerCards(store: Store, previous: string, current: string) {
+/**
+ * The conversation is led by another thread since `since`: whoever the work waits for answers there, so the outcome comes
+ * from that thread. Work still going on stays with the thread that does it; a later card of a thread that has since
+ * taken another conversation is not of this one.
+ */
+export function moveAnswerCards(store: Store, previous: string, current: string, since: number) {
   for (const {key, value} of store.list<AnswerCard>("ask:card:"))
-    if (value.thread === previous && value.outcome === undefined) store.put(key, {...value, thread: current} satisfies AnswerCard);
+    if (value.thread === previous && value.waiting && value.outcome === undefined && value.at <= since) store.put(key, {...value, thread: current} satisfies AnswerCard);
 }
 
 /**

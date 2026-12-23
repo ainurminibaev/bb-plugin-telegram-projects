@@ -395,8 +395,8 @@ test("waiting is known before the line is posted: a lost answer or a refusal nev
   assert.equal((await wait("Петра")).posted, true);
   failure = new TelegramFailure("telegram_network", 30, true);   // unknown: not repeated
   await assert.rejects(wait("Анну"));
-  assert.equal((await wait("Анну")).posted, false); await sweep();
-  assert.deepEqual(sent, ["sendMessage:Жду Петра."]);
+  await wait("Анну"); await wait("Анну"); await sweep();   // changing the same line may be repeated
+  assert.deepEqual(sent.splice(1), ["editMessageText:Жду Анну."]);
   failure = new TelegramFailure("telegram_400");             // the line was deleted: a new one
   await wait("Олю"); await wait("Игоря");
   assert.deepEqual(sent.slice(1), ["sendMessage:Жду Олю.", "editMessageText:Жду Игоря."]);
@@ -405,6 +405,21 @@ test("waiting is known before the line is posted: a lost answer or a refusal nev
   conversationMoved(s as never, home, "thr_group", null); conversationMoved(s as never, home, null, "thr_new");
   assert.equal(openCardOfThread(s as never, BOT, "thr_new", ask.id)?.waiting?.who, "Игоря");
   assert.equal(openCardOfThread(s as never, BOT, "thr_group"), undefined);
+  // Work still going on stays with its thread; so does what that thread got later, in another conversation.
+  const card = (id: string, more: object) => s.put(`ask:card:${BOT}:${id}`, {ask: id, chat: OWNER, message: 9, answer: "да", thread: "thr_new", at: Date.now() - 1000, ...more});
+  card("going", {}); card("later", {at: Date.now() + 60_000, waiting: {who: "Петра", at: Date.now()}});
+  conversationMoved(s as never, home, "thr_new", "thr_third");
+  assert.equal(openCardOfThread(s as never, BOT, "thr_third", ask.id)?.ask, ask.id);
+  for (const id of ["going", "later"]) assert.equal(openCardOfThread(s as never, BOT, "thr_new", id)?.ask, id);
+});
+
+test("an unknown first «Жду …» is not posted twice", async () => {
+  const s = memory(); let calls = 0;
+  s.put(`ask:card:${BOT}:a`, {ask: "a", chat: OWNER, message: 9, answer: "да", thread: "t", at: Date.now()});
+  const tg = (async () => { calls++; throw new TelegramFailure("telegram_network", 30, true); }) as any;
+  const wait = () => postWaiting(s as never, BOT, () => tg, openCardOfThread(s as never, BOT, "t")!, "Петра");
+  await assert.rejects(wait());
+  assert.equal((await wait()).posted, false); assert.equal(calls, 1);
 });
 
 test("the words of an outcome are not guessed at, and it goes under a question with a fitting answer", async () => {
