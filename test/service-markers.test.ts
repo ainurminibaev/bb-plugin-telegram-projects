@@ -75,3 +75,9 @@ test("a broken marker: the result it can only mean is not asked for again; what 
   l=ledger(); l.child("thr_a"); l.child("thr_b"); l.final([[],[]]); assert.deepEqual(l.asked(),[],"as many markers as results");
   l=ledger(); l.child("thr_a",400); l.final([[]]); assert.deepEqual(l.asked(),["thr_a"],"finished after the answer was written");
 });
+
+// 23.12, stand: a run that had sent its result ended with «NO_REPLY&ZeroWidthSpace;», which is not silence for an exact comparison.
+test("NO_REPLY with invisible characters around it is silence; NO_REPLY among words is not",()=>{
+  for (const word of ["NO_REPLY","NO_REPLY&ZeroWidthSpace;","\u200bNO_REPLY\u200b\n","NO_REPLY&#8203;","\ufeffNO_REPLY"]) assert.equal(stripTelegramMarkers(word),"NO_REPLY",JSON.stringify(word));
+  for (const text of ["Я ответил NO_REPLY","NO_REPLY.","`NO_REPLY`","NO_REPLY\nИтог: 5"]) assert.equal(stripTelegramMarkers(text),text);
+});
