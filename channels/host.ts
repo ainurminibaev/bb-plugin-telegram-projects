@@ -66,6 +66,7 @@ export class ChannelHost {
   private live = new Map<string, Live>();
   constructor(private d: HostDeps) {}
   port(name: string) { return this.live.get(name)?.port; }
+  ports() { return [...this.live.values()].map(l => l.port); }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
     const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.trouble ?? l.error ?? null, aside: asideNow(l.port.store)}));

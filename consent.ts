@@ -6,6 +6,7 @@ import { turnPeople } from "./delete-command";
 import type { GroupTopicPolicy } from "./ingress";
 import { TelegramFailure, type Store, type Telegram } from "./model";
 import { messageLink, queueAnswerTurn } from "./owner-ask";
+import { messengerName } from "./channels/scope";
 import { ReplyRoutes } from "./reply-routing";
 import { activeTurn, requestsOfTurn } from "./schedule-requester";
 
@@ -128,7 +129,7 @@ async function tell(ctx: ConsentContext, c: Asked) {
       done(); return;
     }
     // The agent must not take the bridge's refusal for somebody's answer.
-    const words = c.answer ? c.answer.text : `[мост Telegram, это не ответ человека] ${c.reason}`;
+    const words = c.answer ? c.answer.text : `[мост ${messengerName()}, это не ответ человека] ${c.reason}`;
     const asked = codexAsyncQuestions(i);
     if (!asked) {
       const questions = (i.payload as any).questions as { id: string }[];
@@ -194,7 +195,7 @@ async function show(ctx: ConsentContext, c: Asked) {
       c.nextAt = now + (e instanceof TelegramFailure ? e.retryAfter * 1000 : 0);
       ctx.store.put(key(c.interactionId), c); return;
     }
-    await refuse(ctx, c, "Вопрос не показан: Telegram его не принял. Напиши вопрос обычным сообщением и закончи ход.");
+    await refuse(ctx, c, `Вопрос не показан: ${messengerName()} его не принял. Напиши вопрос обычным сообщением и закончи ход.`);
     if (c.kind === "permission") await ctx.tg(c.chatId)("sendMessage", { ...place, text: "Не получилось спросить владельца, действие не выполнено." }).catch(() => {});
     return;
   }

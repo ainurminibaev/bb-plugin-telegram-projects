@@ -2522,7 +2522,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
         throw Error("personal_assistant_plugin_required");
       const owner=ownerId(),bot=botId();
-      if (stateTransferBusy || !owner || !bot) return null;
+      if (store.channel || stateTransferBusy || !owner || !bot) return null;
       const caller=conversationOfThread(store,threadId);
       if (!caller) return {conversation:false,people:[],owner:false};
       const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
@@ -4261,6 +4261,11 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelSpool=mkdtempSync(join(tmpdir(),"bb-channels-"));
   const channelTyping=new WeakMap<ChannelPort,()=>Promise<void>>();
   const channelScheduled=new WeakMap<ChannelPort,number>();
+  /** When the questions of a channel's conversations were looked at; seen — every place of it once since the start. */
+  const channelAsked=new WeakMap<ChannelPort,{at:number;seen:boolean}>();
+  const channelConsents=(port:ChannelPort,signal:AbortSignal)=>({...consentContext(signal),tg:port.transport,
+    placeName:({chat}:{chat:number;topic:number})=>chat>0 ? `личка «${personName(store,port.bot,chat)}»`
+      : `«${store.get<{title?:string}>(`visibility:${port.bot}:group:${chat}`)?.title ?? "чат"}»`});
   const channelReady=async()=>{ const cfg=await settings.get(); return cfg.enabled && cfg.chatEnabled && !stateTransferBusy ? cfg : undefined; };
   /** A channel gives a file as a copy on this machine; the copy goes once it is read. */
   async function fromChannelSpool<T>(path:string,use:(path:string)=>Promise<T>):Promise<T> {
@@ -4292,7 +4297,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         await acceptActionButtonCallback({store,bot,owner,tgFor:port.transport,wake:()=>channels?.wake(),
           deliverOwner:async a=>{ port.accept({update_id:a.updateId,message:{message_id:a.messageId,date:Math.floor(Date.now()/1000),
             chat:{id:owner,type:"private"},from:{id:owner,is_bot:false,first_name:""},text:a.text}}); }},update) ||
-        await handleConsentCallback(consentContext(signal),update as never);
+        await handleConsentCallback(channelConsents(port,signal),update as never);
     },
     // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
     trouble:async folders=>foldersTrouble(folders || String((await settings.get()).conversationFoldersRoot ?? "").trim(),homedir(),process.env.CODEX_HOME),
@@ -4309,6 +4314,11 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (!typing) channelTyping.set(port,typing=groupTyping(store,ownerId,botId,port.transport,signal));
       void typing().catch(()=>{});
       const current=()=>ownerId()===owner && !stateTransferBusy;
+      const asked=channelAsked.get(port) ?? {at:0,seen:false};
+      if (Date.now()-asked.at>=4000 && !stateTransferBusy) {
+        channelAsked.set(port,asked); asked.at=Date.now();
+        await watchConsents({...channelConsents(port,signal),everywhere:!asked.seen}).then(seen=>{ asked.seen||=seen; }).catch(()=>{});
+      }
       await groupPass({cfg,owner,bot,transport:port.transport,verifyOwnerForum:async()=>false,signal,progress:port.o.channel.capabilities.cleanRemove,
         transcribe:voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,async()=>"http://127.0.0.1",
           async()=>({localRoot:channelSpool,inboxRoot:(await settings.get()).telegramInboxRoot}),
@@ -4586,7 +4596,10 @@ export default async function plugin(rawBb: BbPluginApi) {
         signal.addEventListener("abort", done, { once: true });
       });
       const unsubscribe = bb.sdk.subscribe({ event: "thread:changed", callback: (e) => {
-        if (e.id && (e.changes?.includes("interactions-changed") || e.metadata?.eventTypes?.includes("system/interaction/lifecycle"))) noticeAsked(store, e.id);
+        if (e.id && (e.changes?.includes("interactions-changed") || e.metadata?.eventTypes?.includes("system/interaction/lifecycle"))) {
+          noticeAsked(store, e.id);
+          for (const port of channels?.ports() ?? []) noticeAsked(port.store, e.id);   // whose thread it is, each finds out itself
+        }
       } });
       let everywhere = true;   // what was asked while the bridge was off
       try {

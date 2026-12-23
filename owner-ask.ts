@@ -1,4 +1,4 @@
-import {messengerName} from "./channels/scope";
+import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
 import {ownerForumPolicy, type Ask} from "./send-command";
 import {authorStatus} from "./rights";
@@ -25,7 +25,7 @@ export function cleanQuestion(text: string) {
 /** t.me link to a message of a group or a forum topic (supergroups only). */
 export function messageLink(chat: number, topic: number, message: number) {
   const id = String(chat);
-  if (!id.startsWith("-100")) return undefined;
+  if (channelScope() || !id.startsWith("-100")) return undefined;   // a number of another messenger's chat only looks like one
   return `https://t.me/c/${id.slice(4)}/${topic > 0 ? topic + "/" : ""}${message}`;
 }
 

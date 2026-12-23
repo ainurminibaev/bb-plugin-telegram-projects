@@ -33,6 +33,13 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   process.env.HOME = join(dir, "home");
   const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
   let seq = 0, made = 0;
+  /** What the agent asks by BB's own means in its next turn, and what BB was told: the turn waits for it. */
+  const native = {ask: undefined as any, rows: [] as any[], told: [] as any[]};
+  const told = async (a: any) => {
+    const row = native.rows.find(i => i.id === a.interactionId); if (row?.status !== "pending") throw Error("not pending");
+    row.status = "resolved"; native.told.push(a);
+    event(row.threadId, "item/completed", {item: {type: "agentMessage", text: "Понял."}}, row.turnId); event(row.threadId, "turn/completed", {status: "completed"}, row.turnId);
+  };
   const event = (thread: string, type: string, data: any, turn: string) =>
     events.set(thread, [...(events.get(thread) ?? []), {type, data, seq: ++seq, createdAt: Date.now(), scope: {kind: "turn", turnId: turn}}]);
   const sdk = {
@@ -51,11 +58,16 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
         turns.push(turn);
         const n = ++seq;
         event(q.threadId, "client/turn/requested", {requestId: "req" + n, originPluginId: "telegram-projects", initiator: "agent", input: q.input}, "turn" + n);
+        if (native.ask) event(q.threadId, "turn/started", {}, "turn" + n);
         event(q.threadId, "turn/input/accepted", {clientRequestId: "req" + n}, "turn" + n);
+        if (native.ask) { native.rows.push({id: "ask-" + n, threadId: q.threadId, turnId: "turn" + n, status: "pending", createdAt: Date.now(), payload: native.ask}); native.ask = undefined; return {}; }
         event(q.threadId, "item/completed", {item: {type: "agentMessage", text: agent(turn)}}, "turn" + n);
         event(q.threadId, "turn/completed", {status: "completed"}, "turn" + n);
         return {};
       },
+      experimental_listDescendants: async ({threadIds}: any) => ({threads: threadIds.map((threadId: string) => ({threadId, descendantIds: []}))}),
+      interactions: {list: async ({threadId}: any) => native.rows.filter(i => i.threadId === threadId && i.status === "pending"), get: async ({interactionId}: any) => native.rows.find(i => i.id === interactionId),
+        resolve: told, respond: told, cancel: told},
     },
     environments: {get: async () => ({id: "env", path: dir, hostId: "host_files"})},
     projects: {get: async ({projectId}: any) => projects.find(p => p.id === projectId), list: async () => projects,
@@ -81,7 +93,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
   let service = harness.behavior.runService("channels");
-  return {slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+  return {native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
     async reload() { service.controller.abort(); await service.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
@@ -588,5 +600,34 @@ test("11: deleted while the question is being prepared, or after an edit, or quo
     await until(() => Object.keys(b.rows()).some(k => k.includes("reply:quote:-42:" + old.id)), "цитата"); await b.give(c, gone(old)); b.broken.delete(root);
     await until(() => b.turns.length === 3, "ход", 15_000);
     assert.doesNotMatch(JSON.stringify(b.turns), /ОШИБСЯ|ЧУЖОЕ|ПАРОЛЬ/); assert.doesNotMatch(JSON.stringify(b.rows()), /ОШИБСЯ|ЧУЖОЕ|ПАРОЛЬ/);
+  } finally { await b.close(); }
+});
+
+test("what the agent asks by BB's own means is shown in the channel, to the right person, and never in Telegram", async () => {
+  const c = new TrainingChannel("training", "Учебный", {...PLAIN, buttons: true}), b = await bridge([c], [open(c, ["42"])]);
+  const press = (id: string, who: string, chat: string, card: {id?: string}, data: string) => b.give(c, {type: "button", id, place: {chat, topic: NO_TOPIC, ...(chat === who && {direct: true as const})},
+    from: {id: who, name: "Человек " + who}, messageId: card.id!, data} as ChannelEvent);
+  try {
+    await b.connect(c);
+    b.native.ask = {kind: "user_question", questions: [{id: "colour", prompt: "Какой цвет?", options: [{label: "Красный", value: "red"}, {label: "Синий", value: "blue"}], multiSelect: false, allowFreeText: true}]};
+    await b.give(c, said("7", "42", "покрась", mention(c)));
+    await until(() => c.sent.some(s => /Какой цвет/.test(s.text ?? "")), "вопрос в чате");
+    const card = c.sent.find(s => /Какой цвет/.test(s.text ?? ""))!, ask = b.native.rows[0].id;
+    assert.equal(card.chat, "42"); assert.deepEqual(card.buttons, ["Красный", "Синий"]);
+    await press("p1", "9", "42", card, "na:0:" + ask); await new Promise(r => setTimeout(r, 300)); assert.deepEqual(b.native.told, [], "ответил посторонний");
+    await press("p2", "7", "42", card, "na:1:" + ask);
+    await until(() => c.sent.some(s => s.op === "send" && s.text === "Понял."), "ответ после вопроса");
+    assert.deepEqual(b.native.told[0].resolution, {kind: "user_answer", answers: {colour: {selected: ["blue"]}}});
+
+    b.native.ask = {kind: "approval", subject: {kind: "command", command: "rm отчёт.txt"}, availableDecisions: ["allow_once", "deny"]};
+    await b.give(c, said("7", "42", "удали", mention(c)));
+    await until(() => c.sent.some(s => /Нужно разрешение/.test(s.text ?? "")), "просьба о разрешении");
+    const permit = c.sent.find(s => /Нужно разрешение/.test(s.text ?? ""))!;
+    assert.equal(permit.chat, "7", "разрешение — только в личку владельца"); assert.match(permit.text!, /Откуда: «Стройка»/); assert.doesNotMatch(permit.text!, /t\.me|telegram/i);
+    await until(() => c.sent.some(s => s.chat === "42" && /Жду решения владельца/.test(s.text ?? "")), "строка в чате");
+    await press("p3", "7", "7", permit, "na:y:" + b.native.rows[1].id);
+    await until(() => b.native.told.length === 2, "решение"); assert.equal(b.native.told[1].resolution.decision, "allow_once");
+    await until(() => c.sent.filter(s => s.op === "send" && s.text === "Понял.").length === 2, "итог");
+    assert.deepEqual(b.telegram, []);
   } finally { await b.close(); }
 });
