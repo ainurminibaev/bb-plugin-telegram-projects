@@ -85,6 +85,24 @@ for (const [name,lost] of [["gone from BB",{missing:true}],["marked deleted",{de
     assert.equal(s.rows.has("group:in:5:10"),false);
   });
 
+test("while people write to a chat with a deleted thread, the owner is reminded once a day with the number of messages",async()=>{
+  const s=stand({a:{missing:true},b:{}});
+  const dayLater=()=>{const v=s.rows.get("thread:away:a"); s.rows.set("thread:away:a",{...v,at:0,lost:{...v.lost,told:v.lost.told-25*3600_000}});};
+  s.write(8,-1001); await s.tick();
+  for (const n of [9,10]) {s.write(n,-1001); s.due(); await s.tick();}
+  assert.equal(s.texts(7).length,1);
+  dayLater();
+  s.owner.reachable=false; s.write(11,-1001); await s.tick();
+  assert.equal(s.rows.has("group:in:5:11"),false);
+  s.owner.reachable=true; s.write(12,-1001); s.write(13,-1001); await s.tick(); await s.tick();
+  assert.equal(s.texts(7).length,2);
+  assert.match(s.texts(7)[1],/Напоминаю.*сообщений: 4\./);
+  dayLater(); await s.tick();
+  assert.equal(s.texts(7).length,2);          // nobody wrote: no reminder
+  s.write(14,-1001); await s.tick();
+  assert.match(s.texts(7)[2],/сообщений: 2\./);
+});
+
 test("a thread that cannot be returned now: messages wait in order, the owner hears once and only after a while, other chats go on",async()=>{
   const s=stand({a:{archivedAt:1},b:{}},3);
   s.write(8,-1001); s.write(9,-1002); s.write(10,-1001);
@@ -136,7 +154,7 @@ for (const [name,thread,ago] of [["cannot be restored",{archivedAt:1,environment
     assert.ok(s.texts(-1002).some(t=>t.includes("Готово по b")));
   });
 
-for (const [name,mark] of [["an old record of a wait",{at:Date.now()-5*24*3600_000}],["a thread already counted as lost",{at:0,lost:{at:1,told:true}}]] as const)
+for (const [name,mark] of [["an old record of a wait",{at:Date.now()-5*24*3600_000}],["a thread already counted as lost",{at:0,lost:{at:1,told:1}}]] as const)
   test(`${name} does not close a message whose folder is just being restored`,async()=>{
     const s=stand({a:{archivedAt:1,environmentId:"env",canRestoreEnvironment:true},b:{}});
     s.store.put("thread:away:a",{since:Date.now()-6*24*3600_000,...mark});

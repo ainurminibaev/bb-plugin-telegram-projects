@@ -8,6 +8,8 @@ type Thread = Awaited<ReturnType<Sdk["threads"]["get"]>>;
 export const TELL_AFTER_MS = 5 * 60_000;
 /** Nothing waits longer: neither for a thread that does not come back, nor for the owner's line about a lost one. */
 const GIVE_UP_MS = 24 * 3600_000;
+/** While people write to a chat whose thread is lost, the owner is reminded this often. */
+const REMIND_MS = 24 * 3600_000;
 
 /** Not tried for this long after the time was due (bridge off, chat closed): the count of the wait begins again. */
 const STALE_MS = 15 * 60_000;
@@ -21,8 +23,8 @@ type Away = {
   removed?: number;
   /** The owner heard that it takes long. */
   slow?: true;
-  /** The thread is lost since then; told: the owner heard it. */
-  lost?: { at: number; told?: true };
+  /** The thread is lost since then; told: when the owner last heard it; missed: messages closed without an answer after that. */
+  lost?: { at: number; told?: number; missed?: number };
 };
 const awayKey = (threadId: string) => "thread:away:" + threadId;
 export const threadAway = (store: Store, threadId: string) => store.get<Away>(awayKey(threadId));
@@ -115,17 +117,31 @@ export function tellOwnerStillAway(store: Store, bot: number, owner: number, r: 
     `Пока не могу ответить в ${place}: разговор, к которому привязан чат, был в архиве и ещё не вернулся. Сообщение${from} ждёт. Я продолжаю пробовать.` }));
 }
 
-/** One line to the owner about a lost thread. False: it did not get through, the message is kept and this is tried again. */
+/**
+ * One line to the owner about a lost thread, then a reminder at most once a day, with the number of messages, while
+ * people go on writing there. False: it did not get through, the message is kept and this is tried again.
+ */
 export async function tellOwnerGone(store: Store, bot: number, owner: number, r: Message, transport: (chat: number) => Telegram) {
   const prior = threadAway(store, r.threadId);
-  if (prior?.lost?.told) return true;
-  const { place, from } = lineAbout(store, bot, r), lost = prior?.lost ?? { at: Date.now() };
+  const { place, from } = lineAbout(store, bot, r);
+  if (prior?.lost?.told) {
+    const missed = (prior.lost.missed ?? 0) + 1, now = Date.now();
+    let after: Away["lost"] = { ...prior.lost, missed };
+    if (now - prior.lost.told >= REMIND_MS) try {
+      await transport(owner)("sendMessage", { chat_id: owner, text:
+        `Напоминаю: в ${place} я не отвечаю — разговор, к которому привязан чат, удалён или не восстанавливается. С прошлого раза без ответа осталось сообщений: ${missed}. Подключите чат к другому разговору.` });
+      after = { at: prior.lost.at, told: now };
+    } catch { /* with the next message; the count goes on */ }
+    store.put(awayKey(r.threadId), { ...prior, lost: after });
+    return true;
+  }
+  const lost = prior?.lost ?? { at: Date.now() };
   const away = { ...putOff(store, r.threadId, Date.now()), lost };
   store.put(awayKey(r.threadId), away);
   try {
     await transport(owner)("sendMessage", { chat_id: owner, text:
       `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён или не восстанавливается. Сообщение${from} осталось без ответа. Подключите чат к другому разговору.` });
   } catch { return Date.now() - lost.at > GIVE_UP_MS; }
-  store.put(awayKey(r.threadId), { ...away, at: Date.now(), lost: { ...lost, told: true } });   // the others need not wait
+  store.put(awayKey(r.threadId), { ...away, at: Date.now(), lost: { ...lost, told: Date.now() } });   // the others need not wait
   return true;
 }
