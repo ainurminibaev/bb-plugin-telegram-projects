@@ -277,7 +277,7 @@ export class Bridge {
           return structuredClone(rows.slice(0, Number(q.limit ?? 100)));
         }},
         interactions: {
-          list: async ({threadId}: any) => structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
+          list: async ({threadId}: any) => find(threadId) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
           get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
           resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
             settle(a.interactionId, a.value);
