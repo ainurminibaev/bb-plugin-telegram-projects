@@ -186,7 +186,7 @@ export function messageTopic(m: any): number {
 }
 
 export type Ingress =
-  | {kind: "group"; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number}
+  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number}
   | { kind: "chat"; input: ChatInput; callbackId?: string }
   | { kind: "tasks"; topicId: number }
   | { kind: "pair"; userId: number }

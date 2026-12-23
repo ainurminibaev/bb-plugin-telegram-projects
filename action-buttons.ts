@@ -190,6 +190,7 @@ export async function acceptActionButtonCallback(
           updateId: update.update_id,
           text: clickText,
           ownText: clickText,
+          click: true,
         },
       });
       deps.wake?.();

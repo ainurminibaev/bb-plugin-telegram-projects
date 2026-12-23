@@ -159,6 +159,7 @@ type Job = {
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
   /** The turn read last and when it took its first request: what was sent before it is another turn's. */
   turnSeen?:{turn:string;at:number};
+  /** For a press: the last reply under the question before the press was given to the agent. */ repliedBefore?:number;
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
   joined?:true;
@@ -368,21 +369,24 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   logLine:(line:string)=>void=line=>console.warn(line)) {
   // С105 (narrow, until the incoming ledger): answered — the bot replied to this very message. Any other later message
   // of the bot proves nothing: several messages may wait, and an answer to one is not an answer to another.
-  const answered=(r:{chatId:number;topicId:number;messageId:number;updateId:number})=>{
+  type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
+  const replies=(r:Asked)=>botMessagesAfter!(r.chatId,r.topicId,r.messageId).filter(m=>m.replyTo===r.messageId);
+  // A press carries the number of the question, and what stood under the question before the press is no answer to it.
+  const own=(r:Asked,job:Job|undefined)=>r.click ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r);
+  const answered=(r:Asked)=>{
     try {
       // Only a real Telegram message can be answered already: what the bridge itself gives (a deferred task, a
       // subthread's result — a synthetic update) carries the original message's number and must still run.
       if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
       const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
-      return botMessagesAfter(r.chatId,r.topicId,r.messageId).some(m=>m.replyTo===r.messageId &&
-        m.message!==job?.voiceEchoId && !(job?.voiceFeedback && m.message===job.progressId));
+      return own(r,job).some(m=>m.message!==job?.voiceEchoId && !(job?.voiceFeedback && m.message===job.progressId));
     } catch {return false;}
   };
   // The bot replied to this message with something other than its own live «⏳» line.
-  const answeredBeyond=(r:{chatId:number;topicId:number;messageId:number;updateId:number},progressId?:number|null)=>{
+  const answeredBeyond=(r:Asked,progressId?:number|null)=>{
     try {
       if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
-      return botMessagesAfter(r.chatId,r.topicId,r.messageId).some(m=>m.replyTo===r.messageId && m.message!==progressId);
+      return own(r,store.get<Job>(`group:in:${botId}:${r.updateId}`)).some(m=>m.message!==progressId);
     } catch {return false;}
   };
   const routes=new ReplyRoutes(store);
@@ -990,6 +994,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     // С105: a message the bot has already replied to — after a pause, a restart or a late delivery — is not given again.
     if (job.state==="pending" && answered(r)) {job.answer=NO_REPLY; job.state="ready";}
+    if (job.state==="pending" && r.click && job.repliedBefore===undefined && botMessagesAfter) {
+      try {job.repliedBefore=Math.max(0,...replies(r).map(m=>m.message)); store.put(key,job);} catch {/* the archive is not needed to give the press */}
+    }
     if (job.state==="pending") {
       let thread = await sdk.threads.get({threadId:r.threadId,signal});
       if (thread.deletedAt) throw Error("thread_not_found");
