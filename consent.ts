@@ -6,7 +6,7 @@ import { turnPeople } from "./delete-command";
 import type { GroupTopicPolicy } from "./ingress";
 import { TelegramFailure, type Store, type Telegram } from "./model";
 import { messageLink, queueAnswerTurn } from "./owner-ask";
-import { messengerName } from "./channels/scope";
+import { channelScope, messengerName } from "./channels/scope";
 import { ReplyRoutes } from "./reply-routing";
 import { activeTurn, requestsOfTurn } from "./schedule-requester";
 
@@ -23,6 +23,7 @@ export type Asked = {
   kind: "question" | "permission"; native: string;
   chatId: number; topicId: number; messageId?: number;
   what: string; requester: string;
+  /** It is not known whether the card came: sent once more already. */ unsure?: true;
   /** Besides the owner. */
   people: number[];
   options: { label: string; value: string }[]; words: boolean; questionId?: string;
@@ -94,7 +95,7 @@ function questionText(c: Asked) {
   const how = [c.options.length ? "кнопкой" : "", c.words ? "ответом на это сообщение" : ""].filter(Boolean).join(" или ");
   const end = c.state === "answered" ? `✓ ${c.answer!.label} — ${c.answer!.name}`
     : c.state === "refused" ? "Никто не ответил, вопрос закрыт." : c.state === "closed" ? "Вопрос уже закрыт."
-      : c.people.length ? `Ответьте ${how}.` : `Ответить может владелец: ${how}.`;
+      : c.people.length || c.chatId > 0 ? `Ответьте ${how}.` : `Ответить может владелец: ${how}.`;
   return `❓ ${c.what}\n\n${end}`;
 }
 function permissionText(c: Asked, ctx: ConsentContext) {
@@ -191,15 +192,19 @@ async function show(ctx: ConsentContext, c: Asked) {
   } catch (e) {
     // The message may be there all the same (the connection broke after it): an answer given to it stays.
     if ((ctx.store.get<Asked>(key(c.interactionId)) ?? c).state !== "sending") return;
-    if (!lasting(e) && now - c.at < SHOW_MS) {   // tried again later, not sooner than Telegram allows
+    // Another messenger may have it already: sent once more, not for five minutes.
+    const unsure = !!channelScope() && e instanceof TelegramFailure && e.ambiguous;
+    if (!lasting(e) && now - c.at < SHOW_MS && !(unsure && c.unsure)) {
+      if (unsure) c.unsure = true;
+      // Tried again later, not sooner than the messenger allows.
       c.nextAt = now + (e instanceof TelegramFailure ? e.retryAfter * 1000 : 0);
       ctx.store.put(key(c.interactionId), c); return;
     }
     await refuse(ctx, c, `Вопрос не показан: ${messengerName()} его не принял. Напиши вопрос обычным сообщением и закончи ход.`);
-    if (c.kind === "permission") await ctx.tg(c.chatId)("sendMessage", { ...place, text: "Не получилось спросить владельца, действие не выполнено." }).catch(() => {});
+    if (c.kind === "permission" && c.chatId !== (channelScope() ? ctx.owner : 0)) await ctx.tg(c.chatId)("sendMessage", { ...place, text: "Не получилось спросить владельца, действие не выполнено." }).catch(() => {});
     return;
   }
-  if (c.kind !== "permission" || c.state !== "pending") return;
+  if (c.kind !== "permission" || c.state !== "pending" || c.chatId === ctx.owner) return;   // in the owner's own chat the request says it all
   const line = await ctx.tg(c.chatId)<{ message_id: number }>("sendMessage", { ...place, text: "Жду решения владельца." }).catch(() => undefined);
   if (!line) return;
   c.waiting = { chat: c.chatId, message: line.message_id };
@@ -259,7 +264,7 @@ const missing = threadMissing;
 export async function watchConsents(ctx: ConsentContext) {
   const now = ctx.now ?? Date.now, places = new Map<string, GroupTopicPolicy>();
   for (const { value } of ctx.store.list<GroupTopicPolicy>("group:policy:"))
-    if (value.botId === ctx.bot && !value.isolated && value.threadId && value.chatId !== ctx.owner) places.set(value.threadId, value);
+    if (value.botId === ctx.bot && !value.isolated && value.threadId && (value.chatId !== ctx.owner || ctx.store.channel?.ownerChat === "conversation")) places.set(value.threadId, value);
   const rows = () => ctx.store.list<Asked>(ROWS).map((r) => r.value);
   for (const c of rows()) if (now() - c.at > KEEP_MS) {
     ctx.store.del(key(c.interactionId)); if (c.card) ctx.store.del(messageKey(c.card));

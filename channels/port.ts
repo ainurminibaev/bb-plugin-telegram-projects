@@ -196,6 +196,8 @@ export class ChannelPort implements ChannelScope {
     if (!offered || Date.now() - offered.at > CHOICE_MS) return undefined;
     const said = event.text.trim().replace(/[.!)]+$/, "").toLowerCase();
     const option = /^\d{1,2}$/.test(said) ? offered.options[Number(said) - 1] : offered.options.find(o => o.text.trim().toLowerCase() === said);
+    // «1» in passing must not allow a command: a permission is given only by a reply to its request.
+    if (!event.replyTo && /^na:[yn]:/.test(option?.data ?? "")) return undefined;
     return option && {message: message!, data: option.data};
   }
   /** A deleted message leaves the lines the agent gets with its next turn, and both queues if it was not given yet. */
@@ -256,6 +258,7 @@ export class ChannelPort implements ChannelScope {
         rmSync(join(this.o.spool, dir), {recursive: true, force: true});
     } catch { /* no spool yet */ }
     for (const prefix of ["seen:", "gone:"]) for (const {key, value} of this.store.list<number>(prefix)) if (now - value > SEEN_MS) this.store.del(key);
+    for (const {key, value} of this.store.list<number>("keyed:")) if (now - value > CHOICE_MS) this.store.del(key);
     for (const {key, value} of this.store.list<Choices>("choices:")) if (now - value.at > CHOICE_MS) this.store.del(key);
     for (const prefix of ["group:recent-files:", "group:context-media:"])
       for (const {key, value} of this.store.list<{expiresAt?: number}>(prefix)) if ((value.expiresAt ?? 0) <= now) this.store.del(key);
@@ -300,9 +303,11 @@ export class ChannelPort implements ChannelScope {
     }
     if (method === "editMessageText" || method === "editMessageCaption") {
       this.need(can.edit, "правка сообщения");
-      const parts = this.words(body, buttons);
+      // As in Telegram, an edit that names no buttons takes them away.
+      const parts = this.words(body, buttons), keyed = `keyed:${chat}:${body.message_id}`;
       if (parts.length > 1) throw new TelegramFailure("telegram_400");
-      this.done(await channel.edit({...ref(), body: parts[0], ...(can.buttons && body.reply_markup && {buttons})}));
+      this.done(await channel.edit({...ref(), body: parts[0], ...(can.buttons && (body.reply_markup || this.store.get(keyed)) && {buttons})}));
+      if (!buttons.length) this.store.del(keyed); else if (can.buttons) this.store.put(keyed, Date.now());
       return this.message(chat, Number(body.message_id), body);
     }
     const replyTo = body.reply_parameters ? this.id("message", Number(body.reply_parameters.message_id)) : undefined;
@@ -312,7 +317,7 @@ export class ChannelPort implements ChannelScope {
       let last = 0;
       for (const [i, part] of parts.entries())
         last = this.done(await channel.send({place, body: part, ...(i === 0 && replyTo && {replyTo}), ...(i === parts.length - 1 && can.buttons && buttons.length && {buttons})}), i);
-      if (!can.buttons) this.offer(chat, last, buttons);
+      if (!can.buttons) this.offer(chat, last, buttons); else if (buttons.length) this.store.put(`keyed:${chat}:${last}`, Date.now());
       return this.message(chat, last, body);
     }
     if (method === "sendDocument" || method === "sendPhoto") return this.file(chat, place, body, method === "sendPhoto" ? "photo" : "document", replyTo);

@@ -631,3 +631,21 @@ test("what the agent asks by BB's own means is shown in the channel, to the righ
     assert.deepEqual(b.telegram, []);
   } finally { await b.close(); }
 });
+
+test("the owner's private chat in a channel is a conversation too: a question and a permission are shown there, and «1» in passing allows nothing", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c)]), shown = (re: RegExp) => c.sent.filter(s => s.op === "send" && re.test(s.text ?? ""));
+  try {
+    await b.connect(c);
+    b.native.ask = {kind: "user_question", questions: [{id: "colour", prompt: "Какой цвет?", options: [{label: "Красный", value: "red"}, {label: "Синий", value: "blue"}], multiSelect: false, allowFreeText: true}]};
+    await b.give(c, said("7", "7", "покрась")); await until(() => shown(/Какой цвет/).length, "вопрос в личке");
+    assert.doesNotMatch(shown(/Какой цвет/)[0].text!, /Ответить может владелец/);
+    await b.give(c, said("7", "7", "2")); await until(() => shown(/^Понял/).length === 1, "ответ после вопроса");
+    assert.deepEqual(b.native.told[0].resolution.answers, {colour: {selected: ["blue"]}});
+    b.native.ask = {kind: "approval", subject: {kind: "command", command: "rm отчёт.txt"}, availableDecisions: ["allow_once", "deny"]};
+    await b.give(c, said("7", "7", "удали")); await until(() => shown(/Нужно разрешение/).length, "просьба о разрешении");
+    await b.give(c, said("7", "7", "1")); await new Promise(r => setTimeout(r, 1500)); assert.equal(b.native.told.length, 1, "«1» без ответа на просьбу разрешила команду");
+    await b.give(c, said("7", "7", "1", {replyTo: {id: shown(/Нужно разрешение/)[0].id!, from: c.me.id}} as any)); await until(() => b.native.told.length === 2, "решение");
+    assert.equal(b.native.told[1].resolution.decision, "allow_once"); assert.equal(shown(/Нужно разрешение/).length, 1); assert.equal(shown(/Жду решения/).length, 0);
+    assert.deepEqual(b.telegram, []);
+  } finally { await b.close(); }
+});

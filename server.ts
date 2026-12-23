@@ -4262,7 +4262,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelTyping=new WeakMap<ChannelPort,()=>Promise<void>>();
   const channelScheduled=new WeakMap<ChannelPort,number>();
   /** When the questions of a channel's conversations were looked at; seen — every place of it once since the start. */
-  const channelAsked=new WeakMap<ChannelPort,{at:number;seen:boolean}>();
+  const channelAsked=new WeakMap<ChannelPort,{at:number;seen:boolean;whole:number;busy?:boolean;said?:string}>();
   const channelConsents=(port:ChannelPort,signal:AbortSignal)=>({...consentContext(signal),tg:port.transport,
     placeName:({chat}:{chat:number;topic:number})=>chat>0 ? `личка «${personName(store,port.bot,chat)}»`
       : `«${store.get<{title?:string}>(`visibility:${port.bot}:group:${chat}`)?.title ?? "чат"}»`});
@@ -4314,10 +4314,14 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (!typing) channelTyping.set(port,typing=groupTyping(store,ownerId,botId,port.transport,signal));
       void typing().catch(()=>{});
       const current=()=>ownerId()===owner && !stateTransferBusy;
-      const asked=channelAsked.get(port) ?? {at:0,seen:false};
-      if (Date.now()-asked.at>=4000 && !stateTransferBusy) {
-        channelAsked.set(port,asked); asked.at=Date.now();
-        await watchConsents({...channelConsents(port,signal),everywhere:!asked.seen}).then(seen=>{ asked.seen||=seen; }).catch(()=>{});
+      // Beside the work, as in Telegram: BB answering slowly about questions holds neither messages nor answers.
+      const asked=channelAsked.get(port) ?? {at:0,seen:false,whole:0};
+      if (!asked.busy && Date.now()-asked.at>=4000 && !stateTransferBusy) {
+        const everywhere=!asked.seen && Date.now()-asked.whole>=60_000;
+        channelAsked.set(port,asked); asked.busy=true; if (everywhere) asked.whole=Date.now();
+        void watchConsents({...channelConsents(port,signal),everywhere}).then(seen=>{ if (everywhere && seen) asked.seen=true; asked.said=undefined; })
+          .catch(error=>{ const said=String(error?.message ?? error).slice(0,200); if (!signal.aborted && asked.said!==said) bb.log.warn(`Channel ${port.name}: questions: ${asked.said=said}`); })
+          .finally(()=>{ asked.busy=false; asked.at=Date.now(); });
       }
       await groupPass({cfg,owner,bot,transport:port.transport,verifyOwnerForum:async()=>false,signal,progress:port.o.channel.capabilities.cleanRemove,
         transcribe:voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,async()=>"http://127.0.0.1",
