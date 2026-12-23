@@ -687,4 +687,5 @@ test("without a record the same refusal is told once, also between silent runs a
   assert.equal(f.sent.length,1);
   const g=fixture(); for (const turn of ["x","y","z"]) { g.time+=1; g.d.undelivered("t",turn,{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); }
   assert.equal(g.sent.length,1);
+  g.time+=2*24*60*60_000; g.d.undelivered("t","w",{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); assert.equal(g.sent.length,2);
 });

@@ -630,7 +630,9 @@ export class ScheduleDelivery {
   }
   /** Without a record of places the same refusal is told once: the last run that sent something there met it too. */
   private refusedBefore(bot:number,run:ScheduleRun,o:Out) {
-    const earlier=this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===run.automation && r.turn!==run.turn && r.at<=run.at && (run.automation || r.thread===run.thread));
+    const earlier=this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===run.automation && r.turn!==run.turn && r.at<=run.at
+      // What such a turn delivers is not recorded: an old refusal says nothing about today.
+      && (run.automation || (r.thread===run.thread && run.at-r.at<DAY_MS)));
     const last=earlier.sort((a,b)=>b.at-a.at).flatMap(r=>r.outs).find(p=>samePlace(p,o) && (p.state==="failed" || p.state==="delivered"));
     return last?.state==="failed" ? last.reason : undefined;
   }
