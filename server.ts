@@ -1,7 +1,7 @@
 import { newThreadEnvironment } from "./thread-environment";
 import {homedir,tmpdir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
-import {ensureConversationProject,foldersTrouble,guardTrouble,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
+import {ensureConversationProject,foldersTrouble,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
@@ -78,6 +78,7 @@ import {sendHelp} from "./send-help";
 import {absoluteArtifactLinks,localArtifacts} from "./telegram-ux";
 import {forumName} from "./forum-defaults";
 import {statSync} from "node:fs";
+import {guardWatch} from "./channels/guard";
 import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
@@ -460,7 +461,8 @@ export const rpcContract = defineRpcContract({
 });
 export default async function plugin(rawBb: BbPluginApi) {
   // Entries called from a conversation of another channel run in that channel's scope (channels/scope.ts).
-  const bb = scopedEntries(rawBb, () => channels, () => telegramStore);
+  const channelGuard = guardWatch({codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR});
+  const bb = scopedEntries(rawBb, () => channels, () => telegramStore, channelGuard);
   let channels: ChannelHost | undefined;
   const settings = bb.settings.define({
     isolatedGroupProject:{type:"string",label:"Проект отдельного группового исполнителя",default:""},
@@ -4301,7 +4303,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             chat:{id:owner,type:"private"},from:{id:owner,is_bot:false,first_name:""},text:a.text}}); }},update) ||
         await handleConsentCallback(channelConsents(port,signal),update as never);
     },
-    unguarded:()=>guardTrouble(homedir(),process.env.CODEX_HOME),
+    unguarded:channelGuard,
     // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
     trouble:async folders=>foldersTrouble(folders || String((await settings.get()).conversationFoldersRoot ?? "").trim(),homedir(),process.env.CODEX_HOME),
     async open(port,c,signal) {

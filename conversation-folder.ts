@@ -42,32 +42,6 @@ export async function guardReachesFolders(home:string,codexHome?:string) {
   return await has(join(codexHome || join(home,".codex"),"hooks.json")) && await has(join(home,".claude","settings.json"));
 }
 
-/**
- * Why a conversation of another channel than Telegram must not run here, in words for people; nothing — it may. A guard
- * older than the channels takes such a conversation for the owner's own, so every one registered for the account is asked.
- */
-export async function guardTrouble(home:string,codexHome?:string) {
-  const {readFile}=await import("node:fs/promises"), {execFile}=await import("node:child_process");
-  const missing="не установлена защита разговоров с гостями (guest-thread-guard): её ставит setup.py платформы";
-  const guards=new Set<string>();
-  for (const path of [join(codexHome || join(home,".codex"),"hooks.json"),join(home,".claude","settings.json")]) {
-    let commands:string[]=[];
-    try { commands=((JSON.parse(await readFile(path,"utf8")).hooks?.PreToolUse ?? []) as {hooks?:{command?:unknown}[]}[])
-      .flatMap(group=>group.hooks ?? []).map(hook=>String(hook.command)).filter(command=>command.includes("guest-thread-guard.py")); }
-    catch { /* no file or not a readable one: no guard there */ }
-    if (!commands.length) return missing;
-    for (const command of commands) guards.add(command);
-  }
-  for (const command of guards) {
-    const script=/^python3 (\/.*guest-thread-guard\.py)$/.exec(command.trim())?.[1];
-    const knows=script && await new Promise<boolean>(resolve=>{
-      execFile("python3",[script,"--channels"],{timeout:10_000},(error,out)=>resolve(!error && String(out).trim()==="guest")).stdin?.end();
-    });
-    if (!knows) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
-  }
-  return undefined;
-}
-
 /** Why no conversation can get a folder of its own here, in words for people; nothing — it can. */
 export async function foldersTrouble(root:string,home:string,codexHome?:string) {
   if (!root) return "не задана папка для разговоров: нужна настройка conversationFoldersRoot или folders в записи канала";

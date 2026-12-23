@@ -141,10 +141,10 @@ test("marks go both ways, a member is told from a stranger", async () => {
 
 test("the plugin collects nothing until it is switched on and let in, says it is off, and never shows the webhook", async () => {
   const portal = new FakePortal(), events: ChannelEvent[] = [];
-  let allowed = false, connects = 0;
+  let allowed = false, connects = 0, why = "channel_not_allowed";
   const {bb, harness} = createFakePluginHost({pluginId: "bitrix", settings: {webhook: WEBHOOK}, sdk: {plugins: {callRpc: async (q: any) => {
     assert.equal(q.pluginId, "telegram-projects");
-    if (!allowed) throw Error("channel_not_allowed");
+    if (!allowed) throw Error(why);
     if (q.method === "channelConnect") { connects++; channelHello.parse(q.input.hello); return {owner: "7", chats: []}; }
     events.push(...q.input.events.map((e: unknown) => channelEvent.parse(e))); return {taken: true};
   }}} as any});
@@ -154,6 +154,7 @@ test("the plugin collects nothing until it is switched on and let in, says it is
     await new Promise(r => setTimeout(r, 60)); assert.equal(portal.calls.length, 0, "выключенный не обращается к порталу");
     await harness.behavior.setSettings({receive: true});
     await until(() => /channel_not_allowed/.test(JSON.stringify(harness.inspection.logEntries)), "причина в журнале"); assert.equal(portal.subscribed, false);
+    why = "channel_not_ready: нет защиты"; await until(() => /channel_not_ready/.test(JSON.stringify(harness.inspection.logEntries)), "нет защиты"); assert.equal(portal.subscribed, false);
     allowed = true; await until(() => portal.subscribed, "подписка");
     portal.say(100, 7, "привет"); await until(() => events.length === 1, "событие у моста");
     portal.trouble["im.v2.Event.get"] = {error: "INTERNAL_SERVER_ERROR"}; portal.say(100, 7, "после сбоя"); await until(() => events.length === 2, "событие после сбоя"); assert.ok(connects >= 2);
@@ -338,8 +339,9 @@ test("buttons work when the answer to the sending is lost; equal names differ; t
 });
 
 test("another webhook starts afresh; collecting dropped by the portal is resumed; switching off undoes a subscription whose answer was lost", async () => {
-  const first = new FakePortal(), second = new FakePortal(), got: string[] = [], other = WEBHOOK.replace("secretkey", "otherkey").replace(/\/rest\/\d+\//, "/rest/51/"); let letIn = true;
+  const first = new FakePortal(), second = new FakePortal(), got: string[] = [], other = WEBHOOK.replace("secretkey", "otherkey").replace(/\/rest\/\d+\//, "/rest/51/"); let letIn = true, ready = true;
   const {bb, harness} = createFakePluginHost({pluginId: "bitrix", settings: {webhook: WEBHOOK, receive: true}, sdk: {plugins: {callRpc: async (q: any) => {
+    if (!ready) throw Error("channel_not_ready: нет защиты");
     if (q.method === "channelConnect") { if (!letIn) throw Error("channel_not_allowed"); return {owner: "7", chats: []}; }
     got.push(...q.input.events.map((e: any) => e.text)); return {taken: true};
   }}} as any});
@@ -360,6 +362,10 @@ test("another webhook starts afresh; collecting dropped by the portal is resumed
     const warned = JSON.stringify(harness.inspection.logEntries).split("former account").length;
     await harness.behavior.setSettings({webhook: other.replace("otherkey", "newerkey")}); second.say(100, 7, "после замены"); await until(() => got.at(-1) === "после замены", "после замены");
     assert.ok(await bb.storage.kv.get("buttons:123456")); assert.equal(JSON.stringify(harness.inspection.logEntries).split("former account").length, warned);
+    // The bridge knows the channel but has no guard for it now: nothing is taken, nothing is lost, collecting goes on.
+    ready = false; second.say(100, 7, "без защиты"); await until(() => /channel_not_ready/.test(JSON.stringify(harness.inspection.logEntries)), "причина в журнале");
+    await new Promise(r => setTimeout(r, 200)); assert.equal(second.subscribed, true); assert.equal(got.at(-1), "после замены");
+    ready = true; await until(() => got.at(-1) === "без защиты", "пришло, когда защита вернулась");
     // The bridge does not let the channel in any more: the portal stops collecting.
     letIn = false; await until(() => !second.subscribed, "никому не нужное накопление снято");
     assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /secretkey|otherkey|newerkey|новый/);

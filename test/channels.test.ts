@@ -9,6 +9,7 @@ import {createFakePluginHost, makeMessageDispatchHookContext} from "@get-bb/plug
 import plugin from "../server.ts";
 import {ChannelHost} from "../channels/host";
 import type {Store} from "../model";
+import {fakeGuard} from "./fake-guard";
 import {PLAIN, TrainingChannel, said} from "./training-channel";
 import {NO_TOPIC, type ChannelEvent} from "../channels/channel";
 
@@ -29,10 +30,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   const events = new Map<string, any[]>(), turns: Turn[] = [], spawned: any[] = [], telegram: {method: string; body: any}[] = [];
   const home = process.env.HOME, projects = [{id: "proj_owner", sources: [{hostId: "host_files", path: dir}]}];
   // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
-  for (const [folder, file] of [[".codex", "hooks.json"], [".claude", "settings.json"]]) { mkdirSync(join(dir, "home", folder), {recursive: true}); writeFileSync(join(dir, "home", folder, file), JSON.stringify({hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: "python3 " + join(dir, "guest-thread-guard.py")}]}]}})); }
-  /** A guard that knows other channels, or one from before them: it says nothing to the question. */
-  const guard = (knows: boolean) => writeFileSync(join(dir, "guest-thread-guard.py"), knows ? "print('guest')\n" : "");
-  guard(true);
+  const path = process.env.PATH, guard = fakeGuard(dir); process.env.PATH = guard.path;
   process.env.HOME = join(dir, "home");
   const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
   let seq = 0, made = 0;
@@ -101,7 +99,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
     cli: (thread: string, ...argv: string[]) => harness.behavior.runCli(argv, {threadId: thread, projectId: "proj_owner"} as any),
-    async close() { service.controller.abort(); await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; rmSync(dir, {recursive: true, force: true}); }};
+    async close() { service.controller.abort(); await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; process.env.PATH = path; rmSync(dir, {recursive: true, force: true}); }};
 }
 const open = (c: TrainingChannel, chats: string[] = [], owner = "7") => ({plugin: "plugin-" + c.name, owner, chats});
 const mention = (c: TrainingChannel) => ({mentions: [c.me.id]});
@@ -162,8 +160,11 @@ test("С138: with a guard that takes a channel's conversation for the owner's ow
   const shown = async () => ((await b.harness.behavior.callRpc("status", null)) as any).channels[0].error;
   try {
     await b.connect(c); await b.give(c, said("7", "7", "привет")); await until(() => c.sent.length === 1, "ответ с новой защитой");
-    // The platform was rolled back.
-    b.guard(false); await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])});
+    // The platform was rolled back while a message was on its way: the bridge has taken it, no turn begins.
+    b.guard.knows(false); const before = b.turns.length; await b.give(c, said("7", "7", "успело прийти")).catch(() => {}); await new Promise(r => setTimeout(r, 1000));
+    assert.equal(b.turns.length, before, "принятое лежит у моста");
+    assert.equal((await b.hook({thread: {id: b.turns[0].thread, parentThreadId: null}, originPluginId: null})).action, "wait", "видно сразу, а не через минуту");
+    await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])});
     await assert.rejects(b.connect(c), /channel_not_ready/, "канал не принят: адаптер не начнёт собирать сообщения");
     await until(async () => /не знает других каналов: обнови платформу/.test(await shown()), "причина видна");
     const turns = b.turns.length, more = said("7", "7", "ещё вопрос"); await assert.rejects(b.give(c, more), /channel_not_ready/);
@@ -171,8 +172,15 @@ test("С138: with a guard that takes a channel's conversation for the owner's ow
     assert.equal(b.turns.length, turns, "агент не начал ход"); assert.equal(c.sent.length, 1);
     const late = await b.hook({thread: {id: b.spawned[0].id ?? b.turns[0].thread, parentThreadId: null}, originPluginId: "automations"});
     assert.equal(late.action, "wait", "расписание разговора ждёт");
-    b.guard(true); await until(async () => b.connect(c).then(() => true, () => false), "канал снова принят"); await b.give(c, more);
-    await until(() => c.sent.length === 2, "сообщение не потерялось"); assert.equal(await shown(), null);
+    // Nor does anything BB has by itself: a message left in its queue, a subthread's outcome, the subthread's own turn.
+    const talk = b.spawned[0].id ?? b.turns[0].thread, turn = (id: string, parentThreadId: string | null) => b.hook({thread: {id, parentThreadId}, originPluginId: null});
+    assert.equal((await turn(talk, null)).action, "wait"); assert.equal((await turn("thr_kid", talk)).action, "wait"); 
+    assert.notEqual((await b.hook(makeMessageDispatchHookContext({thread: {id: "thr_owner_own", parentThreadId: null} as any}))).action, "wait", "треды владельца идут");
+    await b.harness.behavior.setSettings({channels: ""}); await until(async () => !((await b.harness.behavior.callRpc("status", null)) as any).channels.length, "канал убран");
+    assert.equal((await turn(talk, null)).action, "wait", "и когда канал уже отключён");
+    await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])});
+    b.guard.knows(true); await until(async () => b.connect(c).then(() => true, () => false), "канал снова принят"); await b.give(c, more);
+    await until(() => c.sent.length === 3, "сообщения не потерялись"); assert.equal(await shown(), null);
     rmSync(join(b.dir, "home", ".claude", "settings.json"));
     await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await assert.rejects(b.connect(c), /channel_not_ready/);
     await until(async () => /не установлена защита/.test(await shown()), "защиты нет вовсе");

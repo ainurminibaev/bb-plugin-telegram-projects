@@ -195,12 +195,11 @@ export class ChannelHost {
     return l.looking ??= this.lookNow(l).finally(() => { l.looking = undefined; });
   }
   private async lookNow(l: Live) {
-    if (Date.now() - (l.looked ?? 0) < (l.unguarded || l.trouble ? 5000 : 60_000)) return;
-    l.looked = Date.now();
     const unguarded = await (async () => this.d.unguarded?.())().catch(() => "не удалось проверить защиту разговоров с гостями");
     if (unguarded && unguarded !== l.unguarded) this.d.log(`${l.port.name}: ${unguarded}`);
     l.unguarded = unguarded;
-    if (unguarded) return;
+    if (unguarded || !l.trouble && Date.now() - (l.looked ?? 0) < 60_000) return;
+    l.looked = Date.now();
     const trouble = await this.d.trouble?.(l.setting.folders);
     if (trouble && trouble !== l.trouble) this.d.log(`${l.port.name}: ${trouble}`);
     l.trouble = trouble;
@@ -275,7 +274,7 @@ const calls = (m: Record<string, any>, bot: number) => m.reply_to_message?.from?
  * run in that channel's scope; so a command given there can only see and write that channel. Any other caller, and every
  * caller while no channel is connected, goes straight through.
  */
-export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefined, base: () => Store): BbPluginApi {
+export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefined, base: () => Store, unguarded: () => Promise<string | undefined> = async () => undefined): BbPluginApi {
   const known = new Map<string, string | null>();
   // Asked of the store, not of the live channels: a conversation of a channel that is off now must not become Telegram's.
   const used = () => (base().get<string[]>("channel:registry") ?? []).length > 0;
@@ -311,6 +310,12 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
     if (!port.serves(from.root)) throw Object.assign(Error("channel_chat_closed: чат этого разговора закрыт в настройках моста"), {channel: from.name});
     return port.run(run);
   };
+  /** Connected or not, no turn of a channel's thread begins without a guard that knows whose conversation it is. */
+  const held = async (thread: string | undefined, parent?: string | null) => {
+    if (!thread || !await channelOf(thread, parent)) return undefined;
+    const why = await unguarded();
+    return why && {action: "wait" as const, reason: why, sendAt: Date.now() + 15_000};
+  };
   const refusal = (error: unknown) => /^channel_(not_connected|chat_closed|unknown)\b/.exec(String((error as Error)?.message))?.[1];
   const unknownSince = new Map<string, number>();
   // A proxy of its own object: the plugin API may be frozen, and a frozen property cannot be shown as another one.
@@ -328,7 +333,7 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
     // message waits a little in BB's queue. A turn of a channel or a chat that is off goes on: its tools and commands refuse.
     // A schedule there does not start at all: nobody would ask for its work.
     experimental_hooks: over(bb.experimental_hooks, {on: (event: any, fn: any, ...rest: any[]) => (bb.experimental_hooks.on as any)(event, (ctx: any) =>
-      used() ? within(ctx?.thread?.id, () => fn(ctx), ctx?.thread?.parentThreadId).then(answer => { unknownSince.delete(ctx?.thread?.id); return answer; }, (error: Error) => {
+      used() ? held(ctx?.thread?.id, ctx?.thread?.parentThreadId).then(wait => wait ?? within(ctx?.thread?.id, () => fn(ctx), ctx?.thread?.parentThreadId)).then(answer => { unknownSince.delete(ctx?.thread?.id); return answer; }, async (error: Error) => {
         const why = refusal(error), id = String(ctx?.thread?.id), scheduled = ctx?.originPluginId === "automations";
         if (!why) throw error;
         if (why !== "unknown" && !scheduled) return {action: "proceed"};
@@ -348,7 +353,7 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
         // has nobody behind it to see what went wrong.
         const waited = Date.now() - unknownSince.get(id)!;
         if (scheduled && waited > NOT_CONNECTED_MS) { unknownSince.delete(id); return {action: "reject", message: "It is not known which conversation this thread belongs to; its schedule does not run."}; }
-        return waited > 120_000 && !scheduled ? {action: "proceed"} : {action: "wait", reason: "Выясняю, из какого разговора этот тред", sendAt: Date.now() + 10_000};
+        return waited > 120_000 && !scheduled && !await unguarded() ? {action: "proceed"} : {action: "wait", reason: "Выясняю, из какого разговора этот тред", sendAt: Date.now() + 10_000};
       }) : fn(ctx), ...rest)}),
   });
 }
