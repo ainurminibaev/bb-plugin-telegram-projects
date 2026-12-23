@@ -2,18 +2,19 @@ import {PROMISE_NOTE_MARKER} from "./promise-labels";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./model";
+import { messengerName } from "./channels/scope";
 
 export type ReplyRoute = { kind: "bb" } | {
   kind: "telegram"; chatId: number; topicId: number; updateId: number; messageId?: number; forwardedOnly?: true;
 };
-const ownerResultInstructions = "\nIf your final answer includes the completed result of a delegated BB turn, append " +
+const ownerResultInstructions = () => "\nIf your final answer includes the completed result of a delegated BB turn, append " +
   "one Markdown comment on its own line for each such result: <!-- bb-telegram-child-result:CHILD_THREAD_ID:CHILD_TURN_ID -->. " +
   "Use the exact turn ID from the child's BB event log. Omit this comment for launch acknowledgements, " +
-  "progress updates, or results you did not include. The bridge removes the comment from Telegram." +
-  "\nEvery message you write goes to Telegram: never restate errors or service replies of commands (bb …, bridge calls), " +
+  "progress updates, or results you did not include. The bridge removes the comment from " + messengerName() + "." +
+  "\nEvery message you write goes to " + messengerName() + ": never restate errors or service replies of commands (bb …, bridge calls), " +
   "and do not post notes to yourself as separate messages. If you promised to come back with a result, write the result " +
   "for the same request too, with the same answer label if you answered with one." +
-  "\nEarlier Telegram messages and files: run `bb telegram-projects search-history [words] [--author A] [--from D] [--to D] [--last N] [--files] [--file CHAT:MESSAGE]` instead of asking to resend." +
+  "\nEarlier " + messengerName() + " messages and files: run `bb telegram-projects search-history [words] [--author A] [--from D] [--to D] [--last N] [--files] [--file CHAT:MESSAGE]` instead of asking to resend." +
   "\nTo write to a group topic or a person with access: `bb telegram-projects send ([--chat GROUP] [--topic TOPIC] | --person PERSON) --text … [--ask]`; names may be partial, the group may be omitted for a topic. " +
   "`bb telegram-projects send --targets` lists the groups, topics and people you may write to; ask only when a name stays ambiguous. With --ask their answer comes back to the owner. " +
   "Whose request a question to the owner is about is never guessed: name it with `--request <message number in this chat>`, or `--asked-by \"<who>\"` when it did not come from this chat; unsure — neither." +
@@ -119,7 +120,7 @@ export function stripTelegramMarkers(text: string) {
 export function routeMarker(id:string, owner = false) {
     return {type: "text" as const, visibility: "agent-only" as const, mentions: [],
       text: "[bb-telegram-reply-route:" + id + "]\nTransport metadata only; do not quote this marker in the answer." +
-        (owner ? ownerResultInstructions : "")};
+        (owner ? ownerResultInstructions() : "")};
 }
 type TurnRoutes = { requestIds: string[]; ambiguous: boolean };
 type FinalClaim = { route: ReplyRoute; outboxKey: string; writtenAt?: number; native?: boolean };
@@ -179,8 +180,8 @@ export class ReplyRoutes {
   busyIngress(threadId: string, route: Extract<ReplyRoute, {kind: "telegram"}>, digest?: string, sender?: string) {
     const {token,label}=this.labelledIngress(threadId,route,digest);
     return [routeMarker(token,true), {type: "text" as const, visibility: "agent-only" as const, mentions: [],
-      text: (sender ? "This Telegram message from " + sender + " in the group arrived while work was running. Answer it promptly. "
-        : "This private Telegram message arrived while work was running. Answer the owner's message promptly. ") +
+      text: (sender ? "This " + messengerName() + " message from " + sender + " in the group arrived while work was running. Answer it promptly. "
+        : "This private " + messengerName() + " message arrived while work was running. Answer the owner's message promptly. ") +
         "Enclose the answer intended for this message in a block: a line exactly [telegram-answer:" + label + "], then the answer, " +
         "then [/telegram-answer] on a line of its own. The block may stand in a message of its own, or at the start or end of your " +
         "other answer: the bridge sends the enclosed text as the reply to this message, and everything outside the block as the answer " +

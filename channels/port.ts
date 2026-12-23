@@ -30,12 +30,17 @@ const SEEN_MS = 8 * 86400_000, CHOICE_MS = 7 * 86400_000;
 const partOf = (name: string) => `channel:${name}:`;
 export const channelThreadKey = (thread: string) => "channel:thread:" + thread;
 
-export function channelStore(base: Store, channel: Pick<Channel, "name" | "title" | "capabilities"> & {command?: string}): Store {
+/**
+ * `closed` — chats taken out of the settings. The common part does not find their conversations, as if access had been
+ * taken away: what waits is not given to the agent, ready answers and results of schedules do not go. Nothing is erased.
+ */
+export function channelStore(base: Store, channel: Pick<Channel, "name" | "title">, closed: (chat: number) => boolean = () => false): Store {
   const prefix = partOf(channel.name);
+  const hidden = (key: string) => { const chat = /^(?:group:policy|visibility:\d+:group):(-?\d+)/.exec(key)?.[1]; return chat !== undefined && closed(Number(chat)); };
   const at = (key: string) => SHARED.has(key) || key.startsWith(OWNER_CHAT) ? key : prefix + key;
   return {
-    channel: {name: channel.name, title: channel.title, command: channel.command ?? "bb telegram-projects", ownerChat: "conversation"},
-    get: key => base.get(at(key)),
+    channel: {name: channel.name, title: channel.title, ownerChat: "conversation"},
+    get: key => hidden(key) ? undefined : base.get(at(key)),
     put(key, value) {
       if (at(key) === key) throw Error("channel_setting_read_only");
       // A thread and a project serve one channel. The common part of Telegram sees them as taken, with no place behind the
@@ -50,7 +55,7 @@ export function channelStore(base: Store, channel: Pick<Channel, "name" | "title
       base.put(prefix + key, value);
     },
     del: key => { if (at(key) === key) throw Error("channel_setting_read_only"); base.del(prefix + key); },
-    list: <T>(p: string) => p.startsWith(OWNER_CHAT) ? base.list<T>(p) : base.list<T>(prefix + p).map(r => ({key: r.key.slice(prefix.length), value: r.value})),
+    list: <T>(p: string) => p.startsWith(OWNER_CHAT) ? base.list<T>(p) : base.list<T>(prefix + p).map(r => ({key: r.key.slice(prefix.length), value: r.value})).filter(r => !hidden(r.key)),
     atomic: fn => base.atomic(fn),
     ...(base.atomicBusyExact && {atomicBusyExact: (fn: () => void) => base.atomicBusyExact!(fn)}),
   };
@@ -62,8 +67,6 @@ type Choices = {options: Button[]; at: number};
 
 export type PortOptions = {
   channel: Channel; base: Store; self: Person; owner?: string;
-  /** The adapter's own command for the agent; without one the bridge's. */
-  command?: string;
   /** Which places are served at all. Asked before anything of an event is stored. */
   open: (place: Place, from?: Person) => boolean;
   /** A directory only this process writes to: files on their way to the channel and from it. */
@@ -78,7 +81,7 @@ export class ChannelPort implements ChannelScope {
   constructor(readonly o: PortOptions) {
     const {channel, base} = o;
     this.name = channel.name;
-    this.store = channelStore(base, {...channel, command: o.command});
+    this.store = channelStore(base, channel, chat => this.closed(chat));
     base.atomic(() => {
       const known = base.get<string[]>("channel:registry") ?? [];
       if (!known.includes(this.name)) base.put("channel:registry", [...known, this.name]);
@@ -89,6 +92,10 @@ export class ChannelPort implements ChannelScope {
     if (o.owner) this.store.put("owner:id", this.number("person", o.owner)); else this.store.del("owner:id");
   }
   get title() { return this.o.channel.title; }
+  /** Is this chat out of the settings now? One the channel never named is closed too. */
+  closed(chat: number) { try { return !this.o.open(this.placeOf(chat)); } catch { return true; } }
+  /** Whether the conversation this thread leads is served. */
+  serves(thread: string) { const policy = this.store.get<string>("group:thread:" + thread); return !!policy && !!this.store.get(policy); }
   ownerId() { return this.store.get<number>("owner:id"); }
   run<T>(fn: () => T): T { return inChannel(this, fn); }
 
@@ -137,7 +144,7 @@ export class ChannelPort implements ChannelScope {
     const who = (p: Person) => ({id: this.number("person", p.id), is_bot: p.bot === true, first_name: p.name ?? "участник"});
     const next = () => { const n = (this.store.get<number>("update-last") ?? 0) + 1; this.store.put("update-last", n); return n; };
     if (event.type === "member") return undefined;   // not used by the common part yet
-    if (event.type === "delete") { this.forget(chat, topic, this.number("message", event.id)); return undefined; }
+    if (event.type === "delete") { this.once(`message:${chat}:${this.number("message", event.id)}`); this.forget(chat, topic, this.number("message", event.id)); return undefined; }
     if (event.type === "button") return this.once(`button:${event.id}`) ? this.press(next(), event.id, who(event.from), where, thread, this.number("message", event.messageId), event.data) : undefined;
     const message = {message_id: this.number("message", event.id), date: Math.floor(event.at / 1000), chat: where, from: who(event.from), ...thread};
     if (event.type === "edit") return {update_id: next(), edited_message: {...message, text: event.text}};
@@ -178,8 +185,12 @@ export class ChannelPort implements ChannelScope {
     const option = /^\d{1,2}$/.test(said) ? offered.options[Number(said) - 1] : offered.options.find(o => o.text.trim().toLowerCase() === said);
     return option && {message: message!, data: option.data};
   }
-  /** A deleted message leaves the lines the agent gets with its next turn, and the queue if it was not given yet. */
+  /** A deleted message leaves the lines the agent gets with its next turn, and both queues if it was not given yet. */
   private forget(chat: number, topic: number, message: number) {
+    for (const {key, value} of this.inbox()) {
+      const m = value.message ?? value.edited_message;
+      if (m?.chat.id === chat && m.message_id === message) this.store.del(key);
+    }
     const key = `group:context:${chat}:${topic}`;
     const lines = this.store.get<{id: number}[]>(key);
     if (lines?.some(l => l.id === message)) this.store.put(key, lines.filter(l => l.id !== message));
@@ -248,6 +259,7 @@ export class ChannelPort implements ChannelScope {
         await this.request(press.chat, "sendMessage", {text: body.text, reply_parameters: {message_id: press.message}});
       return true;
     }
+    if (this.closed(chat)) throw Object.assign(new TelegramFailure("telegram_403"), {message: `channel_chat_closed: этот чат в канале «${this.title}» закрыт в настройках моста`});
     const place = this.placeOf(chat, Number(body.message_thread_id ?? 0));
     if (method === "getChatMember") {
       const here = Number(body.user_id) === this.bot || await channel.member({place, person: this.id("person", Number(body.user_id))});
@@ -346,26 +358,6 @@ export class ChannelPort implements ChannelScope {
       ...(words !== undefined && (body.text !== undefined ? {text: words} : {caption: words})), ...extra};
     this.run(() => { try { sentMessages.observe?.(sent); } catch { /* the archive never blocks delivery */ } });
     return sent;
-  }
-
-  // ---- the agent ----
-  /** The words the bridge itself adds for the agent name this channel and its command; the person's own words are never touched. */
-  named(text: string) {
-    const c = this.store.channel!;
-    return text.replaceAll("bb telegram-projects", c.command).replaceAll("Telegram", c.title);
-  }
-  agentSdk<S extends {threads: any}>(sdk: S): S {
-    const input = (block: any) => {
-      if (block?.type !== "text" || block.visibility !== "agent-only")
-        return [block?.type === "text" ? {...block, text: block.text.replace(/^\[Мост Telegram\]/, `[Мост ${this.title}]`)} : block];
-      // The route marker proves which message a turn answers and is read back word for word: it goes as it is, and the
-      // instructions the bridge writes after it go as a text of their own.
-      const marker = /^\[bb-telegram-reply-route:[a-f0-9-]{36}\]\n[^\n]*/.exec(block.text)?.[0];
-      const rest = marker ? block.text.slice(marker.length).trim() : block.text;
-      return [...(marker ? [{...block, text: marker}] : []), ...(rest ? [{...block, text: this.named(rest)}] : [])];
-    };
-    const threads = new Proxy(sdk.threads, {get: (t, key) => (key === "send" || key === "spawn") ? (q: any) => t[key]({...q, ...(Array.isArray(q.input) && {input: q.input.flatMap(input)})}) : (t as any)[key]});
-    return new Proxy(sdk, {get: (t, key) => key === "threads" ? threads : (t as any)[key]});
   }
 }
 

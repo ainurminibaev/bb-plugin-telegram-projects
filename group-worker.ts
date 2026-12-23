@@ -1,4 +1,5 @@
 import {ThreadLost,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
+import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
 import {conversationMoved} from "./conversation-address";
@@ -49,7 +50,7 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
   const last=store.get<number>(key);
   if (last!==undefined && now-last<86400_000) return;
   const title=store.get<{title?:string}>(`visibility:${bot}:group:${r.chatId}`)?.title ?? String(r.chatId);
-  const messenger=store.channel?.title ?? "Telegram";
+  const messenger=messengerName();
   const text=code==="files"
     ? `В «${title}» у меня нет права отправлять файлы и фото: ответ${r.senderName ? " для "+r.senderName : ""} ушёл текстом, без вложений. Нужно право на медиа (настройки группы → Разрешения или права администратора).`
     : `Не могу ответить в «${title}»: ${code==="telegram_rights" ? messenger+" не даёт мне писать там — нужно право отправлять сообщения (настройки группы → Разрешения или права администратора)"
@@ -1003,7 +1004,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const senderName=r.senderName ?? "участник";
       const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
-        ? `Личный чат в Telegram: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
+        ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
         : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
@@ -1287,7 +1288,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         const dir=job.taskId ? "outputs/"+job.taskId.slice(0,8)+"/" : "outputs/ (новым файлом в этом ходе)";
         const target=policy.privateChat ? "--person "+r.chatId : "--chat "+r.chatId+(r.topicId ? " --topic "+r.topicId : "");
         await sdk.threads.send({threadId:r.threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],text:
-          "[Мост Telegram] Файл(ы) из ответа не ушли в чат: они не из этого разговора — "+refused.join(", ")+
+          `[Мост ${messengerName()}] Файл(ы) из ответа не ушли в чат: они не из этого разговора — `+refused.join(", ")+
           ". Скопируй их в "+dir+" и пришли командой bb telegram-projects send "+target+" --file <путь>. Ответ человеку не повторяй."}]}).catch(()=>undefined);
       }
       const artifacts=localArtifacts(text);

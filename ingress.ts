@@ -1,3 +1,4 @@
+import {messengerName} from "./channels/scope";
 import {noteAgentInChat,noteColleagueLead,withTopicMode} from "./topic-mode";
 import {fastDecideEnabled,noteBotMessageInTopic,type FastDecideMeta} from "./fast-decide";
 import {albumHasPosition,albumKey,albumKnown,collectAlbum,mediaGroupId,queueAlbumWarning,releaseAlbums} from "./media-album";
@@ -701,7 +702,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       if (n===limit) {
         const person=store.get<{id:number;name?:string;username?:string}>(chainKey+":person");
         const whom=person ? (person.username ? "@"+person.username : `[${person.name || "человек"}](tg://user?id=${person.id})`) : "человека, которому решать";
-        route.text=`[Мост Telegram] Это ${n}-я реплика агентов подряд без человека. Коллеге не отвечай: одной строкой спроси ${whom}, продолжать ли, и жди его ответа.\n`+route.text;
+        route.text=`[Мост ${messengerName()}] Это ${n}-я реплика агентов подряд без человека. Коллеге не отвечай: одной строкой спроси ${whom}, продолжать ли, и жди его ответа.\n`+route.text;
       }
     }
     const key = `group:in:${botId}:${route.updateId}`;

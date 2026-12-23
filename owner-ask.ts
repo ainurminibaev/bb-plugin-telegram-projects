@@ -1,3 +1,4 @@
+import {messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
 import {ownerForumPolicy, type Ask} from "./send-command";
 import {authorStatus} from "./rights";
@@ -168,7 +169,7 @@ export async function forwardOriginal(tg: (chat: number) => Telegram, owner: num
 
 export type DeliverAnswer = (ask: Ask, answer: string, via: "button" | "text") => Promise<boolean>;
 export const answerIntro = (ask: Ask, answer: string, via: "button" | "text", who: string) => [
-  `[Мост Telegram] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой в Telegram" : "текстом в Telegram"}: «${answer}».`,
+  `[Мост ${messengerName()}] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой" : "текстом"} в ${messengerName()}: «${answer}».`,
   `Вопрос был: «${ask.question.slice(0, 4000)}».`,
 ];
 

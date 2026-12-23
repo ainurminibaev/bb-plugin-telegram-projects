@@ -9,9 +9,10 @@ export type ConversationKind="group"|"person";
 export const conversationProjectKey=(path:string)=>"conversation:project:"+path;
 
 /** The folder name of one conversation: one per group (its topics share it) and one per person. */
-export function conversationFolderName(kind:ConversationKind,chatId:number) {
+/** Another channel names itself: its chats are numbered on their own and may repeat Telegram's. */
+export function conversationFolderName(kind:ConversationKind,chatId:number,channel?:string) {
   if (!Number.isSafeInteger(chatId)) throw Error("conversation_chat_invalid");
-  return `${kind}-${Math.abs(chatId)}`;
+  return `${channel ? channel+"-" : ""}${kind}-${Math.abs(chatId)}`;
 }
 
 /** Rules of the folder: the agent's role comes from one file named by the installer, never the owner's folder. */
@@ -49,9 +50,9 @@ export const SHARED_LINKS=[".mcp.json",".codex/config.toml",".claude/skills",".a
 
 /** Creates (or keeps) the folder with outputs/ and local/, and writes its rules once; returns its real path. */
 export async function ensureConversationFolder(root:string,kind:ConversationKind,chatId:number,title:string,rulesFile="",
-  linkFrom="") {
+  linkFrom="",channel?:string) {
   if (!root || !isAbsolute(root)) throw Error("conversation_root_invalid");
-  const path=join(resolve(root),conversationFolderName(kind,chatId));
+  const path=join(resolve(root),conversationFolderName(kind,chatId,channel));
   for (const dir of [root,path,join(path,"outputs"),join(path,"local")]) {
     await mkdir(dir,{recursive:true,mode:0o700});
   }
@@ -224,7 +225,7 @@ export async function ownFolderProject(d:{root:string;rulesFile:string;home:stri
   const hostId=owner?.sources?.[0]?.hostId;
   if (!hostId) throw Error("conversation_host_unknown");
   const kind=c.privateChat ? "person" as const : "group" as const;
-  const path=await ensureConversationFolder(d.root,kind,c.chatId,c.title,d.rulesFile,owner?.sources?.[0]?.path ?? "");
+  const path=await ensureConversationFolder(d.root,kind,c.chatId,c.title,d.rulesFile,owner?.sources?.[0]?.path ?? "",d.store.channel?.name);
   // Trusted before the project exists: the first turn already has the organization's connections.
   await trustConversationFolder(path,d.home,d.codexHome);
   return ensureConversationProject(d.store,d.projects,hostId,path,(kind==="group" ? "Группа: " : "Личка: ")+c.title);

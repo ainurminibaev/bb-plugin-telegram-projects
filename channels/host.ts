@@ -3,23 +3,35 @@ import {z} from "zod";
 import type {Store} from "../model";
 import {messageTopic} from "../ingress";
 import type {Channel, ChannelEvent, Person, Place} from "./channel";
+import {asideNow, INTAKE_TRIES, messengerAway, putAside} from "../intake";
 import {ChannelPort, channelThreadKey} from "./port";
-import {channelScope} from "./scope";
 
 /** The bridge's setting «channels»: which plugins may be channels and what of each is open. Empty — no other channel. */
-export const channelSettings = z.array(z.object({
+const channelSetting = z.object({
   plugin: z.string().min(1).max(100),
   /** The owner's account in this channel. Without it nothing is served. */
   owner: z.string().min(1).max(100),
   /** Chats served besides the owner's private one, by the channel's id; everything else is dropped unread. */
   chats: z.array(z.string().min(1).max(100)).max(500).default([]),
-  command: z.string().regex(/^bb [a-z0-9-]+$/).optional(),
-}).strict()).max(10);
-export type ChannelSetting = z.infer<typeof channelSettings>[number];
-export function readChannelSettings(raw: unknown): ChannelSetting[] {
+}).strict();
+export type ChannelSetting = z.infer<typeof channelSetting>;
+/** `broken` — plugins whose entry cannot be read, «*» when it is not clear whose: they go on as they were, and `error` is shown. */
+export type ChannelSettings = {list: ChannelSetting[]; broken: string[]; error?: string};
+export function readChannelSettings(raw: unknown): ChannelSettings {
   const text = String(raw ?? "").trim();
-  if (!text) return [];
-  try { return channelSettings.parse(JSON.parse(text)); } catch { return []; }   // unreadable is closed, not open
+  if (!text) return {list: [], broken: []};
+  let rows: unknown;
+  try { rows = JSON.parse(text); } catch { /* told below */ }
+  if (!Array.isArray(rows) || rows.length > 10) return {list: [], broken: ["*"], error: "настройка каналов не читается: нужен список JSON"};
+  const out: ChannelSettings = {list: [], broken: []}, wrong: string[] = [];
+  for (const row of rows) {
+    const read = channelSetting.safeParse(row), plugin = typeof row?.plugin === "string" && row.plugin ? row.plugin : "*";
+    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push(read.data); continue; }
+    if (!read.success) out.broken.push(plugin);
+    wrong.push(`${plugin}: ${read.success ? "указан дважды, действует первая запись" : read.error.issues.map(i => `${i.path.join(".") || "запись"} — ${i.message}`).join("; ")}`);
+  }
+  if (wrong.length) out.error = ("настройка каналов: " + wrong.join(" | ")).slice(0, 500);
+  return out;
 }
 
 export type HostDeps = {
@@ -35,36 +47,67 @@ export type HostDeps = {
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
 };
-type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string};
+type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string};
+/** What has not gone in yet and when it is tried again. */
+type Tries = {n: number; first: number; next: number};
+const HOUR = 3600_000;
 
 /** Runs every connected channel in a loop of its own: a channel that hangs or fails holds nobody else, Telegram least of all. */
 export class ChannelHost {
   private live = new Map<string, Live>();
   constructor(private d: HostDeps) {}
   port(name: string) { return this.live.get(name)?.port; }
-  list() { return [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.error ?? null})); }
+  /** For people: what is connected, what is wrong now, and which messages could not be handled. */
+  list() {
+    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.error ?? null, aside: asideNow(l.port.store)}));
+    return [...live, ...[...this.refused].filter(([name]) => !this.live.has(name)).map(([name, error]) => ({name, title: name, error, aside: []}))];
+  }
+  /** The setting a plugin works by now; it stays in force while its new one cannot be read. */
+  settingOf(plugin: string) { return [...this.live.values()].find(l => l.setting.plugin === plugin)?.setting; }
+  private refused = new Map<string, string>();
+  /** Loops that were told to stop and may still be ending their last pass. */
+  private ending = new Map<string, Promise<void>>();
 
   connect(setting: ChannelSetting, channel: Channel, self: Person) {
     const key = JSON.stringify([setting, channel.title, channel.capabilities, self]);
     const now = this.live.get(channel.name);
-    if (now?.key === key) return now.port;
-    now?.stop.abort();
     const chats = new Set(setting.chats);
-    const port = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, command: setting.command, spool: this.d.spool, log: this.d.log,
+    // Checked before anything is stopped: a wrong number leaves the channel as it was.
+    const odd = channel.capabilities.numericIds ? [setting.owner, ...setting.chats].filter(id => !/^[1-9]\d{0,14}$/.test(id)) : [];
+    if (odd.includes(setting.owner)) {
+      const said = `channel_setting_invalid: номер владельца «${setting.owner}» в канале ${channel.name} неверный`;
+      if (now) now.wrong = said; else this.refused.set(channel.name, said);
+      throw Error(said);
+    }
+    this.refused.delete(channel.name);
+    const wrong = odd.length ? `неверные номера чатов: ${odd.join(", ")}` : undefined;
+    if (now?.key === key) { now.wrong = wrong; return now.port; }
+    const port = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log,
       open: (place: Place) => place.direct ? place.chat === setting.owner : chats.has(place.chat)});
-    const live: Live = {port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    now?.stop.abort();
+    const live: Live = {wrong, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
-    live.done = (now?.done ?? Promise.resolve()).then(() => this.loop(live));
+    live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));
     return port;
   }
   /** The settings in force: a plugin taken out of them is closed, a changed owner or list of chats applies at once. */
-  keep(settings: ChannelSetting[]) {
+  keep(settings: ChannelSettings) {
     for (const [name, l] of [...this.live]) {
-      const setting = settings.find(s => s.plugin === l.setting.plugin);
-      if (setting) this.connect(setting, l.channel, l.self);
-      else { l.stop.abort(); this.live.delete(name); }
+      const setting = settings.list.find(s => s.plugin === l.setting.plugin);
+      if (setting) {
+        try { this.connect(setting, l.channel, l.self); }
+        catch (error) { this.tell(`${name}: ${(error as Error).message}`); }
+      }
+      else if (settings.broken.some(p => p === "*" || p === l.setting.plugin)) l.wrong = settings.error;
+      else this.close(name, l);
     }
+    if (settings.error) this.tell(settings.error);
+  }
+  private close(name: string, l: Live) {
+    l.stop.abort(); this.live.delete(name);
+    const done = l.done.finally(() => { if (this.ending.get(name) === done) this.ending.delete(name); });
+    this.ending.set(name, done);
   }
   receive(name: string, events: ChannelEvent[]) {
     const l = this.live.get(name);
@@ -73,7 +116,7 @@ export class ChannelHost {
     l.wake();
   }
   wake() { for (const l of this.live.values()) l.wake(); }
-  stop() { for (const l of this.live.values()) l.stop.abort(); this.live.clear(); }
+  stop() { for (const [name, l] of [...this.live]) this.close(name, l); }
 
   private async loop(l: Live) {
     const signal = l.stop.signal;
@@ -97,27 +140,47 @@ export class ChannelHost {
       clearTimeout(timer);
     }
   }
-  /** What came in, in its order; then the work. A message that cannot be placed now stays first and is tried again. */
+  /**
+   * What came in, then the work. A message that cannot go in now holds only its own conversation, where the order matters.
+   * One that breaks its handling is put aside after a few tries; one without a conversation — after an hour.
+   */
   async pass(port: ChannelPort, signal: AbortSignal) {
+    const held = new Set<string>();
     for (const {key, value: update} of port.inbox()) {
       if (signal.aborted) return;
-      if (!await this.take(port, update, signal)) break;
-      port.store.del(key);
+      const m = update.message ?? update.edited_message ?? update.callback_query?.message, place = `${m?.chat.id}:${m?.message_thread_id ?? 0}`;
+      const before = port.store.get<Tries>("tries:" + key), now = Date.now();
+      if (held.has(place)) continue;
+      if (before && before.next > now) { held.add(place); continue; }
+      let why = "разговор для сообщения не создан", patient = true;
+      try {
+        if (await this.take(port, key, update, signal)) { port.store.del(key); port.store.del("tries:" + key); continue; }
+      } catch (error) { why = String((error as Error)?.message ?? error).slice(0, 200); patient = messengerAway(error); }
+      if (signal.aborted) return;
+      const n = (before?.n ?? 0) + 1, first = before?.first ?? now;
+      if (n >= INTAKE_TRIES && (!patient || now - first > HOUR)) {
+        putAside(port.store, update.update_id, update, why);
+        port.store.del(key); port.store.del("tries:" + key);
+        this.d.log(`${port.name}: message ${update.update_id} put aside: ${why}`);
+        continue;
+      }
+      port.store.put("tries:" + key, {n, first, next: now + Math.min(60_000, 1000 * 2 ** n)} satisfies Tries);
+      this.tell(`${port.name}: message ${update.update_id}: ${why}`);
+      held.add(place);
     }
     await this.d.work(port, signal);
   }
-  /** A conversation that could not be made is told once and tried again; it does not stop the pass. */
+  /** Makes the conversation; why it could not is told once. */
   private async open(port: ChannelPort, c: Parameters<HostDeps["open"]>[1], signal: AbortSignal) {
     try { return await this.d.open(port, c, signal); }
     catch (error) {
-      if (signal.aborted) return false;
-      const said = `${port.name}: ${c.title}: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
-      if (!this.told.has(said)) { if (this.told.size > 200) this.told.clear(); this.told.add(said); this.d.log(said); }
+      if (!signal.aborted) this.tell(`${port.name}: ${c.title}: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
       return false;
     }
   }
+  private tell(said: string) { if (this.told.has(said)) return; if (this.told.size > 200) this.told.clear(); this.told.add(said); this.d.log(said); }
   private told = new Set<string>();
-  private async take(port: ChannelPort, update: Record<string, any>, signal: AbortSignal) {
+  private async take(port: ChannelPort, key: string, update: Record<string, any>, signal: AbortSignal) {
     const m = update.message;
     if (update.message || update.edited_message) this.d.record(port, update);
     if (await this.d.answers(port, update, signal)) return true;
@@ -128,9 +191,9 @@ export class ChannelHost {
       if (!direct) port.store.put(`visibility:${port.bot}:group:${m.chat.id}`, {chat: m.chat.id, title: m.chat.title ?? "чат", event: update.update_id, administrator: false});
       const made = await this.open(port, {chatId: m.chat.id, topicId: messageTopic(m), privateChat: direct, senderId: m.from.id, date: m.date,
         title: `${port.title}: ${direct ? "личка " + m.from.first_name : m.chat.title ?? "чат"}`}, signal);
-      if (!made) return Date.now() / 1000 - m.date > 3600;   // an hour without a conversation: let the others through
+      if (!made) return false;
     }
-    port.accept(update);
+    if (port.store.get(key)) port.accept(update);   // deleted by its author meanwhile — nothing to give
     return true;
   }
 }
@@ -146,50 +209,61 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
   const known = new Map<string, string | null>();
   // Asked of the store, not of the live channels: a conversation of a channel that is off now must not become Telegram's.
   const used = () => (base().get<string[]>("channel:registry") ?? []).length > 0;
-  async function channelOf(thread: string | undefined) {
-    if (!thread || !used()) return undefined;
-    let at: string | undefined = thread;
-    for (let depth = 0; at && depth < 10; depth++) {
-      const own: string | undefined = base().get<string>(channelThreadKey(at));
-      if (own) return own;
-      if (base().get(`group:thread:${at}`)) return undefined;   // a conversation of Telegram
-      let parent = known.get(at);
-      if (parent === undefined) {
-        const thread = await bb.sdk.threads.get({threadId: at}).catch(() => undefined) as {parentThreadId?: string | null} | undefined;
-        if (!thread) return undefined;   // not remembered: the next call asks again
-        known.set(at, parent = thread.parentThreadId ?? null);
+  /**
+   * The channel of the conversation a thread belongs to, by itself or through the threads above it; nothing — Telegram's
+   * or nobody's. When that cannot be found out the entry is refused: another channel's rights are never a fallback.
+   */
+  async function channelOf(thread: string, parent?: string | null): Promise<{name: string; root: string} | undefined> {
+    if (parent !== undefined) known.set(thread, parent);
+    const passed = new Set([thread]);
+    for (let at = thread; ;) {
+      const name = base().get<string>(channelThreadKey(at));
+      if (name) return {name, root: at};
+      if (base().get(`group:thread:${at}`) || base().list<{threadId?: string}>("chat:binding:").some(r => r.value.threadId === at)) return undefined;
+      let above = known.get(at);
+      if (above === undefined) {
+        const row = await bb.sdk.threads.get({threadId: at}).catch(() => undefined) as {parentThreadId?: string | null} | undefined;
+        if (!row) throw Error("channel_unknown: не удалось узнать, из какого разговора эта команда; повтори через минуту");
+        if (known.size > 5000) known.clear();
+        known.set(at, above = row.parentThreadId ?? null);
       }
-      if (known.size > 5000) known.clear();
-      at = parent ?? undefined;
+      if (!above) return undefined;
+      if (passed.has(above) || passed.size > 200) throw Error("channel_unknown: не удалось узнать, из какого разговора эта команда");
+      passed.add(above); at = above;
     }
-    return undefined;
   }
-  const within = async <T>(thread: string | undefined, run: (port?: ChannelPort) => T | Promise<T>): Promise<T> => {
-    const name = await channelOf(thread);
-    if (!name) return run();
-    const port = host()?.port(name);
+  const within = async <T>(thread: string | undefined, run: () => T | Promise<T>, parent?: string | null): Promise<T> => {
+    const from = thread && used() ? await channelOf(thread, parent) : undefined;
+    if (!from) return run();
+    const port = host()?.port(from.name);
     // The channel is not connected now: its conversation must not fall through to Telegram's rights and chats.
     if (!port) throw Error("channel_not_connected: канал этого разговора сейчас не подключён, повтори позже");
-    return port.run(() => run(port));
+    if (!port.serves(from.root)) throw Error("channel_chat_closed: чат этого разговора закрыт в настройках моста");
+    return port.run(run);
   };
+  const refusal = (error: unknown) => /^channel_(not_connected|chat_closed|unknown)\b/.exec(String((error as Error)?.message))?.[1];
+  const unknownSince = new Map<string, number>();
   // A proxy of its own object: the plugin API may be frozen, and a frozen property cannot be shown as another one.
   const over = <T extends object>(target: T, changes: Partial<Record<keyof T, unknown>>): T => new Proxy({} as T, {
     has: (_, key) => key in target,
     get: (_, key) => { const value = key in changes ? changes[key as keyof T] : (target as any)[key]; return typeof value === "function" && !(key in changes) ? value.bind(target) : value; }});
-  const sdk = new Proxy({} as BbPluginApi["sdk"], {has: (_, key) => key in bb.sdk,
-    get: (_, key) => key === "threads" ? (channelScope()?.agentSdk(bb.sdk) ?? bb.sdk).threads : (bb.sdk as any)[key]});
   return over(bb, {
-    sdk,
-    cli: over(bb.cli, {register: (o: any) => bb.cli.register({...o, run: (argv: string[], ctx: any) => within(ctx?.threadId, async port => {
-      const out = await o.run(argv, ctx);
-      const named = (s: unknown) => typeof s === "string" ? s.replaceAll("bb telegram-projects", port!.store.channel!.command) : s;
-      return port && out && typeof out === "object" ? {...out, stdout: named(out.stdout), stderr: named(out.stderr)} : out;
-    }).catch((error: Error) => { if (/^channel_not_connected/.test(error?.message)) return {exitCode: 1, stderr: error.message}; throw error; })})}),
+    sdk: bb.sdk,   // as it is: it may be callable, and a bound copy would lose its parts
+    cli: over(bb.cli, {register: (o: any) => bb.cli.register({...o, run: (argv: string[], ctx: any) => within(ctx?.threadId, () => o.run(argv, ctx))
+      .catch((error: Error) => { if (refusal(error)) return {exitCode: 1, stderr: error.message}; throw error; })})}),
     agents: over(bb.agents, {registerTool: (o: any) => bb.agents.registerTool({...o, execute: (args: unknown, ctx: any) => within(ctx?.threadId, () => o.execute(args, ctx))})}),
     rpc: over(bb.rpc, {register: (contract: any, handlers: any, ...rest: any[]) => (bb.rpc.register as any)(contract, Object.fromEntries(Object.entries(handlers).map(([name, fn]) =>
-      [name, typeof fn !== "function" ? fn : (input: any, ctx: unknown) => typeof input?.threadId === "string" && used() ? within(input.threadId, () => (fn as any)(input, ctx)) : (fn as any)(input, ctx)])), ...rest)}),
-    // A turn of a channel that is off now goes on as BB has it: its tools and commands refuse on their own.
+      [name, typeof fn !== "function" ? fn : (input: any, ctx: unknown) => typeof input?.threadId === "string" ? within(input.threadId, () => (fn as any)(input, ctx)) : (fn as any)(input, ctx)])), ...rest)}),
+    // BB names the thread's parent itself, so an ordinary dispatch asks it nothing. When the origin cannot be found out the
+    // message waits a little in BB's queue. A turn of a channel or a chat that is off goes on: its tools and commands refuse.
     experimental_hooks: over(bb.experimental_hooks, {on: (event: any, fn: any, ...rest: any[]) => (bb.experimental_hooks.on as any)(event, (ctx: any) =>
-      used() ? within(ctx?.thread?.id, () => fn(ctx)).catch((error: Error) => { if (/^channel_not_connected/.test(error?.message)) return {action: "proceed"}; throw error; }) : fn(ctx), ...rest)}),
+      used() ? within(ctx?.thread?.id, () => fn(ctx), ctx?.thread?.parentThreadId).then(answer => { unknownSince.delete(ctx?.thread?.id); return answer; }, (error: Error) => {
+        const why = refusal(error), id = String(ctx?.thread?.id);
+        if (!why) throw error;
+        if (why !== "unknown") return {action: "proceed"};
+        if (unknownSince.size > 1000) unknownSince.clear();
+        if (!unknownSince.has(id)) unknownSince.set(id, Date.now());
+        return Date.now() - unknownSince.get(id)! > 120_000 ? {action: "proceed"} : {action: "wait", reason: "Выясняю, из какого разговора этот тред", sendAt: Date.now() + 10_000};
+      }) : fn(ctx), ...rest)}),
   });
 }

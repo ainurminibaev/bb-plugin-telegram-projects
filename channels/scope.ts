@@ -6,11 +6,11 @@ import type {Store, Telegram} from "../model";
  * (records of that store) and the transport. For another channel the same code runs inside that channel's scope and gets
  * the channel's own. Outside any scope — always so in Telegram — nothing changes and nothing is asked of a channel.
  */
-export type ChannelScope = {name: string; store: Store; transport: (chat: number) => Telegram;
-  /** The SDK that names this channel, not Telegram, in the words the bridge writes for the agent. */
-  agentSdk: <S extends {threads: any}>(sdk: S) => S};
+export type ChannelScope = {name: string; title: string; store: Store; transport: (chat: number) => Telegram};
 const current = new AsyncLocalStorage<ChannelScope>();
 export const channelScope = () => current.getStore();
+/** The messenger's name in the bridge's own words. Put where the words are written, so nobody else's are ever rewritten. */
+export const messengerName = () => current.getStore()?.title ?? "Telegram";
 export const inChannel = <T>(scope: ChannelScope, run: () => T): T => current.run(scope, run);
 
 /** The store the plugin works with: Telegram's own, or the part of the channel whose scope this code runs in. */

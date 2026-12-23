@@ -1,3 +1,4 @@
+import {messengerName} from "./channels/scope";
 import {plainFromHtml} from "./outbound-message";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {assertTopicQueueWritable,isTopicPaused} from "./topic-lifecycle";
@@ -324,7 +325,7 @@ export function startAddedIntroduction(store:Store,a:{chatId:number;threadId:str
     ? `ты видишь здесь только ответы на свои сообщения и команды /ask@${a.botUsername ?? "бот"} — простую отметку и обращение по имени ты не видишь; скажи людям отвечать на твоё сообщение`
     : a.reply==="mention" ? (a.addressName ? `написать «${a.addressName}, …» или ответить на твоё сообщение` : `отметить ${name} или ответить на твоё сообщение`)
     : "просто написать в группу по делу";
-  const text=[`[Мост Telegram] Тебя добавили в группу «${a.title}»; добавил: ${a.inviterName}.`,
+  const text=[`[Мост ${messengerName()}] Тебя добавили в группу «${a.title}»; добавил: ${a.inviterName}.`,
     a.mode==="general"
       // С113: «общий вид» (e.g. a chat with suppliers) — who you are, without the list of what you can do.
       ? `Представься здесь одним-двумя предложениями: кто ты и чья ты помощница или помощник, как к тебе обращаться (${how}). Без перечня навыков, возможностей и внутренних дел.`

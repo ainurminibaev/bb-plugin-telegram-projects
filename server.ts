@@ -28,7 +28,7 @@ import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album
 import {ChannelHost,readChannelSettings,scopedEntries} from "./channels/host";
 import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
-import {scopedStore} from "./channels/scope";
+import {messengerName,scopedStore} from "./channels/scope";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
@@ -167,6 +167,8 @@ const statusSchema = z.object({
   groupSettingsChanges: z.record(z.string(), z.array(z.object({at: z.string(), by: z.string(), changes: z.record(z.string(), z.string())}))).optional(),
   privacy: z.object({ mode: z.enum(["on", "off", "unknown"]), text: z.string() }).optional(),
   ingressError: z.string().nullable(),
+  /** Other channels: what is connected, what is wrong with each, how many messages could not be handled. */
+  channels: z.array(z.object({name: z.string(), title: z.string(), error: z.string().nullable(), aside: z.number()})).optional(),
   owner: z.number().nullable(),
   menu: z.array(z.object({ command: z.string(), description: z.string() })),
   topics: z.array(
@@ -1575,7 +1577,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     schedules?:{moved:string[];left:string[]},label?:string) {
     // The thread's own title already names the place («<тема> — группа «…»»); otherwise the group's remembered title.
     const place=label ? "«"+label+"»" : "«"+(movedTitle(chatId) ?? "группа")+"»"+(topicId ? ", тема "+topicId : "");
-    const service=(text:string)=>[{type:"text" as const,mentions:[],text:"[Мост Telegram] "+text+" Отвечать на это не нужно."}];
+    const service=(text:string)=>[{type:"text" as const,mentions:[],text:`[Мост ${messengerName()}] `+text+" Отвечать на это не нужно."}];
     await bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
       `Разговор ${place} теперь ведёт тред ${to}. Отсюда отправка в этот чат и список адресатов недоступны. `+
       `Незаконченное по этому чату передай туда: bb thread tell ${to} '…' (что сделать и где лежит результат).`+
@@ -1698,7 +1700,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       notice:(from,to,moved,left)=>{
         bb.log.info(`Telegram Projects: schedules followed the conversation ${from} → ${to}: moved ${scheduleNames(moved) || "—"}`+
           (left.length ? `; not moved ${scheduleNames(left)}` : ""));
-        const service=(text:string)=>[{type:"text" as const,mentions:[],text:"[Мост Telegram] "+text+" Отвечать на это не нужно."}];
+        const service=(text:string)=>[{type:"text" as const,mentions:[],text:`[Мост ${messengerName()}] `+text+" Отвечать на это не нужно."}];
         if (moved.length) {
           void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
             `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; чтобы изменить такое расписание, указывай в bb automation проект из скобок, а новое создавай без него, в своём проекте.`)}).catch(()=>undefined);
@@ -1747,7 +1749,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       const thread=await bb.sdk.threads.spawn({projectId,title:c.title,
         visibility:"visible",permissionMode:"accept-edits",
         input:[{type:"text",visibility:"agent-only",mentions:[],
-          text:"This thread is the Telegram conversation «"+c.title+"». Wait for a request. Reply with NO_REPLY, without using tools."}],
+          text:`This thread is the ${messengerName()} conversation «`+c.title+"». Wait for a request. Reply with NO_REPLY, without using tools."}],
         environment:own || !source
           ? await newThreadEnvironment(bb.sdk.projects,projectId,!own && (await settings.get()).newThreadsInCheckout===true)
           : {type:"reuse",environmentId:source.environmentId!},
@@ -1904,6 +1906,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             "выключите приватность у BotFather (/setprivacy → Disable) или сделайте бота администратором там." : "")};
       })(),
       ingressError,
+      channels:[...(channels?.list() ?? []).map(({name,title,error,aside})=>({name,title,error,aside:aside.length})),
+        ...(channels?.list().length ? [] : [readChannelSettings(cfg.channels).error].flatMap(error=>error ? [{name:"",title:"",error,aside:0}] : []))],
       owner: ownerId() ?? null,
       menu:
         store.get<{ command: string; description: string }[]>("menu:served") ??
@@ -4298,8 +4302,11 @@ export default async function plugin(rawBb: BbPluginApi) {
   });
   const channelCaller=async(ctx:{experimental_caller?:{kind:string;pluginId?:string}})=>{
     const plugin=ctx?.experimental_caller?.kind==="plugin" ? ctx.experimental_caller.pluginId : undefined;
-    const setting=plugin && readChannelSettings((await settings.get()).channels).find(s=>s.plugin===plugin);
-    if (!plugin || !setting) throw Error("channel_not_allowed");
+    if (!plugin) throw Error("channel_not_allowed");
+    const read=readChannelSettings((await settings.get()).channels), broken=read.broken.some(p=>p==="*" || p===plugin);
+    // A setting that cannot be read is a mistake, not a refusal: the adapter keeps what it has and asks again.
+    const setting=read.list.find(s=>s.plugin===plugin) ?? (broken ? channels!.settingOf(plugin) : undefined);
+    if (!setting) throw Error(broken ? "channel_setting_invalid: "+read.error : "channel_not_allowed");
     return {plugin,setting};
   };
   bb.rpc.register(defineRpcContract({
@@ -4326,7 +4333,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     async start(signal) {
       while (!signal.aborted) {
         const cfg=await settings.get();
-        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels) : []);
+        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels) : {list:[],broken:[]});
         await new Promise<void>(resolve=>{ const t=setTimeout(done,5000); function done(){ clearTimeout(t); signal.removeEventListener("abort",done); resolve(); }
           signal.addEventListener("abort",done,{once:true}); });
       }

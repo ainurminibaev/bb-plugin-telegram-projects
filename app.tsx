@@ -309,7 +309,8 @@ function Overview(props: {
   if (!data) return null;
   const chatCount = data.chatBindings?.length ?? 0;
   const personalChatConnected = data.chatEnabled && chatCount > 0;
-  const problems = [data.error, data.chatError, data.ingressError].filter(
+  const problems = [data.error, data.chatError, data.ingressError,
+    ...(data.channels ?? []).flatMap((c: { name: string; title: string; error: string | null; aside: number }) => [c.error && `${c.title || c.name || "channels"}: ${c.error}`, c.aside ? t(`${c.title}: не обработано сообщений — ${c.aside}`, `${c.title}: messages not handled — ${c.aside}`) : null])].filter(
     (code) => Boolean(code) && !(code === "topics_not_initialized" && personalChatConnected),
   ) as string[];
   const stats: [string, string][] = [
