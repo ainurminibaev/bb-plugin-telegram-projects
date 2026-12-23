@@ -248,6 +248,8 @@ test("a failure of the storage, the settings or an empty answer loses no message
   sick = true; for (let i = 0; i < 3; i++) await assert.rejects(take()); assert.equal((await take())[0].text, "файл");
   sick = false; portal.say(100, 7, "ещё"); unset = true; await assert.rejects(take()); unset = false; assert.equal((await take())[0].text, "ещё");
   // It is sent, only the note of its number failed: not «unknown», and the press works after the queue tells the number.
+  bad = "buttons:"; const calls = portal.calls.length, unsent = await channel.send({place: GROUP, body: {text: "Кто?"}, buttons: [[{text: "Да", data: "a"}]]}) as any;
+  assert.equal(unsent.code, "unavailable", "nothing was sent, so it may be repeated"); assert.equal(portal.calls.length, calls);
   bad = "keys-of:"; const sent = await channel.send({place: GROUP, body: {text: "Кто?"}, buttons: [[{text: "Да", data: "a"}]]}) as any; bad = ""; assert.ok(sent.ok);
   portal.say(42, 9, portal.messages.at(-1)!.params.KEYBOARD.BUTTONS[0].ACTION_VALUE); assert.deepEqual((await take()).map(e => [e.type, e.messageId]), [["button", sent.id]]);
 });
@@ -267,6 +269,12 @@ test("a question deleted by anybody, or a restart while its buttons are taken aw
   portal.fetch = (async (url: any, init: any) => { if (String(url).endsWith("im.message.update")) then = structuredClone(rows); return real(url, init); }) as typeof fetch;
   const dying = new BitrixChannel(new Portal({webhook: async () => WEBHOOK, fetch: portal.fetch, gapMs: 0}), kept(rows)); await dying.edit({place: GROUP, id: three.id, buttons: []});
   assert.equal(await press(three.words, new BitrixChannel(new Portal({webhook: async () => WEBHOOK, fetch: real, gapMs: 0}), kept(then))), "message");
+  // After such a restart: a refused repeat does not revive the old button, new buttons on the same message live — also if the answer is lost.
+  portal.fetch = real; const four = await ask(); rows.set("taken-away:" + four.id, true);
+  portal.trouble["im.message.update"] = {error: "QUERY_LIMIT_EXCEEDED"}; await channel.edit({place: GROUP, id: four.id, buttons: []}); assert.equal(await press(four.words), "message");
+  portal.trouble["im.message.update"] = {line: "lost"}; await channel.edit({place: GROUP, id: four.id, buttons: yes});
+  assert.equal(await press(portal.messages.find(m => String(m.id) === four.id)!.params.KEYBOARD.BUTTONS[0].ACTION_VALUE), "button"); assert.equal(await press(four.words), "message");
+  await channel.edit({place: GROUP, id: four.id, buttons: []});
   assert.deepEqual([...rows.keys()].filter(k => /^(buttons|keys-of|taken-away):/.test(k)), []);
 });
 

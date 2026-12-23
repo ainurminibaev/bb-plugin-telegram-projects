@@ -15,7 +15,7 @@ type Pressable = {chat: string; message?: string; options: Record<string, string
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
   CHAT_NOT_FOUND: "missing", CHAT_ID: "missing", CHAT_ID_EMPTY: "missing", USER_NOT_FOUND: "missing", CANCELED: "rights", message_too_long: "format", buttons_with_file: "unsupported", no_local_file: "missing", MESSAGE_EMPTY: "format", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
-  FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", webhook_changed: "unavailable", settings_failed: "unavailable", stopped: "unavailable", network: "unavailable", timeout: "unavailable"};
+  FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", webhook_changed: "unavailable", settings_failed: "unavailable", storage_failed: "unavailable", stopped: "unavailable", network: "unavailable", timeout: "unavailable"};
 const BUTTONS_MS = 7 * 86400_000, LIKES = new Set(["👍", "❤", "❤️"]);
 /** The portal cuts a longer message without a word. */
 const MESSAGE_MAX = 20_000;
@@ -83,7 +83,7 @@ export class BitrixChannel implements Channel {
     const place: Place = {chat: id, topic: NO_TOPIC, ...(direct && {direct: true as const})}, title = direct || !chat.name ? {} : {title: String(chat.name).slice(0, 255)};
     const at = Date.parse(message?.date ?? raw.date) || Date.now(), me = (await this.self()).id;
     if (raw.type === "ONIMV2MESSAGEDELETE") {
-      if (!data.messageId) return undefined;
+      if (!/^\d{1,20}$/.test(String(data.messageId))) return undefined;
       await this.unkey(String(data.messageId));   // a question of the agent too: whoever deleted it, its buttons are dead
       return {type: "delete", place, id: String(data.messageId)};
     }
@@ -159,6 +159,7 @@ export class BitrixChannel implements Channel {
   /** The message has no buttons any more, or only those of the code named. */
   private async unkey(message: string, but?: string) {
     for (const code of await this.codes(message)) if (code !== but) await this.drop(code);
+    if (!but) await this.kept.delete("taken-away:" + message);
   }
   private async drop(code: string) {
     const message = (await this.kept.get<Pressable>("buttons:" + code))?.message;
@@ -168,13 +169,19 @@ export class BitrixChannel implements Channel {
     if (left.length) return this.kept.set("keys-of:" + message, left);
     await this.kept.delete("keys-of:" + message); await this.kept.delete("taken-away:" + message);
   }
+  /** A failure before the request: certainly nothing was sent. */
+  private async before<T>(run: () => Promise<T>): Promise<T> {
+    try { return await run(); } catch (error) { throw error instanceof PortalError ? new PortalError(error.code, false) : error; }
+  }
   /** Buttons go away with the request. Noted before it, so a restart in the middle leaves them dead; only a certain refusal keeps them. */
   private async takingAway(message: string, request: () => Promise<unknown>) {
-    const has = (await this.codes(message)).length > 0;
-    if (has) await this.kept.set("taken-away:" + message, true);
+    const noted = await this.before(async () => {
+      if (!(await this.codes(message)).length || await this.kept.get("taken-away:" + message)) return false;   // an earlier note is not ours to withdraw
+      await this.kept.set("taken-away:" + message, true); return true;
+    });
     try { await request(); }
     catch (error) {
-      if (error instanceof PortalError && !error.left && REFUSED[error.code] !== "missing") { if (has) await this.kept.delete("taken-away:" + message); }
+      if (error instanceof PortalError && !error.left && REFUSED[error.code] !== "missing") { if (noted) await this.kept.delete("taken-away:" + message); }
       else await this.unkey(message);
       throw error;
     }
@@ -225,7 +232,7 @@ export class BitrixChannel implements Channel {
   send: Channel["send"] = o => this.done(async () => {
     const words = this.words(o.body);
     if (o.file) return this.upload(o, words);
-    const keys = o.buttons?.length ? await this.keyboard(o.place.chat, o.buttons) : undefined;
+    const keys = o.buttons?.length ? await this.before(() => this.keyboard(o.place.chat, o.buttons!)) : undefined;
     const add = (reply: boolean) => this.portal.call<number>("im.message.add", {DIALOG_ID: o.place.chat, MESSAGE: words, ...(reply && {REPLY_ID: Number(o.replyTo)}), ...(keys && {KEYBOARD: {BUTTONS: keys.BUTTONS}})}, "write");
     const id = String(await add(!!o.replyTo).catch(error => {
       // The message answered to is gone: the portal refused before sending, so the answer goes on its own.
@@ -238,7 +245,11 @@ export class BitrixChannel implements Channel {
   edit: Channel["edit"] = o => this.done(async () => {
     const words = this.words(o.body);
     if (o.body && !words.trim()) throw new PortalError("MESSAGE_EMPTY", false);   // for the portal an empty text is a deletion
-    const keys = o.buttons?.length ? await this.keyboard(o.place.chat, o.buttons, o.id) : undefined;
+    const keys = o.buttons?.length ? await this.before(async () => {
+      // A taking away broken by a restart is finished first, or its note would kill the new buttons.
+      if (await this.kept.get("taken-away:" + o.id)) await this.unkey(o.id);
+      return this.keyboard(o.place.chat, o.buttons!, o.id);
+    }) : undefined;
     const update = () => this.portal.call("im.message.update", {MESSAGE_ID: Number(o.id), ...(o.body && {MESSAGE: words}), ...(o.buttons && {KEYBOARD: keys ? {BUTTONS: keys.BUTTONS} : "N"})}, "write");
     if (o.buttons && !keys) await this.takingAway(o.id, update); else await update().catch(error => this.gone(error, keys?.code));
     if (keys) await this.unkey(o.id, keys.code);
