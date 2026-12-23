@@ -5,7 +5,7 @@ import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
-import {failureWords,RETRY_LIMIT_MS,type ScheduleDelivery} from "./schedule-delivery";
+import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
 // outcome wakes it the same way. The result goes back to the same topic or private chat. NO_REPLY stays silent.
@@ -142,7 +142,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
               const cause=(error as {cause?:unknown}).cause ?? error, failure=cause instanceof TelegramFailure ? cause : undefined;
               const went=error instanceof TextPartFailure ? {parts:error.index,ids:error.ids} : {parts:trying?.parts ?? 0,ids:trying?.ids ?? []};
               // Refused for now: the next pass reads this turn again and continues from the part that did not go.
-              const later=(!failure || failure.notSent || failure.migrateTo || failure.code==="telegram_429") && now()-(trying?.at ?? now())<=RETRY_LIMIT_MS;
+              const later=(!failure || temporary(failure) || failure.migrateTo) && now()-(trying?.at ?? now())<=RETRY_LIMIT_MS;
               if (delivery && sendOutcome(cause)==="unknown") settle("unknown",undefined,went.ids);
               // Refused for good: later results of this conversation must not wait for it.
               else if (delivery && !later) settle("failed",failureWords(cause),went.ids);
@@ -155,8 +155,8 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
             }
             if (ids) {
               store.del(partKey(threadId,turnId));
-              store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
+              store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
             }
           }
         }

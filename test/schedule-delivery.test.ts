@@ -670,3 +670,21 @@ test("without a record: a place named before the next attempt does not take the 
   const g=fixture(); await g.pass(); let broken=1; g.store.waiting={completed(){},delivered(){ if (broken-->0) throw Error("database is locked"); }};
   g.start("a"); g.end("a","Итог"); for (let i=0;i<3;i++) await g.pass().catch(()=>{}); assert.equal(g.sent.filter((p:any)=>p.chat_id===GROUP).length,1);
 });
+test("no connection or an unknown bot for more than an hour: one notice still comes when it is back, with a recorded place and without",async()=>{
+  for (const placed of [true,false]) for (const failure of [()=>new TelegramFailure("telegram_network",30,true,undefined,true),()=>new TelegramFailure("telegram_401")]) {
+    const f=fixture(); if (placed) f.to([{chat:OTHER}]); await f.pass(); f.fail=failure;
+    f.start("a"); f.end("a","Итог"); for (let i=0;i<16;i++) { await f.pass().catch(()=>{}); f.time+=10*60_000; }
+    assert.equal(f.sent.length,0); f.fail=undefined; for (let i=0;i<4;i++) { await f.pass().catch(()=>{}); f.time+=10*60_000; }
+    assert.equal(f.sent.length,1); assert.match(f.sent[0].text,/не отправлено/); assert.equal(f.show().state,"failed");
+    const g=fixture(); if (placed) g.to([{chat:OTHER}]); await g.pass(); g.fail=failure; g.start("a"); g.end("a","Итог");
+    for (let i=0;i<3;i++) { await g.pass().catch(()=>{}); g.time+=10*60_000; } g.fail=undefined; for (let i=0;i<3;i++) { await g.pass(); g.time+=10*60_000; }
+    assert.deepEqual(g.sent.map((p:any)=>p.text),["Итог"]);
+  }
+});
+test("without a record the same refusal is told once, also between silent runs and for turns without a schedule",async()=>{
+  const f=fixture(); await f.pass(); f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? new TelegramFailure("telegram_403") : undefined;
+  for (const [turn,text] of [["a","Итог"],["b","NO_REPLY"],["c","Итог"],["d","NO_REPLY"],["e","Итог"]]) { await f.run(turn,text); await f.pass(); }
+  assert.equal(f.sent.length,1);
+  const g=fixture(); for (const turn of ["x","y","z"]) { g.time+=1; g.d.undelivered("t",turn,{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); }
+  assert.equal(g.sent.length,1);
+});

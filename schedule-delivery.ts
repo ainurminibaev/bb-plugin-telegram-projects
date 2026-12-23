@@ -152,6 +152,9 @@ const refusalWords=(reason:string)=>/^bot_is_not_in_this_group/.test(reason) ? "
   : /^group_not_allowed/.test(reason) ? "у того, кто это поручил, нет права писать в эту группу"
   : /^owner_only_with_a_question/.test(reason) ? "отсюда владельцу можно отправить только вопрос"
   : reason.replace(/^[a-z_]+: /,"");
+/** Refused for now, by the bot's connection or Telegram's limit and not by the chat: no connection, 429, or the whole bot
+ *  unknown for a while (its key is being replaced, its server is starting). */
+export const temporary=(error:unknown)=>error instanceof TelegramFailure && (error.notSent || ["telegram_429","telegram_401","telegram_404"].includes(error.code));
 export const failureWords=(error:unknown)=>{
   const code=error instanceof TelegramFailure ? error.code : "";
   return code==="telegram_rights" ? "боту не хватает прав в этом чате"
@@ -625,10 +628,11 @@ export class ScheduleDelivery {
     this.save(bot,{automation:"",thread,turn,at,ended:at,saved:at,text:o.text.slice(0,TEXT_HEAD),
       outs:[{channel:"telegram",...place,state:o.state,step:0,tries:0,messageIds:o.messageIds ?? [],at,...(o.reason && {reason:o.reason})}]});
   }
-  /** Without a record of places the same refusal is told once: the run before it met it too. */
+  /** Without a record of places the same refusal is told once: the last run that sent something there met it too. */
   private refusedBefore(bot:number,run:ScheduleRun,o:Out) {
-    const before=run.automation ? this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===run.automation && r.turn!==run.turn && r.at<=run.at).sort((a,b)=>b.at-a.at)[0] : undefined;
-    return before?.outs.find(p=>p.state==="failed" && samePlace(p,o))?.reason;
+    const earlier=this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===run.automation && r.turn!==run.turn && r.at<=run.at && (run.automation || r.thread===run.thread));
+    const last=earlier.sort((a,b)=>b.at-a.at).flatMap(r=>r.outs).find(p=>samePlace(p,o) && (p.state==="failed" || p.state==="delivered"));
+    return last?.state==="failed" ? last.reason : undefined;
   }
 
   async pump(signal:AbortSignal,allowed:()=>boolean) {
@@ -688,7 +692,7 @@ export class ScheduleDelivery {
         if (outcome==="rejected") {
           const failure=error instanceof TelegramFailure ? error : undefined;
           if (failure?.migrateTo) { out.chat=failure.migrateTo; return this.later(bot,run,out,"группа сменила номер"); }
-          if (failure?.notSent || failure?.code==="telegram_429") return this.later(bot,run,out,failureWords(error),failure.retryAfter);
+          if (failure && temporary(failure)) return this.later(bot,run,out,failureWords(error),failure.retryAfter);
           return this.settle(bot,run,out,"failed",failureWords(error));
         }
         // "delivered": Telegram accepted it, only the check of its answer did not agree.
@@ -757,7 +761,8 @@ export class ScheduleDelivery {
       // sendFormattedText wraps the reason of a failed part.
       const cause=(error as {cause?:unknown}).cause ?? error;
       delete notice.sending;
-      if (cause instanceof TelegramFailure && (cause.notSent || cause.code==="telegram_429") && this.now()-(run.saved ?? run.ended!)<=RETRY_LIMIT_MS) {
+      // Its own, longer time: after an hour without a connection the result is given up, and only this says so.
+      if (cause instanceof TelegramFailure && temporary(cause) && this.now()-(run.saved ?? run.ended!)<=DAY_MS) {
         notice.tries++; notice.nextAt=this.now()+Math.max(cause.retryAfter*1000,30_000); this.sync(bot,run);
       } else if (sendOutcome(cause)==="rejected" && notice.to!==owner) { notice.to=owner; this.sync(bot,run); }
       else done();
