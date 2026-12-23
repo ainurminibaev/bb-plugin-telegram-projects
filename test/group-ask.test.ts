@@ -122,6 +122,7 @@ test("a participant's private chat: the question is there, the permission goes t
       await b.restart(); await b.pass(8000);
       const shown = (id: number) => chat(b, id).filter(m => /^(❓|Нужно разрешение|Жду решения)/.test(m.text ?? "")).map(m => m.text.split(/[ .]/)[0]);
       assert.deepEqual([shown(MIRA), shown(OWNER), shown(GROUP)], ask === colour ? [["❓"], [], []] : [["Жду"], ["Нужно"], []]);
+      if (ask === colour) { b.pressAs(MIRA, "Синий", MIRA); await b.pass(3000); assert.equal(told(b).length, 1, "a schedule began the turn, the chat is hers"); }
     } finally { await b.close(); }
   }
 });
@@ -143,3 +144,66 @@ test("a turn nobody wrote in: only the owner answers; a subthread does not ask p
     assert.equal(question(b).length, 1); assert.match(told(b)[1].answers.q0.freeText, /Подтред людей сам не спрашивает/);
   } finally { await b.close(); }
 });
+
+test("BB does not take the answer for a while: it gets it later; never takes it: the question is withdrawn", async () => {
+  for (const forever of [false, true]) await asks(command, done, async b => {
+    b.deaf = how => how !== "отменён"; b.pressAs(OWNER, "Разрешить", OWNER);
+    await b.pass(forever ? 180_000 : 70_000);
+    if (!forever) { assert.deepEqual(told(b), []); b.deaf = () => false; await b.pass(10_000); }
+    assert.deepEqual(told(b), forever ? ["отменён"] : [{decision: "allow_once", grantedPermissions: null}]);
+    if (forever) assert.match(chat(b, OWNER).at(-1)!.text, /Запрос уже закрыт/);
+  });
+});
+
+test("a subthread's permission asked while the bridge was off is found after the start", async () => {
+  const b = await Bridge.open();
+  try {
+    b.start(); await b.pass(2000);
+    b.agent = () => [{after: 1000, say: "Да."}];
+    b.say(MIRA, "@bot привет", {}, GROUP); await b.pass(8000);
+    await b.stop();
+    b.thread("child", {parentThreadId: "thr_group"});
+    b.interactions.push({id: "ask-child", threadId: "child", status: "pending", payload: command, createdAt: Date.now()});
+    b.start(); await b.pass(8000);
+    assert.equal(chat(b, OWNER).filter(m => /Нужно разрешение/.test(m.text ?? "")).length, 1);
+  } finally { await b.close(); }
+});
+
+test("the owner sees everything he allows, or that not all of it is shown", async () => {
+  const tail = "; rm -rf /важное", rights = {fileSystem: {write: ["/srv/общая"]}};
+  await asks({...command, reason: "Проверить файлы", subject: {kind: "command", command: "echo " + "x".repeat(400) + tail}}, done, async b => {
+    const card = chat(b, OWNER).at(-1)!.text; assert.match(card, /Проверить файлы/); assert.ok(card.includes(tail));
+  });
+  await asks({...command, subject: {kind: "command", command: "y".repeat(9000)}}, done, async b => assert.match(chat(b, OWNER).at(-1)!.text, /Показано не всё/));
+  await asks({...command, subject: {kind: "permission_grant", toolName: "запись", permissions: rights}}, done, async b => {
+    assert.match(chat(b, OWNER).at(-1)!.text, /общая/);
+    b.pressAs(OWNER, "Разрешить", OWNER); await b.pass(4000);
+    assert.deepEqual(told(b), [{decision: "allow_once", grantedPermissions: rights}]);
+  });
+});
+
+test("Telegram asks to wait, or breaks off after taking the question: one question, one answer", async () => {
+  for (const failure of [{code: 429, retry: 20}, "network"] as const) {
+    const b = await Bridge.open();
+    try {
+      let left = 1;
+      b.fail = (m, body) => m === "sendMessage" && /^❓/.test(body.text ?? "") && left-- > 0 ? failure as any : undefined;
+      b.start(); await b.pass(2000);
+      b.agent = () => [{after: 1000, ask: colour}, ...done];
+      b.say(MIRA, "@bot спроси", {}, GROUP);
+      if (failure === "network") for (let n = 0; n < 40 && !question(b).length; n++) await b.pass(500);
+      else { await b.pass(15_000); assert.equal(question(b).filter(m => m.id).length, 0, "not sooner than allowed"); await b.pass(20_000); }
+      b.pressAs(MIRA, "Синий", GROUP); await b.pass(12_000);
+      assert.equal(question(b).filter(m => m.id).length, 1);
+      assert.deepEqual(told(b), [{kind: "user_answer", answers: {q0: {selected: ["b"]}}}]);
+    } finally { await b.close(); }
+  }
+});
+
+test("Codex's question nobody answers after its turn wakes nobody; an old card's button says it is closed", () => asks(codex, [{after: 6000, say: "Выберите цвет."}], async b => {
+  await b.pass(32 * 60_000);
+  assert.deepEqual(told(b), ["отменён"]);
+  assert.equal(b.threads.get("thr_group")!.events.filter(e => e.type === "turn/started").length, 1);
+  b.raw({callback_query: {id: "old", from: {id: MIRA, first_name: "Мира"}, data: "rc:y:ask-old", message: {message_id: 5, chat: {id: GROUP, type: "supergroup"}}}});
+  await b.pass(2000); assert.match(alerts(b), /Запрос уже закрыт/);
+}));

@@ -27,7 +27,7 @@ export type Asked = {
   card?: Card; waiting?: Card;
   /** sending — not shown yet; answered and refused — BB is still to be told until `told`. */
   state: "sending" | "pending" | "answered" | "refused" | "closed";
-  tries: number; told?: true; answer?: Answer; reason?: string;
+  tries: number; nextAt?: number; told?: true; answer?: Answer; reason?: string;
   at: number; expiresAt: number;
 };
 type Job = { state: string; ownerId: number; route: { chatId: number; topicId: number; messageId: number; updateId: number; senderId: number; senderName?: string; threadId: string } };
@@ -50,7 +50,7 @@ export type ConsentContext = {
 const ROWS = "ask:native:", key = (id: string) => ROWS + id;
 const NOTICED = "ask:native-thread:";
 const messageKey = (card: Card) => `ask:native-message:${card.chat}:${card.message}`;
-const KEEP_MS = 7 * 86_400_000, TRIES = 5;
+const KEEP_MS = 7 * 86_400_000, SHOW_MS = 5 * 60_000;
 /** BB says that something changed about a thread's questions: the next pass looks there, also after a restart. */
 export const noticeAsked = (store: Store, thread: string) => store.put(NOTICED + thread, 1);
 
@@ -61,7 +61,7 @@ export function describeInteraction(payload: any): string {
     // The employee's guard hook writes what exactly would happen into the reason.
     const known = reason && !/^This command requires approval$/i.test(reason);
     if (subject.kind === "command")
-      return known ? reason : "выполнить команду: " + String(subject.command ?? "").slice(0, 160);
+      return known ? reason : "выполнить команду: " + String(subject.command ?? "");
     if (known) return reason;
     if (subject.kind === "file_change") return "изменить файлы в рабочей папке";
     if (subject.kind === "permission_grant") return "действие " + String(subject.toolName ?? "во внешнем сервисе");
@@ -75,6 +75,14 @@ export function describeInteraction(payload: any): string {
   return String(payload?.title ?? "выполнить действие");
 }
 
+/** All that the owner allows: the agent's reason never stands in for the command or the rights themselves. */
+function permissionWhat(payload: any) {
+  const { kind, ...subject } = payload?.subject ?? {}, said = describeInteraction(payload);
+  const exact = payload?.kind !== "approval" ? JSON.stringify(payload?.data?.params ?? payload?.data ?? {}, null, 1)
+    : kind === "command" ? String(subject.command ?? "") : Object.keys(subject).length ? JSON.stringify(subject, null, 1) : "";
+  const text = exact && !said.includes(exact) ? `${said}\n\n${exact}` : said;
+  return text.length <= 3000 ? text : text.slice(0, 3000) + "\n… Показано не всё, целиком запрос виден в BB.";
+}
 const isPermission = (payload: any) => payload?.kind === "approval" || String(payload?.kind ?? "").endsWith("mcp-elicitation");
 const inTopic = (topic: number) => topic > 1 ? { message_thread_id: topic } : {};
 const underRequest = (c: Asked) => c.messageId ? { reply_parameters: { message_id: c.messageId, allow_sending_without_reply: true } } : {};
@@ -140,19 +148,23 @@ async function tell(ctx: ConsentContext, c: Asked) {
       done(); return;
     }
     ctx.store.atomic(() => {
-      if (c.answer && !ctx.store.get<Asked>(key(c.interactionId))?.told) queueAnswerTurn(ctx.store, ctx.bot, ctx.owner, { id: randomUUID(), origin: { chat: c.chatId, topic: c.topicId }, replyTo: c.messageId } as never,
-        `Ответ на твой вопрос «${c.what.slice(0, 1000)}»: «${c.answer.label}».`, { id: c.answer.by, name: c.answer.name });
+      if (c.answer && !ctx.store.get<Asked>(key(c.interactionId))?.told && !queueAnswerTurn(ctx.store, ctx.bot, ctx.owner, { id: randomUUID(), origin: { chat: c.chatId, topic: c.topicId }, replyTo: c.messageId } as never,
+        `Ответ на твой вопрос «${c.what.slice(0, 1000)}»: «${c.answer.label}».`, { id: c.answer.by, name: c.answer.name })) c.state = "closed";   // the place is no longer connected: nobody takes the answer
       done();
     });
     await interactions.cancel(target).catch(() => {});
   } catch {
-    if (++c.tries >= TRIES * 4) c.told = true;
+    // BB does not take it. The question stays ours until it is gone: after twenty tries it is withdrawn, then once a minute.
+    if (++c.tries >= 20) {
+      c.nextAt = (ctx.now ?? Date.now)() + 60_000;
+      if (await interactions.cancel(target).then(() => true, () => false)) { c.state = "closed"; done(); await refresh(ctx, c); return; }
+    }
     ctx.store.put(key(c.interactionId), c);
   }
 }
 
 async function refuse(ctx: ConsentContext, c: Asked, reason: string) {
-  c.state = "refused"; c.reason = reason; c.tries = 0;
+  c.state = "refused"; c.reason = reason; c.tries = 0; delete c.nextAt;
   ctx.store.put(key(c.interactionId), c);
   await tell(ctx, c);
 }
@@ -163,19 +175,28 @@ async function show(ctx: ConsentContext, c: Asked) {
     : [...(c.options.some((o) => o.value === "allow") ? [row("✅ Разрешить один раз", `na:y:${c.interactionId}`)] : []), row("❌ Отказать", `na:n:${c.interactionId}`)];
   const place = { chat_id: c.chatId, ...inTopic(c.topicId), ...underRequest(c) };
   const chat = c.kind === "question" ? c.chatId : ctx.owner;
-  c.tries++; ctx.store.put(key(c.interactionId), c);
+  const now = (ctx.now ?? Date.now)();
   try {
     const sent = await ctx.tg(chat)<{ message_id: number }>("sendMessage", { ...(c.kind === "question" ? place : { chat_id: ctx.owner }),
       text: c.kind === "question" ? questionText(c) : permissionText(c, ctx), ...(keyboard.length && { reply_markup: { inline_keyboard: keyboard } }) });
-    c.card = { chat, message: sent.message_id }; c.state = "pending"; c.tries = 0;
+    // Somebody may have pressed already: their answer stays.
+    c = ctx.store.get<Asked>(key(c.interactionId)) ?? c;
+    c.card = { chat, message: sent.message_id }; delete c.nextAt;
+    if (c.state === "sending") c.state = "pending";
     ctx.store.atomic(() => { ctx.store.put(key(c.interactionId), c); ctx.store.put(messageKey(c.card!), c.interactionId); });
+    if (c.state !== "pending") await refresh(ctx, c);
   } catch (e) {
-    if (!lasting(e) && c.tries < TRIES) return;   // the next pass tries again
+    // The message may be there all the same (the connection broke after it): an answer given to it stays.
+    if ((ctx.store.get<Asked>(key(c.interactionId)) ?? c).state !== "sending") return;
+    if (!lasting(e) && now - c.at < SHOW_MS) {   // tried again later, not sooner than Telegram allows
+      c.nextAt = now + (e instanceof TelegramFailure && /429/.test(e.code) ? e.retryAfter * 1000 : 0);
+      ctx.store.put(key(c.interactionId), c); return;
+    }
     await refuse(ctx, c, "Вопрос не показан: Telegram его не принял. Напиши вопрос обычным сообщением и закончи ход.");
     if (c.kind === "permission") await ctx.tg(c.chatId)("sendMessage", { ...place, text: "Не получилось спросить владельца, действие не выполнено." }).catch(() => {});
     return;
   }
-  if (c.kind !== "permission") return;
+  if (c.kind !== "permission" || c.state !== "pending") return;
   const line = await ctx.tg(c.chatId)<{ message_id: number }>("sendMessage", { ...place, text: "Жду решения владельца." }).catch(() => undefined);
   if (!line) return;
   c.waiting = { chat: c.chatId, message: line.message_id };
@@ -202,15 +223,17 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
     ?? (await activeTurn(ctx.sdk.threads.events, threadId, ctx.signal))?.id;
   const route = turnId ? new ReplyRoutes(ctx.store).destination(threadId, turnId) : undefined;
   const messageId = route?.kind === "telegram" && route.chatId === policy.chatId && Number(route.messageId) > 0 ? Number(route.messageId) : undefined;
-  const people = (await peopleOf(ctx, threadId, turnId)).filter((id) => id !== ctx.owner);
+  // A private chat is its person's, whatever began the turn: the owner does not see it.
+  const people = [...new Set([...(await peopleOf(ctx, threadId, turnId)), ...(policy.chatId > 0 ? [policy.chatId] : [])])].filter((id) => id !== ctx.owner);
   const jobs = ctx.store.list<Job>(`group:in:${ctx.bot}:`).map((j) => j.value).filter((j) => j.route.threadId === threadId);
   const c: Asked = { interactionId: i.id, threadId, turnId, kind: permission ? "permission" : "question", native: String(payload.kind),
     chatId: policy.chatId, topicId: policy.topicId, messageId, people, what: "", options: [], words: false, state: "sending", tries: 0,
     requester: people.map((id) => jobs.find((j) => j.route.senderId === id && j.route.senderName)?.route.senderName ?? "").filter(Boolean).join(", "),
     at: now, expiresAt: now + ctx.ttlMs };
   if (permission) {
-    c.what = describeInteraction(payload).slice(0, 2000);
+    c.what = permissionWhat(payload);
     if (payload.kind !== "approval" || !payload.availableDecisions || payload.availableDecisions.includes("allow_once")) c.options = [{ label: "", value: "allow" }];
+    ctx.store.put(key(i.id), c);
     return show(ctx, c);
   }
   const questions = asked ?? payload.questions as any[], q = questions?.[0];
@@ -222,6 +245,7 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   if (!c.options.length && !c.words || c.options.length > 20) return refuse(ctx, c, "Вопрос не показан: нужны варианты, не больше двадцати.");
   const details = asked ? [] : (q.options ?? []).filter((o: any) => o.description).map((o: any) => `${o.label} — ${o.description}`);
   c.what = [String(q.prompt ?? q.title), ...details].join("\n").slice(0, 3000);
+  ctx.store.put(key(i.id), c);
   return show(ctx, c);
 }
 
@@ -235,31 +259,39 @@ export async function watchConsents(ctx: ConsentContext) {
     ctx.store.del(key(c.interactionId)); if (c.card) ctx.store.del(messageKey(c.card));
   }
   // С72: only threads where a turn of a place runs, something was asked or BB told of a change.
-  const look = new Set<string>(ctx.everywhere ? places.keys() : []);
+  if (ctx.everywhere && places.size) {
+    for (const id of places.keys()) noticeAsked(ctx.store, id);
+    const trees = await ctx.sdk.threads.experimental_listDescendants({ threadIds: [...places.keys()], signal: ctx.signal });
+    for (const tree of trees.threads) for (const id of tree.descendantIds) noticeAsked(ctx.store, id);
+  }
+  const look = new Set<string>();
   for (const { value: j } of ctx.store.list<Job>(`group:in:${ctx.bot}:`)) if (j.state === "submitted" && j.ownerId === ctx.owner) look.add(j.route.threadId);
   for (const { key: k } of ctx.store.list(NOTICED)) look.add(k.slice(NOTICED.length));
   for (const c of rows()) if (!c.told && c.state !== "closed") look.add(c.threadId);
   for (const threadId of look) {
     if (ctx.signal?.aborted) return;
+    // Taken off before BB is read: a sign that comes meanwhile is a new one. Put back when anything is left to do.
+    const noticed = ctx.store.get(NOTICED + threadId) !== undefined;
+    ctx.store.del(NOTICED + threadId);
     try {
       let policy = places.get(threadId), above: string | null | undefined = threadId;
       for (let n = 0; !policy && above && n < 5; n++) {
         above = (await ctx.sdk.threads.get({ threadId: above })).parentThreadId;
         policy = above ? places.get(above) : undefined;
       }
-      if (!policy) { ctx.store.del(NOTICED + threadId); continue; }
+      if (!policy) continue;
       const open = (await ctx.sdk.threads.interactions.list({ threadId, signal: ctx.signal })).filter(interactionOpen);
-      if (!open.length) ctx.store.del(NOTICED + threadId);
+      if (open.length) noticeAsked(ctx.store, threadId);
       for (const i of open) {
         const c = ctx.store.get<Asked>(key(i.id));
-        if (c?.state === "sending") await show(ctx, c);
+        if (c?.state === "sending") { if (now() >= (c.nextAt ?? 0)) await show(ctx, c); }
         // The owner's own chat already shows it, when this thread belongs to one of his conversations too.
         else if (!c && !ctx.store.list("chat:question-out:question:").some((r) => r.key.endsWith(":" + i.id))) await notice(ctx, policy, !places.has(threadId), i);
       }
       const ids = new Set(open.map((i) => i.id));
       for (const { interactionId } of rows().filter((c) => c.threadId === threadId)) {
         const c = ctx.store.get<Asked>(key(interactionId))!;
-        if ((c.state === "answered" || c.state === "refused") && !c.told) await tell(ctx, c);
+        if ((c.state === "answered" || c.state === "refused") && !c.told) { if (now() >= (c.nextAt ?? 0)) await tell(ctx, c); }
         else if (c.state !== "pending" && c.state !== "sending") continue;
         else if (!ids.has(interactionId)) { c.state = "closed"; ctx.store.put(key(interactionId), c); await refresh(ctx, c); }
         else if (now() >= c.expiresAt) {
@@ -267,13 +299,13 @@ export async function watchConsents(ctx: ConsentContext) {
           await refresh(ctx, c);
         }
       }
-    } catch { /* BB or Telegram did not answer: the next pass looks again */ }
+    } catch { if (noticed) noticeAsked(ctx.store, threadId); /* BB did not answer: the next pass looks again */ }
   }
 }
 
 async function decide(ctx: ConsentContext, c: Asked, answer: Omit<Answer, "by" | "name">, from: any) {
   const name = [from.first_name, from.last_name].filter(Boolean).join(" ").slice(0, 64) || (from.username ? "@" + from.username : String(from.id));
-  Object.assign(c, { state: "answered", tries: 0, answer: { ...answer, by: from.id, name } });
+  Object.assign(c, { state: "answered", tries: 0, nextAt: undefined, answer: { ...answer, by: from.id, name } });
   ctx.store.put(key(c.interactionId), c);
   await tell(ctx, c);
   await refresh(ctx, ctx.store.get<Asked>(key(c.interactionId)) ?? c);

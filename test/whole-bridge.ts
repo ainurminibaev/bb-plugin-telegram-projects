@@ -48,6 +48,8 @@ export class Bridge {
   /** What the agent does with a turn, by the words it was given. */
   agent: (words: string, thread: string) => Step[] = () => [{after: 3000, say: "Готово."}];
   fail: (method: string, body: any) => Failure | undefined = () => undefined;
+  /** BB does not take an answer to a question. */
+  deaf: (how: unknown) => boolean = () => false;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -236,7 +238,7 @@ export class Bridge {
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: "claude-code", visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
-    const settle = (id: string, how: unknown) => { const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
+    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,
@@ -247,7 +249,11 @@ export class Bridge {
       system: {usageLimits: async () => ({providers: []}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
       threads: {
-        get: async ({threadId}: any) => shown(find(threadId)), list: async () => [...this.threads.values()].map(shown),
+        get: async ({threadId}: any) => shown(find(threadId)), 
+        experimental_listDescendants: async ({threadIds}: any) => ({threads: threadIds.map((id: string) => {
+          const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
+          return {threadId: id, descendantIds: below(id)}; })}),
+        list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
