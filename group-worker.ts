@@ -1,3 +1,4 @@
+import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
 import {conversationMoved} from "./conversation-address";
 import {markHanded} from "./turn-window";
@@ -148,6 +149,8 @@ type Job = {
   busyLabel?:string; busyOnce?:true;
   /** The message goes again because its answer did not reach the person: the agent is told so. */
   resendLost?:true;
+  /** The mark of this message in BB: found in its queue, the message is waiting there, not lost. */
+  token?:string; queuedAt?:number;
   /** A previous labelled reply is not a receipt for the final displaced by a plugin. */
   retryAfterPlugin?:true;
   /** С45/С46: the visible sign and the live status of this message. */
@@ -983,9 +986,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
       // A message that arrives while the thread works goes into the running turn and gets its own answer
       // there, as in the owner's chat. If that turn ends without it, the message is sent again in turn order.
-      const busy=(thread as {status?:string}).status==="active" && !job.busyOnce;
+      // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
+      const planned=(thread as {status?:string}).status==="active" && addressedRunActive(store,r.threadId);
+      if (planned && r.messageId>0 && !r.ownerUnaddressed && !r.leaderUnaddressed && !r.quietAck) holdForSchedule(store,{thread:r.threadId,chat:r.chatId,topic:r.topicId,message:r.messageId});
+      const busy=(thread as {status?:string}).status==="active" && !job.busyOnce && !planned;
       const submission=destinationOf(r);
       const metadata=busy ? routes.busyIngress(r.threadId,submission,undefined,senderName) : [routes.ingress(r.threadId,submission)];
+      job.token=/route:([^\]]+)/.exec(metadata[0]?.text ?? "")?.[1];
       if (busy) job.busyLabel=/\[telegram-answer:([a-f0-9-]+)\]/.exec(metadata[1]?.text ?? "")?.[1];
       else delete job.busyLabel;
       // A message joining a running turn lowers that turn's rights to its author's before the agent sees it (review 0.9.77).
@@ -1148,11 +1155,14 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       // A message never taken up, or whose turn ended with no answer of its own (its final went to another message of
       // the same turn), is closed once the thread has been quiet a while: never left «in work» for good.
-      const quietSince=Math.max(job.submittedAt ?? 0,job.turnEndedAt ?? 0);
+      const quietSince=Math.max(job.submittedAt ?? 0,job.turnEndedAt ?? 0,job.queuedAt ?? 0);
       if (!job.retryAfterPlugin && job.state==="submitted" && events.length<100 && (!job.turnId || !job.busyLabel) &&
           Date.now()-quietSince>LOST_SUBMIT_MS) {
         const t=await sdk.threads.get({threadId:r.threadId,signal}).catch(()=>undefined);
         // On the employee's pause the thread is quiet by design: nothing is lost, nothing is closed.
+        const queue=job.token && !job.turnId ? await sdk.threads.queuedMessages?.list({threadId:r.threadId}).catch(()=>null) : undefined;
+        if (queue===null) continue;   // not known whether it waits there: asked again on the next pass
+        if (queue?.some(row=>JSON.stringify(row).includes(job.token!))) {job.queuedAt=Date.now(); store.put(key,job); continue;}
         if (t && (t as {status?:string}).status!=="active" && !await isPaused()) {
           // A day and more: closed silently with a line in the log — nobody is written to about an old message.
           if (Date.now()-(job.submittedAt ?? 0)>LOST_OLD_MS) {

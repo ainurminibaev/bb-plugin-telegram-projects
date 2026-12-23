@@ -7,6 +7,7 @@ import {processGroupInputs,RESEND_LOST_NOTE} from "../group-worker";
 import {busyAnswerText,splitBusyAnswers} from "../reply-routing";
 import {extractPromiseAnswer,extractPromiseAnswers,promiseLabelKey,promiseWatchKey,recordPromiseLabel} from "../promise-labels";
 import {deliverScheduledResults} from "../group-schedule";
+import {ScheduleDelivery,recordAddress} from "../schedule-delivery";
 
 test("splitBusyAnswers: every closed block anywhere, the rest without markers, broken blocks lose nothing",()=>{
   const L="a1b2c3d4", M="0f0f0f0f";
@@ -168,4 +169,49 @@ for (const [name,final,topic,reply] of [
   },new AbortController().signal);
   assert.deepEqual(posted,topic ? [topic] : [],"the run's own result goes to the topic, without blocks");
   assert.deepEqual(replies,reply ? [[20,reply]] : [],"the promised answer goes as a reply to its message");
+});
+
+test("С147: a message during a schedule's run with its own address waits for the end and gets its own answer",async()=>{
+  const {store}=memory(), s=store as any;
+  store.put("group:project:p",true); store.put("group:thread:t","group:policy:-1001:3");
+  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
+  const events:any[]=[], submissions:any[]=[], sent:any[]=[]; let status="active";
+  const event=(type:string,data:any,turnId:string)=>events.push({type,data,createdAt:Date.now(),seq:events.length+1,scope:{kind:"turn",turnId}});
+  const list=async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) && (!q.types || q.types.includes(e.type)))
+    .sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq).slice(0,Number(q.limit??100));
+  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"p",visibility:"visible",status}),events:{list},
+    send:async(q:any)=>{submissions.push(q);}}};
+  const tg=()=>(async(m:string,p:any)=>{ if (m==="sendMessage") sent.push([p.chat_id,p.reply_parameters?.message_id,p.text]); return {message_id:100+sent.length,message_thread_id:p.message_thread_id,chat:{id:p.chat_id}}; }) as any;
+  const delivery=new ScheduleDelivery({store:s,bot:()=>5,owner:()=>7,tg,events:list,right:async()=>({}),reachable:()=>true,placeName:()=>"",scheduleName:async()=>undefined,
+    files:async(_t,_h,text)=>({text,files:[]}),read:async()=>{throw Error("none");},queued:async()=>[],schedules:async()=>undefined});
+  recordAddress(s,5,"auto_a",{by:7,home:{kind:"group",chat:-1001,topic:3},thread:"t",place:{channel:"telegram",chat:-1002,topic:0}});
+  const signal=new AbortController().signal;
+  const tick=async()=>{ await processGroupInputs(s,sdk as any,7,5,tg,signal); await deliverScheduledResults(s,sdk as any,tg,signal,()=>true,undefined,delivery); await delivery.pump(signal,()=>true); };
+  event("turn/completed",{status:"completed"},"old"); await tick();
+  event("client/turn/requested",{requestId:"s",originPluginId:"automations",input:[{type:"text",text:"[bb automation due:auto_a]\nсделай"}]},"S");
+  event("turn/input/accepted",{clientRequestId:"s"},"S"); await tick();
+  assert.ok(acceptGroupUpdate(s,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Когда встреча?"}},7,5));
+  await tick(); await tick();
+  assert.equal(submissions.length,1); assert.equal(submissions[0].mode,"queue-if-active");
+  assert.ok(!submissions[0].input.some((b:any)=>/\[telegram-answer:/.test(b.text ?? "")),"no block is asked for: it has its own turn");
+  event("item/completed",{item:{type:"agentMessage",text:"Итог"}},"S"); event("turn/completed",{status:"completed"},"S"); await tick();
+  event("client/turn/requested",{requestId:"m",originPluginId:"telegram-projects",input:submissions[0].input},"M"); event("turn/input/accepted",{clientRequestId:"m"},"M");
+  event("item/completed",{item:{type:"agentMessage",text:"В пять"}},"M"); event("turn/completed",{status:"completed"},"M"); status="idle";
+  for (let i=0;i<4;i++) await tick();
+  assert.deepEqual(sent,[[-1002,undefined,"Итог"],[-1001,11,"В пять"]]); assert.equal(submissions.length,1,"not given twice");
+});
+
+for (const waiting of [true,false]) test("a message given twenty minutes ago "+(waiting ? "that still waits in BB's queue is not given again" : "and found nowhere is given once more"),async()=>{
+  const {store}=memory(), s=store as any;
+  store.put("group:project:p",true); store.put("group:thread:t","group:policy:-1001:3");
+  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
+  const submissions:any[]=[];
+  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"p",visibility:"visible",status:"idle"}),events:{list:async()=>[]},
+    queuedMessages:{list:async()=>waiting ? [{id:"q",content:submissions[0].input}] : []},send:async(q:any)=>{submissions.push(q);}}};
+  const tick=()=>processGroupInputs(s,sdk as any,7,5,()=>(async()=>({message_id:1})) as any,new AbortController().signal);
+  assert.ok(acceptGroupUpdate(s,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"Когда встреча?"}},7,5));
+  await tick(); assert.equal(submissions.length,1);
+  const [{key,value}]=s.list("group:in:"); s.put(key,{...value,submittedAt:Date.now()-20*60_000});
+  for (let i=0;i<3;i++) await tick();
+  assert.equal(submissions.length,waiting ? 1 : 2);
 });

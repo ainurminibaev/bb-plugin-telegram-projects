@@ -4,49 +4,92 @@ import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText} from "./outbound-message";
+import type {ScheduleDelivery} from "./schedule-delivery";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
 // outcome wakes it the same way. The result goes back to the same topic or private chat. NO_REPLY stays silent.
 
-type Run={turnId?:string;text?:string};
+type Run={turnId?:string;text?:string;automation?:string};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
 
 export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["sdk"],"threads">,
-  transport:(chatId:number)=>Telegram,signal:AbortSignal,allowed:()=>boolean,only?:ReadonlySet<string>) {
+  transport:(chatId:number)=>Telegram,signal:AbortSignal,allowed:()=>boolean,only?:ReadonlySet<string>,delivery?:ScheduleDelivery) {
   const policies=store.list<GroupTopicPolicy>("group:policy:").map(r=>r.value).filter(p=>p.threadId);
-  for (const policy of [...new Map(policies.map(p=>[p.threadId,p])).values()]) {
-    if (!allowed()) return;
-    const threadId=policy.threadId!;
+  // С147: a schedule with a recorded place may run in a subthread or in the owner's chat: read too, nothing of its own chat.
+  const bound:{threadId:string;policy?:GroupTopicPolicy}[]=[...new Map(policies.map(p=>[p.threadId!,{threadId:p.threadId!,policy:p}])).values()];
+  const known=new Set(bound.map(b=>b.threadId));
+  for (const threadId of delivery?.threads() ?? []) if (!known.has(threadId)) bound.push({threadId});
+  let failure:unknown;
+  // One thread that cannot be read or answered does not hold the others; its error is still reported.
+  for (const row of bound) try {
+    let state=await one(row);
+    // Outside the conversations the reader comes only for a run: it reads on to the present at once.
+    for (let page=1;state==="more" && page<20;page++) state=await one(row);
+    if (state==="stop") break;
+    if (!row.policy && state!=="more") delivery?.caughtUp(row.threadId);
+  }
+  catch (error) { if (signal.aborted) throw error; failure ??= error; }
+  if (failure!==undefined) throw failure;
+
+  async function one({threadId,policy}:{threadId:string;policy?:GroupTopicPolicy}):Promise<"stop"|"more"|void> {
+    if (!allowed()) return "stop";
     // С72: with the change feed only threads that changed are read; a safety pass reads them all.
-    if (only && !only.has(threadId) && store.get(cursorKey(threadId))) continue;
+    if (only && !only.has(threadId) && store.get(cursorKey(threadId)) && (policy || !delivery?.behind(threadId))) return;
     let cursor=store.get<Cursor>(cursorKey(threadId));
     // A thread deleted in BB while its topic stays bound: skip it, never stop the pass for the other threads.
     const gone=(error:unknown)=>/\b404\b|not found/i.test(String((error as Error)?.message ?? error));
     if (!cursor) {
       // Start at the present: earlier runs are not replayed.
       let latest;
-      try { latest=await sdk.threads.events.list({threadId,order:"desc",limit:"1",signal}); }
-      catch (error) { if (gone(error)) continue; throw error; }
+      try { latest=await sdk.threads.events.list({threadId,order:"desc",limit:policy ? "1" : "100",signal}); }
+      catch (error) { if (gone(error)) return; throw error; }
+      if (!policy && delivery) {
+        // Nothing but runs with a recorded place is delivered from here: reading a little back repeats nothing.
+        const from=delivery.readFrom(threadId), before=latest.find(e=>e.createdAt<from);
+        store.put(cursorKey(threadId),{seq:before?.seq ?? Math.max(0,(latest.at(-1)?.seq ?? 1)-1),runs:{}});
+        delivery.skipped(threadId);
+        return "more";
+      }
       store.put(cursorKey(threadId),{seq:latest[0]?.seq ?? 0,runs:{}});
-      continue;
+      return;
+    }
+    const skipTo=policy ? undefined : delivery?.skipTo(threadId);
+    if (skipTo!==undefined) {
+      const latest=await sdk.threads.events.list({threadId,order:"desc",limit:"100",signal}).catch(error=>{ if (gone(error)) return []; throw error; });
+      const seq=latest.find(e=>e.createdAt<skipTo)?.seq ?? (latest.at(-1)?.seq ?? 1)-1;
+      if (seq>cursor.seq) { cursor={seq,runs:cursor.runs}; store.put(cursorKey(threadId),cursor); }
+      delivery!.skipped(threadId);
     }
     let events;
     try {
       events=await sdk.threads.events.list({threadId,afterSeq:String(cursor.seq),limit:"100",signal,
         types:["client/turn/requested","turn/input/accepted","item/completed","turn/completed"]});
-    } catch (error) { if (gone(error)) continue; throw error; }
+    } catch (error) { if (gone(error)) return; throw error; }
     const runs={...cursor.runs};
     const byTurn=(turnId:string)=>Object.entries(runs).find(([,r])=>r.turnId===turnId);
     for (const e of events) {
       // Turns no Telegram message started: a schedule's run, or BB waking the thread with its subthread's outcome.
       const d=e.data as {originPluginId?:string;initiator?:string;systemMessageKind?:string;requestId:string};
       if (e.type==="client/turn/requested" && (d.originPluginId==="automations" ||
-          (d.initiator==="system" && d.systemMessageKind?.startsWith("child-")))) runs[d.requestId]={};
+          (d.initiator==="system" && d.systemMessageKind?.startsWith("child-")) || (delivery && (d as {retryOfRequestId?:string}).retryOfRequestId))) {
+        const automation=await delivery?.requested(threadId,d);
+        // A retry of anything but a schedule's run is delivered by its own task.
+        if (automation || !(d as {retryOfRequestId?:string}).retryOfRequestId) runs[d.requestId]={...(automation && {automation})};
+      }
       if (e.scope.kind==="turn") {
         const turnId=e.scope.turnId;
-        if (e.type==="turn/input/accepted" && runs[e.data.clientRequestId]) runs[e.data.clientRequestId].turnId=turnId;
+        if (e.type==="turn/input/accepted" && runs[e.data.clientRequestId]) {
+          const run=runs[e.data.clientRequestId];
+          if (delivery && run.automation && delivery.addressed(run.automation)) {
+            if (await delivery.took(threadId,e,turnId,run.automation)) run.turnId=turnId;
+            else delete runs[e.data.clientRequestId];
+          } else {
+            run.turnId=turnId;
+            if (run.automation && policy) delivery?.accepted(threadId,turnId,run.automation,e.createdAt);
+          }
+        }
         const run=byTurn(turnId);
         // Promised answers in blocks go by their labels; the text outside them is the run's own result.
         if (run && e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
@@ -54,7 +97,15 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           if (rest===e.data.item.text || stripTelegramMarkers(rest).trim()) run[1].text=rest;
         }
         if (run && e.type==="turn/completed") {
-          delete runs[run[0]];
+          for (const [id,r] of Object.entries(runs)) if (r.turnId===turnId) delete runs[id];
+          const automation=run[1].automation;
+          if (delivery && automation && delivery.addressed(automation)) {
+            await delivery.finished(threadId,turnId,automation,e.data.status,run[1].text ?? "",e.createdAt);
+            cursor={seq:e.seq,runs};
+            store.put(cursorKey(threadId),cursor);
+            continue;
+          }
+          if (!policy) continue;
           const text=stripTelegramMarkers(run[1].text ?? "").trim();
           // A notice that joined a turn of a Telegram task (a subthread finished while the task ran): that task's own
           // delivery sends the answer; sending it here too gave the topic two identical messages.
@@ -62,15 +113,24 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
             store.list<{state?:string;route?:{threadId?:string}}>("group:in:").some(({value:j})=>
               j.route?.threadId===threadId && (j.state==="submitted" || j.state==="ready" || j.state==="sending"));
           if (!telegramTask) store.waiting?.completed(threadId,turnId,e.data.status==="completed" && (!text || text===NO_REPLY));
-          if (!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !store.get(sentKey(threadId,turnId)) && allowed()) {
+          const place={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
+          if (automation && (telegramTask || !text || text===NO_REPLY || e.data.status!=="completed"))
+            delivery?.own(threadId,turnId,place,{state:e.data.status!=="completed" ? "failed" : telegramTask ? "with_answer" : "silent",text});
+          const own=!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !store.get(sentKey(threadId,turnId));
+          // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
+          const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;
+          if (wrote==="busy") return;
+          if (own && !wrote && allowed()) {
             store.put(sentKey(threadId,turnId),Date.now());
             const tg=transport(policy.chatId);
             try {
               const ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text});
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
+              if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
             } catch (error) {
               // Not delivered: the next pass reads this turn again and retries.
               store.del(sentKey(threadId,turnId));
+              if (automation) delivery?.own(threadId,turnId,place,{state:"waiting",reason:"отправка не удалась, повторяю",text});
               throw error;
             }
           }
@@ -79,5 +139,6 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
       cursor={seq:e.seq,runs};
       store.put(cursorKey(threadId),cursor);
     }
+    if (!policy && events.length>=100) return "more";
   }
 }

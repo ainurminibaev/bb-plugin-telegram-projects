@@ -98,7 +98,7 @@ export function findTopic(store:Store,bot:number,chat:number|undefined,what:stri
 }
 
 // С62: a person with access who started the bot (a conversation, or an approved request) can be written to first.
-const reachable=(store:Store,bot:number,owner:number,person:number)=>
+export const reachable=(store:Store,bot:number,owner:number,person:number)=>
   hasAccess(store,bot,owner,person) && (!!store.get(privatePolicyKey(person)) ||
     store.get<{state?:string}>(`employee:private:access:${bot}:${owner}:${person}`)?.state==="approved");
 
@@ -137,10 +137,12 @@ export function scheduleRequesterForEdit(store: Store, bot: number, automationId
 
 export function resolveScheduleRequester(
   store: Store, bot: number, owner: number, caller: Conversation | undefined, threadId: string, automationId?: string,
+  /** Who is written with the schedule's place: the same person, for a schedule whose own record was lost. */
+  recorded?: number,
 ): number | undefined {
   if (!caller || !automationId) return undefined;
   if (caller.kind === "owner") return owner;
-  const bound = store.get<number>(scheduleRequesterKey(bot, threadId, automationId));
+  const bound = store.get<number>(scheduleRequesterKey(bot, threadId, automationId)) ?? recorded;
   if (!bound || !Number.isSafeInteger(bound) || bound <= 0) return undefined;
   if (caller.kind === "person" && bound !== caller.subject) return undefined;
   return hasAccess(store, bot, owner, bound) ? bound : undefined;
@@ -322,4 +324,15 @@ export async function childMadeFile(real:string,threadId:string,deps:{
     if ((await deps.said(child.id).catch(()=>"")).includes(name)) return true;
   }
   return false;
+}
+
+/** The named target is the conversation's own chat and topic. */
+export function toOwnChat(store:Store,bot:number,caller:Conversation,opt:{chat?:string;topic?:string;person?:string}) {
+  try {
+    if (caller.kind==="person") return !!opt.person && findPerson(store,bot,opt.person)===caller.subject;
+    if (caller.kind!=="group" || opt.person || (!opt.chat && !opt.topic)) return false;
+    const chat=opt.chat ? findGroup(store,bot,opt.chat) : caller.chat;
+    const topic=opt.topic ? findTopic(store,bot,chat,opt.topic).topic : 0;
+    return chat===caller.chat && (topic<=1 ? 0 : topic)===((caller.topic ?? 0)<=1 ? 0 : caller.topic);
+  } catch { return false; }
 }

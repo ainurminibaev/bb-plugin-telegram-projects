@@ -417,7 +417,7 @@ test("Д4: group CLI binds its current Telegram request and a BB-started schedul
   } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
 });
 
-test("С141: a scheduled group run without permission may only report to the owner in words, never post to the chat", async () => {
+test("С141: a scheduled group run without permission may only report to the owner in words and post its result to its own chat", async () => {
   const threadId="thr_report_demo", projectId="proj_demo", bot=201, owner=101, origin=-902;
   const task={kind:"turn",turnId:"turn_schedule"};
   const events:any[]=[
@@ -447,7 +447,7 @@ test("С141: a scheduled group run without permission may only report to the own
       return Response.json({ok:true,result:{chat:{id:body.chat_id},message_id:4,text:body.text}});
     };
     const send=(...args:string[])=>harness.behavior.runCli(["send",...args],{threadId,projectId} as any);
-    for (const args of [["--text","Отчёт"],["--chat",String(origin),"--text","Отчёт"],["--person","owner","--ask","--text","Можно?"],
+    for (const args of [["--text","Можно?","--ask"],["--chat",String(origin),"--text","Отчёт","--button","Да"],["--person","owner","--ask","--text","Можно?"],
       ["--person","102","--text","Отчёт"],["--person","owner","--text","Отчёт","--button","Да"],["--targets"]]) {
       const refused=await send(...args);
       assert.notEqual(refused.exitCode,0,args.join(" "));
@@ -457,6 +457,8 @@ test("С141: a scheduled group run without permission may only report to the own
     assert.equal(report.exitCode,0,report.stderr);
     assert.equal(sent.length,1); assert.equal(sent[0][0],owner);
     assert.match(sent[0][1],/Итог по делу не доставлен/);
+    // С147: its own chat is where its last message goes anyway, so plain words there need no permission.
+    const own=await send("--text","Отчёт"); assert.equal(own.exitCode,0,own.stderr); assert.equal(sent[1][0],origin);
     // The same with a permission of the old kind: the report is allowed there too.
     put(`visibility:${bot}:group:${origin}`,{chat:origin,title:"Demo"});
     put(`group:policy:${origin}:0`,{chatId:origin,topicId:0,threadId,botId:bot,ownerId:owner,projectId});

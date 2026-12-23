@@ -1,3 +1,4 @@
+import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
@@ -2255,7 +2256,10 @@ export class ChatBridge {
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
       let followUp = input.albumId ? undefined : await this.forwardFollowUp(b, parts ?? [input]);
-      const busy = thread.status === "active" && !followUp;
+      // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
+      const planned = thread.status === "active" && addressedRunActive(this.s, b.threadId);
+      if (planned) holdForSchedule(this.s, {thread: b.threadId, chat: input.chatId, topic: input.topicId, message: input.messageId});
+      const busy = thread.status === "active" && !followUp && !planned;
       let metadata = busy ? this.routes.busyIngress(b.threadId, ownRoute) :
         [this.routes.ingress(b.threadId, followUp?.route ?? ownRoute)];
       if (followUp && !busy) this.routes.markFollowUp(metadata[0]);
@@ -3431,7 +3435,7 @@ export class ChatBridge {
                 source.revision === b.revision &&
                 this.routes.sameTask(route,this.routes.busyAnswer(b.threadId!,completedTurn,source.label)));
             if (text?.trim() && !addressedBusy && route?.kind === "telegram" && !this.s.get(legacyKey)) {
-              const {body, claims} = splitChildResultClaims(text);
+              const {body, claims, broken} = splitChildResultClaims(text);
               const turnId = event.scope.turnId;
               const native = this.routes.nativeOutcomes(b.threadId, turnId);
               const id = "event:" + b.revision + ":turn-" + turnId;
@@ -3451,8 +3455,9 @@ export class ChatBridge {
               } else if (hasAssistantReply(body)) {
                 this.s.atomic(() => {
                   this.routes.claimFinal(b.threadId!, turnId, claims, {route, outboxKey, writtenAt});
+                  this.routes.claimBroken(b.threadId!, turnId, broken, {route, outboxKey, writtenAt});
                   this.routes.claimFinal(b.threadId!, turnId, native, {route, outboxKey, native:true});
-                  this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || native.length));
+                  this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length));
                 });
               } else if (this.s.get("chat:candidate-dropped:" + candidate)) this.sayLost(b, route, event.seq);
             }

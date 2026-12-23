@@ -5,6 +5,7 @@ import type {GroupTopicPolicy} from "./ingress";
 import type {Store} from "./model";
 import {groupOnModeration} from "./rights";
 import {automationIdPattern,agentScheduleRecord} from "./schedule-requester";
+import {moveScheduleAddress} from "./schedule-delivery";
 import {scheduleRequesterKey} from "./send-command";
 
 // v0.9.88 tag (4406887): first public bridge that requires binding a Telegram requester.
@@ -141,6 +142,8 @@ export function moveSchedulePermissions(store:Store,bot:number,from:string,to:st
     if (schedule.projectId && strandedSchedules(store,bot,from).includes(schedule.id))
       store.put(movedKey(bot,to,schedule.id),schedule.projectId);
     store.del(movedKey(bot,from,schedule.id));
+    // С147: where its result goes stays the same, the thread that runs it is new.
+    moveScheduleAddress(store,bot,from,to,schedule.id);
     const fromKey=scheduleRequesterKey(bot,from,schedule.id);
     const requester=store.get<number>(fromKey);
     if (requester!==undefined) { store.put(scheduleRequesterKey(bot,to,schedule.id),requester); store.del(fromKey); }

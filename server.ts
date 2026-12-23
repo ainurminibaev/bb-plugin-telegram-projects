@@ -20,7 +20,7 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from 
 import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
-import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach,childMadeFile} from "./send-command";
+import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
@@ -69,6 +69,12 @@ import { applyThreadTitles, rememberGroupTitle, threadTitlesPass } from "./threa
 import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
+import {bindSchedule,bindUsage,parseBindArgs,ownerTopicOf} from "./schedule-bind";
+import {sendHelp} from "./send-help";
+import {absoluteArtifactLinks,localArtifacts} from "./telegram-ux";
+import {forumName} from "./forum-defaults";
+import {statSync} from "node:fs";
+import {requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
 import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
@@ -724,6 +730,7 @@ export default async function plugin(bb: BbPluginApi) {
     return todayLine(today(archive.lastSent(bot, chatId, topicId), Date.now(), orgTimeZone));
   };
   // One dispatch handler for the whole bridge: a second registration could replace the first.
+  let scheduleDelivery: ScheduleDelivery;
   let scheduleAccess: ((ctx: Parameters<typeof handoffDispatch>[1]) => Promise<{action: "reject"; message: string} | undefined>) | undefined;
   const promiseNoteSteered = new Map<string, number>();
   const isPromiseNoteInput = (ctx: Parameters<typeof handoffDispatch>[1]) =>
@@ -784,7 +791,9 @@ export default async function plugin(bb: BbPluginApi) {
         ? {action: "proceed"}
         : {action: "reject", message: "promise_note_only_joins_active_turn"};
     }
-    const decision = (await scheduleAccess?.(ctx)) ?? handoffDispatch(store, ctx) ?? (await bridge?.admitDispatch(ctx)) ?? {action: "proceed"};
+    const bot = botId();
+    const decision = (await scheduleAccess?.(ctx)) ?? (bot ? await scheduleDelivery?.admit(ctx) : undefined) ?? handoffDispatch(store, ctx) ?? (await bridge?.admitDispatch(ctx)) ?? {action: "proceed"};
+    if (decision.action === "proceed" && bot) scheduleDelivery?.admitted(ctx);
     if (decision.action === "proceed") noteNonTelegramTurn(ctx);
     return decision;
   });
@@ -1381,7 +1390,7 @@ export default async function plugin(bb: BbPluginApi) {
       outputSchema:z.object({paused:z.boolean(),since:z.number().nullable()})}).catch(()=>null))?.paused===true;
   }
   /** С: a group's or a person's conversation may attach only its own chat's received files and its own tasks' results. */
-  async function insideConversationFolder(threadId:string,path:string,caller:import("./archive-access").Conversation) {
+  async function insideConversationFolder(threadId:string,path:string,caller:import("./archive-access").Conversation,since?:number) {
     try {
       const bot=botId(); if (!bot || caller.kind==="owner") return true;
       const chat=caller.kind==="group" ? caller.chat : caller.subject;
@@ -1409,7 +1418,8 @@ export default async function plugin(bb: BbPluginApi) {
         said:async childId=>JSON.stringify(await bb.sdk.threads.events.list({threadId:childId,order:"desc",limit:"50",types:["item/completed"]})),
       })) return true;
       // A run without a task number (a schedule from the group): a file under outputs/ made during this very turn.
-      const started=(await bb.sdk.threads.events.list({threadId,order:"desc",limit:"1",types:["turn/started"]}))[0] as {createdAt?:number}|undefined;
+      // A finished run names its own start: by the time its result goes, the next turn may have begun.
+      const started=since!==undefined ? {createdAt:since} : (await bb.sdk.threads.events.list({threadId,order:"desc",limit:"1",types:["turn/started"]}))[0] as {createdAt?:number}|undefined;
       const thread=await bb.sdk.threads.get({threadId}).catch(()=>undefined) as {environmentId?:string|null}|undefined;
       const env=thread?.environmentId ? await bb.sdk.environments.get({environmentId:thread.environmentId}).catch(()=>undefined) as {path?:string}|undefined : undefined;
       const outputs=env?.path ? (await realpath(env.path).catch(()=>""))+"/outputs/" : "";
@@ -1561,6 +1571,48 @@ export default async function plugin(bb: BbPluginApi) {
     if (e?.code==="thread_not_found" || /\b404\b|thread not found/i.test(String(e?.message))) return null;
     throw e;
   });
+  // С147: results of schedules go to the places recorded with them.
+  const scheduleRight=(from:{by:number;home:import("./archive-access").Conversation},place:{chat:number;topic:number})=>
+    placeRight(store,botId()!,ownerId()!,from,place,p=>archive?.groupsOf(botId()!,p) ?? [],
+      (chat,person)=>telegram(botToken,lifetime.signal,5_000,()=>chat,apiRoot)<{status:string;is_member?:boolean}>("getChatMember",{chat_id:chat,user_id:person}));
+  scheduleDelivery=new ScheduleDelivery({store,bot:botId,owner:ownerId,right:scheduleRight,
+    tg:chat=>telegram(botToken,lifetime.signal,120_000,()=>chat,apiRoot),
+    events:args=>bb.sdk.threads.events.list({...args,signal:lifetime.signal}),
+    reachable:person=>reachable(store,botId()!,ownerId()!,person),
+    placeName:({chat,topic})=>{
+      const bot=botId()!;
+      if (chat>0) return chat===ownerId() ? "личка владельца" : "личка «"+personName(store,bot,chat)+"»";
+      const name=topic>1 ? forumName(store,bot,chat,topic) ?? "тема "+topic : forumName(store,bot,chat,0);
+      return "«"+(movedTitle(chat) ?? String(chat))+"»"+(name ? " / "+name : "");
+    },
+    scheduleName:async(id,thread)=>(await schedulesOfThread(thread)).find(s=>s.id===id)?.name as string|undefined,
+    queued:thread=>bb.sdk.threads.queuedMessages.list({threadId:thread}),
+    schedules:thread=>schedulesOfThread(thread),
+    async files(thread,home,answer,since) {
+      let text=answer;
+      const row=await bb.sdk.threads.get({threadId:thread}).catch(()=>undefined) as {parentThreadId?:string|null}|undefined;
+      if (localArtifacts(text,{relative:true}).some(link=>link.relative)) {
+        const folder=await threadFolder(thread).then(path=>path ? realpath(path) : "").catch(()=>"");
+        if (folder) text=absoluteArtifactLinks(text,folder,path=>{ try { return statSync(path).isFile(); } catch { return false; } });
+      }
+      const files:{path:string;name:string;photo:boolean}[]=[];
+      for (const link of localArtifacts(text)) {
+        const size=await stat(link.path).then(s=>s.isFile() ? s.size : -1).catch(()=>-1);
+        const mine=size>=0 && size<=uploadLimit() && (await insideConversationFolder(thread,link.path,home,since) ||
+          (!!row?.parentThreadId && await insideConversationFolder(row.parentThreadId,link.path,home,since)));
+        text=text.replace(link.markdown,(link.label || "")+(mine ? "" : " (файл не приложен)"));
+        if (mine && !files.some(f=>f.path===link.path)) files.push({path:link.path,name:safeTelegramFilename(link.path.split("/").at(-1) ?? "file"),
+          photo:!link.asDocument && !!photoTypeOf(link.path) && size<=MAX_PHOTO_BYTES});
+      }
+      return {text,files};
+    },
+    async read(f) {
+      const bytes=await readFile(f.path);
+      if (bytes.length>uploadLimit()) throw Error("file_too_large");
+      const photo=f.photo && bytes.length<=MAX_PHOTO_BYTES;
+      return {name:f.name,kind:photo ? "photo" : "document",data:new Blob([new Uint8Array(bytes)],{type:photo ? photoTypeOf(f.path)! : "application/octet-stream"}),
+        sha256:createHash("sha256").update(bytes).digest("hex"),bytes:bytes.length};
+    }});
   const schedulesOfThread=(threadId:string)=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_list",input:{targetThreadId:threadId},
     outputSchema:z.array(z.object({id:z.string(),projectId:z.string().optional()}).passthrough())});
   /** Once per start: permissions an earlier version left under a group's or person's former thread (no BB call without them). */
@@ -3097,8 +3149,8 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Check the bot's real Telegram rights in connected groups (С117, С114)",
         usage: "bb telegram-projects check-rights [--chat <id|title>] [--json]",
       },
-      {name:"bind-schedule", summary:"Bind this schedule to the verified requester of the current Telegram turn",
-        usage:"bb telegram-projects bind-schedule --automation <id>"},
+      {name:"bind-schedule", summary:"Bind this schedule to the verified requester of the current Telegram turn and record where the bridge delivers its result (--show: places and outcomes of the last runs)",
+        usage:"bb telegram-projects bind-schedule --automation <id> [(--here | --topic <id|name> | --chat <id|name> [--topic <id|name>] | --person <name|owner>) [--reply-to <message>] [--add] | --show [--run <run>]]"},
       {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
         usage:"bb telegram-projects intro"},
       {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next) or, after «нет», what next",
@@ -3401,39 +3453,40 @@ export default async function plugin(bb: BbPluginApi) {
         const people=answer ? answerTurnPeople(threadId,started.id,answer.by)
           : sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
         // Do not let a second participant borrow the original requester's authority in a mixed turn.
-        const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id)));
+        const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id) && !placedByOthers(store,bot,argv[1],id)));
         return allowed ? {exitCode:0} : denied;
       }
       if(argv[0]==="bind-schedule"){
         // Д4: remember the verified Telegram requester of a schedule created during this turn (never accepts user ID from args).
         const owner=ownerId(),bot=botId();
         if (!ctx.threadId || !owner || !bot) return {exitCode:1,stderr:"run_from_a_conversation_thread"};
-        const automationId = argv.length===3 && argv[1]==="--automation" ? argv[2] :
-          argv.length===2 && argv[1].startsWith("--automation=") ? argv[1].slice("--automation=".length) : undefined;
-        if (!automationId) return {exitCode:2,stderr:"usage: bind-schedule --automation <id>"};
-        const started = await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal);
-        const caller = conversationOfThread(store,ctx.threadId);
-        const byMessage=!!caller && !!started && turnStartedByMessage(store,ctx.threadId,started.id);
-        const answer=caller && started && !byMessage ? await answerOfTurn(ctx.threadId,started) : undefined;
-        if (!caller || !started || (!byMessage && !answer))
-          return {exitCode:1,stderr:"schedule_requires_current_telegram_request"};
+        const thread=ctx.threadId;
+        const args=parseBindArgs(argv);
+        if (!args) return {exitCode:2,stderr:bindUsage};
+        const started = await activeTurn(bb.sdk.threads.events,thread,lifetime.signal);
+        // A run in a subthread may read its own outcome: it is that conversation's subthread.
+        const caller = args.show ? await conversationOf(store,bb.sdk.threads,thread,lifetime.signal) : conversationOfThread(store,thread);
+        const byMessage=!!caller && !!started && turnStartedByMessage(store,thread,started.id);
+        const answer=caller && started && !byMessage && !args.show ? await answerOfTurn(thread,started) : undefined;
         // Someone else's message joined the answer's turn: no single verified requester to bind.
-        if (answer && answerTurnPeople(ctx.threadId,started.id,answer.by).length!==1)
-          return {exitCode:1,stderr:scheduleRequesterRefusal};
-        const requester=answer ? answer.by : starterOfTurn(store,ctx.threadId,started.id,caller.kind==="owner" ? owner : undefined);
-        const schedule=await automationInThread(bb.sdk,ctx.threadId,automationId,lifetime.signal);
-        if (!schedule || schedule.createdByThreadId !== ctx.threadId || schedule.createdAt < started.at)
-          return {exitCode:1,stderr:"schedule_must_be_created_in_this_turn_and_target_this_thread"};
-        if (started.id !== (await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal))?.id)
-          return {exitCode:1,stderr:"schedule_requires_current_telegram_request"};
-        const ok=recordScheduleRequester(store,bot,owner,ctx.threadId,requester,automationId);
-        return ok ? {exitCode:0,stdout:JSON.stringify({bound:true,automationId})}
-          : {exitCode:1,stderr:scheduleRequesterRefusal};
+        const requester=!caller || !started ? undefined
+          : answer ? (answerTurnPeople(thread,started.id,answer.by).length===1 ? answer.by : undefined)
+          : byMessage ? starterOfTurn(store,thread,started.id,caller.kind==="owner" ? owner : undefined) : undefined;
+        return bindSchedule(argv,{store,bot,owner,thread,caller,delivery:scheduleDelivery,
+          ...(started && (byMessage || answer) && {turn:{id:started.id,at:started.at,requester}}),
+          schedule:(id,subthreads)=>automationInThread(bb.sdk,thread,id,lifetime.signal,movedScheduleProject(store,bot,thread,id),subthreads),
+          sameTurn:async()=>started?.id===(await activeTurn(bb.sdk.threads.events,thread,lifetime.signal))?.id && ownerId()===owner && botId()===bot && !stateTransferBusy,
+          right:scheduleRight});
       }
       if(argv[0]==="send"){
         // bb telegram-projects send (--chat C [--topic T] | --person P | --answer ASK) (--text T | --text-file F) [--file PATH] [--reply-to MESSAGE] [--ask]
         const owner=ownerId(),bot=botId();
+        if (argv.includes("--help")) return {exitCode:0,stdout:sendHelp};
         if (!ctx.threadId || !owner || !bot) return {exitCode:1,stderr:"run_from_a_conversation_thread"};
+        const threadId=ctx.threadId;
+        // С147: without a named place a schedule's run writes to its recorded places, one after another.
+        const sendTo=async(toPlace?:Place):Promise<{exitCode:number;stdout?:string;stderr?:string}>=>{
+        let command:ReturnType<ScheduleDelivery["command"]>|undefined;
         const opt:Record<string,string>={}; let ask=false; let again=false; const files:string[]=[]; const rawButtons:string[]=[];
         const rest=argv.slice(1);
         for (let i=0;i<rest.length;i++) {
@@ -3451,48 +3504,96 @@ export default async function plugin(bb: BbPluginApi) {
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
-        for (let i=0;i<files.length;i++) files[i]=await agentPath(files[i],ctx.cwd,ctx.threadId);
-        if (opt.file) opt.file=files[0] ?? await agentPath(opt.file,ctx.cwd,ctx.threadId);
-        if (opt["text-file"] && opt["text-file"]!=="-") opt["text-file"]=await agentPath(opt["text-file"],ctx.cwd,ctx.threadId);
+        for (let i=0;i<files.length;i++) files[i]=await agentPath(files[i],ctx.cwd,threadId);
+        if (opt.file) opt.file=files[0] ?? await agentPath(opt.file,ctx.cwd,threadId);
+        if (opt["text-file"] && opt["text-file"]!=="-") opt["text-file"]=await agentPath(opt["text-file"],ctx.cwd,threadId);
         try {
-          const caller=await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
+          const caller=await conversationOf(store,bb.sdk.threads,threadId,lifetime.signal);
           // Who started the current turn of a group conversation: rights follow the author, not the place (С44).
           // The author of the message that started the current turn: not the thread's last writer, and none for a turn
           // begun from BB (a schedule, another thread, a subthread) — 0.9.77 review.
-          const started=await activeTurn(bb.sdk.threads.events,ctx.threadId,lifetime.signal);
+          const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
           const turn=started?.id;
-          const turnAuthor=authorOfTurn(store,ctx.threadId,turn);
-          const scheduled = started && !turnStartedByMessage(store,ctx.threadId,turn)
-            ? await automationStartingTurn(bb.sdk.threads.events,ctx.threadId,started,lifetime.signal) : undefined;
+          const turnAuthor=authorOfTurn(store,threadId,turn);
+          const scheduled = started && !turnStartedByMessage(store,threadId,turn)
+            ? await automationStartingTurn(bb.sdk.threads.events,threadId,started,lifetime.signal) : undefined;
           const scheduledTurn = scheduled !== undefined;
           const automationId = scheduled?.id;
-          const schedule = automationId && await automationInThread(bb.sdk,ctx.threadId,automationId,lifetime.signal,movedScheduleProject(store,bot,ctx.threadId,automationId));
-          const author=turnAuthor ?? (schedule ? resolveScheduleRequester(store,bot,owner,caller,ctx.threadId,automationId) : undefined);
+          const schedule = automationId && await automationInThread(bb.sdk,threadId,automationId,lifetime.signal,movedScheduleProject(store,bot,threadId,automationId));
+          const author=turnAuthor ?? (schedule ? resolveScheduleRequester(store,bot,owner,caller,threadId,automationId,
+            requesterOfAddress(store,bot,threadId,automationId!)) : undefined);
           const legacyChat=scheduledTurn && author===undefined && schedule && !stateTransferBusy && botId()===bot && ownerId()===owner
-            ? legacyScheduleChat(store,bot,owner,caller,ctx.threadId,schedule) : undefined;
+            ? legacyScheduleChat(store,bot,owner,caller,threadId,schedule) : undefined;
           // С141: a run that may not deliver to its chat still tells the owner about it — a report in words, never a chat post.
           const ownerReportOnly=scheduledTurn && author===undefined && caller?.kind==="group" && !ask && !opt.answer && !opt.chat &&
             !opt.topic && !opt.targets && !files.length && !rawButtons.length && !!opt.person && ["owner","владелец"].includes(opt.person.trim().toLowerCase());
-          if (scheduledTurn && caller && author===undefined && legacyChat===undefined && !ownerReportOnly)
+          const unnamed=!opt.chat && !opt.topic && !opt.person && !opt.answer && !opt.targets;
+          const locate=():{target:{chat:number;topic:number};curator?:true}|{error:string}|undefined=>{
+            const person=opt.person?.trim().toLowerCase();
+            if (person && ["owner","владелец"].includes(person)) return {target:{chat:owner,topic:0}};
+            // agents-in-chats п.6: the agent's curator is an addressee like the owner — for a question (consent on work).
+            if (person && ["curator","куратор"].includes(person)) {
+              const to=curatorTarget(curators(store),ask);
+              return "error" in to ? {error:to.error} : {target:to,curator:true};
+            }
+            if (opt.person) return {target:{chat:findPerson(store,bot,opt.person),topic:0}};
+            if (opt.chat) { const chat=findGroup(store,bot,opt.chat); return {target:opt.topic ? findTopic(store,bot,chat,opt.topic) : {chat,topic:0}}; }
+            if (opt.topic) return {target:findTopic(store,bot,undefined,opt.topic)};
+          };
+          // С147: a schedule's run writes to its recorded place by the right it was recorded with, and without a record to
+          // its own chat, where its last message would go anyway. What it sent there is counted, so nothing comes twice.
+          const runs=turn && started && !opt.answer && !opt.targets && !ownerReportOnly && !turnStartedByMessage(store,threadId,turn)
+            ? await scheduleDelivery.commandRuns(threadId,started,automationId) : [];
+          let hit:{run:(typeof runs)[number];place:Place;own?:true}|undefined;
+          if (runs.length && caller) {
+            const own=():Place=>({channel:"telegram",...(caller.kind==="group" ? {chat:caller.chat,topic:caller.topic ?? 0}
+              : caller.kind==="person" ? {chat:caller.subject,topic:0} : {chat:owner,topic:ownerTopicOf(store,threadId)})});
+            const bare=runs.find(run=>!run.recorded && !run.joined && conversationOfThread(store,threadId));
+            if (unnamed && !toPlace) {
+              const run=runs[0], places=run.places.length ? run.places : run===bare && !ask ? [own()] : [];
+              if (run.recorded && !places.length) return {exitCode:1,stderr:"schedule_place_not_set: место для результата этого расписания не назначено. "+
+                "Назови место в самой команде или попроси того, кто поручил, сказать, куда присылать"};
+              if (places.length>1) {
+                if (ask) return {exitCode:2,stderr:"ask_needs_one_place: у расписания несколько мест, назови в команде одно"};
+                const sent=[];
+                for (const place of places) { const answer=await sendTo(place); sent.push({...scheduleDelivery.view([place])[0],...(answer.stdout ? JSON.parse(answer.stdout) : {sent:false}),...(answer.stderr && {error:answer.stderr})}); }
+                const failed=sent.filter(p=>!p.sent || p.error);
+                return {exitCode:failed.length ? 1 : 0,stdout:JSON.stringify({sent:!failed.length,places:sent}),
+                  ...(failed.length && {stderr:failed.map(p=>`${p.place}: ${p.error ?? "не отправлено"}`).join("\n")+"\nПовторяй только для этих мест, назвав место в команде."})};
+              }
+              toPlace=places[0];
+            }
+            const to=toPlace ?? (()=>{ try { const at=locate(); return at && "target" in at ? at.target : undefined; } catch { return undefined; } })();
+            for (const run of runs) {
+              const place=to && run.places.find(p=>samePlace(p,to));
+              if (place && scheduleDelivery.mayCommand(threadId,run,place)) { hit={run,place}; break; }
+            }
+            if (!hit && bare && !ask && !rawButtons.length && ((to && samePlace(to,own())) || toOwnChat(store,bot,caller,opt))) hit={run:bare,place:own(),own:true};
+            if (hit && !hit.own) {
+              const right=await scheduleRight({by:(hit.place as Place&{by:number}).by,home:hit.run.home!},hit.place);
+              if (right.reason || right.retry) return {exitCode:1,stderr:right.reason ?? "не удалось проверить права, повтори команду"};
+            }
+          }
+          if (scheduledTurn && caller && author===undefined && legacyChat===undefined && !ownerReportOnly && !hit)
             return {exitCode:1,stderr:scheduleRequesterRefusal};
-          if (legacyChat!==undefined && (opt.person || opt.answer) && !ownerReportOnly)
+          if (!hit && legacyChat!==undefined && (opt.person || opt.answer) && !ownerReportOnly)
             return {exitCode:1,stderr:scheduleRequesterRefusal};
           // A turn begun by another person's answer to a question of the owner's chat carries that person's words, like a
           // forwarded text: it writes to no group, and what it asks further comes back to it, not to the owner's chat.
-          const answered=caller?.kind==="owner" && started && !scheduledTurn && !turnStartedByMessage(store,ctx.threadId,turn)
-            ? await answerOfTurn(ctx.threadId,started) : undefined;
+          const answered=caller?.kind==="owner" && started && !scheduledTurn && !turnStartedByMessage(store,threadId,turn)
+            ? await answerOfTurn(threadId,started) : undefined;
           const othersAnswer=answered!==undefined && answered.by!==owner;
-          const forwarded=othersAnswer || new ReplyRoutes(store).hasForwardedInput(ctx.threadId,turn);
+          const forwarded=othersAnswer || new ReplyRoutes(store).hasForwardedInput(threadId,turn);
           const ownMessage=caller?.kind==="owner" ? !forwarded :
-            (turnStartedByMessage(store,ctx.threadId,turn) || (scheduledTurn && author!==undefined));
+            (turnStartedByMessage(store,threadId,turn) || (scheduledTurn && author!==undefined));
           // A thread whose group conversation moved to another thread is told so in words, not left with an empty list.
-          const moved=caller || !ctx.threadId ? undefined : await movedConversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
+          const moved=caller || !threadId ? undefined : await movedConversationOf(store,bb.sdk.threads,threadId,lifetime.signal);
           if (moved && (opt.targets || !(opt.person && ["owner","владелец"].includes(opt.person.trim().toLowerCase()))))
             return {exitCode:1,stderr:movedConversationRefusal(moved,movedTitle(moved.chatId))};
-          const participants=scheduledTurn && author!==undefined ? [author] : sendParticipants(store,ctx.threadId,turn);
+          const participants=scheduledTurn && author!==undefined ? [author] : sendParticipants(store,threadId,turn);
           const lookup=(chat:number,person:number)=>telegram(botToken,lifetime.signal,5_000,()=>chat,apiRoot)
             <{status:string;is_member?:boolean}>("getChatMember",{chat_id:chat,user_id:person});
-          if (scheduledTurn && caller?.kind==="group" && author!==undefined && author!==owner &&
+          if (!hit && scheduledTurn && caller?.kind==="group" && author!==undefined && author!==owner &&
               !(await lookup(caller.chat,author).then(isActiveGroupMember).catch(()=>false)))
             return {exitCode:1,stderr:"schedule_membership_unavailable: участие просящего в исходной группе не подтверждено"};
           if (opt.targets && legacyChat!==undefined) return {exitCode:0,stdout:JSON.stringify({people:[],groups:[{
@@ -3505,23 +3606,19 @@ export default async function plugin(bb: BbPluginApi) {
           if ("error" in named) return {exitCode:1,stderr:named.error};
           let target:{chat:number;topic:number}; let curatorAsked=false;
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
-          if (opt.answer) { if (!answer) return {exitCode:1,stderr:"no_open_question_for_this_answer"}; target=answer.origin; }
-          else if (opt.person && ["owner","владелец"].includes(opt.person.trim().toLowerCase())) target={chat:owner,topic:0};
-          // agents-in-chats п.6: the agent's curator is an addressee like the owner — for a question (consent on work).
-          else if (opt.person && ["curator","куратор"].includes(opt.person.trim().toLowerCase())) {
-            const to=curatorTarget(curators(store),ask);
-            if ("error" in to) return {exitCode:1,stderr:to.error};
-            target=to; curatorAsked=true;
+          if (hit) target={chat:hit.place.chat,topic:hit.place.topic};
+          else if (opt.answer) { if (!answer) return {exitCode:1,stderr:"no_open_question_for_this_answer"}; target=answer.origin; }
+          else {
+            const at=locate();
+            if (!at) return {exitCode:2,stderr:"target_required: --chat, --topic, --person or --answer; see --targets"};
+            if ("error" in at) return {exitCode:1,stderr:at.error};
+            target=at.target; curatorAsked=!!at.curator;
           }
-          else if (opt.person) target={chat:findPerson(store,bot,opt.person),topic:0};
-          else if (opt.chat) { const chat=findGroup(store,bot,opt.chat); target=opt.topic ? findTopic(store,bot,chat,opt.topic) : {chat,topic:0}; }
-          else if (opt.topic) target=findTopic(store,bot,undefined,opt.topic);
-          else return {exitCode:2,stderr:"target_required: --chat, --topic, --person or --answer; see --targets"};
-          if (legacyChat!==undefined && !ownerReportOnly && !legacyScheduleTargetAllowed(legacyChat,target,opt.answer))
+          if (!hit && legacyChat!==undefined && !ownerReportOnly && !legacyScheduleTargetAllowed(legacyChat,target,opt.answer))
             return {exitCode:1,stderr:scheduleRequesterRefusal};
           const relayTo=opt.for ? findPerson(store,bot,opt.for) : undefined;
           // A question to the curator is allowed from any conversation, like one to the owner; his chat must be open.
-          const refusal=await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,author,ask,curatorAsked ? !forwarded : ownMessage,lookup,participants,scheduledTurn);
+          const refusal=hit ? undefined : await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,author,ask,curatorAsked ? !forwarded : ownMessage,lookup,participants,scheduledTurn);
           if (refusal) return {exitCode:1,stderr:refusal};
           if (caller?.kind==="person" && target.chat<0 && relayTo!==undefined && !archive?.groupsOf(bot,relayTo).includes(target.chat))
             return {exitCode:1,stderr:"relay_needs_addressee_in_this_group: укажи группу, в которой состоит адресат"};
@@ -3540,8 +3637,8 @@ export default async function plugin(bb: BbPluginApi) {
           let handedBy:{chat:number;topic:number}|undefined;
           if ((named.turn || named.by) && !(target.chat===owner && caller && caller.kind!=="owner"))
             return {exitCode:2,stderr:"request_only_for_the_owner: --request и --asked-by — для вопроса владельцу из группы или лички человека; здесь напиши об этом в самом тексте"};
-          if (!caller && target.chat===owner && !opt.answer && ctx.threadId) {
-            const asked=(await bb.sdk.threads.events.list({threadId:ctx.threadId,order:"desc",limit:"30",types:["client/turn/requested"],signal:lifetime.signal}))
+          if (!caller && target.chat===owner && !opt.answer && threadId) {
+            const asked=(await bb.sdk.threads.events.list({threadId:threadId,order:"desc",limit:"30",types:["client/turn/requested"],signal:lifetime.signal}))
               .find(e=>e.type==="client/turn/requested" && e.data.initiator==="agent" && e.data.senderThreadId);
             const from=asked?.type==="client/turn/requested" && asked.data.senderThreadId ? await conversationOf(store,bb.sdk.threads,asked.data.senderThreadId,lifetime.signal) : undefined;
             if (from?.kind==="group") { handedBy={chat:from.chat,topic:from.topic ?? 0}; target={chat:from.chat,topic:from.topic ?? 0}; }
@@ -3551,15 +3648,21 @@ export default async function plugin(bb: BbPluginApi) {
           // П28: an ordinary thread of this BB writes to the owner: who it is, the text as sent.
           if (!caller && (target.chat===owner || handedBy) && !opt.answer && (opt.text || opt["text-file"])) {
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
-            const thread=await bb.sdk.threads.get({threadId:ctx.threadId}).catch(()=>undefined) as {title?:string;projectId?:string}|undefined;
+            const thread=await bb.sdk.threads.get({threadId:threadId}).catch(()=>undefined) as {title?:string;projectId?:string}|undefined;
             const project=thread?.projectId ? await bb.sdk.projects.get({projectId:thread.projectId}).catch(()=>undefined) as {name?:string}|undefined : undefined;
             const from=[thread?.title || "тред", project?.name].filter(Boolean).join(" · ");
             opt.text=`От: ${from}\n${ask ? cleanQuestion(body)+"\nОтветьте кнопкой или ответом на это сообщение." : body}`;
             delete opt["text-file"];
-            if (ask) ownerAsk={thread:ctx.threadId};
+            if (ask) ownerAsk={thread:threadId};
           }
           // A group's conversation reports to the owner (no question): text only, marked with the place, not too often.
-          if (target.chat===owner && caller?.kind==="group" && !ask && !opt.answer) {
+          if (hit && !ask) {
+            // Like a delivered result: in the owner's private chat it says which group it comes from.
+            if (target.chat===owner && caller?.kind==="group" && (opt.text || opt["text-file"])) {
+              const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
+              opt.text="Из "+scheduleDelivery.view([{channel:"telegram",chat:caller.chat,topic:caller.topic ?? 0}])[0].place+":\n\n"+body; delete opt["text-file"];
+            }
+          } else if (target.chat===owner && caller?.kind==="group" && !ask && !opt.answer) {
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
             const report=ownerReport(store,bot,caller,body,!!opt.file);
             if ("error" in report) return {exitCode:1,stderr:report.error};
@@ -3578,8 +3681,8 @@ export default async function plugin(bb: BbPluginApi) {
           // A group's or a person's conversation sends only files of its own folder (or received from Telegram):
           // never the owner's or another conversation's files.
           if (caller && caller.kind!=="owner") {
-            for (const path of new Set([...files,opt.file].filter((p):p is string=>!!p))) if (!await insideConversationFolder(ctx.threadId,path,caller))
-              return {exitCode:1,stderr:"file_outside_this_conversation: этот файл ("+path+") не из этого разговора. Скопируй его в "+await sendableDir(ctx.threadId)+" и сразу отправь оттуда той же командой."};
+            for (const path of new Set([...files,opt.file].filter((p):p is string=>!!p))) if (!await insideConversationFolder(threadId,path,caller))
+              return {exitCode:1,stderr:"file_outside_this_conversation: этот файл ("+path+") не из этого разговора. Скопируй его в "+await sendableDir(threadId)+" и сразу отправь оттуда той же командой."};
           }
           const text=opt["text-file"] ? await readFile(opt["text-file"],"utf8") : opt.text;
           let file:import("./outbound-message").OutboundFile|undefined;
@@ -3600,13 +3703,16 @@ export default async function plugin(bb: BbPluginApi) {
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
           }
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
-          const tg=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
+          const direct=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
+          // The owner's own chat gets no last message of a run without a record: nothing to count there.
+          if (hit && !(hit.own && caller?.kind==="owner")) command=scheduleDelivery.command(threadId,hit.run,hit.place,text ?? "");
+          const tg=command ? command.through(direct) : direct;
           // С56: a PDF as a reply to the scheme picture sent just before (its messageId from the first send).
           const explicitReply=opt["reply-to"] && /^\d+$/.test(opt["reply-to"]) ? Number(opt["reply-to"]) : undefined;
           const previousRelay=ask && ownerAsk && caller?.kind==="person" && target.chat===owner && !opt.answer && !file
-            ? ownerRelayForTurn(store,bot,ctx.threadId,turn) : undefined;
+            ? ownerRelayForTurn(store,bot,threadId,turn) : undefined;
           const linkedRelay=explicitReply===undefined || explicitReply===previousRelay ? previousRelay : undefined;
-          const replyTo=explicitReply ?? linkedRelay;
+          const replyTo=explicitReply ?? linkedRelay ?? hit?.place.replyTo;
           let remembered:string|undefined;
           if (ask && !caller && ownerAsk?.thread && !opt.answer) {
             const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "",{originThread:ownerAsk.thread,
@@ -3620,7 +3726,7 @@ export default async function plugin(bb: BbPluginApi) {
             const origin=caller.kind==="owner" ? {chat:owner,topic:0} : caller.kind==="group" ? {chat:caller.chat,topic:caller.topic ?? 0} : {chat:caller.subject,topic:0};
             const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "",{
               ...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),// A schedule's run asked somebody else: nobody waits for it in the owner's chat, the answer goes back to the run's thread.
-              ...((ownerThreadAsk || (caller.kind==="owner" && (scheduledTurn || othersAnswer))) && {originThread:ctx.threadId})});
+              ...((ownerThreadAsk || (caller.kind==="owner" && (scheduledTurn || othersAnswer))) && {originThread:threadId})});
             remembered=asked.id;
             // The answer will go under the request the agent named; without one it goes to the chat on its own.
             const source=named.turn;
@@ -3739,30 +3845,34 @@ export default async function plugin(bb: BbPluginApi) {
               if (target.chat===owner && caller?.kind==="group") waiting.mark(caller.chat,caller.topic ?? 0,"ask",messageId);
             } else if (text && !opt.answer) {
               const deliveredTurn=caller?.kind==="group" && caller.chat===target.chat && caller.topic===target.topic ? turn : undefined;
-              waiting.delivered(target.chat,target.topic,messageId,text,ctx.threadId,deliveredTurn);
+              waiting.delivered(target.chat,target.topic,messageId,text,threadId,deliveredTurn);
             }
           }
           if ((ownerAsk || topicAsk) && remembered && messageId && !unverified)
             rememberOwnerCard(store,bot,owner,{...target,message:messageId},remembered,
-              turn && linkedRelay ? {thread:ctx.threadId,turn,message:linkedRelay} : undefined);
+              turn && linkedRelay ? {thread:threadId,turn,message:linkedRelay} : undefined);
           if (actionButtons && actionToken && messageId) rememberActionButtons(store,{token:actionToken,botId:bot,ownerId:owner,chatId:target.chat,topicId:target.topic,messageId,buttons:actionButtons,text:text || opt.file || ""});
           if (turn && caller?.kind==="person" && opt.answer && target.chat===owner && target.topic===0 && !file && messageId && !unverified)
-            rememberOwnerRelay(store,bot,ctx.threadId,turn,messageId);
+            rememberOwnerRelay(store,bot,threadId,turn,messageId);
           if (opt.answer) closeAsk(store,bot,opt.answer);
           // A group conversation wrote into its own chat during the turn: the turn's final answer is not posted again.
           if (caller?.kind==="group" && caller.chat===target.chat && (caller.topic ?? 0)===target.topic && !ask && text?.trim()) {
-            const prev=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(ctx.threadId));
+            const prev=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(threadId));
             const same=prev && prev.chat===target.chat && prev.topic===target.topic;
-            store.put(sentInTurnKey(ctx.threadId),{chat:target.chat,topic:target.topic,at:Date.now(),
+            store.put(sentInTurnKey(threadId),{chat:target.chat,topic:target.topic,at:Date.now(),
               sent:[...(same ? (prev.sent ?? []).filter(x=>Date.now()-x.at<6*3600_000) : []),{t:sameWords(text),at:Date.now()}].slice(-10)});
           } else if (!ask && !opt.answer && (caller?.kind==="person" ? caller.subject===target.chat : caller?.kind==="owner" && target.chat===owner))
-            rememberOwnSend(store,ctx.threadId,target,text ?? "");
+            rememberOwnSend(store,threadId,target,text ?? "");
           const incomplete=mismatches.some(m=>m.incomplete);
           const note=mismatches.length ? mismatches.map(m=>m.note).join(". ")+". Не повторяй отправку автоматически."
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
           return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(note && {note}),...(remembered && {ask:remembered}),
+            ...(command && {schedule:"Это сообщение и есть итог запуска для этого места: последнее сообщение хода сюда не уйдёт. Есть что добавить — отправь этой же командой."}),
             ...(day && {firstToday:day.firstToday,localTime:day.localTime,todayNote:`До этой отправки: ${todayLine(day)}`})})};
         } catch (error) { return {exitCode:1,stderr:String((error as Error).message)}; }
+        finally { command?.done(); }
+        };
+        return sendTo();
       }
       if(argv[0]==="check-rights"){
         // С117 / С114: verify the bot's real Telegram rights (getChatMember) in connected groups.
@@ -4193,8 +4303,11 @@ export default async function plugin(bb: BbPluginApi) {
                 if (scheduleFull) lastScheduleFull=Date.now();
                 const scheduleOnly=scheduleFull ? undefined : new Set(scheduleDirty);
                 scheduleDirty.clear();
-                await deliverScheduledResults(store,bb.sdk,groupTransport,signal,
-                  ()=>ownerId()===owner && botId()===bot && !stateTransferBusy,scheduleOnly);
+                const same=()=>ownerId()===owner && botId()===bot && !stateTransferBusy;
+                // A chat that refuses its own result fails that pass; results with recorded places still go.
+                try { await deliverScheduledResults(store,bb.sdk,groupTransport,signal,same,scheduleOnly,scheduleDelivery); }
+                // Not awaited: a slow upload there must not hold the other chats.
+                finally { void scheduleDelivery.pump(signal,same).catch(error=>bb.log.warn("Schedule delivery: "+String(error?.message ?? error))); }
               } catch (error) { ingressError = safeError(error); }
             }
           } else {

@@ -2178,7 +2178,7 @@ test("distinct completed turns may send identical text even under the same Teleg
 
 for (const scenario of ["parent wait", "early acknowledgement", "another update", "reordered recovery",
     "cancelled delivery", "rejected delivery", "empty final", "interrupted turn", "premature claim", "no claim",
-    "another child turn", "part receipt recovery", "another project worker"]) {
+    "another child turn", "part receipt recovery", "another project worker", "broken claim"]) {
   test("delegated Telegram result: " + scenario, async () => {
     const f = fixture();
     try {
@@ -2249,7 +2249,8 @@ for (const scenario of ["parent wait", "early acknowledgement", "another update"
       const hasClaim = !early && scenario !== "no claim" && !foreign;
       ownerEvents.push(answer(ownerEvents.length+1,finalScope,
         (early ? "Work started" : scenario === "empty final" ? "" : "Coordinator wording") +
-        (hasClaim ? "\n<!-- bb-telegram-child-result:thr_worker:worker-turn -->" : ""),
+        (scenario === "broken claim" ? "\n<!-- bb-telegram-child-result:: -->" :
+          hasClaim ? "\n<!-- bb-telegram-child-result:thr_worker:worker-turn -->" : ""),
         early || scenario === "premature claim" ? 140 : 250));
       ownerEvents.push(complete(ownerEvents.length+1,finalScope,early ? 150 : 300,
         scenario === "interrupted turn" ? "interrupted" : "completed"));
@@ -2297,7 +2298,7 @@ for (const scenario of ["parent wait", "early acknowledgement", "another update"
       await bridge.observe(); await bridge.flush(); await bridge.observe();
       assert.ok(!f.sent.some(m => m.text === "Late duplicate wording"));
       assert.ok(f.sent.every(m => !m.text?.includes("bb-telegram-child-result")));
-      if (["parent wait", "reordered recovery", "part receipt recovery"].includes(scenario)) {
+      if (["parent wait", "reordered recovery", "part receipt recovery", "broken claim"].includes(scenario)) {
         assert.equal(reports().length,0);
         assert.equal(f.sent.filter(m => m.text === "Coordinator wording" && m.reply_parameters?.message_id === 1).length,1);
       } else {
@@ -3972,6 +3973,19 @@ for (const [name, final, expectA, expectB] of [
     if (expectA) assert.equal(texts.filter(t => t === expectA).length, 1, "the turn's own answer goes once");
     else assert.ok(!texts.some(t => t.includes("ответ A")), "A stays silent");
   } finally { f.cleanup(); }
+});
+
+for (const addressed of [true,false]) test("С147: a message in the owner's chat during a schedule's run "+(addressed ? "with an address waits its turn" : "without one joins it as before"), async () => {
+  const f=fixture();
+  try {
+    await f.bridge.handle(f.input("start"));
+    f.thread.status="active";
+    if (addressed) f.store.put("schedule:active:"+f.thread.id,{automation:"auto_a",at:Date.now(),turn:"S"});
+    await f.bridge.handle(f.input("Когда встреча?"));
+    const send=f.calls.filter(c=>c[0]==="send").at(-1)![1];
+    assert.equal(send.mode,addressed ? "queue-if-active" : "steer-if-active");
+    assert.equal(f.store.list("schedule:held:").length,addressed ? 1 : 0);
+  } finally { await f.bridge.dispose(); }
 });
 
 // The note about promised answers (server.ts, steerPromiseNote) joins a turn when another thread writes into it.

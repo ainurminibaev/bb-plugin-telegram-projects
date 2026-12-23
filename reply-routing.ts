@@ -21,14 +21,44 @@ const ownerResultInstructions = "\nIf your final answer includes the completed r
 
 export type ChildResult = {threadId: string; turnId: string};
 
+// Service markers of the bridge as an agent may really write them: numbers left empty, extra fields or spaces, in the
+// middle of a line, the comment never closed (23.12: «<!-- bb-telegram-child-result:: -->» stayed in the owner's message).
+const serviceComment = String.raw`<!--?(?:(?!--?>)[\s\S]){0,200}?\bbb-telegram-(?:(?!--?>)[^\n]|\n(?=[ \t]*[^\n]{0,200}--?>)){0,300}(?:--?>|(?=\n|$))`;
+const bareChildResult = String.raw`\bbb-telegram-child-result(?:(?:[ \t]*:[ \t]*[\w-]*){2,}|:[\w-]+)`;
+const serviceBracket = String.raw`\[[ \t]*(?:bb-telegram-|\/?[ \t]*telegram-answer\b)[^\]\n]*\]`;
+const serviceMarker = new RegExp([serviceComment, serviceBracket, bareChildResult].join("|"), "g");
+const markerAlone = new RegExp(`^[ \\t]*\`(?:${[serviceComment, serviceBracket, bareChildResult].join("|")})\`[ \\t]*$`);
+const mayHoldMarker = /bb-telegram-|telegram-answer/;
+
+/** The text outside code (fenced blocks and inline code) goes through `outside`; code stays exactly as written. */
+function outsideCode(text: string, outside: (part: string) => string) {
+  const code = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[`~]*[ \t]*$|$(?![\s\S]))|(`+)(?!`)[^\n]*?[^`\n]\2(?!`)/gm;
+  let result = "", from = 0;
+  for (const m of text.matchAll(code)) {
+    result += outside(text.slice(from, m.index)) + m[0];
+    from = m.index + m[0].length;
+  }
+  return result + outside(text.slice(from));
+}
+
+/**
+ * Which delegated results the text says it includes. `broken` — markers that do not name one exactly: the words left in
+ * each (a thread or a turn), maybe none. Markers inside code are examples, not claims.
+ */
 export function splitChildResultClaims(text: string) {
-  const claims: ChildResult[] = [];
-  const body = text.replace(/^<!-- bb-telegram-child-result:([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+) -->[ \t]*\r?$/gm,
-    (_, threadId: string, turnId: string) => {
-      claims.push({threadId, turnId});
-      return "";
-    });
-  return {body: body.trim(), claims};
+  const claims: ChildResult[] = [], broken: string[][] = [];
+  if (!text.includes("bb-telegram-child-result")) return {body: text.trim(), claims, broken};
+  outsideCode(text, part => {
+    for (const [marker] of part.matchAll(new RegExp(`${serviceComment}|${bareChildResult}`, "g"))) {
+      const at = marker.indexOf("bb-telegram-child-result");
+      if (at < 0) continue;
+      const fields = marker.slice(at + "bb-telegram-child-result".length).replace(/--?>$/, "").split(":").slice(1).map(f => f.trim());
+      if (fields.length === 2 && fields.every(f => /^[\w-]+$/.test(f))) claims.push({threadId: fields[0], turnId: fields[1]});
+      else broken.push(fields.filter(f => /^[\w-]+$/.test(f)));
+    }
+    return part;
+  });
+  return {body: stripTelegramMarkers(text).trim(), claims, broken};
 }
 
 // Telegram accepts both plain text and formatted replies. Keep the exact
@@ -58,8 +88,27 @@ export function busyAnswerText(text: string, label: string) {
   return bodies.length ? bodies.join("\n\n") : undefined;
 }
 
+/** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
 export function stripTelegramMarkers(text: string) {
-  return text.replace(/^[ \t]*(?:<!--[ \t]*bb-telegram-child-result:[\w-]+:[\w-]+[ \t]*-->|bb-telegram-child-result:[\w-]+:[\w-]+|\[bb-telegram-reply-route:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\])[ \t]*(?:\r?\n|$)/gm, "");
+  if (!mayHoldMarker.test(text)) return text;
+  // A marker put into inline code on a line of its own is still the marker, not an example.
+  const lines = text.split("\n");
+  let fence = "";
+  const kept = lines.filter(line => {
+    const mark = /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (mark) fence = !fence ? mark : mark[0] === fence[0] && mark.length >= fence.length ? "" : fence;
+    return !!fence || !!mark || !markerAlone.test(line.replace(/\r$/, ""));
+  }).join("\n");
+  return outsideCode(kept, part => {
+    const cut = "\u0000";
+    const marked = part.replace(serviceMarker, cut);
+    if (marked === part) return part;
+    return marked
+      .replace(/^[ \t]*(?:\u0000[ \t]*)+(?:\r?\n|$(?![\s\S]))/gm, "")   // a line of markers only goes whole
+      .replace(/[ \t]*(?:\u0000[ \t]*)+(?=\r?\n|$(?![\s\S]))/g, "")        // at the end of a line
+      .replace(/^(?:\u0000[ \t]*)+/gm, "")
+      .replace(/([ \t]*)(?:\u0000[ \t]*)+/g, (_, before: string) => before ? " " : "");
+  });
 }
 
 export function routeMarker(id:string, owner = false) {
@@ -236,6 +285,32 @@ export class ReplyRoutes {
     for (const child of claims)
       this.store.put(this.claimPrefix(parent, child) + JSON.stringify(turnId) + "]", final);
   }
+  /** A final that names its results by broken markers: which results it meant is worked out in `disposition`. */
+  claimBroken(parent: string, turnId: string, broken: readonly string[][], final: FinalClaim) {
+    if (broken.length) this.store.put("reply:broken-claim:" + JSON.stringify([parent, turnId]), {...final, broken});
+  }
+  /**
+   * Finals whose broken marker can only mean this result: half a marker names its thread or turn; markers with nothing
+   * left cover the waiting results when there are at least as many. Otherwise it is unclear which one was given, and the
+   * agent is asked: a result told twice is better than a lost one.
+   */
+  private brokenClaims(report: Report): FinalClaim[] {
+    const doneBefore = (r: ChildResult, at: number) => {
+      const o = this.store.get<Outcome>("reply:outcome:" + JSON.stringify([r.threadId, r.turnId]));
+      return o?.status === "completed" && o.completedAt !== undefined && o.completedAt <= at;
+    };
+    const parentPrefix = JSON.stringify([report.parent]).slice(0, -1) + ",";
+    return this.store.list<FinalClaim & {broken: string[][]}>("reply:broken-claim:" + parentPrefix).map(r => r.value).filter(final => {
+      if (final.writtenAt === undefined || !doneBefore(report, final.writtenAt)) return false;
+      const names = (r: ChildResult) => final.broken.some(b => b.includes(r.threadId) || b.includes(r.turnId));
+      if (names(report)) return true;
+      const waiting = [...this.store.list<Report>("reply:pending-child:" + parentPrefix),
+        ...this.store.list<Report & {state: string}>("reply:child-report:" + parentPrefix).filter(r => r.value.state === "reserved")]
+        .map(r => r.value).filter(r => this.sameTask(r.route, report.route) && doneBefore(r, final.writtenAt!) && !names(r) &&
+          !this.store.list<FinalClaim>(this.claimPrefix(r.parent, r)).some(({value}) => value.outboxKey === final.outboxKey));
+      return final.broken.filter(b => !b.length).length >= waiting.length;
+    });
+  }
   finalDelivered(outboxKey: string) {
     this.store.put("reply:final-delivered:" + outboxKey, true);
   }
@@ -243,7 +318,7 @@ export class ReplyRoutes {
     if (report.mixed) return;
     const outcome = this.store.get<Outcome>("reply:outcome:" + JSON.stringify([report.threadId, report.turnId]));
     let waiting = this.sameTask(activeRoute, report.route);
-    for (const {value} of this.store.list<FinalClaim>(this.claimPrefix(report.parent, report))) {
+    for (const value of [...this.store.list<FinalClaim>(this.claimPrefix(report.parent, report)).map(r => r.value), ...this.brokenClaims(report)]) {
       if (!this.sameTask(value.route, report.route)) continue;
       if (!value.native && (outcome?.status !== "completed" || outcome.completedAt === undefined ||
           value.writtenAt === undefined || value.writtenAt < outcome.completedAt)) continue;

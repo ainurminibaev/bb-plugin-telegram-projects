@@ -60,15 +60,18 @@ export const agentScheduleRecord = z.object({
  * schedule aimed at this thread is not this conversation's.
  */
 export async function automationInThread(sdk: Pick<BbPluginApi["sdk"],"threads"|"plugins">,
-  threadId: string, automationId: string, signal?: AbortSignal, movedFrom?: string) {
+  threadId: string, automationId: string, signal?: AbortSignal, movedFrom?: string, subthreads = false) {
   if (!automationIdPattern.test(automationId)) return undefined;
   try {
     const thread = await sdk.threads.get({threadId, signal});
+    // С147: a schedule may be aimed at the conversation's own subthread, when the caller asks for that too.
+    const mine = async (target: string) => target === threadId || (subthreads &&
+      (await sdk.threads.get({threadId: target, signal}).catch(() => undefined) as {parentThreadId?: string|null}|undefined)?.parentThreadId === threadId);
     for (const projectId of new Set([thread.projectId, movedFrom])) {
       if (!projectId) continue;
       const schedule = await sdk.plugins.callRpc({pluginId:"automations", method:"automations_get",
         input:{projectId, automationId}, outputSchema:agentScheduleRecord, signal}).catch(() => undefined);
-      if (schedule?.id === automationId && schedule.projectId === projectId && schedule.execution.targetThreadId === threadId) return schedule;
+      if (schedule?.id === automationId && schedule.projectId === projectId && await mine(schedule.execution.targetThreadId)) return schedule;
     }
     return undefined;
   } catch { return undefined; }
