@@ -27,7 +27,7 @@ import {rememberOwnSend,sameWords} from "./own-send";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
+import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -3153,8 +3153,8 @@ export default async function plugin(bb: BbPluginApi) {
         usage:"bb telegram-projects bind-schedule --automation <id> [(--here | --topic <id|name> | --chat <id|name> [--topic <id|name>] | --person <name|owner>) [--reply-to <message>] [--add] | --show [--run <run>]]"},
       {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
         usage:"bb telegram-projects intro"},
-      {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next) or, after «нет», what next",
-        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT)"},
+      {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next), after «нет» what next, or whom the work waits for (the outcome comes later)",
+        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]"},
       {name:"check-data-access", summary:"Check whether this turn of a chat with outsiders may use data (people with access only)",
         usage:"bb telegram-projects check-data-access"},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
@@ -3419,15 +3419,21 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (argv[0]==="ask-outcome") {
         // С137: the outcome of the work the owner allowed (or refused) with a button, under his question.
-        const bot=botId(),kinds={"--done":"done","--failed":"failed","--next":"next"} as const;
-        const kind=kinds[argv[1] as keyof typeof kinds],text=argv.slice(2).join(" ").trim();
-        if (!kind || !text) return {exitCode:2,stderr:"usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT)"};
+        const bot=botId(),kinds={"--done":"done","--failed":"failed","--next":"next","--waiting":"waiting"} as const;
+        const at=argv.indexOf("--ask"),askId=at>0?argv[at+1]:undefined,words=at>0?argv.filter((_,i)=>i!==at&&i!==at+1):argv;
+        const kind=kinds[words[1] as keyof typeof kinds],text=words.slice(2).join(" ").trim();
+        if (!kind || !text || at>0 && !askId) return {exitCode:2,stderr:"usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]"};
         if (stateTransferBusy || !bot || !ctx.threadId) return {exitCode:1,stderr:"ask_outcome_unavailable"};
-        const card=openCardOfThread(store,bot,ctx.threadId);
+        const card=openCardOfThread(store,bot,ctx.threadId,askId);
         if (!card) return {exitCode:1,stderr:"no_answered_question: в этом разговоре нет вопроса, на который ответили кнопкой и ещё ждут итога. Ответь просившему как обычно."};
         if (kind==="next" && card.answer==="да") return {exitCode:2,stderr:"answer_was_yes: ответили «да» — итог --done или --failed"};
+        const tg=(chat:number)=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot);
         try {
-          const line=await postOutcome(store,bot,chat=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot),card,kind,text);
+          if (kind==="waiting") {
+            const {line,posted}=await postWaiting(store,bot,tg,card,text);
+            return {exitCode:0,stdout:JSON.stringify({[posted?"posted":"already"]:line,ask:card.ask,note:`Вопрос остаётся открытым. Дождёшься — итог туда же: ask-outcome --done "…" --ask ${card.ask}`})};
+          }
+          const line=await postOutcome(store,bot,tg,card,kind,text);
           return {exitCode:0,stdout:JSON.stringify({posted:line,note:"Итог под вопросом. Человеку, который просил, ответь как обычно."})};
         } catch (error) { return {exitCode:1,stderr:"telegram_failed: "+String((error as Error).message).slice(0,200)}; }
       }

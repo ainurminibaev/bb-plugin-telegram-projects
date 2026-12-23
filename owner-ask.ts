@@ -223,7 +223,7 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
 /** С137: what the agent does with the outcome of a button answer (none for a text answer). */
 export function answerOutcomeLine(answer: string, via: "button" | "text") {
   return via !== "button" ? "" : answer === "да"
-    ? "Под вопросом у ответившего мост уже написал «Принято, делаю». Когда сделаешь — итог туда же: `bb telegram-projects ask-outcome --done \"что сделано\"`; не вышло — `--failed \"что не вышло, пробую иначе / что нужно от него\"`. Без итога мост сам напишет там «Не вышло: агент не сообщил итог»."
+    ? "Под вопросом у ответившего мост уже написал «Принято, делаю». Когда сделаешь — итог туда же: `bb telegram-projects ask-outcome --done \"что сделано\"`; не вышло — `--failed \"что не вышло, пробую иначе / что нужно от него\"`; дальше дело за другим человеком — `--waiting \"ответа Петра\"`, а итог потом. Без итога мост сам напишет там «Не вышло: агент не сообщил итог»."
     : answer === "нет" ? "Под вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: `bb telegram-projects ask-outcome --next \"другой путь или сообщу просившему\"`." : "";
 }
 
@@ -313,12 +313,17 @@ export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: A
  * «Не вышло: …» or, after «нет», what comes next. A «да» whose turn ended without an outcome gets the bridge's own line.
  */
 export type AnswerCard = {ask: string; chat: number; message: number; topic?: number; answer: "да" | "нет"; thread?: string;
-  at: number; outcome?: number};
-const CARD_DAYS = 2;
+  at: number; outcome?: number;
+  /** The work waits for a person or an event: said once under the question; the card stays open for the outcome. */
+  waiting?: {who: string; at: number; message?: number}};
+const CARD_DAYS = 2, WAITING_DAYS = 14;
+const cardAlive = (card: AnswerCard, now: number) =>
+  now - (card.waiting?.at ?? card.at) < (card.waiting && card.outcome === undefined ? WAITING_DAYS : CARD_DAYS) * 86400_000;
 const cardKey = (bot: number, ask: string) => `ask:card:${bot}:${ask}`;
 export const ACKNOWLEDGED = {да: "Принято, делаю.", нет: "Понял, не делаю."} as const;
 export const OUTCOME = {done: "Готово", failed: "Не вышло", next: "Дальше"} as const;
 export const NO_OUTCOME = "Не вышло: агент не сообщил итог. Спросите его там, где просили.";
+export const WAITED_OUT = "Прошло две недели, итога нет. Спросите агента там, где просили.";
 
 /** The conversation that asked and gets the answer as a turn. */
 export function askingThread(store: Store, ask: Ask) {
@@ -332,7 +337,7 @@ async function acknowledgeAnswer(store: Store, bot: number, ask: Ask, answer: st
   const topic = message.is_topic_message && Number.isSafeInteger(message.message_thread_id) ? message.message_thread_id as number : undefined;
   const now = Date.now();
   for (const {key, value} of store.list<AnswerCard>(`ask:card:${bot}:`))
-    if (!(now - value.at < CARD_DAYS * 86400_000)) store.del(key);
+    if (!cardAlive(value, now) && !(value.waiting && value.outcome === undefined)) store.del(key);   // a waited-out one is told by the sweep
   store.put(cardKey(bot, ask.id), {ask: ask.id, chat, message: id, ...(topic && {topic}), answer, thread: askingThread(store, ask), at: now} satisfies AnswerCard);
   await replyUnder(tg, {chat, message: id, topic}, ACKNOWLEDGED[answer]).catch(() => {});
 }
@@ -342,12 +347,12 @@ function replyUnder(tg: Telegram, card: {chat: number; message: number; topic?: 
     reply_parameters: {message_id: card.message, allow_sending_without_reply: true}, text});
 }
 
-/** The latest answered question of this conversation still without an outcome. */
-export function openCardOfThread(store: Store, bot: number, thread: string) {
+/** The latest answered question of this conversation still without an outcome; one that waits yields to one that does not. */
+export function openCardOfThread(store: Store, bot: number, thread: string, ask?: string) {
   const now = Date.now();
   return store.list<AnswerCard>(`ask:card:${bot}:`).map(r => r.value)
-    .filter(c => c.thread === thread && c.outcome === undefined && now - c.at < CARD_DAYS * 86400_000)
-    .sort((a, b) => b.at - a.at || b.message - a.message)[0];
+    .filter(c => c.thread === thread && c.outcome === undefined && cardAlive(c, now) && (!ask || c.ask === ask))
+    .sort((a, b) => Number(Boolean(a.waiting)) - Number(Boolean(b.waiting)) || b.at - a.at || b.message - a.message)[0];
 }
 
 /** The agent's outcome under the owner's question; the card is closed for further outcomes. */
@@ -360,6 +365,21 @@ export async function postOutcome(store: Store, bot: number, tg: (chat: number) 
   return line;
 }
 
+/** «Жду …» under the question: one line; waiting for someone else changes that line, waiting for the same one does nothing. */
+export async function postWaiting(store: Store, bot: number, tg: (chat: number) => Telegram, card: AnswerCard, text: string) {
+  const who = text.trim().replace(/^жду\s*[:—-]?\s*/iu, "").replace(/[.\s]+$/u, "").slice(0, 300);
+  const line = `Жду ${who}.`;
+  if (card.waiting?.who === who) return {line, posted: false};
+  let message = card.waiting?.message;
+  if (message) await tg(card.chat)("editMessageText", {chat_id: card.chat, message_id: message, text: line});
+  else {
+    const sent = await replyUnder(tg(card.chat), card, line) as {message_id?: number} | undefined;
+    message = Number.isSafeInteger(sent?.message_id) ? sent!.message_id : undefined;
+  }
+  store.put(cardKey(bot, card.ask), {...card, waiting: {who, at: Date.now(), ...(message && {message})}} satisfies AnswerCard);
+  return {line, posted: true};
+}
+
 /**
  * A «да» whose conversation has finished its turn after the answer, with nothing in its queue, and no outcome: the
  * bridge says so under the question, once. `idleAfter` tells whether the thread finished a turn after a moment and
@@ -368,8 +388,12 @@ export async function postOutcome(store: Store, bot: number, tg: (chat: number) 
 export async function sweepOutcomes(store: Store, bot: number, tg: (chat: number) => Telegram,
   idleAfter: (thread: string, since: number) => Promise<boolean>, now = Date.now()) {
   for (const {key, value: card} of store.list<AnswerCard>(`ask:card:${bot}:`)) {
-    if (!(now - card.at < CARD_DAYS * 86400_000)) { store.del(key); continue; }
-    if (card.outcome !== undefined || card.answer !== "да" || !card.thread || now - card.at < 60_000) continue;
+    if (!cardAlive(card, now)) {
+      store.del(key);
+      if (card.waiting && card.outcome === undefined) await replyUnder(tg(card.chat), card, WAITED_OUT).catch(() => {});
+      continue;
+    }
+    if (card.waiting || card.outcome !== undefined || card.answer !== "да" || !card.thread || now - card.at < 60_000) continue;
     if (!await idleAfter(card.thread, card.at).catch(() => false)) continue;
     store.put(key, {...card, outcome: now} satisfies AnswerCard);
     await replyUnder(tg(card.chat), card, NO_OUTCOME).catch(() => {});

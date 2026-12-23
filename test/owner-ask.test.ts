@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askedFor, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+import {askedFor, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
   acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
@@ -341,4 +341,35 @@ test("С137: without a named request the owner's answer is still an ordinary tur
   assert.equal(job.route.messageId, 0);
   assert.equal(answerOfUpdate(s as never, "g", job.route.updateId)?.by, OWNER, "the owner's word, as before");
   assert.equal(queueAnswerTurn(s as never, BOT, OWNER, {...ask, origin: {chat: -1009, topic: 0}}, text, {id: OWNER, name: "В"}), false);
+});
+
+test("the work waits for another person: one «Жду …» under the question, no «Не вышло», then the usual outcome", async () => {
+  const s = memory(), calls: any[] = [];
+  s.put("group:policy:-1001:68", {threadId: "thr_group", botId: BOT});
+  const tg = (async (method: string, body: any) => { calls.push([method, body.text, body.message_id]); return {message_id: 500}; }) as any;
+  const press = (id: string, message: number) => acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver: async () => true},
+    {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${id}`, message: {message_id: message, chat: {id: OWNER}}}});
+  const first = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, "Спросить Петра о смете?");
+  await press(first.id, 9);
+  const open = (ask?: string) => openCardOfThread(s as never, BOT, "thr_group", ask)!;
+  calls.length = 0;
+  assert.deepEqual(await postWaiting(s as never, BOT, () => tg, open(), "Жду ответа Петра."), {line: "Жду ответа Петра.", posted: true});
+  assert.deepEqual(await postWaiting(s as never, BOT, () => tg, open(), "ответа Петра"), {line: "Жду ответа Петра.", posted: false});
+  await postWaiting(s as never, BOT, () => tg, open(), "ответа Анны");
+  assert.deepEqual(calls, [["sendMessage", "Жду ответа Петра.", undefined], ["editMessageText", "Жду ответа Анны.", 500]]);
+  const day = 86400_000, now = Date.now(), idle = async () => true;
+  await sweepOutcomes(s as never, BOT, () => tg, idle, now + 10 * day);
+  assert.equal(calls.length, 2, "waiting is no failure, days later too");
+  // Another question answered meanwhile takes the outcome that names none; the waiting one is named by its id.
+  const second = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, "Перенести встречу?");
+  await press(second.id, 10);
+  assert.equal(open().ask, second.id); assert.equal(open(first.id).ask, first.id);
+  assert.equal(await postOutcome(s as never, BOT, () => tg, open(first.id), "done", "смета согласована"), "Готово: смета согласована");
+  assert.equal(open(first.id), undefined);
+  // Nobody came back for two weeks: the bridge says so once and forgets the question.
+  await postWaiting(s as never, BOT, () => tg, open(second.id), "Анну");
+  calls.length = 0;
+  await sweepOutcomes(s as never, BOT, () => tg, idle, now + 15 * day);
+  await sweepOutcomes(s as never, BOT, () => tg, idle, now + 16 * day);
+  assert.deepEqual(calls.map(c => c[1]), [WAITED_OUT]);
 });
