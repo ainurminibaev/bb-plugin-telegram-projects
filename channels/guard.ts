@@ -130,7 +130,7 @@ export function guardWatch(places: GuardPlaces = {}) {
   /** A folder that is not there is judged by the nearest one above it that is. */
   async function inClosed(folder: string) {
     let real = folder;
-    while (dirname(real) !== real && !await stat(real).then(() => true, () => false)) real = dirname(real);
+    while (dirname(real) !== real && !await lstat(real).then(() => true, () => false)) real = dirname(real);
     for (const script of scriptsOf([await registered(codexFile), await registered(claudeFile)])) {
       const root = script && await closedRoot(script);
       if (root && await within(root, real).catch(() => true)) return true;

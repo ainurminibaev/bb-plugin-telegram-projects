@@ -114,6 +114,8 @@ test("a conversation inside the closed folder waits, and such a folder for conve
     assert.equal(await a.check(a.folder), undefined); assert.equal(await a.check.folders(a.folder), undefined); for (const none of ["new", "wt/id/repo"]) assert.equal(await a.check.folders(join(a.dir, none)), undefined);
     for (const folder of [inner, a.installation]) assert.match(String(await a.check(folder)), /внутри закрытой папки владельца/);
     for (const folder of [inner, join(a.installation, "new"), join(a.installation, "wt/id/repo")]) assert.match(String(await a.check.folders(folder)), /внутри закрытой папки/);
+    const lost = join(a.dir, "lost"); symlinkSync(join(a.installation, "later"), lost);
+    for (const folder of [lost, join(lost, "wt/repo")]) for (const say of [await a.check(folder), await a.check.folders(folder)]) assert.match(String(say), /внутри закрытой папки/, folder);
     for (const wide of [a.dir, "/"]) { a.closes(wide); assert.equal(await a.check(), undefined); assert.match(String(await a.check(a.folder)), /внутри закрытой папки/, wide); }
   } finally { a.end(); }
 });
