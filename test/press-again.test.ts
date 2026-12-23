@@ -19,3 +19,31 @@ test("a second press on the same question reaches the agent after it answered th
     assert.match(asked[1], /Зелёный/);
   } finally { await b.close(); }
 });
+
+test("BB refuses the second press while the first is being answered: the answer to the first does not close it", async () => {
+  const b = await Bridge.open();
+  try {
+    b.start(); await b.pass(2000);
+    b.access(GROUP, {who: "access", data: "internal"});
+    b.agent = () => [{after: 1700, run: async () => { await b.cli("thr_group", "send", "--chat", "Стройка", "--text", "Какой цвет?", "--button", "Красный", "--button", "Зелёный"); }, tool: {type: "commandExecution"}}, {after: 1000, say: "NO_REPLY"}];
+    b.say(MIRA, "@bot спроси про цвет", {}, GROUP); await b.pass(25_000);
+    const asked: string[] = [];
+    b.agent = words => { asked.push(words); return [{after: 20_000, say: "Записал."}]; };
+    b.press(MIRA, "Красный", GROUP); await b.pass(8000); assert.equal(asked.length, 1);
+    b.refuse = words => asked.length === 1 && /Зелёный/.test(words) && b.threads.get("thr_group")!.status === "active";
+    b.press(MIRA, "Зелёный", GROUP); await b.pass(40_000); b.refuse = undefined; await b.pass(20 * 60_000);
+    assert.ok(asked.some((w, i) => i > 0 && /Зелёный/.test(w)), "the second press is lost: " + asked.length);
+  } finally { await b.close(); }
+});
+
+test("BB refuses an ordinary message while another is being answered: the bridge's own «⏳» line does not close it", async () => {
+  const b = await Bridge.open();
+  try {
+    b.start(); await b.pass(2000); const asked: string[] = [];
+    b.agent = words => { asked.push(words); return [{after: 20_000, say: "Записал."}]; };
+    b.say(MIRA, "@bot первое", {}, GROUP); await b.pass(8000);
+    b.refuse = words => asked.length === 1 && /второе/.test(words);
+    b.say(MIRA, "@bot второе", {}, GROUP); await b.pass(40_000); b.refuse = undefined; await b.pass(20 * 60_000);
+    assert.equal(asked.length, 2); assert.match(asked[1], /второе/);
+  } finally { await b.close(); }
+});

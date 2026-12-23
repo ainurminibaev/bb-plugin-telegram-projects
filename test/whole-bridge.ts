@@ -48,6 +48,8 @@ export class Bridge {
   /** What the agent does with a turn, by the words it was given. */
   agent: (words: string, thread: string) => Step[] = () => [{after: 3000, say: "Готово."}];
   fail: (method: string, body: any) => Failure | undefined = () => undefined;
+  /** BB does not take a message with these words now. */
+  refuse: ((words: string) => boolean) | undefined;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -252,6 +254,7 @@ export class Bridge {
         send: async (a: any) => {
           const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"};
           this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
+          if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
           if (!t.turn) return void await this.turn(t, a.input, from);
           if (!a.mode.startsWith("steer")) { t.queue.push({input: a.input, from}); return; }
           const request = `request-${++this.n}`;

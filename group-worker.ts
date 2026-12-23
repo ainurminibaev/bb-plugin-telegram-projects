@@ -379,14 +379,22 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
   const replies=(r:Asked)=>botMessagesAfter!(r.chatId,r.topicId,r.messageId).filter(m=>m.replyTo===r.messageId);
   // A press carries the number of the question, and what stood under the question before the press is no answer to it.
-  const own=(r:Asked,job:Job|undefined)=>r.click ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r);
+  const own=(r:Asked,job:Job|undefined)=>{
+    if (!r.click) return replies(r);
+    const later=replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore);
+    if (!later.length) return later;
+    // Neither is the answer to another press under the same question.
+    const others=new Set(store.list<{chatId?:number;messageId?:number;sentId?:number}>(`group:receipt:${botId}:`)
+      .filter(({key,value})=>value.chatId===r.chatId && value.messageId===r.messageId && !key.endsWith(":"+r.updateId)).map(({value})=>value.sentId));
+    return later.filter(m=>!others.has(m.message));
+  };
   const answered=(r:Asked)=>{
     try {
       // Only a real Telegram message can be answered already: what the bridge itself gives (a deferred task, a
       // subthread's result — a synthetic update) carries the original message's number and must still run.
       if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
       const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
-      return own(r,job).some(m=>m.message!==job?.voiceEchoId && !(job?.voiceFeedback && m.message===job.progressId));
+      return own(r,job).some(m=>m.message!==job?.voiceEchoId && m.message!==job?.progressId);   // the bot's own «⏳» line is no answer
     } catch {return false;}
   };
   // The bot replied to this message with something other than its own live «⏳» line.
