@@ -111,10 +111,10 @@ test("the closed folder is the owner's present one or one it lies in, a link to 
 test("a conversation inside the closed folder waits, and such a folder for conversations is named at once", async () => {
   const a = account(), inner = join(a.installation, "talks"); mkdirSync(inner);
   try {
-    assert.equal(await a.check(a.folder), undefined); assert.equal(await a.check.folders(a.folder), undefined); assert.equal(await a.check.folders(join(a.dir, "new")), undefined);
-    for (const folder of [inner, a.installation]) assert.match(String(await a.check(folder)), /лежит внутри закрытой папки владельца/);
-    for (const folder of [inner, join(a.installation, "new")]) assert.match(String(await a.check.folders(folder)), /лежит внутри закрытой/);
-    for (const wide of [a.dir, "/"]) { a.closes(wide); assert.equal(await a.check(), undefined); assert.match(String(await a.check(a.folder)), /лежит внутри закрытой/, wide); }
+    assert.equal(await a.check(a.folder), undefined); assert.equal(await a.check.folders(a.folder), undefined); for (const none of ["new", "wt/id/repo"]) assert.equal(await a.check.folders(join(a.dir, none)), undefined);
+    for (const folder of [inner, a.installation]) assert.match(String(await a.check(folder)), /внутри закрытой папки владельца/);
+    for (const folder of [inner, join(a.installation, "new"), join(a.installation, "wt/id/repo")]) assert.match(String(await a.check.folders(folder)), /внутри закрытой папки/);
+    for (const wide of [a.dir, "/"]) { a.closes(wide); assert.equal(await a.check(), undefined); assert.match(String(await a.check(a.folder)), /внутри закрытой папки/, wide); }
   } finally { a.end(); }
 });
 

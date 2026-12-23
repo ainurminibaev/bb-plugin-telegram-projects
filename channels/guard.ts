@@ -64,7 +64,7 @@ const closesOwner = async (script: string, installation: string) => {
   return !!root && await within(root, installation).catch(() => false);
 };
 /** The guard does not close a folder to a conversation that works inside it. */
-const INSIDE = "папка разговоров канала лежит внутри закрытой папки владельца: назови в folders папку вне её";
+const INSIDE = "разговор канала работает внутри закрытой папки владельца, там она от него не закрыта: папка разговоров (folders) и папки подтредов должны быть вне её";
 /** BB may neither answer nor fail: a check that waits for it for ever would stop nobody. */
 const inTime = <T>(asked: Promise<T> | undefined, ms: number) => new Promise<T | undefined>((resolve, reject) => {
   const timer = setTimeout(() => reject(Error("bb_did_not_answer")), ms);
@@ -127,9 +127,10 @@ export function guardWatch(places: GuardPlaces = {}) {
       .flatMap(g => g.hooks ?? []).map(h => String(h?.command).trim()).filter(c => c.includes("guest-thread-guard.py"));
   }
   const scriptsOf = (commands: (string[] | "off")[]) => [...new Set(commands.flatMap(c => c === "off" ? [] : c))].map(command => SCRIPT.exec(command)?.[1]);
-  /** A folder that is not there yet is judged by the one it will be made in. */
+  /** A folder that is not there is judged by the nearest one above it that is. */
   async function inClosed(folder: string) {
-    const real = await stat(folder).then(() => folder, () => dirname(folder));
+    let real = folder;
+    while (dirname(real) !== real && !await stat(real).then(() => true, () => false)) real = dirname(real);
     for (const script of scriptsOf([await registered(codexFile), await registered(claudeFile)])) {
       const root = script && await closedRoot(script);
       if (root && await within(root, real).catch(() => true)) return true;
