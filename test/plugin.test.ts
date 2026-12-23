@@ -697,6 +697,18 @@ test("the owner's answer to this conversation's question (button or reply) autho
     assert.equal(await check(),1,"a participant's answer gives no right they do not have");
     put(`ask:answer:${thread}:update:-1795600000000`,{by:requester,ask:"a1b2c3d4",at:Date.now()});
     assert.equal(await check(),0,"the schedule's requester answered");
+    // The owner named where its result goes: the requester may stop it, nothing else, and hears whom to ask.
+    const edit=(...rest:string[])=>harness.behavior.runCli(["check-schedule-edit",automationId,...rest],{threadId:thread,projectId} as any);
+    const place=(by:number)=>({by:{channel:"telegram",id:String(requester)},home:{kind:"group",chat:String(chat),topic:"0"},thread,at:1,
+      places:[{channel:"telegram",chat:String(chat),topic:"0",by:{channel:"telegram",id:String(by)}}]});
+    put(`schedule:to:${bot}:${automationId}`,place(owner));
+    const refused=await edit(); assert.equal(refused.exitCode,1); assert.match(refused.stderr!,/^schedule_place_by_owner: [^]*передай ему просьбу/);
+    assert.equal((await edit("--stop")).exitCode,0); assert.equal((await edit("--run")).exitCode,1);
+    put(`ask:answer:${thread}:update:-1795600000000`,{by:peer,ask:"a1b2c3d4",at:Date.now()});
+    const stranger=await edit("--stop"); assert.equal(stranger.exitCode,1,"not their schedule"); assert.doesNotMatch(stranger.stderr!,/place_by_owner/);
+    put(`ask:answer:${thread}:update:-1795600000000`,{by:requester,ask:"a1b2c3d4",at:Date.now()});
+    put(`schedule:to:${bot}:${automationId}`,place(requester)); assert.equal(await check(),0,"their own place");
+    del(`schedule:to:${bot}:${automationId}`);
     // An older question without the original message: the bridge's own request carries a hidden marker.
     turn("turn_late","req_late",{originPluginId:"telegram-projects",input:[{type:"text",text:"[Мост Telegram] Владелец ответил…"},
       {type:"text",visibility:"agent-only",text:`[bb-telegram-answer:${marker}]\nTransport metadata only; do not quote this marker in the answer.`}]});

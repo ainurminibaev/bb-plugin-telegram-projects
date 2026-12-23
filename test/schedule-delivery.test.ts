@@ -562,11 +562,13 @@ test("a long result repeated as the last message is not kept as something else",
   const f=fixture(), long="Раздел отчёта, цифры и выводы. ".repeat(300); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
   await f.cmd("a",{chat:OTHER},long); f.end("a",long); await f.pass(); assert.equal(f.show().places[0].unsentText,undefined);
 });
-test("the requester names a place anew: the owner's stays, their own is replaced; the owner replaces all",async()=>{
+test("the owner named a place: the requester changes no place and is told whom to ask; the owner replaces all",async()=>{
   const b=binder(); people(b.f.store,MIRA); b.f.store.put(scheduleRequesterKey(BOT,"t",AUTO),MIRA); b.schedule.createdAt=5; b.f.to([{chat:GROUP,topic:7}]);
   await b.bind("--chat","Отчёты","--add"); b.c.turn={id:"now",at:10,requester:MIRA};
-  await b.bind("--here"); assert.deepEqual(b.address().places.map((p:any)=>p.chat),[String(OTHER),String(GROUP)]);
-  assert.equal(placedByOthers(b.f.store,BOT,AUTO,MIRA),true); assert.equal(b.address().by.id,String(MIRA));
+  const before=JSON.stringify(b.address());
+  for (const keys of [["--here"],["--here","--add"],["--chat","Отчёты"]]) {
+    const r=await b.bind(...keys); assert.equal(r.exitCode,1); assert.match(r.stderr!,/^schedule_place_by_owner: [^]*владелец[^]*bb automation pause/); }
+  assert.equal(JSON.stringify(b.address()),before);
   b.c.turn={id:"now",at:10,requester:OWNER}; await b.bind("--here"); assert.equal(b.address().places.length,1);
 });
 test("binding a subthread's schedule without a place says that its last message goes nowhere",async()=>{
@@ -594,11 +596,6 @@ test("a restart while Telegram answered a command: another command that is refus
     assert.equal(f.sent.filter((p:any)=>p.chat_id===OTHER).length,1,String(refused)); assert.equal(f.show().state,"unknown");
   }
 });
-test("the requester names the owner's own place: it stays the owner's",async()=>{
-  const b=binder(); people(b.f.store,MIRA); b.f.store.put(scheduleRequesterKey(BOT,"t",AUTO),MIRA); b.schedule.createdAt=5; b.f.to([{chat:GROUP,topic:7}]);
-  await b.bind("--chat","Отчёты","--add"); b.c.turn={id:"now",at:10,requester:MIRA};
-  for (const keys of [["--chat","Отчёты"],["--chat","Отчёты","--add"],["--here"]]) { await b.bind(...keys); assert.equal(placedByOthers(b.f.store,BOT,AUTO,MIRA),true,keys.join(" ")); }
-});
 test("a message of a turn without a schedule that may have arrived is not repeated; the owner is told",async()=>{
   const f=fixture(); f.d.doubt("t","x",{chat:GROUP,topic:7},"Подтред закончил"); await f.pass(); await f.pass();
   assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/Сообщение дошло не везде[^]*Подтред закончил/);
@@ -607,4 +604,13 @@ test("--show in a turn without a person: the words only for this schedule's own 
   const b=binder(); b.f.to([{chat:MIRA}]); await b.f.pass(); await b.f.run("a","Личный отчёт"); b.c.turn=undefined;
   const other=(await b.bind("--show")).stdout!; assert.doesNotMatch(other,/Личный отчёт/); assert.equal(JSON.parse(other).runs[0].places[0].state,"delivered");
   b.c.runOf=async(id:string)=>id===AUTO; assert.match((await b.bind("--show")).stdout!,/Личный отчёт/);
+});
+test("words written to a person's private chat are not quoted to the owner",async()=>{
+  const f=fixture(); f.d.doubt("t","x",{chat:MIRA,topic:0},"Мира, ваш личный результат"); await f.pass();
+  assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/могло дойти/); assert.doesNotMatch(f.sent[0].text,/личный результат|Начало сообщения/);
+});
+test("a doubt in a turn that a schedule joined keeps the record of its run",async()=>{
+  const f=fixture(); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Командой");
+  f.d.doubt("t","a",{chat:GROUP,topic:7},"Итог"); await f.pass();
+  const run=f.d.show(AUTO)!.runs[0] as any; assert.equal(run.run,"a"); assert.deepEqual(run.places.map((p:any)=>[p.chat,p.state]).sort(),[[GROUP,"unknown"],[OTHER,"delivered"]].sort());
 });

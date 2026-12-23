@@ -67,21 +67,20 @@ export function scheduleAddress(store:Store,bot:number,automation:string):Schedu
 }
 
 export function recordAddress(store:Store,bot:number,automation:string,
-  args:{by:number;home:Conversation;thread:string;place?:Place;add?:boolean;owner?:number},now=Date.now()):ScheduleAddress {
+  args:{by:number;home:Conversation;thread:string;place?:Place;add?:boolean},now=Date.now()):ScheduleAddress {
   const before=scheduleAddress(store,bot,automation);
-  // Naming a place anew replaces one's own; what the owner named stays until the owner changes it.
-  const kept=(before?.places ?? []).filter(p=>args.add || (args.owner!==undefined && args.by!==args.owner && p.by===args.owner));
-  // The owner's place named again by someone else is still the owner's.
-  const held=args.owner!==undefined && args.by!==args.owner && args.place ? kept.find(p=>p.by===args.owner && samePlace(p,args.place!)) : undefined;
-  const places=args.place ? held ? kept : [...kept.filter(p=>!samePlace(p,args.place!)),{...args.place,by:args.by}] : [];
-  const row:ScheduleAddress={by:(args.add || kept.length ? before?.by : undefined) ?? args.by,home:args.home,thread:args.thread,places,at:now};
+  const kept=args.add ? before?.places ?? [] : [];
+  const places=args.place ? [...kept.filter(p=>!samePlace(p,args.place!)),{...args.place,by:args.by}] : [];
+  const row:ScheduleAddress={by:(args.add ? before?.by : undefined) ?? args.by,home:args.home,thread:args.thread,places,at:now};
   store.put(addressKey(bot,automation),storeAddress(row));
   return row;
 }
-/** Someone else (the owner) named one of its places: then this person may not change what is posted there. */
+/** Someone else (the owner) named one of its places: then this person may stop it, but not change its task or places. */
 export function placedByOthers(store:Store,bot:number,automation:string,person:number) {
   return !!store.get<StoredAddress>(addressKey(bot,automation))?.places.some(p=>p.by?.id!==String(person));
 }
+export const ownerPlaceRefusal=(owner:string)=>`schedule_place_by_owner: место этого расписания назвал владелец (${owner}), поэтому задание, время и место меняет `+
+  "только он: передай ему просьбу. Остановить своё расписание человек может: bb automation pause <id>.";
 /** Who asked for a schedule of this thread, as written with its place. */
 export function requesterOfAddress(store:Store,bot:number,thread:string,automation:string):number|undefined {
   const row=scheduleAddress(store,bot,automation);
@@ -622,6 +621,8 @@ export class ScheduleDelivery {
   /** A message of a turn without a schedule that may have arrived: not repeated, the owner is told once. */
   doubt(thread:string,turn:string,place:{chat:number;topic:number},text:string) {
     const bot=this.d.bot(), at=this.now(); if (!bot) return;
+    // A schedule joined this turn: its run already has a record.
+    if (this.run(bot,thread,turn)) return this.own(thread,turn,place,{state:"unknown",text});
     this.save(bot,{automation:"",thread,turn,at,ended:at,saved:at,text:text.slice(0,TEXT_HEAD),
       outs:[{channel:"telegram",...place,state:"unknown",step:0,tries:0,messageIds:[],at}]});
   }
@@ -729,7 +730,9 @@ export class ScheduleDelivery {
         const lines=fresh.map(o=>`— ${this.d.placeName(o)}: `+(o.state==="unknown"
           ? "Telegram не ответил, сообщение могло дойти. Проверьте чат, сам я его не повторю."
           : (o.messageIds.length ? "ушла только часть: " : "не отправлено: ")+(o.reason ?? "ошибка")+"."));
-        run.notice=this.noticeTo(address,owner,failed,`${run.automation ? `Результат расписания${await this.named(run.automation,run.thread)} дошёл` : "Сообщение дошло"} не везде.\n${lines.join("\n")}\nНачало сообщения: «${begins}»`);
+        run.notice=this.noticeTo(address,owner,failed,`${run.automation ? `Результат расписания${await this.named(run.automation,run.thread)} дошёл` : "Сообщение дошло"} не везде.\n${lines.join("\n")}`);
+        // Words written to a person are not quoted to anyone else.
+        if (!failed.some(o=>o.chat>0 && o.chat!==run.notice!.to)) run.notice.text+=`\nНачало сообщения: «${begins}»`;
       }
       this.patchAddress(bot,run.automation,row=>({...row,places:row.places.map(p=>{
         const out=run.outs.find(o=>samePlace(o,{chat:currentGroup(this.s,p.chat),topic:p.topic}));
@@ -798,7 +801,7 @@ export class ScheduleDelivery {
         const overall=!r.ended ? "running" as const : r.state==="failed" || !r.outs.length ? r.state : undefined;
         const listed:(Place&Partial<Out>)[]=[...r.outs,...(address?.places ?? []).filter(p=>(!r.ended || r.state || !r.outs.length) && !r.outs.some(o=>samePlace(o,p)))];
         const places=listed.map(o=>({...view(o),state:o.state ?? (r.ended ? r.state : "running") ?? "no_place",
-          messageIds:o.messageIds ?? [],...(o.command && {sentByRun:true}),...(texts && o.text && {text:o.text}),...(o.unsent && {unsentText:texts ? r.unsent : "есть, виден в запуске этого расписания"}),...(o.at && {at:new Date(o.at).toISOString()}),...(o.reason && {reason:o.reason})}));
+          messageIds:o.messageIds ?? [],...(o.command && {sentByRun:true}),...(texts && o.text && {text:o.text}),...(o.unsent && (texts ? {unsentText:r.unsent} : {unsent:true})),...(o.at && {at:new Date(o.at).toISOString()}),...(o.reason && {reason:o.reason})}));
         return {run:r.turn,at:new Date(r.at).toISOString(),state:overall ?? rank.find(s=>places.some(p=>p.state===s)) ?? "silent",
           ...(r.reason && {reason:r.reason}),...(texts && {text:r.text ?? ""}),places};
       });

@@ -74,7 +74,7 @@ import {sendHelp} from "./send-help";
 import {absoluteArtifactLinks,localArtifacts} from "./telegram-ux";
 import {forumName} from "./forum-defaults";
 import {statSync} from "node:fs";
-import {requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,type Place} from "./schedule-delivery";
+import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
 import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
@@ -3158,7 +3158,7 @@ export default async function plugin(bb: BbPluginApi) {
       {name:"check-data-access", summary:"Check whether this turn of a chat with outsiders may use data (people with access only)",
         usage:"bb telegram-projects check-data-access"},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
-        usage:"bb telegram-projects check-schedule-edit <id>"},
+        usage:"bb telegram-projects check-schedule-edit <id> [--stop]"},
       {
         name: "sync",
         summary: "Sync now",
@@ -3440,7 +3440,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (argv[0]==="check-schedule-edit") {
         const denied={exitCode:1,stderr:"schedule_edit_requester_required"};
         const owner=ownerId(),bot=botId(),{threadId}=ctx;
-        if (stateTransferBusy || !threadId || !owner || !bot || argv.length!==2 || !automationIdPattern.test(argv[1])) return denied;
+        if (stateTransferBusy || !threadId || !owner || !bot || !(argv.length===2 || (argv.length===3 && argv[2]==="--stop")) || !automationIdPattern.test(argv[1])) return denied;
         const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
         const caller=conversationOfThread(store,threadId);
         if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return denied;
@@ -3453,8 +3453,11 @@ export default async function plugin(bb: BbPluginApi) {
         const people=answer ? answerTurnPeople(threadId,started.id,answer.by)
           : sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
         // Do not let a second participant borrow the original requester's authority in a mixed turn.
-        const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id) && !placedByOthers(store,bot,argv[1],id)));
-        return allowed ? {exitCode:0} : denied;
+        const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id)));
+        if (!allowed) return denied;
+        // The owner named its place: the one who asked may stop it, the task is changed by the owner.
+        return argv[2]==="--stop" || people.every(id=>id===owner || !placedByOthers(store,bot,argv[1],id)) ? {exitCode:0}
+          : {exitCode:1,stderr:ownerPlaceRefusal(personName(store,bot,owner))};
       }
       if(argv[0]==="bind-schedule"){
         // Д4: remember the verified Telegram requester of a schedule created during this turn (never accepts user ID from args).

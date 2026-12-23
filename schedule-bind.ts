@@ -2,7 +2,7 @@ import type {Conversation} from "./archive-access";
 import {currentGroup} from "./group-migration";
 import type {Store} from "./model";
 import {scheduleRequesterRefusal} from "./legacy-group-schedules";
-import {recordAddress,recordRefusedPlace,scheduleAddress,type Place,type Right,type ScheduleDelivery} from "./schedule-delivery";
+import {ownerPlaceRefusal,personName,placedByOthers,recordAddress,recordRefusedPlace,scheduleAddress,type Place,type Right,type ScheduleDelivery} from "./schedule-delivery";
 import {automationIdPattern} from "./schedule-requester";
 import {findGroup,findPerson,findTopic,recordScheduleRequester,scheduleRequesterForEdit,scheduleRequesterKey} from "./send-command";
 
@@ -85,6 +85,7 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   const recorded=schedule && requesters(store,bot,automation);
   if (!schedule || !(created || (named && (by===owner || (!!recorded?.length && recorded.every(v=>v===by))))))
     return refusal("schedule_must_be_created_in_this_turn_and_target_this_thread");
+  if (named && by!==owner && placedByOthers(store,bot,automation,by)) return refusal(ownerPlaceRefusal(personName(store,bot,owner)));
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");
   const target=schedule.execution.targetThreadId;
   const bound=store.get<number>(scheduleRequesterKey(bot,target,automation));
@@ -106,7 +107,7 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   const right=await c.right(from,place);
   if (right.reason || right.retry) return refused(right.reason ?? "не удалось проверить права, повтори команду");
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");
-  const row=recordAddress(store,bot,automation,{...from,place,add:args.add,owner});
+  const row=recordAddress(store,bot,automation,{...from,place,add:args.add});
   return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,places:c.delivery.view(row.places)})};
 }
 
