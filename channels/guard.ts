@@ -1,7 +1,7 @@
 import {execFile, spawn} from "node:child_process";
 import {lstat, readFile, readlink, realpath, rename, stat, symlink, writeFile} from "node:fs/promises";
 import {homedir} from "node:os";
-import {join} from "node:path";
+import {dirname, isAbsolute, join} from "node:path";
 
 /**
  * Why a conversation of another channel than Telegram must not run here, in words for people; nothing — it may.
@@ -18,6 +18,7 @@ export type Guard = (folder?: string) => Promise<string | undefined>;
 /** Not found out: no turn begins, but a running one is not stopped for one failure to ask. */
 export const UNSURE = "не удалось проверить защиту разговоров с гостями";
 const MISSING = "не установлена защита разговоров с гостями (guest-thread-guard): её ставит setup.py платформы";
+const NOT_CLOSED = "папка владельца не закрыта для разговоров канала: запусти setup.py channel-folders платформы";
 const NO_OWNER = "папка владельца не известна: его личка в Telegram ещё не привязана к проекту, без неё настройки папки разговора не проверить";
 const RECHECK_MS = 10 * 60_000, SCRIPT = /^python3 (\/.*guest-thread-guard\.py)$/;
 type Hooks = {disableAllHooks?: unknown; hooks?: {PreToolUse?: {matcher?: unknown; hooks?: {command?: unknown}[]}[]}};
@@ -45,6 +46,11 @@ function codexHooks(codex: string, codexHome: string, cwds: string[], timeoutMs 
     say({id: 1, method: "initialize", params: {clientInfo: {name: "telegram-projects", version: "1"}}});
   });
 }
+/** The guard's own settings, next to it; setup.py channel-folders names there the owner's folder, closed to a channel. */
+const settingsOf = (script: string) => join(dirname(script), "guest-thread-guard.json");
+const closesOwner = async (script: string) => {
+  try { const root = JSON.parse(await readFile(settingsOf(script), "utf8"))?.channelPrivateRoot; return typeof root === "string" && isAbsolute(root); } catch { return false; }
+};
 /** An older guard answers something else or nothing; one that was not started or did not manage in time has said nothing yet. */
 const knowsChannels = (script: string, timeout: number) => new Promise<boolean>((resolve, reject) => {
   execFile("python3", [script, "--channels"], {timeout}, (error, out) =>
@@ -105,7 +111,7 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
   /** Every file the answer rests on; a link is marked by what it leads to and by itself. */
   async function mark(folder: string) {
     const scripts = scriptsOf([await registered(codexFile), await registered(claudeFile)]).filter(s => s !== undefined);
-    const files = [codexFile, join(codexHome, "config.toml"), claudeFile, localFile, ...scripts, ...folder ? [".claude", ".codex", ".vallis-conversation.json", ...FOLDER_FILES].map(rel => join(folder, rel)) : []];
+    const files = [codexFile, join(codexHome, "config.toml"), claudeFile, localFile, ...scripts, ...scripts.map(settingsOf), ...folder ? [".claude", ".codex", ".vallis-conversation.json", ...FOLDER_FILES].map(rel => join(folder, rel)) : []];
     const line = (s: {ino: number; size: number; mtimeMs: number; ctimeMs: number}) => `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
     return (await Promise.all(files.map(async path => `${path}:${await stat(path).then(line, () => "-")}:${await lstat(path).then(s => s.isSymbolicLink() ? line(s) : "", () => "-")}`))).join("\n");
   }
@@ -114,6 +120,7 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
     if (claude === "off" || local === "off") return "у Claude Code отключены проверки (disableAllHooks), и защита разговоров с гостями не работает";
     if (codex === "off" || !codex.length || !claude.length) return MISSING;
     for (const script of scriptsOf([codex, claude])) if (!script || !await knowsChannels(script, places.answerMs ?? 10_000)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
+    for (const script of scriptsOf([codex, claude])) if (!await closesOwner(script!)) return NOT_CLOSED;
     if (folder) {
       const installation = await places.installation?.();
       if (!installation) return NO_OWNER;

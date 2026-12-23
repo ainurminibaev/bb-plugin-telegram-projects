@@ -27,6 +27,8 @@ const wrong: Record<string, [(a: ReturnType<typeof account>) => void, RegExp]> =
   "only one of the two agents has it": [a => a.codexFile({}), /не установлена/],
   "a file cannot be read": [a => writeFileSync(join(a.codexHome, "hooks.json"), "{"), /не установлена/],
   "it is older than the channels": [a => a.knows(false), /обнови платформу/],
+  "the owner's folder is not closed to a channel": [a => writeFileSync(join(a.dir, "guest-thread-guard.json"), '{"privateRoot": "/w"}'), /channel-folders/],
+  "the guard has no settings": [a => rmSync(join(a.dir, "guest-thread-guard.json")), /channel-folders/],
   "it is not there": [a => rmSync(a.script), /обнови платформу/],
 };
 for (const [name, [spoil, words]] of Object.entries(wrong)) test("not good: " + name + "; seen at once after a good answer", async () => {

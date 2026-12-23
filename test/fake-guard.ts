@@ -4,6 +4,7 @@ import {delimiter, join} from "node:path";
 /** An account with the platform's guard, and a Codex that says of its hooks what the test wants; Codex is found by PATH. */
 export function fakeGuard(dir: string) {
   const script = join(dir, "guest-thread-guard.py"), home = join(dir, "home"), bin = join(dir, "bin"), said = join(dir, "codex-says.json");
+  writeFileSync(join(dir, "guest-thread-guard.json"), JSON.stringify({channelPrivateRoot: join(dir, "installation")}));
   const codexHome = join(home, ".codex"), claudeHome = join(home, ".claude");
   for (const d of [codexHome, claudeHome, bin]) mkdirSync(d, {recursive: true});
   let writes = 0;
