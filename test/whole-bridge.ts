@@ -4,6 +4,8 @@
 import {mock} from "node:test";
 import {existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
+import childProcess from "node:child_process";
+import {syncBuiltinESMExports} from "node:module";
 import {join} from "node:path";
 import {createFakePluginHost} from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
@@ -15,6 +17,23 @@ const START = Date.UTC(2026, 11, 23, 9, 0, 0);
 /** Calls that only ask; they are no behaviour anybody sees. */
 const READS = new Set(["getMe", "getUpdates", "getChat", "getChatMember", "getChatAdministrators", "getChatMemberCount", "getForumTopicIconStickers",
   "setMyCommands", "setMyDescription", "setMyShortDescription", "setChatMenuButton"]);
+
+/**
+ * No program of this machine may be started from the bench: some of them are paid for, some talk to people. The bridge
+ * may swallow the refusal, so it is remembered and fails the test at its end.
+ */
+let bench: {dir: string; started: string[]} | undefined;
+const stop = (file: unknown) => {
+  if (!bench || String(file).startsWith(bench.dir + "/")) return;
+  bench.started.push(String(file)); throw Error("a real program in the bench: " + file);
+};
+const spawns = (childProcess as any).ChildProcess.prototype, spawnReal = spawns.spawn;
+spawns.spawn = function (options: any) { stop(options.file); return spawnReal.call(this, options); };
+for (const name of ["spawnSync", "execFileSync", "execSync"] as const) {
+  const real = (childProcess as any)[name];
+  (childProcess as any)[name] = (file: string, ...rest: unknown[]) => { stop(file); return real(file, ...rest); };
+}
+syncBuiltinESMExports();
 
 export type Step = {after?: number; say?: string; tool?: Record<string, unknown>; ask?: any; end?: "completed" | "failed" | "interrupted"; run?: () => unknown};
 type Thread = {id: string; projectId: string; title: string; status: string; events: any[]; seq: number; queue: any[]; turn?: string; parentThreadId?: string};
@@ -43,6 +62,7 @@ export class Bridge {
     // Nothing of this machine takes part: no programs, no home folder, no settings of a bot that works here.
     for (const name of Object.keys(process.env)) if (/^(BB_|CODEX_|CLAUDE)/.test(name)) delete process.env[name];
     process.env.HOME = b.dir;
+    bench = {dir: b.dir, started: []};
     b.program("bb", "exit 1"); b.program("decide", "cat > /dev/null; exit 1");
     mock.timers.enable({apis: ["setTimeout", "setInterval", "Date"], now: START});
     b.host = createFakePluginHost({pluginId: "telegram-projects", settings: {enabled: true, chatEnabled: true, botToken: BOT + ":fixture", appUrl: "https://bb.example",
@@ -89,8 +109,10 @@ export class Bridge {
   async stop() { for (const s of this.services) s.controller.abort(); this.poll?.(); await this.pass(300); this.services = []; }
   async restart() { await this.stop(); this.host = await this.host.harness.lifecycle.reload(plugin as any) as any; this.start(); }
   async close() {
-    await this.stop(); await this.host.harness.lifecycle.dispose();
+    const started = bench?.started ?? [];
+    await this.stop(); await this.host.harness.lifecycle.dispose(); bench = undefined;
     globalThis.fetch = this.fetch; mock.timers.reset(); for (const name of Object.keys(process.env)) if (!(name in this.env)) delete process.env[name]; Object.assign(process.env, this.env); rmSync(this.dir, {recursive: true, force: true});
+    if (started.length) throw Error("the bench tried to start real programs: " + [...new Set(started)].join(", "));
   }
   async cli(thread: string, ...argv: string[]) {
     this.commands++;

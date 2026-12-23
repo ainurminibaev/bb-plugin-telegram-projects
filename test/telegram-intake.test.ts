@@ -43,3 +43,10 @@ test("a subthread of any depth belongs to its conversation; a circle is an error
   assert.deepEqual(await conversationOf(store, threads, "t30"), {kind: "owner"});
   await assert.rejects(conversationOf(store, threads, "ring"), /thread_origin_unknown/);
 });
+
+test("the bench itself: a real program is refused and fails the test even when the bridge says nothing", async () => {
+  const b = await Bridge.open({decideCommand: "vallis-decide"});
+  b.start(); await b.pass(2000); b.say(OWNER, "привет"); await b.pass(15_000);
+  assert.ok(said(b, OWNER).includes("Готово."));   // the bridge went on as if nothing had happened
+  await assert.rejects(b.close(), /tried to start real programs: vallis-decide/);
+});
