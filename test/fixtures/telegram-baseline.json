@@ -4113,12 +4113,18 @@
      "startedAt": "<ms>",
      "taskId": "<id2>",
      "guest": false,
+     "token": "<id1>",
      "cursor": 4,
      "submittedAt": "<ms>",
+     "turnSeen": {
+      "turn": "turn1",
+      "at": "<ms>"
+     },
      "started": true,
      "agentLine": "Готово.",
      "turnId": "turn1",
      "answer": "Готово.",
+     "answerSeq": 3,
      "part": 0
     }
    ],
@@ -4822,7 +4828,8 @@
      "createdAt": "<ms>",
      "expiresAt": "<ms>",
      "kind": "group",
-     "lastDeliveredWords": "ответ на срочное."
+     "lastDeliveredWords": "ответ на срочное.",
+     "lastDeliveredAt": "<ms>"
     }
    ],
    [

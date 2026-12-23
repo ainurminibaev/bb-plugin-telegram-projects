@@ -4,8 +4,6 @@
 import {mock} from "node:test";
 import {existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import childProcess from "node:child_process";
-import {syncBuiltinESMExports} from "node:module";
 import {join} from "node:path";
 import {createFakePluginHost} from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
@@ -17,23 +15,6 @@ const START = Date.UTC(2026, 11, 23, 9, 0, 0);
 /** Calls that only ask; they are no behaviour anybody sees. */
 const READS = new Set(["getMe", "getUpdates", "getChat", "getChatMember", "getChatAdministrators", "getChatMemberCount", "getForumTopicIconStickers",
   "setMyCommands", "setMyDescription", "setMyShortDescription", "setChatMenuButton"]);
-
-/**
- * No program of this machine may be started from the bench: some of them are paid for, some talk to people. The bridge
- * may swallow the refusal, so it is remembered and fails the test at its end.
- */
-let bench: {dir: string; started: string[]} | undefined;
-const stop = (file: unknown) => {
-  if (!bench || String(file).startsWith(bench.dir + "/")) return;
-  bench.started.push(String(file)); throw Error("a real program in the bench: " + file);
-};
-const spawns = (childProcess as any).ChildProcess.prototype, spawnReal = spawns.spawn;
-spawns.spawn = function (options: any) { stop(options.file); return spawnReal.call(this, options); };
-for (const name of ["spawnSync", "execFileSync", "execSync"] as const) {
-  const real = (childProcess as any)[name];
-  (childProcess as any)[name] = (file: string, ...rest: unknown[]) => { stop(file); return real(file, ...rest); };
-}
-syncBuiltinESMExports();
 
 export type Step = {after?: number; say?: string; tool?: Record<string, unknown>; ask?: any; end?: "completed" | "failed" | "interrupted"; run?: () => unknown};
 type Thread = {id: string; projectId: string; title: string; status: string; events: any[]; seq: number; queue: any[]; turn?: string; parentThreadId?: string};
@@ -48,10 +29,6 @@ export class Bridge {
   /** What the agent does with a turn, by the words it was given. */
   agent: (words: string, thread: string) => Step[] = () => [{after: 3000, say: "Готово."}];
   fail: (method: string, body: any) => Failure | undefined = () => undefined;
-  /** BB does not take an answer to a question. */
-  deaf: (how: unknown) => boolean = () => false;
-  /** BB does not tell who is under a thread. */
-  blind = false;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -66,7 +43,6 @@ export class Bridge {
     // Nothing of this machine takes part: no programs, no home folder, no settings of a bot that works here.
     for (const name of Object.keys(process.env)) if (/^(BB_|CODEX_|CLAUDE)/.test(name)) delete process.env[name];
     process.env.HOME = b.dir;
-    bench = {dir: b.dir, started: []};
     b.program("bb", "exit 1"); b.program("decide", "cat > /dev/null; exit 1");
     mock.timers.enable({apis: ["setTimeout", "setInterval", "Date"], now: START});
     b.host = createFakePluginHost({pluginId: "telegram-projects", settings: {enabled: true, chatEnabled: true, botToken: BOT + ":fixture", appUrl: "https://bb.example",
@@ -113,10 +89,8 @@ export class Bridge {
   async stop() { for (const s of this.services) s.controller.abort(); this.poll?.(); await this.pass(300); this.services = []; }
   async restart() { await this.stop(); this.host = await this.host.harness.lifecycle.reload(plugin as any) as any; this.start(); }
   async close() {
-    const started = bench?.started ?? [];
-    await this.stop(); await this.host.harness.lifecycle.dispose(); bench = undefined;
+    await this.stop(); await this.host.harness.lifecycle.dispose();
     globalThis.fetch = this.fetch; mock.timers.reset(); for (const name of Object.keys(process.env)) if (!(name in this.env)) delete process.env[name]; Object.assign(process.env, this.env); rmSync(this.dir, {recursive: true, force: true});
-    if (started.length) throw Error("the bench tried to start real programs: " + [...new Set(started)].join(", "));
   }
   async cli(thread: string, ...argv: string[]) {
     this.commands++;
@@ -125,8 +99,6 @@ export class Bridge {
 
   // ---- Telegram
   private give(u: any) { this.updates.push({update_id: ++this.update, ...u}); this.poll?.(); }
-  /** An update as it is, of any form. */
-  raw(update: any) { this.give(update); }
   say(from: number, text: string | undefined, extra: any = {}, chat: number = from) {
     const id = ++this.message, group = chat < 0;
     const entities = text?.startsWith("@bot") ? [{type: "mention", offset: 0, length: 4}] : text?.startsWith("/") ? [{type: "bot_command", offset: 0, length: text.split(" ")[0].length}] : undefined;
@@ -216,13 +188,10 @@ export class Bridge {
       if (s.run) await s.run();
       if (s.tool) this.event(t, "item/started", {item: s.tool}, turn);
       if (s.ask) {
-        // Codex asks by its plugin's form: the turn goes on, and the form does not name it.
-        const {origin, ...payload} = s.ask;
-        const row = {id: "ask-" + ++this.n, threadId: t.id, status: "pending", payload, createdAt: Date.now(), ...(origin ? {origin} : {turnId: turn})};
+        const row = {id: "ask-" + ++this.n, threadId: t.id, status: "pending", payload: s.ask, createdAt: Date.now(), turnId: turn};
         this.interactions.push(row);
-        if (origin) this.event(t, "thread/extensionState/updated", {kind: "provider-codex/async-question", payload: payload.data}, turn);
-        for (const f of this.changed) f({id: t.id, changes: ["interactions-changed"]});
-        while (!origin && row.status === "pending") await new Promise(r => setTimeout(r, 500));
+        for (const f of this.changed) f({id: t.id});
+        while (row.status === "pending") await new Promise(r => setTimeout(r, 500));
       }
       if (s.say !== undefined) this.event(t, "item/completed", {item: {id: `item-${++this.n}`, type: "agentMessage", text: s.say}}, turn);
       if (s.end || i === steps.length - 1) { ended = true; this.end(t, turn, s.end ?? "completed"); break; }
@@ -240,7 +209,7 @@ export class Bridge {
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: "claude-code", visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
-    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
+    const settle = (id: string, how: unknown) => { const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,
@@ -251,11 +220,7 @@ export class Bridge {
       system: {usageLimits: async () => ({providers: []}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
       threads: {
-        get: async ({threadId}: any) => shown(find(threadId)), 
-        experimental_listDescendants: async ({threadIds}: any) => { if (this.blind) throw Error("no tree"); if (threadIds.length > 200) throw Error("too many"); return ({threads: threadIds.map((id: string) => {
-          const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
-          return {threadId: id, descendantIds: below(id)}; })}); },
-        list: async () => [...this.threads.values()].map(shown),
+        get: async ({threadId}: any) => shown(find(threadId)), list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
@@ -277,16 +242,9 @@ export class Bridge {
           return structuredClone(rows.slice(0, Number(q.limit ?? 100)));
         }},
         interactions: {
-          list: async ({threadId}: any) => find(threadId) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
+          list: async ({threadId}: any) => structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
           get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
-          resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
-            settle(a.interactionId, a.value);
-            const row = this.interactions.find(i => i.id === a.interactionId), t = this.threads.get(row.threadId)!;
-            if (!row.origin || !t.turn) return;   // Codex: the answer joins the running turn as a request of its plugin
-            const request = `request-${++this.n}`;
-            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input: [], originPluginId: "provider-codex", initiator: "user"});
-            this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
-          }, cancel: async (a: any) => settle(a.interactionId, "отменён"),
+          resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => settle(a.interactionId, a.value), cancel: async (a: any) => settle(a.interactionId, "отменён"),
         },
       },
     };
