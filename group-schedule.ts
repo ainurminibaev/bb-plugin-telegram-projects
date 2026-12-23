@@ -4,7 +4,7 @@ import type {Store,Telegram} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
-import {sendFormattedText} from "./outbound-message";
+import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import type {ScheduleDelivery} from "./schedule-delivery";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
@@ -14,6 +14,8 @@ type Run={turnId?:string;text?:string;automation?:string};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
+/** What is already posted of a long result whose next part was refused. */
+const partKey=(threadId:string,turnId:string)=>`group:schedule-part:${threadId}:${turnId}`;
 
 export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["sdk"],"threads">,
   transport:(chatId:number)=>Telegram,signal:AbortSignal,allowed:()=>boolean,only?:ReadonlySet<string>,delivery?:ScheduleDelivery) {
@@ -125,15 +127,19 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
             store.put(sentKey(threadId,turnId),Date.now());
             const tg=transport(policy.chatId);
             try {
-              const ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text});
+              const ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text,
+                posted:store.get(partKey(threadId,turnId))});
+              store.del(partKey(threadId,turnId));
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
             } catch (error) {
               // It may have arrived: not repeated, and the one who asked is told.
-              if (delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown")
+              if (delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown") {
+                store.del(partKey(threadId,turnId));
                 automation ? delivery.own(threadId,turnId,place,{state:"unknown",text}) : delivery.doubt(threadId,turnId,place,text);
-              else {
-              // Not delivered: the next pass reads this turn again and retries.
+              } else {
+              // Not delivered: the next pass reads this turn again and continues from the part that did not go.
+              if (error instanceof TextPartFailure && error.index) store.put(partKey(threadId,turnId),{parts:error.index,ids:error.ids});
               store.del(sentKey(threadId,turnId));
               if (automation) delivery?.own(threadId,turnId,place,{state:"waiting",reason:"отправка не удалась, повторяю",text});
               throw error;

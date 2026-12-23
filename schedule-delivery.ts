@@ -610,7 +610,7 @@ export class ScheduleDelivery {
     const out:Out={channel:"telegram",...place,state,step:0,tries:0,messageIds,at:this.now(),...(reason && {reason})};
     // The next pass of the reader repeats a send that failed: nothing for this class to send.
     const wrote=run.outs.filter(o=>o.command), served=wrote.some(o=>samePlace(o,place));
-    const row:ScheduleRun={...run,ended:run.ended ?? this.now(),outs:served ? wrote : [...wrote,out],
+    const row:ScheduleRun={...run,ended:run.ended ?? this.now(),outs:served && state!=="unknown" ? wrote : [...wrote,out],
       ...(served && state==="failed" && {state}),...(text && {text:text.slice(0,TEXT_HEAD)})};
     // A doubt is told by the next pass (tell); everything else is only kept.
     if (state==="unknown") this.save(bot,{...row,saved:row.saved ?? this.now()});

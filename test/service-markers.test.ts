@@ -80,4 +80,8 @@ test("a broken marker: the result it can only mean is not asked for again; what 
 test("NO_REPLY with invisible characters around it is silence; NO_REPLY among words is not",()=>{
   for (const word of ["NO_REPLY","NO_REPLY&ZeroWidthSpace;","\u200bNO_REPLY\u200b\n","NO_REPLY&#8203;","\ufeffNO_REPLY"]) assert.equal(stripTelegramMarkers(word),"NO_REPLY",JSON.stringify(word));
   for (const text of ["Я ответил NO_REPLY","NO_REPLY.","`NO_REPLY`","NO_REPLY\nИтог: 5"]) assert.equal(stripTelegramMarkers(text),text);
+  // The bridge cleans every outgoing text with it: long runs of any of these characters take no time.
+  const started=performance.now();
+  for (const run of ["\ufeff"," ","\u200b","\n","&ZeroWidthSpace;"]) for (const text of [run.repeat(5000)+"Итог","NO_REPLY"+run.repeat(5000)+"Итог"]) assert.match(stripTelegramMarkers(text),/Итог$/);
+  assert.ok(performance.now()-started<2000);
 });

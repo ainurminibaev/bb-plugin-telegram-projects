@@ -89,8 +89,9 @@ export function busyAnswerText(text: string, label: string) {
 }
 
 /** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
-/** The agreed word for «say nothing» with only invisible characters around it (seen 23.12: `NO_REPLY&ZeroWidthSpace;`). */
-const silentWord = /^(?:\s|[\u200b-\u200d\u2060\ufeff]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*NO_REPLY(?:\s|[\u200b-\u200d\u2060\ufeff]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*$/;
+/** The agreed word for «say nothing» with only invisible characters around it (seen 23.12: `NO_REPLY&ZeroWidthSpace;`).
+ *  The alternatives must not overlap (`\s` already holds U+FEFF): a character that matches twice doubles the time. */
+const silentWord = /^(?:[\s\u200b-\u200d\u2060]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*NO_REPLY(?:[\s\u200b-\u200d\u2060]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*$/;
 
 export function stripTelegramMarkers(text: string) {
   if (silentWord.test(text)) return "NO_REPLY";

@@ -55,7 +55,8 @@ const sameConversation=(store:Store,a:Conversation,b:Conversation)=>a.kind===b.k
 
 /** Who is recorded as the one who asked for this schedule: with its place and with its permission. */
 const requesters=(store:Store,bot:number,automation:string)=>
-  [scheduleAddress(store,bot,automation)?.by,scheduleRequesterForEdit(store,bot,automation)].filter(v=>v!==undefined);
+  // The place's own record names the owner once they replaced it, so it is used only when the permission record is lost.
+  [scheduleRequesterForEdit(store,bot,automation) ?? scheduleAddress(store,bot,automation)?.by].filter(v=>v!==undefined);
 
 export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCode:number;stdout?:string;stderr?:string}> {
   const args=parseBindArgs(argv);

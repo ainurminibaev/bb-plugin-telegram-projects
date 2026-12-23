@@ -269,7 +269,7 @@ export async function editFormatted(tg:Telegram,args:{chatId:number;messageId:nu
 }
 
 export class TextPartFailure extends Error {
-  constructor(readonly outcome:"unknown"|"rejected", index:number, ids:number[], cause:unknown) {
+  constructor(readonly outcome:"unknown"|"rejected", readonly index:number, readonly ids:number[], cause:unknown) {
     const accepted=index ? `Ушли части 1–${index} (подтверждённые номера: ${ids.join(", ") || "нет"}). ` : "";
     const next=outcome==="unknown"
       ? `Не повторяй: часть ${index+1} могла дойти. Проверь сообщения в чате.`
@@ -282,10 +282,13 @@ export class TextPartFailure extends Error {
  * Agent text to a group or a person: the same formatting as the owner's private chat (bold, italic, lists, code, links).
  * A part Telegram rejects as formatting goes as plain words. Returns the sent message IDs in order.
  */
-export async function sendFormattedText(tg:Telegram,args:{chatId:number;topicId:number;replyTo?:number;markdown:string;replyMarkup?:Record<string,unknown>}&ReceiptChecks) {
-  const ids:number[]=[];
+export async function sendFormattedText(tg:Telegram,args:{chatId:number;topicId:number;replyTo?:number;markdown:string;replyMarkup?:Record<string,unknown>;
+  /** Parts of the same text that an earlier attempt has already posted. */
+  posted?:{parts:number;ids:number[]}}&ReceiptChecks) {
+  const ids:number[]=[...args.posted?.ids ?? []];
   const parts=renderTelegramParts(cleanAssistantText(args.markdown).trim());
   for (const [index,part] of parts.entries()) {
+    if (index<(args.posted?.parts ?? 0)) continue;
     // Buttons go under the last part only.
     const target={chatId:args.chatId,topicId:args.topicId,onTextMismatch:args.onTextMismatch,replyTo:index===0 ? args.replyTo : undefined,...(index===parts.length-1 && args.replyMarkup && {replyMarkup:args.replyMarkup})};
     try {

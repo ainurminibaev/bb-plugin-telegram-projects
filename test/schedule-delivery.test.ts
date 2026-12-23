@@ -614,3 +614,21 @@ test("a doubt in a turn that a schedule joined keeps the record of its run",asyn
   f.d.doubt("t","a",{chat:GROUP,topic:7},"Итог"); await f.pass();
   const run=f.d.show(AUTO)!.runs[0] as any; assert.equal(run.run,"a"); assert.deepEqual(run.places.map((p:any)=>[p.chat,p.state]).sort(),[[GROUP,"unknown"],[OTHER,"delivered"]].sort());
 });
+test("without a record: a long result whose next part did not go continues from that part",async()=>{
+  const f=fixture(), long=["а","б","в"].map(c=>(c+" ").repeat(1900).trim()).join("\n\n"); await f.pass(); let left=2;
+  f.fail=(m:string)=>m==="sendMessage" && f.sent.length===1 && left-->0 ? new TelegramFailure("telegram_network",30,true,undefined,true) : undefined;
+  f.start("a"); f.end("a",long); for (let i=0;i<4;i++) await f.pass().catch(()=>{});
+  const firsts=f.sent.map((p:any)=>String(p.text).trim()[0]); assert.equal(new Set(firsts).size,firsts.length,"each part once"); assert.equal(firsts.join(""),"абв");
+  assert.equal(f.show().state,"delivered"); assert.equal(f.show().places[0].messageIds.length,3);
+  assert.equal(f.store.list("group:schedule-part:").length,0);
+});
+test("the owner names the place instead of the requester's: the requester hears whom to ask and still sees what was sent",async()=>{
+  const b=binder(); people(b.f.store,MIRA); b.f.store.put(scheduleRequesterKey(BOT,"t",AUTO),MIRA); b.schedule.createdAt=5; b.f.to([{chat:GROUP,topic:7}]);
+  await b.bind("--chat","Отчёты"); b.c.turn={id:"now",at:10,requester:MIRA};
+  assert.match((await b.bind("--here")).stderr!,/^schedule_place_by_owner/); assert.equal((await b.bind("--show")).exitCode,0);
+});
+test("a doubt about the last message is told even when the run had written there by command",async()=>{
+  const f=fixture(); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:GROUP,topic:7},"Командой");
+  f.d.doubt("t","a",{chat:GROUP,topic:7},"Итог"); await f.pass(); await f.pass();
+  const told=f.sent.filter((p:any)=>/могло дойти/.test(p.text ?? "")); assert.equal(told.length,1); assert.match(told[0].text,/Итог/);
+});
