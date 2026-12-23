@@ -153,6 +153,7 @@ async function tell(ctx: ConsentContext, c: Asked) {
       done();
     });
     await interactions.cancel(target).catch(() => {});
+    if (c.state === "closed") await refresh(ctx, c);
   } catch {
     // BB does not take it. The question stays ours until it is gone: after twenty tries it is withdrawn, then once a minute.
     if (++c.tries >= 20) {
@@ -189,7 +190,7 @@ async function show(ctx: ConsentContext, c: Asked) {
     // The message may be there all the same (the connection broke after it): an answer given to it stays.
     if ((ctx.store.get<Asked>(key(c.interactionId)) ?? c).state !== "sending") return;
     if (!lasting(e) && now - c.at < SHOW_MS) {   // tried again later, not sooner than Telegram allows
-      c.nextAt = now + (e instanceof TelegramFailure && /429/.test(e.code) ? e.retryAfter * 1000 : 0);
+      c.nextAt = now + (e instanceof TelegramFailure ? e.retryAfter * 1000 : 0);
       ctx.store.put(key(c.interactionId), c); return;
     }
     await refuse(ctx, c, "Вопрос не показан: Telegram его не принял. Напиши вопрос обычным сообщением и закончи ход.");
@@ -249,7 +250,7 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   return show(ctx, c);
 }
 
-/** One pass: shows new questions and requests, tells BB what was decided, closes what nobody answered. */
+/** One pass: shows new questions and requests, tells BB what was decided, closes what nobody answered. False: not every place was seen. */
 export async function watchConsents(ctx: ConsentContext) {
   const now = ctx.now ?? Date.now, places = new Map<string, GroupTopicPolicy>();
   for (const { value } of ctx.store.list<GroupTopicPolicy>("group:policy:"))
@@ -259,17 +260,22 @@ export async function watchConsents(ctx: ConsentContext) {
     ctx.store.del(key(c.interactionId)); if (c.card) ctx.store.del(messageKey(c.card));
   }
   // С72: only threads where a turn of a place runs, something was asked or BB told of a change.
-  if (ctx.everywhere && places.size) {
-    for (const id of places.keys()) noticeAsked(ctx.store, id);
-    const trees = await ctx.sdk.threads.experimental_listDescendants({ threadIds: [...places.keys()], signal: ctx.signal });
-    for (const tree of trees.threads) for (const id of tree.descendantIds) noticeAsked(ctx.store, id);
+  let swept = true;
+  if (ctx.everywhere) {
+    const all = [...places.keys()];
+    for (const id of all) noticeAsked(ctx.store, id);
+    // BB takes no more than 200 at once. Not read — the pass goes on with what is known, the next one asks again.
+    for (let n = 0; n < all.length && swept; n += 200) try {
+      const trees = await ctx.sdk.threads.experimental_listDescendants({ threadIds: all.slice(n, n + 200), includeHidden: true, signal: ctx.signal });
+      for (const tree of trees.threads) for (const id of tree.descendantIds) noticeAsked(ctx.store, id);
+    } catch { swept = false; }
   }
   const look = new Set<string>();
   for (const { value: j } of ctx.store.list<Job>(`group:in:${ctx.bot}:`)) if (j.state === "submitted" && j.ownerId === ctx.owner) look.add(j.route.threadId);
   for (const { key: k } of ctx.store.list(NOTICED)) look.add(k.slice(NOTICED.length));
   for (const c of rows()) if (!c.told && c.state !== "closed") look.add(c.threadId);
   for (const threadId of look) {
-    if (ctx.signal?.aborted) return;
+    if (ctx.signal?.aborted) return false;
     // Taken off before BB is read: a sign that comes meanwhile is a new one. Put back when anything is left to do.
     const noticed = ctx.store.get(NOTICED + threadId) !== undefined;
     ctx.store.del(NOTICED + threadId);
@@ -301,6 +307,7 @@ export async function watchConsents(ctx: ConsentContext) {
       }
     } catch { if (noticed) noticeAsked(ctx.store, threadId); /* BB did not answer: the next pass looks again */ }
   }
+  return swept;
 }
 
 async function decide(ctx: ConsentContext, c: Asked, answer: Omit<Answer, "by" | "name">, from: any) {

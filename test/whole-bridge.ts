@@ -50,6 +50,8 @@ export class Bridge {
   fail: (method: string, body: any) => Failure | undefined = () => undefined;
   /** BB does not take an answer to a question. */
   deaf: (how: unknown) => boolean = () => false;
+  /** BB does not tell who is under a thread. */
+  blind = false;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -250,9 +252,9 @@ export class Bridge {
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
       threads: {
         get: async ({threadId}: any) => shown(find(threadId)), 
-        experimental_listDescendants: async ({threadIds}: any) => ({threads: threadIds.map((id: string) => {
+        experimental_listDescendants: async ({threadIds}: any) => { if (this.blind) throw Error("no tree"); if (threadIds.length > 200) throw Error("too many"); return ({threads: threadIds.map((id: string) => {
           const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
-          return {threadId: id, descendantIds: below(id)}; })}),
+          return {threadId: id, descendantIds: below(id)}; })}); },
         list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});

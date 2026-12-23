@@ -4437,7 +4437,7 @@ export default async function plugin(bb: BbPluginApi) {
         while (!signal.aborted) {
           const cfg = await settings.get();
           if (cfg.enabled && cfg.chatEnabled && botId() && ownerId() && !stateTransferBusy)
-            await watchConsents({ ...consentContext(signal), everywhere }).then(() => { everywhere = false; }).catch(() => {});
+            await watchConsents({ ...consentContext(signal), everywhere }).then((seen) => { if (seen) everywhere = false; }).catch(() => {});
           await pause(4000);
         }
       } finally { unsubscribe(); }

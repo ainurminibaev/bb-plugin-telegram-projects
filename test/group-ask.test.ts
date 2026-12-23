@@ -164,7 +164,11 @@ test("a subthread's permission asked while the bridge was off is found after the
     await b.stop();
     b.thread("child", {parentThreadId: "thr_group"});
     b.interactions.push({id: "ask-child", threadId: "child", status: "pending", payload: command, createdAt: Date.now()});
+    b.blind = true;   // BB does not tell the subthreads: the places themselves are served all the same
+    b.interactions.push({id: "ask-place", threadId: "thr_group", status: "pending", payload: colour, createdAt: Date.now()});
     b.start(); await b.pass(8000);
+    assert.equal(question(b).length, 1); assert.equal(chat(b, OWNER).filter(m => /Нужно разрешение/.test(m.text ?? "")).length, 0);
+    b.blind = false; await b.pass(8000);
     assert.equal(chat(b, OWNER).filter(m => /Нужно разрешение/.test(m.text ?? "")).length, 1);
   } finally { await b.close(); }
 });
@@ -183,7 +187,7 @@ test("the owner sees everything he allows, or that not all of it is shown", asyn
 });
 
 test("Telegram asks to wait, or breaks off after taking the question: one question, one answer", async () => {
-  for (const failure of [{code: 429, retry: 20}, "network"] as const) {
+  for (const failure of [{code: 429, retry: 20}, "network"] as const) {   // after a break the next try waits half a minute
     const b = await Bridge.open();
     try {
       let left = 1;
