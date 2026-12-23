@@ -49,10 +49,11 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
   const last=store.get<number>(key);
   if (last!==undefined && now-last<86400_000) return;
   const title=store.get<{title?:string}>(`visibility:${bot}:group:${r.chatId}`)?.title ?? String(r.chatId);
+  const messenger=store.channel?.title ?? "Telegram";
   const text=code==="files"
     ? `В «${title}» у меня нет права отправлять файлы и фото: ответ${r.senderName ? " для "+r.senderName : ""} ушёл текстом, без вложений. Нужно право на медиа (настройки группы → Разрешения или права администратора).`
-    : `Не могу ответить в «${title}»: ${code==="telegram_rights" ? "Telegram не даёт мне писать там — нужно право отправлять сообщения (настройки группы → Разрешения или права администратора)"
-      : "Telegram отказал: меня там нет или мне запрещено писать"}. Сообщение${r.senderName ? " от "+r.senderName : ""} осталось без ответа.`;
+    : `Не могу ответить в «${title}»: ${code==="telegram_rights" ? messenger+" не даёт мне писать там — нужно право отправлять сообщения (настройки группы → Разрешения или права администратора)"
+      : messenger+" отказал: меня там нет или мне запрещено писать"}. Сообщение${r.senderName ? " от "+r.senderName : ""} осталось без ответа.`;
   for (const to of [...curators(store).filter(id=>id!==owner),owner]) {
     // Marked only once it reached someone: a line nobody got is tried again with the next refusal.
     try { await transport(to)("sendMessage",{chat_id:to,text}); store.put(key,now); return; } catch { /* the next one */ }

@@ -1,5 +1,5 @@
 import { newThreadEnvironment } from "./thread-environment";
-import {homedir} from "node:os";
+import {homedir,tmpdir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
 import {ensureConversationProject,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
@@ -25,6 +25,10 @@ import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOu
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
+import {ChannelHost,readChannelSettings,scopedEntries} from "./channels/host";
+import type {ChannelPort} from "./channels/port";
+import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
+import {scopedStore} from "./channels/scope";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
@@ -112,6 +116,8 @@ import { z } from "zod";
 import {
   watch,
   mkdirSync,
+  mkdtempSync,
+  rmSync,
   existsSync,
 } from "node:fs";
 import {
@@ -447,7 +453,10 @@ export const rpcContract = defineRpcContract({
   /** С141: the thread that leads the owner's private chat now (the platform's coordinator follows it, not a fixed ID). */
   ownerConversation: { input: z.null(), output: z.object({threadId: z.string().nullable(), projectId: z.string().nullable()}) },
 });
-export default async function plugin(bb: BbPluginApi) {
+export default async function plugin(rawBb: BbPluginApi) {
+  // Entries called from a conversation of another channel run in that channel's scope (channels/scope.ts).
+  const bb = scopedEntries(rawBb, () => channels, () => telegramStore);
+  let channels: ChannelHost | undefined;
   const settings = bb.settings.define({
     isolatedGroupProject:{type:"string",label:"Проект отдельного группового исполнителя",default:""},
     isolatedPrivateProject:{type:"string",label:"Проект изолированного личного исполнителя",default:""},
@@ -511,6 +520,11 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Language / Язык",
       options: ["ru", "en"],
       default: "ru",
+    },
+    channels: {
+      type: "string",
+      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"]}]; пусто — только Telegram",
+      default: "",
     },
     enabled: {
       type: "boolean",
@@ -688,7 +702,7 @@ export default async function plugin(bb: BbPluginApi) {
   const purgeHistory=()=>{history?.prune();forgetExamples.run(Date.now());forgetAlbums.run(Date.now());forgetCommands.run(Date.now()-7*86400_000);};
   purgeHistory();
   const historyTimer=setInterval(purgeHistory,3600_000);
-  const store: Store = {
+  const telegramStore: Store = {
     findTopicHistory:history?.find,
     get<T>(key: string) {
       const r = db.prepare("SELECT value FROM state WHERE key=?").get(key) as
@@ -719,6 +733,7 @@ export default async function plugin(bb: BbPluginApi) {
       db.transaction(fn).immediate();
     },
   };
+  const store = scopedStore(telegramStore);
   let archive:Archive|undefined;
   try { archive=openArchive(db,(bot,chat)=>!groupOnModeration(store,bot,chat)); } catch { archive=undefined; }
   const lifetime = new AbortController();
@@ -4195,6 +4210,129 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
   });
+  /** One pass over the conversations of groups and people: results due, then the messages — the same for every channel. */
+  async function groupPass(p:{cfg:Awaited<ReturnType<typeof settings.get>>;owner:number;bot:number;transport:(chatId:number)=>import("./model").Telegram;
+    verifyOwnerForum:Parameters<typeof deliverGroupResults>[5];signal:AbortSignal;progress:boolean;
+    transcribe:NonNullable<Parameters<typeof processGroupInputs>[6]>;receive:NonNullable<Parameters<typeof processGroupInputs>[8]>}) {
+    const {cfg,owner,bot,signal,verifyOwnerForum}=p;
+    await deliverGroupResults(store,bb.sdk,o=>o.owner===ownerId() && o.bot===botId() && !stateTransferBusy,
+      p.transport,signal,verifyOwnerForum);
+    reactionsFrom(cfg);
+    await processGroupInputs(store,bb.sdk,owner,bot,
+      p.transport,signal,
+      p.transcribe,cfg.telegramFileHostId,
+      p.receive,p.progress,verifyOwnerForum,()=>currentReactions,turnRulesOf,pausedOf,
+      (threadId,route,path)=>insideConversationFolder(threadId,path,route.privateChat ? {kind:"person",subject:route.chatId} : {kind:"group",chat:route.chatId,topic:route.topicId}),
+      (chatId,topicId)=>{ orgTimeZone=String(cfg.timeZone ?? "").trim(); return todayOf(chatId,topicId); },
+      (chatId,topicId,messageId)=>archive && botId() ? archive.wroteAfter(botId()!,chatId,topicId,messageId) : [],
+      {
+        choose:decideChoice(cfg.decideCommand || "vallis-decide", 5000),
+        agentName:String(cfg.employeeName ?? "").trim() || store.get<string>("bot:username") || "",
+        agentRole:String(cfg.employeeRole ?? "").trim().slice(0,300),
+        agentZones:String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z:string)=>z.trim()).filter(Boolean).slice(0,20),
+        recentTopicText:(chatId,topicId,before)=>archive && botId() ? archive.recentTopicText(botId()!,chatId,topicId,before,6) : [],
+        anyAgentWroteAfter:(chatId,topicId,messageId)=>archive && botId() ? archive.anySenderWroteAfter(botId()!,chatId,topicId,messageId,[botId()!,...agentBots(store)]) : false,
+      },
+      line=>bb.log.warn("Telegram Projects: "+line));
+  }
+  // ---- other channels (С138): the same common part, each in its own scope and loop ----
+  const channelPlugins=new Map<string,string>();
+  const channelSpool=mkdtempSync(join(tmpdir(),"bb-channels-"));
+  const channelTyping=new WeakMap<ChannelPort,()=>Promise<void>>();
+  const channelScheduled=new WeakMap<ChannelPort,number>();
+  const channelReady=async()=>{ const cfg=await settings.get(); return cfg.enabled && cfg.chatEnabled && !stateTransferBusy ? cfg : undefined; };
+  /** A file of a channel goes through the same checks and into the same inbox as a file of Telegram. */
+  async function receiveChannelFile(port:ChannelPort,file:import("./ingress").GroupExample,
+    route:Extract<import("./ingress").Ingress,{kind:"group"}>,signal:AbortSignal) {
+    const cfg=await settings.get(), inboxRoot=await inboxOf(route.threadId,cfg);
+    if (!inboxRoot) throw Error("attachment_local_api_required");
+    await assertTelegramThreadHost(route.threadId,cfg.telegramFileHostId);
+    const got=await port.transport(route.chatId)("getFile",{file_id:file.fileId}) as {file_path:string};
+    try {
+      return await saveLocalTelegramFile({sourcePath:got.file_path,localRoot:channelSpool,inboxBase:inboxRoot,
+        inboxRoot:join(inboxRoot,"groups",String(port.bot),String(route.chatId),String(route.topicId),String(route.senderId)),
+        threadId:route.threadId,updateId:file.sourceUpdateId??route.updateId,fileId:file.fileId,name:file.name,
+        expectedBytes:file.size||undefined,maxBytes:file.image && !file.document ? maxImageBytes : MAX_INCOMING_BYTES,signal});
+    } finally { port.forgetFile(got.file_path); }
+  }
+  channels=new ChannelHost({base:telegramStore,spool:channelSpool,
+    log:line=>bb.log.warn("Channel "+line),
+    record:(port,update)=>{ try { archive?.record(port.bot,update as never); } catch { /* the archive never blocks intake */ } },
+    async answers(port,update,signal) {
+      const owner=port.ownerId(), bot=port.bot;
+      if (!owner) return false;
+      return await acceptOwnerAskCallback({store,bot,owner,tg:port.transport(owner),deliver:deliverOwnerAnswer,tgFor:port.transport},update as never) ||
+        await acceptOwnerAskReply({store,bot,owner,deliver:deliverOwnerAnswer,tgFor:port.transport},update) ||
+        await acceptActionButtonCallback({store,bot,owner,tgFor:port.transport,wake:()=>channels?.wake(),
+          deliverOwner:async a=>{ port.accept({update_id:a.updateId,message:{message_id:a.messageId,date:Math.floor(Date.now()/1000),
+            chat:{id:owner,type:"private"},from:{id:owner,is_bot:false,first_name:""},text:a.text}}); }},update) ||
+        await handleConsentCallback(consentContext(signal),update as never);
+    },
+    async open(port,c,signal) {
+      const cfg=await channelReady();
+      if (!cfg) return false;
+      // An assistant keeps the owner's own project for the owner's chat (validateGroupTopicBinding): without folders of
+      // their own the conversations of a channel have nowhere to live, so no thread is made for them.
+      if (store.get(installKindKey)!=="employee" && !String(cfg.conversationFoldersRoot ?? "").trim()) throw Error("channel_needs_conversation_folders");
+      return bindConversation(port.ownerId()!,port.bot,{chatId:c.chatId,topicId:c.topicId,title:c.title,
+        ...(c.privateChat ? {privateChat:true,allowedSenderIds:[c.senderId]} : {}),acceptAfterSecond:c.date-1},signal);
+    },
+    async work(port,signal) {
+      const cfg=await channelReady(), owner=port.ownerId(), bot=port.bot;
+      if (!cfg || !owner) return;
+      let typing=channelTyping.get(port);
+      if (!typing) channelTyping.set(port,typing=groupTyping(store,ownerId,botId,port.transport,signal));
+      void typing().catch(()=>{});
+      const current=()=>ownerId()===owner && !stateTransferBusy;
+      await groupPass({cfg,owner,bot,transport:port.transport,verifyOwnerForum:async()=>false,signal,progress:port.o.channel.capabilities.cleanRemove,
+        transcribe:voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,async()=>"http://127.0.0.1",
+          async()=>({localRoot:channelSpool,inboxRoot:(await settings.get()).telegramInboxRoot}),
+          cfg.voiceRouterPath ? audio=>transcribeWithVoiceRouter(cfg.voiceRouterPath,audio,signal) : undefined,cfg.language as "ru"|"en"),
+        receive:(file,r)=>receiveChannelFile(port,file,r,signal)});
+      // Without the change feed every conversation is read: often enough for a plan, rare enough for the machine.
+      if (Date.now()-(channelScheduled.get(port) ?? 0)>=30_000) {
+        channelScheduled.set(port,Date.now());
+        await deliverScheduledResults(store,bb.sdk,port.transport,signal,current);
+      }
+    },
+  });
+  const channelCaller=async(ctx:{experimental_caller?:{kind:string;pluginId?:string}})=>{
+    const plugin=ctx?.experimental_caller?.kind==="plugin" ? ctx.experimental_caller.pluginId : undefined;
+    const setting=plugin && readChannelSettings((await settings.get()).channels).find(s=>s.plugin===plugin);
+    if (!plugin || !setting) throw Error("channel_not_allowed");
+    return {plugin,setting};
+  };
+  bb.rpc.register(defineRpcContract({
+    // An adapter introduces itself and learns what is open, so that the rest never leaves it.
+    channelConnect:{input:z.object({hello:channelHello,self:z.object({id:z.string().min(1).max(200),name:z.string().max(200).optional()}).strict()}).strict(),
+      output:z.object({owner:z.string(),chats:z.array(z.string())})},
+    channelEvents:{input:z.object({name:z.string(),events:z.array(channelEvent).max(200)}).strict(),output:z.object({taken:z.literal(true)})},
+  }),{
+    channelConnect:async({hello,self},ctx)=>{
+      const {plugin,setting}=await channelCaller(ctx);
+      if ((channelPlugins.get(hello.name) ?? plugin)!==plugin) throw Error("channel_name_taken");
+      channelPlugins.set(hello.name,plugin);
+      channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);
+      return {owner:setting.owner,chats:setting.chats};
+    },
+    channelEvents:async({name,events},ctx)=>{
+      const {plugin}=await channelCaller(ctx);
+      if (channelPlugins.get(name)!==plugin) throw Error("channel_not_connected");
+      channels!.receive(name,events);
+      return {taken:true as const};
+    },
+  },{experimental_discoverable:false});
+  bb.background.service("channels", {
+    async start(signal) {
+      while (!signal.aborted) {
+        const cfg=await settings.get();
+        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels) : []);
+        await new Promise<void>(resolve=>{ const t=setTimeout(done,5000); function done(){ clearTimeout(t); signal.removeEventListener("abort",done); resolve(); }
+          signal.addEventListener("abort",done,{once:true}); });
+      }
+      channels!.stop();
+    },
+  });
   bb.background.service("telegram-chat", {
     async start(signal) {
       // The control file and spool exist only for an optional companion receiver.
@@ -4321,26 +4459,10 @@ export default async function plugin(bb: BbPluginApi) {
                 const verifyOwnerForum=(policy:GroupTopicPolicy)=>verifyOwnerForumState(
                   ()=>sharedOwnerForum(groupTransport(policy.chatId),policy.chatId,owner,bot),
                   ()=>ownerId()===owner && botId()===bot && !stateTransferBusy);
-                await deliverGroupResults(store,bb.sdk,o=>o.owner===ownerId() && o.bot===botId() && !stateTransferBusy,
-                  groupTransport,signal,verifyOwnerForum);
-                reactionsFrom(cfg);
-                await processGroupInputs(store,bb.sdk,owner,bot,
-                  groupTransport,signal,
-                  voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,apiRoot,localFiles,
-                    cfg.voiceRouterPath ? audio=>transcribeWithVoiceRouter(cfg.voiceRouterPath,audio,signal) : undefined,cfg.language as "ru"|"en"),cfg.telegramFileHostId,
-                  (file,r)=>receiveGroupFile(file,r,signal,bot),true,verifyOwnerForum,()=>currentReactions,turnRulesOf,pausedOf,
-                  (threadId,route,path)=>insideConversationFolder(threadId,path,route.privateChat ? {kind:"person",subject:route.chatId} : {kind:"group",chat:route.chatId,topic:route.topicId}),
-                  (chatId,topicId)=>{ orgTimeZone=String(cfg.timeZone ?? "").trim(); return todayOf(chatId,topicId); },
-                  (chatId,topicId,messageId)=>archive && botId() ? archive.wroteAfter(botId()!,chatId,topicId,messageId) : [],
-                  {
-                    choose:decideChoice(cfg.decideCommand || "vallis-decide", 5000),
-                    agentName:String(cfg.employeeName ?? "").trim() || store.get<string>("bot:username") || "",
-                    agentRole:String(cfg.employeeRole ?? "").trim().slice(0,300),
-                    agentZones:String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z:string)=>z.trim()).filter(Boolean).slice(0,20),
-                    recentTopicText:(chatId,topicId,before)=>archive && botId() ? archive.recentTopicText(botId()!,chatId,topicId,before,6) : [],
-                    anyAgentWroteAfter:(chatId,topicId,messageId)=>archive && botId() ? archive.anySenderWroteAfter(botId()!,chatId,topicId,messageId,[botId()!,...agentBots(store)]) : false,
-                  },
-                  line=>bb.log.warn("Telegram Projects: "+line));
+                await groupPass({cfg,owner,bot,transport:groupTransport,verifyOwnerForum,signal,progress:true,
+                  transcribe:voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,apiRoot,localFiles,
+                    cfg.voiceRouterPath ? audio=>transcribeWithVoiceRouter(cfg.voiceRouterPath,audio,signal) : undefined,cfg.language as "ru"|"en"),
+                  receive:(file,r)=>receiveGroupFile(file,r,signal,bot)});
                 const scheduleFull=!feedUp || Date.now()-lastScheduleFull>=60_000;
                 if (store.waiting && (scheduleFull || scheduleDirty.size)) void observeWaiting(signal).catch(()=>{});
                 if (scheduleFull) lastScheduleFull=Date.now();
@@ -4813,6 +4935,8 @@ export default async function plugin(bb: BbPluginApi) {
     clearInterval(outcomeTimer);
     clearTimeout(firstExpiry);
     lifetime.abort();
+    channels?.stop();
+    rmSync(channelSpool,{recursive:true,force:true});
     wake?.();
     await flight;
     await bridge?.dispose();

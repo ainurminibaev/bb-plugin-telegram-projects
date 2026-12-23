@@ -1,0 +1,72 @@
+// What a messenger other than Telegram gives the bridge and what the bridge asks of it. An adapter lives in a plugin of
+// its own and knows nothing of the bridge's inside; the layer between them is channels/port.ts. Everything here is plain
+// JSON, so the same calls work inside one process and between plugins (channels/remote.ts).
+
+/** «No topics»: the chat itself. A channel without topics always uses it. */
+export {NO_TOPIC} from "../place";
+/** A place in the channel. direct — a private chat with one person: then `chat` is that person's id. */
+export type Place = {chat: string; topic: string; direct?: true};
+/** An account of the channel. external — a guest from another organization; bot — a program, not a person. */
+export type Person = {id: string; name?: string; bot?: true; external?: true};
+export type Attachment = {kind: "file" | "image" | "voice" | "video"; ref: string; name?: string; size?: number; mime?: string; seconds?: number};
+
+/**
+ * What the channel tells the bridge. The agent's own messages are not sent here. mentions — the ids of the people
+ * mentioned in the text (the agent's own id when it was called); a mention of everybody is not a mention of the agent.
+ */
+export type ChannelEvent =
+  | {type: "message"; place: Place; title?: string; id: string; at: number; from: Person; text: string; attachments?: Attachment[];
+      replyTo?: {id: string; from?: string; text?: string}; forwardedFrom?: string; mentions?: string[]}
+  | {type: "edit"; place: Place; id: string; at: number; from: Person; text: string}
+  | {type: "delete"; place: Place; id: string}
+  | {type: "button"; place: Place; id: string; messageId: string; from: Person; data: string};
+
+/**
+ * The outcome of a request. unknown — it may have been done (a timeout after sending): never repeated.
+ * refused — certainly not done, and why: the layer turns it into words for people and the agent.
+ */
+export type Refusal = "rights" | "forbidden" | "format" | "rate" | "missing" | "unsupported" | "too_large" | "failed";
+export type Receipt = {ok: true; id: string} | {ok: false; unknown: true; reason: string} |
+  {ok: false; unknown?: false; code: Refusal; reason: string; retryAfter?: number};
+
+/**
+ * What the channel can do. The bridge relies on these, never on the channel's name. Absent is said or replaced:
+ * buttons — numbered answers; edit, remove, react — a refusal the agent sees; a longer text goes in several messages.
+ */
+export type Capabilities = {
+  buttons: boolean; edit: boolean; remove: boolean; reactions: boolean; threads: boolean;
+  /** A removed message leaves no trace in the chat, so the live «⏳» line may be shown and taken away. */
+  cleanRemove: boolean;
+  /** Text of one message, in characters as people see them. */
+  maxTextLength: number; maxFileBytes: number;
+  /** All ids are whole numbers that grow with time (messages); otherwise the bridge numbers them itself. */
+  numericIds: boolean;
+};
+
+export type Button = {text: string; data: string};
+/** A file already on this machine: contents never travel through a call. */
+export type OutgoingFile = {path: string; name: string; image: boolean};
+/** html — words with only <b> <i> <u> <s> <code> <pre> <blockquote> <a href>, entities escaped; text — the same, plain. */
+export type OutgoingText = {html?: string; text: string};
+
+export interface Channel {
+  /** Short and permanent: the name of the channel's part of the bridge's storage. */
+  readonly name: string;
+  /** How people and the agent call it: «Битрикс24». */
+  readonly title: string;
+  readonly capabilities: Capabilities;
+  /** The agent's own account. */
+  self(): Promise<Person>;
+  send(o: {place: Place; body?: OutgoingText; file?: OutgoingFile; replyTo?: string; buttons?: Button[][]}): Promise<Receipt>;
+  /** buttons: [] takes them away; absent — left as they are. */
+  edit(o: {place: Place; id: string; body?: OutgoingText; buttons?: Button[][]}): Promise<Receipt>;
+  remove(o: {place: Place; id: string}): Promise<Receipt>;
+  react(o: {place: Place; id: string; emoji: string | null}): Promise<Receipt>;
+  /** «Is typing»; best effort. */
+  working(o: {place: Place}): Promise<void>;
+  /** Saves an attachment into the directory; over the limit it is refused, never cut. */
+  fetch(o: {ref: string; name: string; dir: string; maxBytes: number}): Promise<{path: string; size: number} | {refused: "too_large" | "missing"}>;
+  /** Whether this account is in the chat now. */
+  member(o: {place: Place; person: string}): Promise<boolean>;
+}
+export const channelCalls = ["self", "send", "edit", "remove", "react", "working", "fetch", "member"] as const;

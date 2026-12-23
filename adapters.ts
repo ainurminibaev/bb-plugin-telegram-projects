@@ -1,3 +1,4 @@
+import { channelScope } from "./channels/scope";
 import {imageAttachment,maxImageBytes} from "./group-attachments";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -102,6 +103,9 @@ export function telegram(
   ): Promise<T> => {
     const hasDestination = !["getMe", "getUpdates", "setMyCommands", "setMyDescription", "setMyShortDescription"].includes(method);
     const chatId = hasDestination ? owner() : undefined;
+    // Inside another channel's scope the same request goes to that channel (channels/scope.ts).
+    const channel = channelScope();
+    if (channel) return channel.transport(Number(chatId ?? body.chat_id))<T>(method, body);
     // An explicitly addressed message must never be redirected to another chat.
     if (hasDestination && body.chat_id !== undefined && String(body.chat_id) !== String(chatId))
       throw Error("telegram_chat_mismatch");

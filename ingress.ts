@@ -457,7 +457,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
   const topicId = messageTopic(message);
   const privateChat = message.chat.type === "private";
   if (!Number.isSafeInteger(chatId) || !Number.isSafeInteger(topicId) || topicId < 0) return false;
-  if (privateChat ? guest || chatId <= 0 || chatId === owner || message.from?.id !== chatId || topicId !== 0 : chatId >= 0) return false;
+  if (privateChat ? guest || chatId <= 0 || (chatId === owner && store.channel?.ownerChat!=="conversation") || message.from?.id !== chatId || topicId !== 0 : chatId >= 0) return false;
   let accepted = false;
   // Agents in chats: an agent bot of the organization seen in this group (its message or its joining).
   if (!privateChat) {
