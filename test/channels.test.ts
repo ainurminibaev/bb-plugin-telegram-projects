@@ -587,14 +587,16 @@ test("11: a line deleted before its question was given goes out of the question 
   } finally { await b.close(); }
 });
 
-for (const [chat, name] of [["42", "«Стройка»"], ["7", "личном чате"]] as const)
-  test(`the thread of a channel's chat ${chat} is deleted: the owner hears it once, the next message begins a new conversation`, async () => {
+for (const [chat, name, several] of [["42", "«Стройка»"], ["42", "«Стройка»", true], ["7", "личном чате"], ["7", "личном чате", true]] as const)
+  test(`the thread of a channel's chat ${chat} is deleted${several ? ", several messages wait" : ""}: the owner hears it once, the next message begins a new conversation`, async () => {
     const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42", "43"])]), ask = (text: string, to: string = chat) => b.give(c, said("7", to, text, mention(c)));
     try {
       await b.connect(c); await ask("раз"); await until(() => b.turns.length === 1 && c.sent.length === 1, "разговор"); await ask("там", "43"); await until(() => b.turns.length === 2 && c.sent.length === 2, "другой чат");
-      const old = b.turns[0].thread; b.lost.add(old); await ask("два");
+      const old = b.turns[0].thread; b.lost.add(old);
+      if (several) await b.give(c, said("7", chat, "два", mention(c)), said("7", chat, "ещё", mention(c)), said("7", chat, "и ещё", mention(c))); else await ask("два");
       await until(() => c.sent.length === 3, "строка владельцу", 15_000);
-      assert.equal(c.sent[2].chat, "7"); assert.ok(c.sent[2].text.startsWith("Не могу ответить в " + name), c.sent[2].text); assert.match(c.sent[2].text, /Следующее сообщение там начнёт новый разговор\.$/);
+      assert.equal(c.sent[2].chat, "7"); assert.ok(c.sent[2].text.startsWith("Не могу ответить в " + name), c.sent[2].text); assert.match(c.sent[2].text, chat === "42" ? /Следующее обращение ко мне там начнёт новый разговор\.$/ : /Следующее сообщение там начнёт новый разговор\.$/);
+      assert.match(c.sent[2].text, several ? /Без ответа осталось сообщений: 3\./ : /Сообщение от [^.]+ осталось без ответа\./);
       await until(() => !Object.keys(b.rows()).some(k => /group:policy:/.test(k) && JSON.stringify(b.rows()[k]).includes(old)), "привязка снята");
       await ask("три"); await until(() => b.turns.length === 3 && c.sent.length === 4, "новый разговор", 15_000);
       assert.notEqual(b.turns[2].thread, old); assert.match(b.turns[2].words, /три/); assert.equal(c.sent[3].chat, chat);

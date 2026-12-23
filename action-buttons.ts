@@ -142,6 +142,10 @@ export async function acceptActionButtonCallback(
     }
   }
 
+  if (deps.store.channel && !deps.store.get(`group:policy:${record.chatId}:${record.topicId}`)) {
+    await answer("Этот разговор удалён. Напишите сообщением — начнётся новый.");
+    return true;
+  }
   if (!allowed) {
     await answer("У вас нет права нажимать эту кнопку здесь.");
     return true;

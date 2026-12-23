@@ -120,3 +120,14 @@ test("С118: owner DM button click delivers to owner DM conversation", async () 
   assert.equal(ownerDelivered.length, 1);
   assert.match(ownerDelivered[0].text, /Виктор нажал «Скрыть» под сообщением №12: «Сводка за день»; данные: hide/);
 });
+
+test("a button of a channel's chat whose conversation is gone asks to write instead of pretending", async () => {
+  const store = Object.assign(memStore(), {channel: {name: "training"}}), said: string[] = [];
+  for (const chatId of [-1001, 7]) {
+    rememberActionButtons(store as any, {token: "deadbeef", botId: 9, ownerId: 7, chatId, topicId: 0, messageId: 88, buttons: [{label: "Ок"}], text: "Готово?"});
+    assert.equal(await acceptActionButtonCallback({store: store as any, bot: 9, owner: 7, wake: () => assert.fail("no work"),
+      tgFor: () => async <T>(method: string, body: any) => { said.push(method + ": " + body.text); return {} as T; }, deliverOwner: async () => assert.fail("not delivered")},
+    {update_id: 501, callback_query: {id: "cb1", data: "ab:deadbeef:0", from: {id: 7, is_bot: false, first_name: "А"}, message: {message_id: 88, chat: {id: chatId}, text: "Готово?"}}}), true);
+  }
+  assert.deepEqual(said, Array(2).fill("answerCallbackQuery: Этот разговор удалён. Напишите сообщением — начнётся новый."));
+});

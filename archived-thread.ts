@@ -122,7 +122,7 @@ export function tellOwnerStillAway(store: Store, bot: number, owner: number, r: 
  * people go on writing there. False: it did not get through, the message is kept and this is tried again.
  */
 export async function tellOwnerGone(store: Store, bot: number, owner: number, r: Message, transport: (chat: number) => Telegram,
-  next = "Подключите чат к другому разговору.") {
+  next = "Подключите чат к другому разговору.", others = 0) {
   const prior = threadAway(store, r.threadId);
   const { place, from } = lineAbout(store, bot, r);
   if (prior?.lost?.told) {
@@ -141,7 +141,7 @@ export async function tellOwnerGone(store: Store, bot: number, owner: number, r:
   store.put(awayKey(r.threadId), away);
   try {
     await transport(owner)("sendMessage", { chat_id: owner, text:
-      `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён или не восстанавливается. Сообщение${from} осталось без ответа. ${next}` });
+      `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён или не восстанавливается. ${others ? `Без ответа осталось сообщений: ${others + 1}.` : `Сообщение${from} осталось без ответа.`} ${next}` });
   } catch { return Date.now() - lost.at > GIVE_UP_MS; }
   store.put(awayKey(r.threadId), { ...away, at: Date.now(), lost: { ...lost, told: Date.now() } });   // the others need not wait
   return true;
