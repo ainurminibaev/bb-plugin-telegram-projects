@@ -1,5 +1,5 @@
 // The portal in memory (fake-portal.ts) behind real https, for a check of the adapter on a stand:
-//   STAND_CERT=cert.pem STAND_KEY=key.pem STAND_PORT=39443 tsx test/stand-portal.ts
+//   STAND_CERT=cert.pem STAND_KEY=key.pem STAND_PORT=39443 [STAND_LAST=5000] tsx test/stand-portal.ts
 // The webhook is https://localhost:<port>/rest/50/secretkey/ (BB is started with NODE_EXTRA_CA_CERTS=cert.pem). People act
 // through /control: {"do":"say","args":[100,7,"привет"]}; {"do":"state"} shows the messages and the number of calls;
 // {"do":"slow","method":"im.v2.File.upload","ms":70000} makes the portal think that long.
@@ -8,9 +8,11 @@ import {createServer} from "node:https";
 import {FakePortal, WEBHOOK} from "./fake-portal";
 
 const portal = new FakePortal(), slow = new Map<string, number>();
+// A portal started anew must not repeat the numbers the bridge has already seen.
+portal.last = Number(process.env.STAND_LAST ?? portal.last); portal.event = Number(process.env.STAND_LAST ?? 0);
 const deeds: Record<string, (...args: any[]) => unknown> = {
   say: (...a) => (portal.say as any)(...a), change: (id, text) => portal.change(id, text), erase: id => portal.erase(id), press: (id, title, by) => portal.press(id, title, by),
-  join: (chat, user) => portal.join(chat, user), file: (id, name, body) => { portal.files[id] = {name, body}; }, link: to => { portal.link = to; }, redirect: to => { portal.redirect = to; },
+  join: (chat, user) => portal.join(chat, user), file: (id, name, body, extra, base64) => { portal.files[id] = {name, ...(extra && {extra}), body: base64 ? Buffer.from(body, "base64") as any : body}; }, link: to => { portal.link = to; }, redirect: to => { portal.redirect = to; },
   trouble: (method, how) => { portal.trouble[method] = how; },
 };
 createServer({cert: readFileSync(process.env.STAND_CERT!), key: readFileSync(process.env.STAND_KEY!)}, async (request, response) => {
@@ -29,6 +31,7 @@ createServer({cert: readFileSync(process.env.STAND_CERT!), key: readFileSync(pro
     const got = await portal.fetch(there, {body});
     const headers: Record<string, string> = {}; got.headers.forEach((v, k) => { headers[k] = v; });
     // Links to files name the portal itself.
-    response.writeHead(got.status, headers).end((await got.text()).replaceAll("portal.example", request.headers.host!));
+    const data = Buffer.from(await got.arrayBuffer());
+    response.writeHead(got.status, headers).end(headers["content-type"]?.includes("json") ? data.toString().replaceAll("portal.example", request.headers.host!) : data);
   } catch (error) { if (path === "/control") reply(500, {error: String(error)}); else request.socket.destroy(); }
 }).listen(Number(process.env.STAND_PORT ?? 39443), "127.0.0.1");

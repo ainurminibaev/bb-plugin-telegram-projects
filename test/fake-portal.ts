@@ -19,7 +19,7 @@ export class FakePortal {
   redirect?: string; link?: string;
   /** How many people the portal gives at once, whatever is asked. */
   pageMax = 200;
-  private last = 1000; private event = 0;
+  last = 1000; event = 0;
   private dialog(id: string) { const n = Number(id.replace(/^chat/, "")); return id.startsWith("chat") ? this.chats[n] : Object.values(this.chats).find(c => c.type === "private" && c.users.includes(n))!; }
   private happened(type: string, chat: number, data: object) {
     const c = this.chats[chat];
