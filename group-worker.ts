@@ -1,4 +1,4 @@
-import {REVIVE_RETRY_MS,returnedThread,tellThreadUnavailable,threadGone,threadMissing,threadServes} from "./archived-thread";
+import {returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
 import {conversationMoved} from "./conversation-address";
@@ -141,8 +141,6 @@ type Job = {
   answerSeq?:number;
   /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
   turnEndedAt?:number;
-  /** The thread could not be returned from the archive: tried again after this time. */
-  reviveAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   fastDecideState?:"waiting"|"pass"|"drop"; fastDecideWaitUntil?:number;
   pdfIndex?:number; failedPdfs?:string[];
@@ -285,6 +283,7 @@ export function groupTyping(store:Store, owner:()=>number|undefined, bot:()=>num
       if (job.state!=="pending" && job.state!=="submitted") continue;
       // "Typing" only while the message is fresh: a lost submission never shows it for hours.
       if (job.state==="submitted" && Date.now()-(job.submittedAt ?? 0)>TYPING_MAX_MS) continue;
+      if (job.state==="pending" && threadAway(store,job.route.threadId)) continue;
       const r=job.route;
       if (r.waitUntil && !r.voice && Date.now()<r.waitUntil) continue;
       if (r.fastDecide && job.fastDecideState!=="pass") continue;
@@ -601,7 +600,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       continue;
     }
     if (job.verifyRetryAt!==undefined && job.verifyRetryAt>Date.now()) continue;
-    if (job.reviveAt!==undefined && job.reviveAt>Date.now()) continue;
+    if (waitsForThread(store,r.threadId,job.state==="pending")) continue;
     const allowed=()=>{
       const p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
       sourceDenied=!sourcesVisible(p?.deliverySources,botId,r.chatId,r.topicId);
@@ -654,10 +653,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     };
     // The chat's thread for a message a person is waiting on; an archived one is returned (after the access checks).
     const live = async (thread: Awaited<ReturnType<typeof sdk.threads.get>>) => {
-      const now=await returnedThread(sdk,thread,signal);
-      if (now) {threadServes(store,botId,r.threadId); delete job.reviveAt; return now;}
-      job.reviveAt=Date.now()+REVIVE_RETRY_MS; store.put(key,job);
-      await tellThreadUnavailable(store,botId,owner,r,"archived",transport);
+      if (!threadIsAway(store,thread)) return thread;
+      const safe=await checkSafeToSend();
+      if (safe==="revoked") {finish("revoked");return;}
+      if (safe==="retry") {deferVerify();return;}
+      const now=await returnedThread(sdk,store,thread,signal);
+      if (!now) await tellOwnerStillAway(store,botId,owner,r,transport);
+      return now;
     };
     try {
     // 0.9.83: unaddressed message in a group with fast-decision enabled — decide via quick decision service before ack or model turn.
@@ -1431,8 +1433,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     } catch (error) {
       // The chat's thread is deleted: this job can never go on, and one chat's loss must not stop the others.
       if (signal.aborted || !threadMissing(error) || !await threadGone(sdk,r.threadId,signal)) throw error;
-      await tellThreadUnavailable(store,botId,owner,r,"gone",transport);
-      finish("revoked",undefined,"thread_gone");
+      if (await tellOwnerGone(store,botId,owner,r,transport)) finish("revoked",undefined,"thread_gone");
     }
   }
 }

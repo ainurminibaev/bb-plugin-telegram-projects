@@ -4066,6 +4066,7 @@ test("the owner's message to an archived conversation returns it and reaches the
     let state: any = {archivedAt: 1};
     const read = f.sdk.threads.get;
     f.sdk.threads.get = async (a: any) => ({...await read(a), ...state});
+    f.sdk.environments.get = async () => ({path: "/work/project", status: "ready"});
     f.sdk.threads.unarchive = async (a: any) => { f.calls.push(["unarchive", a.threadId]); state = {}; };
     await f.bridge.handle(f.input("Продолжим"));
     assert.deepEqual(f.calls.filter(c => c[0] === "unarchive").map(c => c[1]), ["thr_one"]);
@@ -4078,6 +4079,42 @@ test("the owner's message to an archived conversation returns it and reaches the
     assert.equal(f.calls.filter(c => c[0] === "send").length, 1);
     const said = [...f.data].filter(([k]) => k.startsWith("chat:out:")).map(([, v]: any) => JSON.stringify(v)).filter(t => t.includes("удалён"));
     assert.equal(said.length, 2);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a conversation that is not back from the archive keeps the owner's messages, with a file too, and passes them in order", async () => {
+  const f = fixture(async input => ({path: "/inbox/" + input.attachment!.name, name: input.attachment!.name, bytes: 3, sha256: "a".repeat(64)}));
+  try {
+    f.store.put("chat:binding:100", {topicId: 100, projectId: "proj_one", threadId: "thr_one", revision: "r", ready: false, cursor: 0});
+    let state: any = {archivedAt: 1}, fail = true;
+    const read = f.sdk.threads.get;
+    f.sdk.threads.get = async (a: any) => ({...await read(a), ...state});
+    f.sdk.environments.get = async () => ({path: "/work/project", status: "ready"});
+    f.sdk.threads.unarchive = async () => { if (fail) throw Error("busy"); state = {}; };
+    const settle = async () => { for (let i = 0; i < 4; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 5)); } };
+    const due = (ago: number) => {
+      const away = f.store.get<any>("thread:away:thr_one"); f.store.put("thread:away:thr_one", {...away, at: 0, since: Date.now() - ago});
+      for (const {key, value} of f.store.list<any>("chat:in:")) if (value.state === "uncertain") f.store.put(key, {...value, checkAt: 0});
+    };
+    const first = {...f.input("Первое"), attachment: {kind: "document", fileId: "f", name: "a.txt", mime: "text/plain", size: 3}} as any;
+    f.bridge.accept(first);
+    await settle();
+    f.bridge.accept(f.input("Второе"));
+    for (const ago of [0, 6 * 60_000, 30 * 60_000]) { due(ago); await settle(); }
+    const out = () => f.sent.map(p => JSON.stringify(p));
+    assert.equal(f.store.get<any>("chat:in:" + first.updateId).returning, true);
+    assert.equal(f.calls.filter(c => c[0] === "send").length, 0);
+    assert.equal(out().filter(t => t.includes("Сообщение не потеряно")).length, 1);
+    assert.equal(out().filter(t => /Не удалось безопасно|Не получилось передать/.test(t)).length, 0);
+    fail = false; due(0);
+    await settle();
+    due(0); await settle();
+    const given = f.calls.filter(c => c[0] === "send").map(c => JSON.stringify(c[1].input)).join("\n");
+    assert.ok(given.includes("a.txt") && given.indexOf("Первое") < given.indexOf("Второе") && given.includes("Первое"));
+    assert.equal(given.split("Первое").length, 2);
+    assert.equal(state.archivedAt, undefined);
   } finally {
     f.cleanup();
   }

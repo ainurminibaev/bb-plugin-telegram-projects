@@ -1,4 +1,4 @@
-import { threadMissing } from "./archived-thread";
+import { returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
@@ -159,6 +159,8 @@ type Inbox = {
   state: "pending" | "claimed" | "done" | "uncertain";
   attempts?: number;
   checkAt?: number;
+  /** Its conversation is on its way back from the archive: the message waits, and the later ones of the chat after it. */
+  returning?: true;
   parts?: ChatInput[];
   phase?: "attachment-download" | "preparing";
   attachmentThreadId?: string;
@@ -167,6 +169,7 @@ type Inbox = {
 type PairedAlbumItem = ChatInput & {bindingRevision?:string};
 /** How long to wait before checking whether BB took a message whose hand-over was not confirmed. */
 const UNCERTAIN_CHECK_MS = 120_000;
+class ThreadReturning extends Error {}
 /** Steps after which an agent's earlier message is a word between steps. */
 const WORK_ITEMS = ["commandExecution", "mcpToolCall", "toolCall", "fileChange", "webSearch"];
 /** What is kept about a turn's answer until the turn ends. */
@@ -1038,7 +1041,7 @@ export class ChatBridge {
       if (taken) { this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
       if ((r.attempts ?? 1) < 2) {
         this.s.del(dispatchKey(r.input.updateId));
-        this.s.put(key, {...r, state: "pending", checkAt: undefined});
+        this.s.put(key, {...r, state: "pending", checkAt: undefined, returning: undefined});
         continue;
       }
       this.enqueue(r.input.topicId, this.tr("Не получилось передать ваше сообщение — повторите его, пожалуйста."),
@@ -1090,7 +1093,9 @@ export class ChatBridge {
     const pending = this.s.list<Inbox>("chat:in:").filter(row => row.value.state === "pending")
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
     const waiting = new Set<number>();
+    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning).map(row => row.value.input.topicId));
     for (const [index, {key, value:r}] of pending.entries()) {
+      if (returning.has(r.input.topicId) && !r.input.callback && (r.input.forwarded || !r.input.text?.trimStart().startsWith("/"))) continue;
       if (
         r.state !== "pending" ||
         waiting.has(r.input.topicId) || this.lanes.has(r.input.topicId) ||
@@ -1143,6 +1148,11 @@ export class ChatBridge {
       this.recentInputAt = Date.now();   // С72: an incoming message keeps the 2 s pace for a while
       const p = (parts.length === 1 ? this.handle(r.input) : this.handleInput(r.input, parts))
         .catch((e) => {
+          if (e instanceof ThreadReturning) {
+            this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: true,
+              checkAt: threadAway(this.s, e.message)?.at ?? Date.now() });
+            return;
+          }
           this.setError(e instanceof Error ? e.name : "operation_failed", { topicId: r.input.topicId });
           // A failed call is not a failed message: BB may have taken it (a slow server answers late). The message is
           // kept and checked later; the person hears nothing unless it really could not be handed over (0.9.74).
@@ -1361,16 +1371,18 @@ export class ChatBridge {
   }
   /**
    * The chat's thread for a message of its person: an archived one is returned, with its history. False: the thread is
-   * deleted and the person was told so. A failure to return it goes the way of any message that could not be handed over.
+   * deleted and the person was told so. Not back yet: ThreadReturning, the message waits in its place.
    */
   private async threadBack(b: Binding, input: ChatInput) {
     try {
       const t = await this.validThread(b, b.threadId!, true);
-      if (t.archivedAt) {
-        this.validCache.delete(t.id);
-        await this.d.sdk.threads.unarchive({threadId: t.id});
-      }
-      return true;
+      const now = await returnedThread(this.d.sdk, this.s, t, this.d.signal);
+      if (now === t) return true;
+      this.validCache.delete(t.id);
+      if (now) return true;
+      await tellIfStillAway(this.s, t.id, () => this.enqueue(input.topicId,
+        this.tr("Разговор этого чата был в архиве и ещё не вернулся. Сообщение не потеряно: передам его, как только разговор вернётся.")));
+      throw new ThreadReturning(t.id);
     } catch (e) {
       if (!threadMissing(e) && (e as Error)?.message !== "thread_archived") throw e;
       this.enqueue(input.topicId, this.tr("Разговор, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз."),
@@ -1845,7 +1857,7 @@ export class ChatBridge {
         return;
       }
       try {
-        if (!await this.threadBack(b, input)) return;
+        await this.validThread(b, b.threadId);
         const questions = await this.d.sdk.threads.interactions.list({threadId: b.threadId, signal: this.d.signal});
         const replyQuestion = input.replyTo && this.s.get("chat:question:" + input.topicId + ":" + input.replyTo);
         if (questions.some(q => interactionOpen(q) && !codexAsyncQuestions(q)) && !replyQuestion) {
@@ -2204,6 +2216,7 @@ export class ChatBridge {
       );
       return;
     }
+    if (b.threadId && !await this.threadBack(b, input)) return;
     const albumImages:ImageAttachment[]|undefined=input.albumId ? [] : undefined;
     const voiceSaid: string[] = [];   // a voice's transcript, for its reaction by meaning
     if (parts) {
@@ -2261,7 +2274,6 @@ export class ChatBridge {
           outputSchema:z.object({version:z.string(),text:z.string()}).nullable()})).catch(() => null)
       : undefined;
     if (b.threadId) {
-      if (!await this.threadBack(b, input)) return;
       const pending = await this.d.sdk.threads.interactions.list({
         threadId: b.threadId,
         signal: this.d.signal,
