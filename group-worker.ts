@@ -1,4 +1,4 @@
-import {ThreadLost,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
+import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
@@ -1539,7 +1539,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     } catch (error) {
       // The chat's thread is lost: this job can never go on, and one chat's loss must not stop the others.
       if (signal.aborted || !(error instanceof ThreadLost) && (!threadMissing(error) || !await threadGone(sdk,r.threadId,signal))) throw error;
-      if (await tellOwnerGone(store,botId,owner,r,transport)) finish("revoked",undefined,"thread_gone");
+      if (await tellOwnerGone(store,botId,owner,r,transport,store.channel ? "Следующее сообщение там начнёт новый разговор." : undefined)) {
+        if (store.channel) forgetLostThread(store,botId,r);
+        finish("revoked",undefined,"thread_gone");
+      }
     }
   }
 }

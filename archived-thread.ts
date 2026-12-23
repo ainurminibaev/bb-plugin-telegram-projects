@@ -121,7 +121,8 @@ export function tellOwnerStillAway(store: Store, bot: number, owner: number, r: 
  * One line to the owner about a lost thread, then a reminder at most once a day, with the number of messages, while
  * people go on writing there. False: it did not get through, the message is kept and this is tried again.
  */
-export async function tellOwnerGone(store: Store, bot: number, owner: number, r: Message, transport: (chat: number) => Telegram) {
+export async function tellOwnerGone(store: Store, bot: number, owner: number, r: Message, transport: (chat: number) => Telegram,
+  next = "Подключите чат к другому разговору.") {
   const prior = threadAway(store, r.threadId);
   const { place, from } = lineAbout(store, bot, r);
   if (prior?.lost?.told) {
@@ -129,7 +130,7 @@ export async function tellOwnerGone(store: Store, bot: number, owner: number, r:
     let after: Away["lost"] = { ...prior.lost, missed };
     if (now - prior.lost.told >= REMIND_MS) try {
       await transport(owner)("sendMessage", { chat_id: owner, text:
-        `Напоминаю: в ${place} я не отвечаю — разговор, к которому привязан чат, удалён или не восстанавливается. С прошлого раза без ответа осталось сообщений: ${missed}. Подключите чат к другому разговору.` });
+        `Напоминаю: в ${place} я не отвечаю — разговор, к которому привязан чат, удалён или не восстанавливается. С прошлого раза без ответа осталось сообщений: ${missed}. ${next}` });
       after = { at: prior.lost.at, told: now };
     } catch { /* with the next message; the count goes on */ }
     store.put(awayKey(r.threadId), { ...prior, lost: after });
@@ -140,8 +141,15 @@ export async function tellOwnerGone(store: Store, bot: number, owner: number, r:
   store.put(awayKey(r.threadId), away);
   try {
     await transport(owner)("sendMessage", { chat_id: owner, text:
-      `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён или не восстанавливается. Сообщение${from} осталось без ответа. Подключите чат к другому разговору.` });
+      `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён или не восстанавливается. Сообщение${from} осталось без ответа. ${next}` });
   } catch { return Date.now() - lost.at > GIVE_UP_MS; }
   store.put(awayKey(r.threadId), { ...away, at: Date.now(), lost: { ...lost, told: Date.now() } });   // the others need not wait
   return true;
+}
+
+/** Nobody connects a chat of a channel by hand: without its lost thread, the next message there begins a new conversation. */
+export function forgetLostThread(store: Store, bot: number, r: { chatId: number; topicId: number; threadId: string }) {
+  const policy = `group:policy:${r.chatId}:${r.topicId}`;
+  if (store.get<{ threadId?: string }>(policy)?.threadId !== r.threadId) return;
+  store.atomic(() => { store.del(policy); store.del(`employee:conversation:thread:${bot}:${r.chatId}:${r.topicId}`); });
 }

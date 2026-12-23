@@ -32,7 +32,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
   const path = process.env.PATH, guard = fakeGuard(dir); process.env.PATH = guard.path;
   process.env.HOME = join(dir, "home");
-  const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
+  const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), lost = new Set<string>(), asked: string[] = [];
   /** Threads with a turn going on, those the bridge has stopped, and the folder of a thread when it is not the owner's. */
   const active = new Set<string>(), stopped: string[] = [], folderOf = new Map<string, string>();
   let seq = 0, made = 0;
@@ -49,7 +49,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
         parentThreadId: parents.get(threadId) ?? null});
   const sdk = {
     threads: {
-      get: async ({threadId}: any) => (asked.push(threadId), slow.ms && await new Promise(r => setTimeout(r, slow.ms)), broken.has(threadId)) ? Promise.reject(Error("no answer")) : shape(threadId),
+      get: async ({threadId}: any) => lost.has(threadId) ? Promise.reject(Object.assign(Error("Thread not found"), {code: "thread_not_found"})) : (asked.push(threadId), slow.ms && await new Promise(r => setTimeout(r, slow.ms)), broken.has(threadId)) ? Promise.reject(Error("no answer")) : shape(threadId),
       spawn: async (q: any) => { if (unspawned.on) throw Error("BB does not answer"); spawned.push(q); const id = "thr_new" + ++made; projectOf.set(id, q.projectId); return {id, projectId: q.projectId}; },
       events: {list: async (q: any) => {
         let rows = (events.get(q.threadId) ?? []).filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
@@ -99,7 +99,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
   let service = harness.behavior.runService("channels"), watch = harness.behavior.runService("channel-guard");
-  return {active, stopped, folderOf, guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+  return {lost, active, stopped, folderOf, guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
     async reload() { service.controller.abort(); watch.controller.abort(); await service.done; await watch.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); watch = harness.behavior.runService("channel-guard"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
@@ -586,6 +586,22 @@ test("11: a line deleted before its question was given goes out of the question 
     assert.doesNotMatch(JSON.stringify(await b.cli(root, "search-history", "--query", "секрет")), /не туда/);
   } finally { await b.close(); }
 });
+
+for (const [chat, name] of [["42", "«Стройка»"], ["7", "личном чате"]] as const)
+  test(`the thread of a channel's chat ${chat} is deleted: the owner hears it once, the next message begins a new conversation`, async () => {
+    const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42", "43"])]), ask = (text: string, to: string = chat) => b.give(c, said("7", to, text, mention(c)));
+    try {
+      await b.connect(c); await ask("раз"); await until(() => b.turns.length === 1 && c.sent.length === 1, "разговор"); await ask("там", "43"); await until(() => b.turns.length === 2 && c.sent.length === 2, "другой чат");
+      const old = b.turns[0].thread; b.lost.add(old); await ask("два");
+      await until(() => c.sent.length === 3, "строка владельцу", 15_000);
+      assert.equal(c.sent[2].chat, "7"); assert.ok(c.sent[2].text.startsWith("Не могу ответить в " + name), c.sent[2].text); assert.match(c.sent[2].text, /Следующее сообщение там начнёт новый разговор\.$/);
+      await until(() => !Object.keys(b.rows()).some(k => /group:policy:/.test(k) && JSON.stringify(b.rows()[k]).includes(old)), "привязка снята");
+      await ask("три"); await until(() => b.turns.length === 3 && c.sent.length === 4, "новый разговор", 15_000);
+      assert.notEqual(b.turns[2].thread, old); assert.match(b.turns[2].words, /три/); assert.equal(c.sent[3].chat, chat);
+      await ask("там же", "43"); await until(() => c.sent.length === 5, "другой чат прежний", 15_000); assert.equal(b.turns[3].thread, b.turns[1].thread);
+      assert.equal(b.telegram.length, 0, "в Telegram ничего");
+    } finally { await b.close(); }
+  });
 
 test("a chat closed while its message waited makes no conversation", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
