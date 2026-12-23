@@ -9,27 +9,39 @@ export const TELL_AFTER_MS = 5 * 60_000;
 /** Nothing waits longer: neither for a thread that does not come back, nor for the owner's line about a lost one. */
 const GIVE_UP_MS = 24 * 3600_000;
 
-/** One record per thread, not per message: the messages of a chat wait together and go in their order. */
-type Away = { since: number; at: number; gone?: true; told?: true };
+/** Not tried for this long after the time was due (bridge off, chat closed): the count of the wait begins again. */
+const STALE_MS = 15 * 60_000;
+
+/** One record per thread, not per message: the messages of a chat wait together, go in their order and are given up together. */
+type Away = {
+  since: number; at: number;
+  /** BB took a request to restore the folder. */
+  restoring?: true;
+  /** The owner heard that it takes long. */
+  slow?: true;
+  /** The thread is lost since then; told: the owner heard it. */
+  lost?: { at: number; told?: true };
+};
 const awayKey = (threadId: string) => "thread:away:" + threadId;
 export const threadAway = (store: Store, threadId: string) => store.get<Away>(awayKey(threadId));
 
-/** The thread will not take messages again: deleted, or its folder cannot be restored. */
+/** The thread will not take messages again: deleted, or it does not come back. */
 export class ThreadLost extends Error {}
 
 /** Tried again in 5 seconds at first, then ever more seldom: every minute after 10 minutes, at least every 5 minutes. */
-function putOff(store: Store, threadId: string, now: number, gone?: true) {
-  const prior = threadAway(store, threadId), since = prior && prior.gone === gone ? prior.since : now;
-  const away: Away = { since, at: now + Math.min(300_000, Math.max(5_000, (now - since) / 10)), ...(gone && { gone }),
-    ...(prior?.told && prior.gone === gone && { told: true as const }) };
+function putOff(store: Store, threadId: string, now: number, asked = false) {
+  const prior = threadAway(store, threadId);
+  // The first accepted request to restore the folder gives it its own day.
+  const since = !prior || now - prior.at > STALE_MS || asked && !prior.restoring ? now : prior.since;
+  const away: Away = { ...prior, since, at: now + Math.min(300_000, Math.max(5_000, (now - since) / 10)), ...(asked && { restoring: true as const }) };
   store.put(awayKey(threadId), away);
   return away;
 }
 
-/** This message waits for its thread. A message the agent already has waits only for the owner's line about a deleted thread. */
+/** This message waits for its thread. A message the agent already has waits only for the owner's line about a lost thread. */
 export function waitsForThread(store: Store, threadId: string, pending: boolean, now: number) {
   const away = threadAway(store, threadId);
-  return !!away && away.at > now && (away.gone ? !away.told : pending);
+  return !!away && away.at > now && (pending || !!away.lost && !away.lost.told);
 }
 
 /** BB says the thread itself is gone; any other failure, a 404 included, may pass. */
@@ -52,35 +64,39 @@ export const threadIsAway = (store: Store, thread: Thread) =>
 export async function returnedThread(sdk: Sdk, store: Store, thread: Thread, signal?: AbortSignal): Promise<Thread | undefined> {
   if (!threadIsAway(store, thread)) return thread;
   const threadId = thread.id;
+  let asked = false, removed = false;
   try {
     let now = thread;
     if (now.archivedAt) {
       await sdk.threads.unarchive({ threadId });
       now = await sdk.threads.get({ threadId, signal });
     }
-    if (!now.archivedAt && now.canRestoreEnvironment) await sdk.threads.restoreEnvironment({ threadId });
-    else if (!now.archivedAt) {
+    if (!now.archivedAt && now.canRestoreEnvironment) {
+      await sdk.threads.restoreEnvironment({ threadId });
+      asked = true;
+    } else if (!now.archivedAt) {
       const folder = now.environmentId ? (await sdk.environments.get({ environmentId: now.environmentId, signal })).status : "ready";
       if (folder === "ready") {
         store.del(awayKey(threadId));
         return now;
       }
       // Removed, nothing restores it now and BB does not offer to: no machine, no plugin, or a kind that is never restored.
-      if (folder === "destroyed" && ["idle", "error"].includes(now.status)) throw new ThreadLost(threadId);
+      removed = folder === "destroyed" && ["idle", "error"].includes(now.status);
     }
   } catch (e) {
-    if (e instanceof ThreadLost || threadMissing(e)) throw e;
+    if (threadMissing(e)) throw e;
   }
-  const away = putOff(store, threadId, Date.now());
-  if (Date.now() - away.since > GIVE_UP_MS) throw new ThreadLost(threadId);
+  const away = putOff(store, threadId, Date.now(), asked), waited = Date.now() - away.since;
+  // One look at a removed folder proves little: BB may be just removing it, or starting the plugin that restores it.
+  if (waited > (removed ? TELL_AFTER_MS : GIVE_UP_MS)) throw new ThreadLost(threadId);
   return undefined;
 }
 
 /** Said once per thread, and only when it takes too long. `say` puts the line where the owner reads it. */
 export async function tellIfStillAway(store: Store, threadId: string, say: () => unknown) {
   const away = threadAway(store, threadId);
-  if (!away || away.told || Date.now() - away.since < TELL_AFTER_MS) return;
-  try { await say(); store.put(awayKey(threadId), { ...away, told: true }); } catch { /* said at the next try */ }
+  if (!away || away.slow || away.lost || Date.now() - away.since < TELL_AFTER_MS) return;
+  try { await say(); store.put(awayKey(threadId), { ...away, slow: true }); } catch { /* said at the next try */ }
 }
 
 type Message = { chatId: number; threadId: string; senderName?: string };
@@ -99,12 +115,14 @@ export function tellOwnerStillAway(store: Store, bot: number, owner: number, r: 
 /** One line to the owner about a lost thread. False: it did not get through, the message is kept and this is tried again. */
 export async function tellOwnerGone(store: Store, bot: number, owner: number, r: Message, transport: (chat: number) => Telegram) {
   const prior = threadAway(store, r.threadId);
-  if (prior?.gone && prior.told) return true;
-  const { place, from } = lineAbout(store, bot, r), away = putOff(store, r.threadId, Date.now(), true);
+  if (prior?.lost?.told) return true;
+  const { place, from } = lineAbout(store, bot, r), lost = prior?.lost ?? { at: Date.now() };
+  const away = { ...putOff(store, r.threadId, Date.now()), lost };
+  store.put(awayKey(r.threadId), away);
   try {
     await transport(owner)("sendMessage", { chat_id: owner, text:
       `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён или не восстанавливается. Сообщение${from} осталось без ответа. Подключите чат к другому разговору.` });
-  } catch { return Date.now() - away.since > GIVE_UP_MS; }
-  store.put(awayKey(r.threadId), { ...away, told: true });
+  } catch { return Date.now() - lost.at > GIVE_UP_MS; }
+  store.put(awayKey(r.threadId), { ...away, at: Date.now(), lost: { ...lost, told: true } });   // the others need not wait
   return true;
 }

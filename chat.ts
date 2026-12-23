@@ -1097,7 +1097,7 @@ export class ChatBridge {
     const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning).map(row => row.value.input.topicId));
     for (const [index, {key, value:r}] of pending.entries()) {
       if (returning.has(r.input.topicId) && !r.input.callback &&
-        (r.input.forwarded || r.input.albumId || !/^\s*\/(?!say\b)/.test(r.input.text ?? ""))) continue;
+        (r.input.forwarded || r.input.albumId || !/^\s*\/(?!say\b)/i.test(r.input.text ?? ""))) continue;
       if (
         r.state !== "pending" ||
         waiting.has(r.input.topicId) || this.lanes.has(r.input.topicId) ||

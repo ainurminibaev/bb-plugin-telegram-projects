@@ -4095,7 +4095,7 @@ test("a conversation that is not back from the archive keeps the owner's message
     f.sdk.threads.unarchive = async () => { if (fail) throw Error("busy"); state = {}; };
     const settle = async () => { for (let i = 0; i < 4; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 5)); } };
     const due = (ago: number) => {
-      const away = f.store.get<any>("thread:away:thr_one"); f.store.put("thread:away:thr_one", {...away, at: 0, since: Date.now() - ago});
+      const away = f.store.get<any>("thread:away:thr_one"); f.store.put("thread:away:thr_one", {...away, at: Date.now() - 1, since: Date.now() - ago});
       for (const {key, value} of f.store.list<any>("chat:in:")) if (value.state === "uncertain") f.store.put(key, {...value, checkAt: 0});
     };
     const first = {...f.input("Первое"), attachment: {kind: "document", fileId: "f", name: "a.txt", mime: "text/plain", size: 3}} as any;
@@ -4108,7 +4108,7 @@ test("a conversation that is not back from the archive keeps the owner's message
     assert.equal(f.calls.filter(c => c[0] === "send").length, 0);
     assert.equal(out().filter(t => t.includes("Сообщение не потеряно")).length, 1);
     assert.equal(out().filter(t => /Не удалось безопасно|Не получилось передать/.test(t)).length, 0);
-    f.bridge.accept(f.input("/say /compact"));
+    f.bridge.accept(f.input("/SAY /compact"));
     await settle();
     assert.equal(f.calls.filter(c => c[0] === "send").length, 0);
     fail = false; due(0);

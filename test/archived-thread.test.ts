@@ -43,9 +43,10 @@ function stand(threads:Record<string,Thread>,failUnarchive=0) {
     if (method==="sendMessage" && p.chat_id===7 && !owner.reachable) throw Error("network");
     if (method==="sendMessage") sent.push(p); return {message_id:900+sent.length} as T;},new AbortController().signal,undefined,undefined,undefined,false,forum);
   /** The next try is due now; the wait began this long ago. */
-  const later=(ago=0)=>{const k="thread:away:a",v=rows.get(k);if (v) rows.set(k,{...v,at:0,since:Date.now()-ago});};
+  const later=(ago=0)=>{const k="thread:away:a",v=rows.get(k);if (v) rows.set(k,{...v,at:Date.now()-1,since:Date.now()-ago});};
+  const due=()=>{const k="thread:away:a",v=rows.get(k);if (v) rows.set(k,{...v,at:Date.now()-1});};
   const texts=(chat:number)=>sent.filter(p=>p.chat_id===chat).map(p=>String(p.text));
-  return {rows,store,threads,given,unarchived,restored,said,env,owner,write,tick,texts,later};
+  return {rows,store,threads,given,unarchived,restored,said,env,owner,write,tick,texts,later,due};
 }
 
 test("a message to a chat whose thread was archived returns the thread and reaches the agent",async()=>{
@@ -115,17 +116,33 @@ test("a thread whose folder BB removed gets it back first; the message goes when
   assert.equal(s.texts(7).length,0);
 });
 
-for (const [name,thread,ago] of [["cannot be restored",{archivedAt:1,environmentId:"env",status:"idle"},0],
+for (const [name,thread,ago] of [["cannot be restored",{archivedAt:1,environmentId:"env",status:"idle"},6*60_000],
   ["did not come back in a day",{archivedAt:1,environmentId:"env",status:"starting"},25*3600_000]] as const)
-  test(`a thread whose folder ${name} is lost: one line to the owner, nothing waits for ever`,async()=>{
+  test(`a thread whose folder ${name} is lost: its messages are given up together, one line to the owner`,async()=>{
     const s=stand({a:{...thread},b:{}});
-    s.write(8,-1001); s.write(9,-1002);
+    s.write(8,-1001); s.write(9,-1002); s.write(10,-1001);
     await s.tick();
-    if (ago) {s.later(ago); await s.tick();}
-    s.write(10,-1001); s.later(); await s.tick(); await s.tick();
-    assert.equal(s.rows.get("group:receipt:5:8").reason,"thread_gone");
-    assert.equal(s.texts(7).filter(t=>/не восстанавливается/.test(t)).length,1);
+    assert.equal(s.rows.get("group:in:5:8").state,"pending");   // one look is not enough
+    s.later(ago); await s.tick(); s.due(); await s.tick();
+    for (const n of [8,10]) assert.equal(s.rows.get("group:receipt:5:"+n).reason,"thread_gone");
+    s.write(11,-1001); s.due(); await s.tick(); s.later(3*24*3600_000); await s.tick();
+    assert.equal(s.texts(7).length,1);
+    assert.match(s.texts(7)[0],/не восстанавливается/);
     assert.ok(s.texts(-1002).some(t=>t.includes("Готово по b")));
+  });
+
+for (const [name,mark] of [["an old record of a wait",{at:Date.now()-5*24*3600_000}],["a thread already counted as lost",{at:0,lost:{at:1,told:true}}]] as const)
+  test(`${name} does not close a message whose folder is just being restored`,async()=>{
+    const s=stand({a:{archivedAt:1,environmentId:"env",canRestoreEnvironment:true},b:{}});
+    s.store.put("thread:away:a",{since:Date.now()-6*24*3600_000,...mark});
+    s.write(8,-1001);
+    await s.tick();
+    assert.deepEqual(s.restored,["a"]);
+    assert.equal(s.rows.get("group:in:5:8").state,"pending");
+    s.env.status="ready"; s.due(); await s.tick(); await s.tick();
+    assert.deepEqual(s.given,["a"]);
+    assert.equal(s.texts(7).length,0);
+    assert.equal(s.rows.has("thread:away:a"),false);
   });
 
 test("an owner's topic whose forum is no longer private does not return its thread",async()=>{
