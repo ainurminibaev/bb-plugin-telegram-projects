@@ -124,10 +124,15 @@ for (const [name,thread,ago] of [["cannot be restored",{archivedAt:1,environment
     await s.tick();
     assert.equal(s.rows.get("group:in:5:8").state,"pending");   // one look is not enough
     s.later(ago); await s.tick(); s.due(); await s.tick();
+    if (ago<3600_000) {
+      assert.equal(s.rows.get("group:in:5:8").state,"pending");   // the time counts from the first look at a removed folder
+      const k="thread:away:a",v=s.rows.get(k); s.rows.set(k,{...v,at:Date.now()-1,removed:v.removed-ago});
+      await s.tick(); s.due(); await s.tick();
+    }
     for (const n of [8,10]) assert.equal(s.rows.get("group:receipt:5:"+n).reason,"thread_gone");
     s.write(11,-1001); s.due(); await s.tick(); s.later(3*24*3600_000); await s.tick();
-    assert.equal(s.texts(7).length,1);
-    assert.match(s.texts(7)[0],/не восстанавливается/);
+    assert.equal(s.texts(7).filter(t=>/не восстанавливается/.test(t)).length,1);
+    assert.ok(s.texts(7).length<=2);   // before it at most one "still waiting"
     assert.ok(s.texts(-1002).some(t=>t.includes("Готово по b")));
   });
 

@@ -17,6 +17,8 @@ type Away = {
   since: number; at: number;
   /** BB took a request to restore the folder. */
   restoring?: true;
+  /** The folder is seen removed, with no way to restore it, since then. */
+  removed?: number;
   /** The owner heard that it takes long. */
   slow?: true;
   /** The thread is lost since then; told: the owner heard it. */
@@ -29,11 +31,12 @@ export const threadAway = (store: Store, threadId: string) => store.get<Away>(aw
 export class ThreadLost extends Error {}
 
 /** Tried again in 5 seconds at first, then ever more seldom: every minute after 10 minutes, at least every 5 minutes. */
-function putOff(store: Store, threadId: string, now: number, asked = false) {
-  const prior = threadAway(store, threadId);
+function putOff(store: Store, threadId: string, now: number, asked = false, removed?: boolean) {
+  const prior = threadAway(store, threadId), stale = !prior || now - prior.at > STALE_MS;
   // The first accepted request to restore the folder gives it its own day.
-  const since = !prior || now - prior.at > STALE_MS || asked && !prior.restoring ? now : prior.since;
-  const away: Away = { ...prior, since, at: now + Math.min(300_000, Math.max(5_000, (now - since) / 10)), ...(asked && { restoring: true as const }) };
+  const since = stale || asked && !prior.restoring ? now : prior.since;
+  const away: Away = { ...prior, since, at: now + Math.min(300_000, Math.max(5_000, (now - since) / 10)), ...(asked && { restoring: true as const }),
+    removed: removed === undefined ? prior?.removed : removed ? !stale && prior.removed || now : undefined };
   store.put(awayKey(threadId), away);
   return away;
 }
@@ -86,9 +89,9 @@ export async function returnedThread(sdk: Sdk, store: Store, thread: Thread, sig
   } catch (e) {
     if (threadMissing(e)) throw e;
   }
-  const away = putOff(store, threadId, Date.now(), asked), waited = Date.now() - away.since;
+  const away = putOff(store, threadId, Date.now(), asked, removed), now = Date.now();
   // One look at a removed folder proves little: BB may be just removing it, or starting the plugin that restores it.
-  if (waited > (removed ? TELL_AFTER_MS : GIVE_UP_MS)) throw new ThreadLost(threadId);
+  if (now - away.since > GIVE_UP_MS || away.removed && now - away.removed > TELL_AFTER_MS) throw new ThreadLost(threadId);
   return undefined;
 }
 
