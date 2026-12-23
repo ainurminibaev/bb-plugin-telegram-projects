@@ -80,7 +80,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           const said = code ?? "bridge_error";
           if (said !== told) { told = said; warn(said); }
           // The bridge does not know this channel any more, and not for a moment: the portal stops collecting for nobody.
-          refused = said !== "channel_not_allowed" ? 0 : refused || Date.now();
+          refused = !/\bchannel_not_allowed\b/.test(String((error as Error)?.message)) ? 0 : refused || Date.now();
           if (refused && Date.now() - refused >= (test.refusedMs ?? 600_000) && await kv.get("subscribed"))
             await channel.unsubscribe().then(() => kv.delete("subscribed"), () => {});
         }

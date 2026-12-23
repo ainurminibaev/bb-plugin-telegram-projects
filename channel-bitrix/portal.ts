@@ -13,9 +13,9 @@ export type PortalOptions = {
 };
 /** Whose webhook it is: the portal and the number of its user. The key is not a part of it, a new key is the same account. */
 export function accountOf(webhook: string): string {
-  const found = /^https:\/\/([^/]+)\/rest\/(\d+)\/[^/]+\/?$/.exec(webhook.trim());
+  const found = /^https:\/\/[^/]+\/rest\/(\d+)\/[^/]+\/?$/.exec(webhook.trim());
   if (!found) throw new PortalError("webhook_not_set", false);
-  return `${found[1].toLowerCase()}/${found[2]}`;
+  return `${link(webhook.trim()).host}/${found[1]}`;
 }
 /** The parser's own error holds the whole link, and the key is in it. */
 function link(url: unknown, from?: URL): URL {
@@ -31,6 +31,7 @@ export class Portal {
   /** Set while the service works with an account: after a change of the webhook nothing meant for one goes to another. */
   account?: string;
   constructor(private o: PortalOptions) {}
+  private address = async () => { try { return (await this.o.webhook()).trim(); } catch { throw new PortalError("settings_failed", false); } };
   private async pace() {
     const mine = this.turn;
     let done = () => {};
@@ -47,7 +48,7 @@ export class Portal {
     }
   }
   private async once<T>(method: string, params: Record<string, unknown>, kind: "read" | "write" | "upload"): Promise<T> {
-    const base = (await this.o.webhook()).trim();
+    const base = await this.address();
     if (accountOf(base) !== (this.account ?? accountOf(base))) throw new PortalError("webhook_changed", false);
     await this.pace();
     if (this.signal?.aborted) throw new PortalError("stopped", false);
@@ -67,12 +68,12 @@ export class Portal {
       if (code === "QUERY_LIMIT_EXCEEDED" || code === "OPERATION_TIME_LIMIT") throw new PortalError(code, false, code === "QUERY_LIMIT_EXCEEDED" ? 2 : 300);
       throw new PortalError(/^[A-Za-z0-9_ .-]{1,80}$/.test(code) ? code : "portal_error", response.status >= 500);   // a failure of the portal itself may come after the work was done
     }
-    if (!response.ok || body === undefined || !("result" in body)) throw new PortalError("http_" + response.status, response.status >= 500 || response.ok);
+    if (!response.ok || !body || typeof body !== "object" || !("result" in body)) throw new PortalError("http_" + response.status, response.status >= 500 || response.ok);
     return body.result as T;
   }
   /** A file by the link the portal gave; the size is counted while reading, not believed. Another host is never asked. */
   async download(url: string, maxBytes: number): Promise<Uint8Array | "too_large"> {
-    const host = accountOf(await this.o.webhook()).split("/")[0], timeout = AbortSignal.timeout(120_000);
+    const host = accountOf(await this.address()).split("/")[0], timeout = AbortSignal.timeout(120_000);
     const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
     let response: Response | undefined;
     for (let step = 0, at = link(url); ; step++) {

@@ -237,6 +237,46 @@ test("buttons die with their question, and with an edit whose answer was lost; w
   assert.deepEqual([...rows.keys()].filter(k => /^(buttons|keys-of):/.test(k)), []);
 });
 
+test("a failure of the storage, the settings or an empty answer loses no message", async () => {
+  const rows = new Map<string, unknown>(), {portal} = setup(); let bad = "", unset = false, sick = false;
+  const store = kept(rows), channel = new BitrixChannel(new Portal({webhook: async () => { if (unset) throw Error("настройки"); return WEBHOOK; }, gapMs: 0,
+    fetch: (async (url: any, init: any) => sick && String(url).includes("messages.get") ? Response.json(null) : portal.fetch(url, init)) as typeof fetch}),
+    {...store, get: async k => { if (bad && k.startsWith(bad)) throw Error("хранилище"); return store.get(k) as any; }});
+  const take = async () => { const got: any[] = []; await channel.take({owner: "7", chats: ["chat42"]}, async e => { got.push(...e); }); return got; };
+  portal.say(100, 7, "в 10 · 123456"); bad = "buttons:"; await assert.rejects(take()); bad = ""; assert.equal((await take())[0].text, "в 10 · 123456");
+  portal.files["2"] = {name: "a.txt", body: "x"}; portal.say(100, 7, "файл", {FILE_ID: ["2"]});
+  sick = true; for (let i = 0; i < 3; i++) await assert.rejects(take()); assert.equal((await take())[0].text, "файл");
+  sick = false; portal.say(100, 7, "ещё"); unset = true; await assert.rejects(take()); unset = false; assert.equal((await take())[0].text, "ещё");
+  // It is sent, only the note of its number failed: not «unknown», and the press works after the queue tells the number.
+  bad = "keys-of:"; const sent = await channel.send({place: GROUP, body: {text: "Кто?"}, buttons: [[{text: "Да", data: "a"}]]}) as any; bad = ""; assert.ok(sent.ok);
+  portal.say(42, 9, portal.messages.at(-1)!.params.KEYBOARD.BUTTONS[0].ACTION_VALUE); assert.deepEqual((await take()).map(e => [e.type, e.messageId]), [["button", sent.id]]);
+});
+
+test("a question deleted by anybody, or a restart while its buttons are taken away, leaves them dead", async () => {
+  const {portal, channel, rows} = setup(), yes = [[{text: "Да", data: "a"}]];
+  const take = async (c = channel) => { const got: ChannelEvent[] = []; await c.take({owner: "7", chats: ["chat42"]}, async e => { got.push(...e); }); return got; };
+  const ask = async () => { const {id} = await channel.send({place: GROUP, body: {text: "Кто?"}, buttons: yes}) as any; return {id, words: portal.messages.at(-1)!.params.KEYBOARD.BUTTONS[0].ACTION_VALUE as string}; };
+  const press = async (words: string, c = channel) => { portal.say(42, 9, words); return (await take(c)).at(-1)!.type; };
+  const one = await ask(); portal.erase(Number(one.id)); assert.equal(await press(one.words), "message");
+  const two = await ask(); portal.messages.splice(portal.messages.findIndex(m => String(m.id) === two.id), 1);
+  assert.equal((await channel.remove({place: GROUP, id: two.id}) as any).code, "missing"); assert.equal(await press(two.words), "message");
+  const three = await ask(); portal.trouble["im.message.update"] = {error: "ACCESS_ERROR"};
+  await channel.edit({place: GROUP, id: three.id, buttons: []}); assert.equal(await press(three.words), "button", "certainly refused: they are still there");
+  // The process dies after the portal did it: another adapter over what was kept at that moment.
+  let then = new Map<string, unknown>(); const real = portal.fetch;
+  portal.fetch = (async (url: any, init: any) => { if (String(url).endsWith("im.message.update")) then = structuredClone(rows); return real(url, init); }) as typeof fetch;
+  const dying = new BitrixChannel(new Portal({webhook: async () => WEBHOOK, fetch: portal.fetch, gapMs: 0}), kept(rows)); await dying.edit({place: GROUP, id: three.id, buttons: []});
+  assert.equal(await press(three.words, new BitrixChannel(new Portal({webhook: async () => WEBHOOK, fetch: real, gapMs: 0}), kept(then))), "message");
+  assert.deepEqual([...rows.keys()].filter(k => /^(buttons|keys-of|taken-away):/.test(k)), []);
+});
+
+test("the webhook's address may be written with a port or in Cyrillic: files come all the same", async () => {
+  for (const base of ["https://portal.example:443/rest/50/k/", "https://портал.example/rest/50/k/"]) {
+    const portal = new Portal({webhook: async () => base, gapMs: 0, fetch: (async () => new Response("x")) as typeof fetch});
+    assert.equal(Buffer.from(await portal.download(base + "download/?token=2", 10) as Uint8Array).toString(), "x");
+  }
+});
+
 test("a link that cannot be read does not tell the key; a failure of the portal is not «no such file»", async () => {
   const {portal, channel} = setup(); portal.files["2"] = {name: "a.txt", body: "текст"};
   const take = () => channel.fetch({ref: "7:2", maxBytes: 1000, dir});
