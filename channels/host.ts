@@ -6,6 +6,7 @@ import type {Channel, ChannelEvent, Person, Place} from "./channel";
 import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
 import {ChannelPort, channelThreadKey} from "./port";
 import {answerStranger, tidyStrangers} from "../strangers";
+import {type Guard, UNSURE} from "./guard";
 
 /** The bridge's setting «channels»: which plugins may be channels and what of each is open. Empty — no other channel. */
 const channelSetting = z.object({
@@ -80,7 +81,7 @@ export class ChannelHost {
   ports() { return [...this.live.values()].map(l => l.port); }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
-    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.unguarded ?? l.trouble ?? l.error ?? null, aside: asideNow(l.port.store)}));
+    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.unguarded ?? l.trouble ?? [...this.spoiled.values()].find(s => s.name === l.port.name)?.why ?? l.error ?? null, aside: asideNow(l.port.store)}));
     const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, error: r.error as string | null, aside: []}));
     const shown = [...live, ...refused];
     // A mistake in the entry of a channel that is not connected has no other line to be seen in.
@@ -88,6 +89,13 @@ export class ChannelHost {
   }
   /** The setting a plugin works by now; it stays in force while its new one cannot be read. */
   settingOf(plugin: string) { return [...this.live.values()].find(l => l.setting.plugin === plugin)?.setting; }
+  /** Conversations whose own folder switches the guard off: they stand still alone, and it is seen where channels are. */
+  private spoiled = new Map<string, {name: string; why: string}>();
+  spoil(name: string, folder: string, why?: string) {
+    if (!why) { this.spoiled.delete(folder); return; }
+    if (this.spoiled.get(folder)?.why !== why) this.d.log(`${name}: ${why}`);
+    this.spoiled.set(folder, {name, why});
+  }
   private refused = new Map<string, {plugin: string; error: string}>();
   private settingError?: string;
   /** Loops that were told to stop and may still be ending their last pass. */
@@ -274,7 +282,7 @@ const calls = (m: Record<string, any>, bot: number) => m.reply_to_message?.from?
  * run in that channel's scope; so a command given there can only see and write that channel. Any other caller, and every
  * caller while no channel is connected, goes straight through.
  */
-export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefined, base: () => Store, unguarded: () => Promise<string | undefined> = async () => undefined): BbPluginApi {
+export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefined, base: () => Store, unguarded: Guard = async () => undefined, patrolMs = 5000): BbPluginApi {
   const known = new Map<string, string | null>();
   // Asked of the store, not of the live channels: a conversation of a channel that is off now must not become Telegram's.
   const used = () => (base().get<string[]>("channel:registry") ?? []).length > 0;
@@ -310,12 +318,62 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
     if (!port.serves(from.root)) throw Object.assign(Error("channel_chat_closed: чат этого разговора закрыт в настройках моста"), {channel: from.name});
     return port.run(run);
   };
-  /** Connected or not, no turn of a channel's thread begins without a guard that knows whose conversation it is. */
-  const held = async (thread: string | undefined, parent?: string | null) => {
-    if (!thread || !await channelOf(thread, parent)) return undefined;
-    const why = await unguarded();
-    return why && {action: "wait" as const, reason: why, sendAt: Date.now() + 15_000};
+  const folders = new Map<string, string>();
+  /** Where the agent of a thread works; nothing — BB has not made the place yet. */
+  async function folderOf(thread: string, environment?: string | null): Promise<string | undefined> {
+    const id = environment !== undefined ? environment : (await bb.sdk.threads.get({threadId: thread}) as {environmentId?: string | null}).environmentId;
+    if (!id) return undefined;
+    if (!folders.has(id)) {
+      const path = (await bb.sdk.environments.get({environmentId: id}) as {path?: string | null}).path;
+      if (!path) return undefined;
+      if (folders.size > 5000) folders.clear();
+      folders.set(id, path);
+    }
+    return folders.get(id);
+  }
+  async function guarded(from: {name: string; root: string}, thread: string, environment?: string | null) {
+    const folder = await folderOf(thread, environment) ?? (thread === from.root ? undefined : await folderOf(from.root)), why = await unguarded(folder);
+    if (folder && why !== UNSURE) host()?.spoil(from.name, folder, why && !await unguarded() ? why : undefined);
+    return why;
+  }
+  /**
+   * Connected or not, no turn of a channel's thread begins without a guard that knows whose conversation it is. BB decides
+   * on turns one at a time, everybody's: the check goes on by itself, and the turn is asked about again.
+   */
+  const held = async (thread: string | undefined, parent?: string | null, environment?: string | null) => {
+    const from = thread ? await channelOf(thread, parent) : undefined;
+    if (!from) return undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    const why = await Promise.race([guarded(from, thread!, environment).catch(() => UNSURE), new Promise<string>(resolve => { timer = setTimeout(resolve, 1500, UNSURE); })]).finally(() => clearTimeout(timer));
+    return why && {action: "wait" as const, reason: why, sendAt: Date.now() + (why === UNSURE ? 3000 : 15_000)};
   };
+  /**
+   * The guard is read anew at every tool of a running turn, so a turn begun behind a good one may lose it: such turns are
+   * stopped, in every conversation of a channel and its subthreads. One failure to ask is not a reason yet.
+   */
+  const unsure = new Map<string, number>();
+  async function patrol(signal: AbortSignal) {
+    const roots = base().list("channel:thread:").map(r => r.key.slice("channel:thread:".length)), root = new Map(roots.map(id => [id, id]));
+    for (let n = 0; n < roots.length; n += 200)
+      for (const tree of (await bb.sdk.threads.experimental_listDescendants({threadIds: roots.slice(n, n + 200), includeHidden: true, signal})).threads) for (const id of tree.descendantIds) if (!root.has(id)) root.set(id, tree.threadId);
+    const all = [...root.keys()];
+    for (let n = 0; n < all.length; n += 100) for (const row of await bb.sdk.threads.list({threadIds: all.slice(n, n + 100), includeHidden: true, limit: 100, signal}) as {id: string; status?: string; environmentId?: string | null}[]) {
+      if (row.status !== "active") { unsure.delete(row.id); continue; }
+      const top = root.get(row.id)!, why = await guarded({name: base().get<string>(channelThreadKey(top))!, root: top}, row.id, row.environmentId).catch(() => UNSURE);
+      const times = why === UNSURE ? (unsure.get(row.id) ?? 0) + 1 : 0;
+      if (times) unsure.set(row.id, times); else unsure.delete(row.id);
+      if (!why || times && times < 4 || signal.aborted) continue;
+      unsure.delete(row.id);
+      bb.log.warn(`Channel: a running turn is stopped, ${row.id}: ${why}`);
+      await bb.sdk.threads.stop({threadId: row.id}).catch(error => bb.log.warn(`Channel: ${row.id} is not stopped: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
+    }
+  }
+  bb.background.service("channel-guard", {async start(signal: AbortSignal) {
+    while (!signal.aborted) {
+      if (used()) await patrol(signal).catch(error => { if (!signal.aborted) bb.log.warn(`Channel: running turns are not looked at: ${String((error as Error)?.message ?? error).slice(0, 200)}`); });
+      await new Promise<void>(resolve => { const done = () => { clearTimeout(t); signal.removeEventListener("abort", done); resolve(); }, t = setTimeout(done, patrolMs); signal.addEventListener("abort", done, {once: true}); });
+    }
+  }});
   const refusal = (error: unknown) => /^channel_(not_connected|chat_closed|unknown)\b/.exec(String((error as Error)?.message))?.[1];
   const unknownSince = new Map<string, number>();
   // A proxy of its own object: the plugin API may be frozen, and a frozen property cannot be shown as another one.
@@ -333,7 +391,7 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
     // message waits a little in BB's queue. A turn of a channel or a chat that is off goes on: its tools and commands refuse.
     // A schedule there does not start at all: nobody would ask for its work.
     experimental_hooks: over(bb.experimental_hooks, {on: (event: any, fn: any, ...rest: any[]) => (bb.experimental_hooks.on as any)(event, (ctx: any) =>
-      used() ? held(ctx?.thread?.id, ctx?.thread?.parentThreadId).then(wait => wait ?? within(ctx?.thread?.id, () => fn(ctx), ctx?.thread?.parentThreadId)).then(answer => { unknownSince.delete(ctx?.thread?.id); return answer; }, async (error: Error) => {
+      used() ? held(ctx?.thread?.id, ctx?.thread?.parentThreadId, ctx?.thread?.environmentId).then(wait => wait ?? within(ctx?.thread?.id, () => fn(ctx), ctx?.thread?.parentThreadId)).then(answer => { unknownSince.delete(ctx?.thread?.id); return answer; }, async (error: Error) => {
         const why = refusal(error), id = String(ctx?.thread?.id), scheduled = ctx?.originPluginId === "automations";
         if (!why) throw error;
         if (why !== "unknown" && !scheduled) return {action: "proceed"};

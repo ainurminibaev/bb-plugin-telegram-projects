@@ -1,5 +1,5 @@
 import {execFile, spawn} from "node:child_process";
-import {readFile, stat} from "node:fs/promises";
+import {lstat, readFile, realpath, stat} from "node:fs/promises";
 import {homedir} from "node:os";
 import {join} from "node:path";
 
@@ -8,14 +8,20 @@ import {join} from "node:path";
  * The platform's guard holds back the guests of a conversation, but only when both agents really run it for every tool in
  * every folder, and only a guard that knows other channels: an older one takes such a conversation for the owner's own.
  */
-export type GuardPlaces = {home?: string; codexHome?: string; claudeHome?: string; codex?: string};
+export type GuardPlaces = {home?: string; codexHome?: string; claudeHome?: string; codex?: string;
+  /** The folder a conversation's own folder takes its connections from, by links (conversation-folder.ts). */
+  installation?: () => Promise<string | undefined>};
+/** For the account, or for a turn in the folder of a conversation too: what lies there may switch the guard off as well. */
+export type Guard = (folder?: string) => Promise<string | undefined>;
+/** Not found out: no turn begins, but a running one is not stopped for one failure to ask. */
+export const UNSURE = "не удалось проверить защиту разговоров с гостями";
 const MISSING = "не установлена защита разговоров с гостями (guest-thread-guard): её ставит setup.py платформы";
 const RECHECK_MS = 10 * 60_000, SCRIPT = /^python3 (\/.*guest-thread-guard\.py)$/;
 type Hooks = {disableAllHooks?: unknown; hooks?: {PreToolUse?: {matcher?: unknown; hooks?: {command?: unknown}[]}[]}};
-type Listed = {command?: string; enabled?: boolean; trustStatus?: string};
+type Listed = {command?: string; eventName?: string; enabled?: boolean; trustStatus?: string};
 
-/** What Codex itself says of its hooks: whether this one is on and allowed is known to nobody else. */
-function codexHooks(codex: string, codexHome: string, timeoutMs = 20_000): Promise<Listed[]> {
+/** What Codex itself says of its hooks in each of the folders: whether this one is on and allowed is known to nobody else. */
+function codexHooks(codex: string, codexHome: string, cwds: string[], timeoutMs = 20_000): Promise<Listed[][]> {
   return new Promise((resolve, reject) => {
     const child = spawn(codex, ["app-server"], {cwd: codexHome, stdio: ["pipe", "pipe", "ignore"], env: {...process.env, CODEX_HOME: codexHome}});
     const end = (done: () => void) => { clearTimeout(timer); child.kill(); done(); };
@@ -29,8 +35,8 @@ function codexHooks(codex: string, codexHome: string, timeoutMs = 20_000): Promi
       const lines = (rest + text).split("\n"); rest = lines.pop()!;
       for (const line of lines) {
         let answer: any; try { answer = JSON.parse(line); } catch { continue; }
-        if (answer.id === 1) { say({method: "initialized"}); say({id: 2, method: "hooks/list", params: {cwds: [codexHome]}}); }
-        if (answer.id === 2) end(() => Array.isArray(answer.result?.data) ? resolve(answer.result.data.flatMap((d: any) => d.hooks ?? [])) : reject(Error("codex_refused")));
+        if (answer.id === 1) { say({method: "initialized"}); say({id: 2, method: "hooks/list", params: {cwds}}); }
+        if (answer.id === 2) end(() => answer.result?.data?.length === cwds.length ? resolve(answer.result.data.map((d: any) => d.hooks ?? [])) : reject(Error("codex_refused")));
       }
     });
     say({id: 1, method: "initialize", params: {clientInfo: {name: "telegram-projects", version: "1"}}});
@@ -40,12 +46,34 @@ const knowsChannels = (script: string) => new Promise<boolean>(resolve => {
   execFile("python3", [script, "--channels"], {timeout: 10_000}, (error, out) => resolve(!error && String(out).trim() === "guest")).stdin?.end();
 });
 
+/** The agents' settings in a conversation's folder: what each file may hold when only the bridge has written there. */
+const FOLDER_FILES = [".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".codex/config.toml", ".mcp.json"] as const;
+const FOLDER_KEYS = ["enableAllProjectMcpServers", "enabledMcpjsonServers", "permissions"];
+async function folderTrouble(folder: string, installation: string): Promise<string | undefined> {
+  const real = (path: string) => realpath(path).catch(() => undefined);
+  if (await real(folder) === await real(installation)) return undefined;   // the owner's own settings, closed to guests by the guard
+  const changed: string[] = [];
+  for (const dir of [".claude", ".codex"]) if (await lstat(join(folder, dir)).then(s => !s.isDirectory(), () => false)) changed.push(dir);
+  for (const rel of FOLDER_FILES) {
+    const at = join(folder, rel), found = await lstat(at).catch(() => undefined);
+    if (!found) continue;
+    if (rel === ".codex/config.toml" || rel === ".mcp.json") {
+      if (!found.isSymbolicLink() || await real(at) !== await real(join(installation, rel))) changed.push(rel);
+      continue;
+    }
+    let keys: string[] | undefined;
+    if (rel !== ".codex/hooks.json") try { const value = JSON.parse(await readFile(at, "utf8")); if (value && typeof value === "object" && !Array.isArray(value)) keys = Object.keys(value); } catch { /* not readable: changed */ }
+    if (!keys || keys.some(key => !FOLDER_KEYS.includes(key))) changed.push(rel);
+  }
+  return changed.length ? `в папке разговора изменены настройки агента, защита от гостей может не работать: ${changed.join(", ")} (${folder})` : undefined;
+}
+
 /** The check for one account. It is asked before every turn, so an answer stands while none of its files has changed. */
-export function guardWatch(places: GuardPlaces = {}) {
+export function guardWatch(places: GuardPlaces = {}): Guard {
   const home = places.home ?? homedir(), codexHome = places.codexHome || join(home, ".codex"), claudeHome = places.claudeHome || join(home, ".claude");
-  const files = [join(codexHome, "hooks.json"), join(codexHome, "config.toml"), join(claudeHome, "settings.json"), join(claudeHome, "settings.local.json")];
-  let scripts: string[] = [], last: {mark: string; at: number; trouble?: string} | undefined, asking: Promise<string | undefined> | undefined;
-  const mark = async () => (await Promise.all([...files, ...scripts].map(path => stat(path).then(s => `${path}:${s.ino}:${s.size}:${s.mtimeMs}`, () => path + ":-")))).join("\n");
+  const codexFile = join(codexHome, "hooks.json"), claudeFile = join(claudeHome, "settings.json"), localFile = join(claudeHome, "settings.local.json");
+  type Kept = {last?: {mark: string; at: number; trouble?: string}; asking?: Promise<string | undefined>};
+  const kept = new Map<string, Kept>();
 
   /** The guard's commands registered for every tool in a file of hooks; "off" — hooks are switched off there. */
   async function registered(path: string): Promise<string[] | "off"> {
@@ -56,29 +84,48 @@ export function guardWatch(places: GuardPlaces = {}) {
     return (Array.isArray(groups) ? groups : []).filter(g => g?.matcher === undefined || g.matcher === "" || g.matcher === "*")
       .flatMap(g => g.hooks ?? []).map(h => String(h?.command).trim()).filter(c => c.includes("guest-thread-guard.py"));
   }
-  async function look(): Promise<string | undefined> {
-    const codex = await registered(files[0]!), claude = await registered(files[2]!), local = await registered(files[3]!);
+  const scriptsOf = (commands: (string[] | "off")[]) => [...new Set(commands.flatMap(c => c === "off" ? [] : c))].map(command => SCRIPT.exec(command)?.[1]);
+  /** Every file the answer rests on; a link is marked by what it leads to and by itself. */
+  async function mark(folder: string) {
+    const scripts = scriptsOf([await registered(codexFile), await registered(claudeFile)]).filter(s => s !== undefined);
+    const files = [codexFile, join(codexHome, "config.toml"), claudeFile, localFile, ...scripts, ...folder ? [".claude", ".codex", ...FOLDER_FILES].map(rel => join(folder, rel)) : []];
+    const line = (s: {ino: number; size: number; mtimeMs: number; ctimeMs: number}) => `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+    return (await Promise.all(files.map(async path => `${path}:${await stat(path).then(line, () => "-")}:${await lstat(path).then(s => s.isSymbolicLink() ? line(s) : "", () => "-")}`))).join("\n");
+  }
+  async function look(folder: string): Promise<string | undefined> {
+    const codex = await registered(codexFile), claude = await registered(claudeFile), local = await registered(localFile);
     if (claude === "off" || local === "off") return "у Claude Code отключены проверки (disableAllHooks), и защита разговоров с гостями не работает";
     if (codex === "off" || !codex.length || !claude.length) return MISSING;
-    const found = [...new Set([...codex, ...claude])].map(command => SCRIPT.exec(command)?.[1]);
-    scripts = found.filter(s => s !== undefined);
-    for (const script of found) if (!script || !await knowsChannels(script)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
-    const listed = await codexHooks(places.codex ?? "codex", codexHome);
-    if (!codex.every(command => listed.some(h => h.command?.trim() === command && h.enabled !== false && (h.trustStatus === "trusted" || h.trustStatus === "managed"))))
-      return "Codex не запускает защиту разговоров с гостями: её нужно разрешить (карточка «Codex hooks» в BB или setup.py channel-folders)";
+    for (const script of scriptsOf([codex, claude])) if (!script || !await knowsChannels(script)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
+    if (folder) {
+      const installation = await places.installation?.();
+      if (!installation) return UNSURE;
+      const trouble = await folderTrouble(folder, installation);
+      if (trouble) return trouble;
+    }
+    const listed = await codexHooks(places.codex ?? "codex", codexHome, folder ? [codexHome, folder] : [codexHome]);
+    const runs = (hooks: Listed[]) => codex.every(command => hooks.some(h => h.command?.trim() === command && h.enabled !== false &&
+      (h.eventName === undefined || /^pre_?tool_?use$/i.test(h.eventName)) && (h.trustStatus === "trusted" || h.trustStatus === "managed")));
+    if (!listed.every(runs)) return "Codex не запускает защиту разговоров с гостями: её нужно разрешить (карточка «Codex hooks» в BB или setup.py channel-folders)";
     return undefined;
   }
-  return function check(): Promise<string | undefined> {
-    return asking ??= (async () => {
-      const now = await mark();
-      if (last?.mark === now && Date.now() - last.at < (last.trouble ? 5000 : RECHECK_MS)) return last.trouble;
-      try { const trouble = await look(); last = {mark: await mark(), at: Date.now(), trouble}; return trouble; }
-      catch {
+  return function check(folder = "") {
+    if (kept.size > 1000) for (const [key, k] of kept) if (key && !k.asking) kept.delete(key);
+    let k = kept.get(folder); if (!k) kept.set(folder, k = {});
+    const own = k;
+    return own.asking ??= (async () => {
+      for (let n = 0; n < 3; n++) {
+        const now = await mark(folder), last = own.last;
+        if (last?.mark === now && Date.now() - last.at < (!last.trouble ? RECHECK_MS : last.trouble === UNSURE ? 5000 : 60_000)) return last.trouble;
+        let trouble: string | undefined;
         // Codex did not answer: what was found good and has not changed since stays good; anything else is not known to be.
-        if (last?.mark === now && !last.trouble) { last.at = Date.now() - RECHECK_MS + 60_000; return undefined; }
-        last = {mark: now, at: Date.now(), trouble: "не удалось проверить у Codex защиту разговоров с гостями"};
-        return last.trouble;
+        try { trouble = await look(folder); } catch { if (last?.mark === now && !last.trouble) { last.at = Date.now() - RECHECK_MS + 60_000; return undefined; } trouble = UNSURE; }
+        // A file changed while it was being looked at: the answer may be of what is not there any more.
+        if (await mark(folder) !== now) continue;
+        own.last = {mark: now, at: Date.now(), trouble};
+        return trouble;
       }
-    })().finally(() => { asking = undefined; });
+      return UNSURE;
+    })().finally(() => { own.asking = undefined; });
   };
 }

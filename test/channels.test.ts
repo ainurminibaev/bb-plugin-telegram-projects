@@ -33,6 +33,8 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   const path = process.env.PATH, guard = fakeGuard(dir); process.env.PATH = guard.path;
   process.env.HOME = join(dir, "home");
   const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
+  /** Threads with a turn going on, those the bridge has stopped, and the folder of a thread when it is not the owner's. */
+  const active = new Set<string>(), stopped: string[] = [], folderOf = new Map<string, string>();
   let seq = 0, made = 0;
   /** What the agent asks by BB's own means in its next turn, and what BB was told: the turn waits for it. */
   const native = {ask: undefined as any, rows: [] as any[], told: [] as any[]};
@@ -43,10 +45,11 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   };
   const event = (thread: string, type: string, data: any, turn: string) =>
     events.set(thread, [...(events.get(thread) ?? []), {type, data, seq: ++seq, createdAt: Date.now(), scope: {kind: "turn", turnId: turn}}]);
+  const shape = (threadId: string) => ({id: threadId, title: threadId, projectId: projectOf.get(threadId) ?? "proj_owner", visibility: "visible", environmentId: folderOf.get(threadId) ? "env-" + threadId : "env", providerId: "codex", status: active.has(threadId) ? "active" : "idle",
+        parentThreadId: parents.get(threadId) ?? null});
   const sdk = {
     threads: {
-      get: async ({threadId}: any) => (asked.push(threadId), slow.ms && await new Promise(r => setTimeout(r, slow.ms)), broken.has(threadId)) ? Promise.reject(Error("no answer")) : ({id: threadId, title: threadId, projectId: projectOf.get(threadId) ?? "proj_owner", visibility: "visible", environmentId: "env", providerId: "codex", status: "idle",
-        parentThreadId: parents.get(threadId) ?? null}),
+      get: async ({threadId}: any) => (asked.push(threadId), slow.ms && await new Promise(r => setTimeout(r, slow.ms)), broken.has(threadId)) ? Promise.reject(Error("no answer")) : shape(threadId),
       spawn: async (q: any) => { if (unspawned.on) throw Error("BB does not answer"); spawned.push(q); const id = "thr_new" + ++made; projectOf.set(id, q.projectId); return {id, projectId: q.projectId}; },
       events: {list: async (q: any) => {
         let rows = (events.get(q.threadId) ?? []).filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
@@ -66,11 +69,13 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
         event(q.threadId, "turn/completed", {status: "completed"}, "turn" + n);
         return {};
       },
-      experimental_listDescendants: async ({threadIds}: any) => ({threads: threadIds.map((threadId: string) => ({threadId, descendantIds: []}))}),
+      experimental_listDescendants: async ({threadIds}: any) => ({threads: threadIds.map((threadId: string) => ({threadId, descendantIds: [...parents].filter(([, p]) => p === threadId).map(([id]) => id)}))}),
+      list: async ({threadIds}: any) => (threadIds ?? []).filter((id: string) => !broken.has(id)).map(shape),
+      stop: async ({threadId}: any) => { stopped.push(threadId); active.delete(threadId); },
       interactions: {list: async ({threadId}: any) => native.rows.filter(i => i.threadId === threadId && i.status === "pending"), get: async ({interactionId}: any) => native.rows.find(i => i.id === interactionId),
         resolve: told, respond: told, cancel: told},
     },
-    environments: {get: async () => ({id: "env", path: dir, hostId: "host_files"})},
+    environments: {get: async ({environmentId}: any) => ({id: environmentId, path: folderOf.get(String(environmentId).slice(4)) ?? dir, hostId: "host_files"})},
     projects: {get: async ({projectId}: any) => projects.find(p => p.id === projectId), list: async () => projects,
       create: async (q: any) => { const p = {id: "proj_new" + projects.length, name: q.name, sources: [q.source]}; projects.push(p); return p; }},
     plugins: {callRpc: async (q: any) => {
@@ -93,13 +98,13 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   put("owner:id", OWNER); put("bot:id", BOT); put("bot:username", "sample_bot"); put("rights:install-kind", "employee"); put("chat:binding:0", {projectId: "proj_owner", threadId: "thr_owner"});
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
-  let service = harness.behavior.runService("channels");
-  return {guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
-    async reload() { service.controller.abort(); await service.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); },
+  let service = harness.behavior.runService("channels"), watch = harness.behavior.runService("channel-guard");
+  return {active, stopped, folderOf, guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+    async reload() { service.controller.abort(); watch.controller.abort(); await service.done; await watch.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); watch = harness.behavior.runService("channel-guard"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
     cli: (thread: string, ...argv: string[]) => harness.behavior.runCli(argv, {threadId: thread, projectId: "proj_owner"} as any),
-    async close() { service.controller.abort(); await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; process.env.PATH = path; rmSync(dir, {recursive: true, force: true}); }};
+    async close() { service.controller.abort(); watch.controller.abort(); await watch.done; await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; process.env.PATH = path; rmSync(dir, {recursive: true, force: true}); }};
 }
 const open = (c: TrainingChannel, chats: string[] = [], owner = "7") => ({plugin: "plugin-" + c.name, owner, chats});
 const mention = (c: TrainingChannel) => ({mentions: [c.me.id]});
@@ -184,6 +189,38 @@ test("С138: with a guard that takes a channel's conversation for the owner's ow
     rmSync(join(b.dir, "home", ".claude", "settings.json"));
     await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await assert.rejects(b.connect(c), /channel_not_ready/);
     await until(async () => /не установлена защита/.test(await shown()), "защиты нет вовсе");
+  } finally { await b.close(); }
+});
+
+test("С138: a conversation whose own folder switches the guard off stands alone; a turn running there or begun before the guard was lost is stopped", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
+  const hook = (id: string, parentThreadId: string | null = null) => b.hook(makeMessageDispatchHookContext({thread: {id, parentThreadId, environmentId: b.folderOf.has(id) ? "env-" + id : "env"} as any}));
+  try {
+    await b.connect(c); await b.give(c, said("7", "7", "привет"), said("7", "42", "@агент привет", mention(c))); await until(() => c.sent.length === 2, "два разговора");
+    const [one, two] = [...new Set(b.turns.map(t => t.thread))]; b.parents.set("thr_kid", one);
+    const places = b.guard.folders(); rmSync(join(places.folder, ".mcp.json")); rmSync(join(places.folder, ".codex", "config.toml"));
+    b.folderOf.set(one, places.folder); b.folderOf.set("thr_kid", places.folder);
+    // Known environments are kept; the bridge starts anew to see the other folder.
+    await b.reload(); await b.connect(c); for (const id of [one, two, "thr_kid", "thr_mine"]) b.active.add(id);
+    await new Promise(r => setTimeout(r, 1000)); assert.deepEqual(b.stopped, [], "с защитой ходы идут");
+    writeFileSync(join(places.folder, ".claude", "settings.json"), '{"disableAllHooks": true}');
+    await until(() => b.stopped.length === 2, "ход разговора и его подтреда остановлен"); assert.deepEqual([...b.stopped].sort(), [one, "thr_kid"].sort());
+    for (const said of [await hook(one), await hook("thr_kid", one)] as any[]) { assert.equal(said.action, "wait"); assert.match(said.reason, /изменены настройки/); } assert.notEqual((await hook(two))?.action, "wait", "соседний разговор идёт");
+    assert.match(((await b.harness.behavior.callRpc("status", null)) as any).channels[0].error, /в папке разговора изменены настройки агента/);
+    writeFileSync(join(places.folder, ".claude", "settings.json"), "{}"); assert.notEqual((await hook(one))?.action, "wait", "исправлено");
+    assert.equal(((await b.harness.behavior.callRpc("status", null)) as any).channels[0].error, null);
+    b.guard.knows(false); await until(() => b.stopped.includes(two), "защита пропала посреди хода");
+    assert.ok(!b.stopped.includes("thr_mine"), "тред владельца не тронут");
+  } finally { await b.close(); }
+});
+
+test("С138: a slow Codex holds back only the channel's turn, and not BB: the answer to wait comes at once", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c)]);
+  try {
+    await b.connect(c); await b.give(c, said("7", "7", "привет")); await until(() => c.sent.length === 1, "ответ");
+    b.guard.codexSlow(6); b.guard.codexSays(); const from = Date.now(), thread = {id: b.turns[0].thread, parentThreadId: null};
+    assert.equal((await b.hook({thread, originPluginId: null})).action, "wait"); assert.ok(Date.now() - from < 3000);
+    assert.notEqual((await b.hook(makeMessageDispatchHookContext({thread: {id: "thr_mine", parentThreadId: null} as any})))?.action, "wait");
   } finally { await b.close(); }
 });
 
@@ -276,7 +313,8 @@ test("1, 10: an unknown origin is refused, never taken for Telegram; an ordinary
     b.asked.length = 0;
     const dispatch = (id: string, parentThreadId: string | null) => b.hook(makeMessageDispatchHookContext({thread: {id, parentThreadId}}));
     for (const [id, parent] of [["thr_plain", null], ["thr_child", root], ["thr_owner", null], [root, null]] as const) await dispatch(id, parent);
-    assert.deepEqual(b.asked, []);
+    // Only of a subthread without a place of its own yet: where its conversation works.
+    assert.deepEqual(b.asked, [root]);
     assert.equal((await dispatch("thr_x", "thr_lost") as any).action, "wait");
   } finally { await b.close(); }
 });

@@ -1,4 +1,4 @@
-import {chmodSync, mkdirSync, writeFileSync} from "node:fs";
+import {chmodSync, mkdirSync, symlinkSync, writeFileSync} from "node:fs";
 import {delimiter, join} from "node:path";
 
 /** An account with the platform's guard, and a Codex that says of its hooks what the test wants; Codex is found by PATH. */
@@ -19,16 +19,31 @@ export function fakeGuard(dir: string) {
     codexSays: (hook: object | null = {enabled: true, trustStatus: "trusted"}) => {
       writeFileSync(said, JSON.stringify(hook && [{command: "python3 " + script, ...hook}])); writeFileSync(join(codexHome, "config.toml"), "# " + ++writes);
     },
+    codexSlow: (seconds: number) => writeFileSync(join(dir, "codex-slow"), String(seconds)),
+    /** The owner's folder and a conversation's own one, as the bridge makes it: links and one setting. */
+    folders: () => {
+      const installation = join(dir, "work"), folder = join(dir, "talk");
+      for (const d of [installation, folder]) for (const k of [".claude", ".codex"]) mkdirSync(join(d, k), {recursive: true});
+      writeFileSync(join(installation, ".mcp.json"), "{}"); writeFileSync(join(installation, ".codex/config.toml"), "# owner's");
+      for (const rel of [".mcp.json", ".codex/config.toml"]) symlinkSync(join(installation, rel), join(folder, rel));
+      writeFileSync(join(folder, ".claude/settings.json"), '{"enableAllProjectMcpServers": true}');
+      return {installation, folder};
+    },
   };
   writeFileSync(at.codex, `#!/usr/bin/env python3
-import json, sys
+import json, os, sys, time
+def off(cwd):
+    try: return "hooks=false" in open(os.path.join(cwd, ".codex/config.toml")).read()
+    except OSError: return False
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("id") == 1: print(json.dumps({"id": 1, "result": {}}), flush=True)
     if m.get("id") == 2:
         hooks = json.load(open(${JSON.stringify(said)}))
         if hooks is None: sys.exit(1)
-        print(json.dumps({"id": 2, "result": {"data": [{"hooks": hooks}]}}), flush=True)
+        slow = os.path.join(os.path.dirname(${JSON.stringify(said)}), "codex-slow")
+        if os.path.exists(slow): time.sleep(float(open(slow).read()))
+        print(json.dumps({"id": 2, "result": {"data": [{"cwd": c, "hooks": [] if off(c) else hooks} for c in m["params"]["cwds"]]}}), flush=True)
 `);
   chmodSync(at.codex, 0o755);
   at.knows(true); at.codexFile(); at.claudeFile(); at.codexSays();

@@ -461,7 +461,10 @@ export const rpcContract = defineRpcContract({
 });
 export default async function plugin(rawBb: BbPluginApi) {
   // Entries called from a conversation of another channel run in that channel's scope (channels/scope.ts).
-  const channelGuard = guardWatch({codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR});
+  const channelGuard = guardWatch({codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR, installation: async () => {
+    const projectId = telegramStore.get<{projectId?: string}>("chat:binding:0")?.projectId;
+    return projectId ? (await rawBb.sdk.projects.get({projectId}) as {sources?: {path?: string}[]} | undefined)?.sources?.[0]?.path : undefined;
+  }});
   const bb = scopedEntries(rawBb, () => channels, () => telegramStore, channelGuard);
   let channels: ChannelHost | undefined;
   const settings = bb.settings.define({

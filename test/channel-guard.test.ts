@@ -1,13 +1,13 @@
 // С138: a channel is served only behind a guard that both agents really run.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
+import {mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {guardWatch} from "../channels/guard";
+import {guardWatch, UNSURE} from "../channels/guard";
 import {fakeGuard} from "./fake-guard";
 
-const account = () => { const dir = mkdtempSync(join(tmpdir(), "guard-")), g = fakeGuard(dir); return {...g, check: guardWatch(g), end: () => rmSync(dir, {recursive: true})}; };
+const account = () => { const dir = mkdtempSync(join(tmpdir(), "guard-")), g = fakeGuard(dir), places = g.folders(); return {...g, ...places, dir, check: guardWatch({...g, installation: async () => places.installation}), end: () => rmSync(dir, {recursive: true})}; };
 
 test("a guard registered for every tool, allowed in Codex and knowing other channels is good", async () => {
   const a = account();
@@ -22,6 +22,7 @@ const wrong: Record<string, [(a: ReturnType<typeof account>) => void, RegExp]> =
   "Codex does not answer": [a => a.codexSays(null), /не удалось проверить/],
   "Claude Code has hooks switched off": [a => a.claudeFile({...a.hooks(), disableAllHooks: true}), /disableAllHooks/],
   "Claude Code has them switched off in the local file": [a => writeFileSync(join(a.claudeHome, "settings.local.json"), '{"disableAllHooks": true}'), /disableAllHooks/],
+  "Codex runs it at another moment": [a => a.codexSays({enabled: true, trustStatus: "trusted", eventName: "sessionStart"}), /Codex не запускает/],
   "it looks at one tool only": [a => a.claudeFile(a.hooks("Read")), /не установлена/],
   "only one of the two agents has it": [a => a.codexFile({}), /не установлена/],
   "a file cannot be read": [a => writeFileSync(join(a.codexHome, "hooks.json"), "{"), /не установлена/],
@@ -36,4 +37,38 @@ for (const [name, [spoil, words]] of Object.entries(wrong)) test("not good: " + 
 test("while nothing has changed neither the guard nor Codex is asked again", async () => {
   const a = account();
   try { await a.check(); writeFileSync(a.codex, "#!/bin/sh\nexit 1\n"); const from = Date.now(); for (let n = 0; n < 50; n++) assert.equal(await a.check(), undefined); assert.ok(Date.now() - from < 1000); } finally { a.end(); }
+});
+
+const spoilt: Record<string, [(a: ReturnType<typeof account>) => void, RegExp]> = {
+  "hooks switched off for Claude Code": [a => writeFileSync(join(a.folder, ".claude/settings.json"), '{"disableAllHooks": true}'), /изменены настройки агента.*settings\.json/],
+  "hooks of its own": [a => writeFileSync(join(a.folder, ".claude/settings.local.json"), '{"hooks": {"PreToolUse": []}}'), /settings\.local\.json/],
+  "settings that cannot be read": [a => writeFileSync(join(a.folder, ".claude/settings.json"), "{"), /settings\.json/],
+  "a file of Codex hooks": [a => writeFileSync(join(a.folder, ".codex/hooks.json"), "{}"), /hooks\.json/],
+  "its own settings of Codex instead of the owner's": [a => { rmSync(join(a.folder, ".codex/config.toml")); writeFileSync(join(a.folder, ".codex/config.toml"), "[features]\nhooks=false"); }, /config\.toml/],
+  "a link to other connections": [a => { writeFileSync(join(a.folder, "mine.json"), "{}"); rmSync(join(a.folder, ".mcp.json")); symlinkSync(join(a.folder, "mine.json"), join(a.folder, ".mcp.json")); }, /\.mcp\.json/],
+  "the whole folder of settings replaced by a link": [a => { renameSync(join(a.folder, ".claude"), join(a.folder, "c")); symlinkSync("c", join(a.folder, ".claude")); }, /\.claude/],
+  "hooks switched off in the owner's file it leads to": [a => writeFileSync(join(a.installation, ".codex/config.toml"), "[features]\nhooks=false"), /Codex не запускает/],
+};
+for (const [name, [spoil, words]] of Object.entries(spoilt)) test("a conversation's folder with " + name + " is not good, seen at once; the account still is", async () => {
+  const a = account();
+  try { assert.equal(await a.check(a.folder), undefined); spoil(a); assert.match(String(await a.check(a.folder)), words); assert.equal(await a.check(), undefined); } finally { a.end(); }
+});
+
+test("the owner's folder may hold hooks and settings of its own; a permission given in a conversation is no harm", async () => {
+  const a = account();
+  try {
+    writeFileSync(join(a.installation, ".codex/hooks.json"), "{}"); writeFileSync(join(a.installation, ".claude/settings.json"), '{"hooks": {}}');
+    writeFileSync(join(a.folder, ".claude/settings.local.json"), '{"permissions": {"allow": ["Read"]}}');
+    assert.equal(await a.check(a.installation), undefined); assert.equal(await a.check(a.folder), undefined);
+  } finally { a.end(); }
+});
+
+test("a guard replaced while Codex was answering is not taken for the good one", async () => {
+  const a = account();
+  try { a.codexSlow(0.6); const asked = a.check(); await new Promise(r => setTimeout(r, 500)); a.knows(false); assert.match(String(await asked), /обнови платформу/); assert.match(String(await a.check()), /обнови платформу/); } finally { a.end(); }
+});
+
+test("one failure of Codex is not known to be good, and is asked again", async () => {
+  const a = account();
+  try { a.codexSays(null); assert.equal(await a.check(a.folder), UNSURE); a.codexSays(); assert.equal(await a.check(a.folder), undefined); } finally { a.end(); }
 });
