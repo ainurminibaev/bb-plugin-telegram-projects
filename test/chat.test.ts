@@ -3998,6 +3998,7 @@ for (const [name, steps, expected] of [
   ["an unknown input, but the answer went as a promised one", ["unknown", "[telegram-answer:LABEL]\nОтвет на вопрос\n[/telegram-answer]", "Готово"], ["Ответ на вопрос"]],
   ["an unknown input and a silent turn", ["unknown", "NO_REPLY"], []],
   ["an unknown input, the answer and then more work", ["unknown", "Ответ на вопрос", "tool"], [LOST]],
+  ["the answer, an own subthread's outcome, more work and NO_REPLY", ["Ответ на вопрос", "child", "tool", "NO_REPLY"], [LOST]],
   ["the address lost after the text was taken for a word between steps", ["Ответ на вопрос", "joined", "tool", "NO_REPLY", "unknown"], [LOST]],
 ] as const) test(`lost answer: ${name}`, async () => {
   const f = fixture();
@@ -4022,6 +4023,12 @@ for (const [name, steps, expected] of [
       if (step === "joined") joins("agent", {initiator:"agent",senderThreadId:"thr_other",input:[{type:"text",text:"от другого треда"}]});
       else if (step === "note") joins("note", {originPluginId:"telegram-projects",initiator:"user",target:{kind:"steer",expectedTurnId:"asked"},
         input:[{type:"text",visibility:"agent-only",text:"[bb-telegram-promise-note]\nНедавние обращения…"}]});
+      else if (step === "child") {
+        f.store.put('reply:outcome:["child","child-turn"]', {status:"completed",consumedBy:null,
+          route:{kind:"telegram",chatId:question.chatId,topicId:0,updateId:question.updateId,messageId:question.messageId}});
+        joins("outcome", {initiator:"system",systemMessageKind:"child-completed",systemMessageSubject:{kind:"thread",threadId:"child",threadName:"Worker",
+          outcomes:[{threadId:"child",status:"completed",turnId:"child-turn"}]},input:[]});
+      }
       else if (step === "unknown") joins("odd", {originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:"что-то ещё"}]});
       else if (step === "tool") push({type:"item/started",scope,data:{item:{type:"commandExecution",id:"c1",command:"true"}}});
       else if (step.startsWith("command:")) rememberOwnSend(f.store, "thr_one", {chat:question.chatId,topic:0}, step.slice(8), Date.now() - 30_000);

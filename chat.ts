@@ -3253,6 +3253,8 @@ export class ChatBridge {
             if (this.s.get("chat:candidate:" + written) !== undefined && !this.s.get("chat:candidate-interim:" + written))
               // The person's own next message has its own answer; anything else joined to this one's.
               this.s.put("chat:candidate-joined:" + written, this.s.get("chat:candidate-joined:" + written) === "other" ||
+                // A subthread's outcome goes to the same person, yet it is not their message.
+                this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId) ||
                 this.routes.routeOf(b.threadId, event.data.clientRequestId)?.kind !== "telegram" ? "other" : "person");
             if (this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId)) {
               // When the notice was taken into the turn: a send by command after it belongs to this turn.
