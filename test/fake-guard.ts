@@ -4,13 +4,14 @@ import {delimiter, join} from "node:path";
 /** An account with the platform's guard, and a Codex that says of its hooks what the test wants; Codex is found by PATH. */
 export function fakeGuard(dir: string) {
   const script = join(dir, "guest-thread-guard.py"), home = join(dir, "home"), bin = join(dir, "bin"), said = join(dir, "codex-says.json");
-  writeFileSync(join(dir, "guest-thread-guard.json"), JSON.stringify({channelPrivateRoot: join(dir, "installation")}));
+  const closes = (channelPrivateRoot: string) => writeFileSync(join(dir, "guest-thread-guard.json"), JSON.stringify({channelPrivateRoot}));
+  closes(dir);
   const codexHome = join(home, ".codex"), claudeHome = join(home, ".claude");
   for (const d of [codexHome, claudeHome, bin]) mkdirSync(d, {recursive: true});
   let writes = 0;
   const hooks = (matcher = "*") => ({hooks: {PreToolUse: [{matcher, hooks: [{type: "command", command: "python3 " + script}]}]}, n: ++writes});
   const at = {
-    script, home, codexHome, claudeHome, codex: join(bin, "codex"),
+    closes, script, home, codexHome, claudeHome, codex: join(bin, "codex"),
     /** Knows other channels, or is from before them: then it says nothing to the question. */
     knows: (yes: boolean) => writeFileSync(script, yes ? "print('guest')\n" : ""),
     /** Answers right, but late. */

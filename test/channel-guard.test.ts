@@ -1,7 +1,7 @@
 // С138: a channel is served only behind a guard that both agents really run.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
+import {mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {guardWatch, UNSURE} from "../channels/guard";
@@ -83,8 +83,9 @@ test("a guard that has not managed to answer is not an old one: it is asked agai
 test("when the owner's folder has moved the links of a conversation's folder follow it, and only those the bridge made", async () => {
   const a = account(), now = join(a.dir, "moved"), check = guardWatch({...a, installation: async () => now});
   try {
-    renameSync(a.installation, now);
-    assert.equal(await check(a.folder), undefined);
+    a.closes(a.installation); renameSync(a.installation, now);
+    for (const folder of ["", a.folder]) assert.match(String(await check(folder)), /папка владельца не закрыта/, "the setting still names the old place");
+    a.closes(now); assert.equal(await check(a.folder), undefined);
     for (const rel of [".mcp.json", ".codex/config.toml"]) assert.equal(readlinkSync(join(a.folder, rel)), join(now, rel));
     assert.deepEqual(JSON.parse(readFileSync(join(a.folder, ".vallis-conversation.json"), "utf8")), {installation: now});
     // A mark somebody changed does not make his links the installation's.
@@ -96,5 +97,13 @@ test("when the owner's folder has moved the links of a conversation's folder fol
 
 test("without the owner's folder a conversation waits and the reason says so", async () => {
   const a = account(), check = guardWatch({...a, installation: async () => undefined});
-  try { assert.match(String(await check(a.folder)), /личка в Telegram ещё не привязана/); assert.equal(await check(), undefined); } finally { a.end(); }
+  try { for (const folder of [a.folder, ""]) assert.match(String(await check(folder)), /личка в Telegram ещё не привязана/); } finally { a.end(); }
+});
+
+test("the closed folder is the owner's present one or one it lies in, a link to it too; another one does not count", async () => {
+  const a = account(), link = join(a.dir, "link"); symlinkSync(a.installation, link); mkdirSync(join(a.installation, "inner")); mkdirSync(a.installation + "-2");
+  try {
+    for (const root of [a.installation, a.dir, link, a.installation + "/"]) { a.closes(root); assert.equal(await a.check(), undefined, root); }
+    for (const root of ["/usr", join(a.dir, "none"), join(a.installation, "inner"), a.installation + "-2", "installation", ""]) { a.closes(root); assert.match(String(await a.check()), /папка владельца не закрыта/, root); }
+  } finally { a.end(); }
 });

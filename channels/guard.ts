@@ -1,7 +1,7 @@
 import {execFile, spawn} from "node:child_process";
 import {lstat, readFile, readlink, realpath, rename, stat, symlink, writeFile} from "node:fs/promises";
 import {homedir} from "node:os";
-import {dirname, isAbsolute, join} from "node:path";
+import {dirname, isAbsolute, join, relative} from "node:path";
 
 /**
  * Why a conversation of another channel than Telegram must not run here, in words for people; nothing — it may.
@@ -48,8 +48,14 @@ function codexHooks(codex: string, codexHome: string, cwds: string[], timeoutMs 
 }
 /** The guard's own settings, next to it; setup.py channel-folders names there the owner's folder, closed to a channel. */
 const settingsOf = (script: string) => join(dirname(script), "guest-thread-guard.json");
-const closesOwner = async (script: string) => {
-  try { const root = JSON.parse(await readFile(settingsOf(script), "utf8"))?.channelPrivateRoot; return typeof root === "string" && isAbsolute(root); } catch { return false; }
+/** The closed folder must be the owner's present one, or one it lies in: after a move the setting may still name the old place. */
+const closesOwner = async (script: string, installation: string) => {
+  try {
+    const root = JSON.parse(await readFile(settingsOf(script), "utf8"))?.channelPrivateRoot;
+    if (typeof root !== "string" || !isAbsolute(root)) return false;
+    const inside = relative(await realpath(root), await realpath(installation));
+    return inside !== ".." && !inside.startsWith("../") && !isAbsolute(inside);
+  } catch { return false; }
 };
 /** An older guard answers something else or nothing; one that was not started or did not manage in time has said nothing yet. */
 const knowsChannels = (script: string, timeout: number) => new Promise<boolean>((resolve, reject) => {
@@ -120,10 +126,10 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
     if (claude === "off" || local === "off") return "у Claude Code отключены проверки (disableAllHooks), и защита разговоров с гостями не работает";
     if (codex === "off" || !codex.length || !claude.length) return MISSING;
     for (const script of scriptsOf([codex, claude])) if (!script || !await knowsChannels(script, places.answerMs ?? 10_000)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
-    for (const script of scriptsOf([codex, claude])) if (!await closesOwner(script!)) return NOT_CLOSED;
+    const installation = await places.installation?.();
+    if (!installation) return NO_OWNER;
+    for (const script of scriptsOf([codex, claude])) if (!await closesOwner(script!, installation)) return NOT_CLOSED;
     if (folder) {
-      const installation = await places.installation?.();
-      if (!installation) return NO_OWNER;
       await followInstallation(folder, installation).catch(() => {});
       const trouble = await folderTrouble(folder, installation);
       if (trouble) return trouble;
