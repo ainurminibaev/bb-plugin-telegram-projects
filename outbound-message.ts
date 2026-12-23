@@ -4,7 +4,7 @@ import {closeSync,constants,fstatSync,openSync,readSync,realpathSync} from "node
 import {basename,isAbsolute,relative,sep} from "node:path";
 import {z} from "zod";
 import {imageFormat} from "./group-attachments";
-import {TelegramFailure,type Telegram} from "./model";
+import {PartlySent,TelegramFailure,type Telegram} from "./model";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 
 export const maxOutboundDocumentBytes = 49 * 1024 * 1024;
@@ -271,7 +271,7 @@ export async function editFormatted(tg:Telegram,args:{chatId:number;messageId:nu
 export class TextPartFailure extends Error {
   constructor(readonly outcome:"unknown"|"rejected", readonly index:number, readonly ids:number[], cause:unknown) {
     const accepted=index ? `Ушли части 1–${index} (подтверждённые номера: ${ids.join(", ") || "нет"}). ` : "";
-    const next=outcome==="unknown"
+    const next=cause instanceof PartlySent ? `Часть ${index+1} ушла не до конца: посмотри в чате, где она обрывается, и пришли только остаток.` : outcome==="unknown"
       ? `Не повторяй: часть ${index+1} могла дойти. Проверь сообщения в чате.`
       : `Повтори только оставшееся, начиная с части ${index+1}.`;
     super(`partial_send: messageIds=[${ids.join(",")}], part=${index+1}, ${String(cause)}. ${accepted}${next}`,{cause});

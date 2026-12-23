@@ -212,6 +212,15 @@ export class TelegramFailure extends Error {
     super(code);
   }
 }
+/** The first part of one request is in the chat and the rest is not: never the whole again. */
+export class PartlySent extends TelegramFailure {
+  constructor(
+    /** How many of its messages (files of a set, pieces of a text) are there. */
+    public went: number,
+  ) {
+    super("channel_partly", 30, true);
+  }
+}
 export type Telegram = <T = any>(
   method: string,
   body: Record<string, unknown>,

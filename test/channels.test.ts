@@ -534,3 +534,32 @@ test("a stranger gets one polite line a day, only when it is switched on; nothin
     Date.now = real; await b.give(c, {...from("12"), at: real() - 2 * 86400_000} as ChannelEvent); await settle(); assert.equal(c.sent.length, 3, "на давнее не отвечает");
   } finally { Date.now = real; await b.close(); }
 });
+
+test("7: of a set only the first file went: it is not sent again, neither by an answer nor by the agent's repeat", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])], t => t.words.includes("файлы") ? `Вот оба.\n\n[a.csv](${file("a.csv")})\n[b.csv](${file("b.csv")})` : "Готово.");
+  // The folder of the task the bridge gave this conversation.
+  const file = (name: string) => { const task = Object.keys(b.rows()).find(k => k.includes("group:origin:"))!.split("group:origin:")[1].slice(0, 8), dir = join(b.dir, "outputs", task);
+    mkdirSync(dir, {recursive: true}); const p = join(dir, name); writeFileSync(p, name); return p; };
+  try {
+    await b.connect(c);
+    let n = 0; c.answer = () => ++n === 2 ? {ok: false, code: "rate", reason: "wait"} : undefined;
+    await b.give(c, said("7", "42", "пришли файлы", mention(c))); await until(() => c.sent.some(s => /Вот оба/.test(s.text ?? "")), "слова ответа");
+    assert.deepEqual(c.sent.filter(s => s.file).map(s => s.file), ["a.csv", "b.csv"], JSON.stringify([c.sent, b.turns.map(t => t.words)]));
+    n = 0; const before = c.sent.length;
+    const r = await b.cli(b.turns[0].thread, "send", "--chat", "Стройка", "--file", file("c.csv"), "--file", file("d.csv"));
+    assert.deepEqual(c.sent.slice(before).map(s => s.file), ["c.csv"], r.stderr);
+    assert.match(r.stderr!, /ушло: файлы 1–1 из 2; не ушли файлы начиная с \S+d\.csv/); assert.doesNotMatch(r.stderr!.split("Повтори")[1], /c\.csv/);
+  } finally { await b.close(); }
+});
+test("a press is answered by a turn even though its confirmation stands under the question", async () => {
+  const c = new TrainingChannel("training", "Учебный", {...PLAIN, buttons: true}), b = await bridge([c], [open(c, ["42"])]);
+  try {
+    await b.connect(c); await b.give(c, said("7", "42", "спроси", mention(c))); await until(() => c.sent.length, "ответ");
+    const r = await b.cli(b.turns[0].thread, "send", "--chat", "Стройка", "--text", "Цвет?", "--button", "Красный", "--button", "Зелёный"); assert.equal(r.exitCode, 0, r.stderr);
+    const card = c.sent.find(s => s.buttons)!, data = Object.entries(b.rows()).find(([k]) => /:action:btn:/.test(k)); assert.ok(data, Object.keys(b.rows()).join("\n"));
+    const token = /[a-f0-9-]{8,36}/.exec(data[0].split(":").at(-1)!)![0];
+    await b.give(c, {type: "button", id: "press1", place: {chat: "42", topic: NO_TOPIC}, from: {id: "7", name: "Человек 7"}, messageId: card.id!, data: `ab:${token}:1`} as ChannelEvent);
+    await until(() => b.turns.length === 2, "ход по нажатию"); assert.match(b.turns[1].words, /Зелёный/);
+    await until(() => c.sent.filter(s => s.text === "Готово.").length === 2, "ответ на нажатие");
+  } finally { await b.close(); }
+});

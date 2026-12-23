@@ -142,6 +142,7 @@ import {
   type Event,
   type Task,
   type Tracker,
+  PartlySent,
 } from "./model";
 const statusSchema = z.object({
   chatEnabled: z.boolean(),
@@ -3864,6 +3865,12 @@ export default async function plugin(rawBb: BbPluginApi) {
               } catch (error) {
                 const went=[text?.trim() ? "текст" : "", i>0 ? `файлы 1–${i} из ${files.length}` : ""].filter(Boolean).join(" и ") || "ничего";
                 const outcome=sendOutcome(error);
+                if (error instanceof PartlySent) {
+                  const next=i+error.went;
+                  remember(files.slice(i,next),"delivered");
+                  return {exitCode:1,stderr:`partial_send: ушло: ${text?.trim() ? "текст и " : ""}файлы 1–${next} из ${files.length}; не ушли файлы начиная с ${files[next]}. `+
+                    `Повтори отправку только оставшихся файлов (${files.slice(next).join(" ")}), без текста.`};
+                }
                 // Telegram took them or did not answer: they may be in the chat — never «send again».
                 if (outcome!=="rejected") {
                   remember(files.slice(i,i+maxAlbumItems),outcome);

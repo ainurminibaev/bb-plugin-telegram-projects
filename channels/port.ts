@@ -6,7 +6,7 @@ import {fastDecideEnabledKey} from "../fast-decide";
 import {accessModeKey, agentChainLimitKey, installKindKey} from "../rights";
 import {leadsByDefaultKey} from "../topic-mode";
 import {windowCharsKey, windowSinceLastKey} from "../turn-window";
-import {TelegramFailure, type Store, type Telegram} from "../model";
+import {PartlySent, TelegramFailure, type Store, type Telegram} from "../model";
 import {plainFromHtml} from "../outbound-message";
 import {sentMessages} from "../adapters";
 import {splitHtml} from "./html";
@@ -308,7 +308,7 @@ export class ChannelPort implements ChannelScope {
       if (!parts.length) throw new TelegramFailure("telegram_400");
       let last = 0;
       for (const [i, part] of parts.entries())
-        last = this.done(await channel.send({place, body: part, ...(i === 0 && replyTo && {replyTo}), ...(i === parts.length - 1 && can.buttons && buttons.length && {buttons})}), i > 0);
+        last = this.done(await channel.send({place, body: part, ...(i === 0 && replyTo && {replyTo}), ...(i === parts.length - 1 && can.buttons && buttons.length && {buttons})}), i);
       if (!can.buttons) this.offer(chat, last, buttons);
       return this.message(chat, last, body);
     }
@@ -319,7 +319,7 @@ export class ChannelPort implements ChannelScope {
         const field = m.media.replace("attach://", "");
         // One message each: once the first went, a failure of the next must not start the whole set again.
         sent.push({...await this.file(chat, place, {...body, caption: m.caption, parse_mode: undefined, [m.type]: body[field], [m.type + "_filename"]: body[field + "_filename"],
-          ...(i > 0 && {reply_parameters: undefined})}, m.type, i === 0 ? replyTo : undefined, i > 0), media_group_id: "channel"});
+          ...(i > 0 && {reply_parameters: undefined})}, m.type, i === 0 ? replyTo : undefined, i), media_group_id: "channel"});
       }
       return sent;
     }
@@ -330,11 +330,11 @@ export class ChannelPort implements ChannelScope {
     return Object.assign(new TelegramFailure("channel_unsupported"), {message: `channel_unsupported: в канале «${this.title}» этого действия нет (${what}); сделай иначе или скажи об этом человеку`});
   }
   private need(can: boolean, what: string) { if (!can) throw this.unsupported(what); }
-  private done(r: Receipt, partly = false): number {
+  private done(r: Receipt, went = 0): number {
     if (r.ok) return this.number("message", r.id);
     this.o.log?.(`${this.name}: ${r.unknown ? "unconfirmed" : r.code}: ${r.reason.slice(0, 200)}`);
     if (r.unknown) throw new TelegramFailure("telegram_network", 30, true);
-    if (partly) throw new TelegramFailure("channel_partly");   // the first part is there: never the whole anew
+    if (went) throw new PartlySent(went);
     throw new TelegramFailure(CODE[r.code], r.retryAfter ?? 30);
   }
   /** The text of one request as the channel's messages: split by its limit, with numbered options where it has no buttons. */
@@ -352,16 +352,16 @@ export class ChannelPort implements ChannelScope {
     this.store.put(key, {options, at: Date.now()} satisfies Choices);
     this.store.put("choices-last:" + chat, message);
   }
-  private async file(chat: number, place: Place, body: Record<string, any>, kind: "photo" | "document", replyTo: string | undefined, partly = false) {
+  private async file(chat: number, place: Place, body: Record<string, any>, kind: "photo" | "document", replyTo: string | undefined, went = 0) {
     const data = body[kind] as Blob, name = String(body[kind + "_filename"] || "file");
-    if (data.size > this.o.channel.capabilities.maxFileBytes) this.done({ok: false, code: "too_large", reason: `${data.size} bytes`}, partly);
+    if (data.size > this.o.channel.capabilities.maxFileBytes) this.done({ok: false, code: "too_large", reason: `${data.size} bytes`}, went);
     const dir = this.folder();
     try {
       const file: OutgoingFile = {path: join(dir, name.replace(/[/\\]/g, "_")), name, image: kind === "photo"};
       writeFileSync(file.path, Buffer.from(await data.arrayBuffer()), {mode: 0o600});
       const parts = body.caption ? this.words(body, []) : [];
       if (parts.length > 1) throw new TelegramFailure("telegram_400");
-      const id = this.done(await this.o.channel.send({place, file, ...(parts[0] && {body: parts[0]}), ...(replyTo && {replyTo})}), partly);
+      const id = this.done(await this.o.channel.send({place, file, ...(parts[0] && {body: parts[0]}), ...(replyTo && {replyTo})}), went);
       return this.message(chat, id, body, kind === "photo" ? {photo: [{file_id: `sent:${id}`}]} : {document: {file_id: `sent:${id}`, file_name: name, file_size: data.size}});
     } finally { rmSync(dir, {recursive: true, force: true}); }
   }

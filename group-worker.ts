@@ -31,7 +31,7 @@ import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
 import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
-import {TelegramFailure,type Store,type Telegram} from "./model";
+import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
 import {DISCLOSURE,accessModeKey,agentBots,hasAccess,authorStatus,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
 import {forumName} from "./forum-defaults";
 import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideChooser} from "./fast-decide";
@@ -61,11 +61,13 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
   }
 }
 
+/** The message to reply to was deleted. */
+const replyGone=(error:TelegramFailure)=>/message to be replied not found/i.test(error.detail);
 type Unsure={chatId:number;senderName?:string;at:number;retryAt?:number;
   /** Certainly not sent, and why; without it — not known. */
   refused?:string};
 /** Why a messenger took no answer, in words for people. */
-const refusedWords=(code:string)=>code==="files" ? "вложения не приняты, ушёл только текст" : code==="telegram_413" ? "слишком большой" :
+const refusedWords=(code:string)=>code==="telegram_413" ? "слишком большой" :
   code==="channel_unsupported" ? "такого действия там нет" : code==="channel_partly" ? "дошло только начало" : /network|429|5\d\d/.test(code) ? "сутки не было связи" : "сообщение не принято";
 /** An answer that may or may not have arrived is not sent twice; a person is told to look, once the messenger answers again. */
 export async function tellUnsure(store:Store,bot:number,owner:number,transport:(chat:number)=>Telegram,now=Date.now()) {
@@ -76,7 +78,8 @@ export async function tellUnsure(store:Store,bot:number,owner:number,transport:(
     const what=u.chatId<0 ? ` в «${title}»${u.senderName ? " для "+u.senderName : ""}` : u.chatId===owner ? "" : ` в личку${u.senderName ? " — "+u.senderName : ""}`;
     let told=false;
     for (const to of [...curators(store).filter(id=>id!==owner && u.chatId!==owner),owner]) {
-      try { await transport(to)("sendMessage",{chat_id:to,text:u.refused ? `Не смог отправить ответ${what}: ${refusedWords(u.refused)}. Сам ответ есть в треде этого разговора.` :
+      try { await transport(to)("sendMessage",{chat_id:to,text:u.refused==="files" ?
+        `Ответ${what} ушёл не целиком: ${messengerName()} не принял вложение. Оно есть в треде этого разговора.` : u.refused ? `Не смог отправить ответ${what}: ${refusedWords(u.refused)}. Сам ответ есть в треде этого разговора.` :
         `Не знаю, дошёл ли мой ответ${what}: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста.`}); told=true; break; }
       catch { /* the next one */ }
     }
@@ -151,7 +154,9 @@ type Job = {
   /** A deferred task the bridge gives itself (no person waits for this turn's answer). */
   followUp?:true;
   /** Telegram refused a file here for lack of rights: the answer goes as text only. */
-  noFiles?:true;
+  /** Media are forbidden here: the answer goes as text. */ noFiles?:true;
+  /** The set was not taken as one: its files go one by one. */ noAlbum?:true;
+  /** Files of the answer that are in the chat already. */ filesWent?:string[];
   /** 0.9.75: this message went into the turn of an earlier one of the same person. */
   mergedInto?:number;
   /** С106: the edited message this answer replies to. */
@@ -1262,6 +1267,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     // NO_REPLY means "say nothing" in any group turn, not only in a scheduled check: the reaction stays as the sign.
     if (job.state==="ready" && stripTelegramMarkers(job.answer ?? "").trim()===NO_REPLY) {finish("done");continue;}
     let sendingFiles=true;   // the answer's files go first; a refusal there may be about media only
+    let onWay:{paths:string[];image?:boolean;set?:true}|undefined;   // the file, or the set, that is being sent
+    const went=(path:string)=>{job.filesWent=[...(job.filesWent??[]),path];};
     if (job.state==="ready") try {
       // Ready jobs may be resumed long after submission, including between reply parts.
       if (!allowed()) {finish("revoked");continue;}
@@ -1287,7 +1294,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (root) text=absoluteArtifactLinks(text,root,path=>{try {return statSync(path).isFile();} catch {return false;}});
       }
       // Files are forbidden here but text is not: the answer goes as text, its attachments named as not sent.
-      if (job.noFiles) for (const link of localArtifacts(text)) text=text.replace(link.markdown,(link.label ? link.label+" " : "")+"(вложение не отправлено: нет права на файлы)");
+      if (job.noFiles) for (const link of localArtifacts(text)) text=job.filesWent?.includes(link.path) ? withoutArtifactLink(text,link) : text.replace(link.markdown,(link.label ? link.label+" " : "")+"(вложение не отправлено: нет права на файлы)");
       // A link to a file not of this conversation is not attached: the agent is told where to copy it and sends it
       // itself (the owner's own forum is not limited).
       const refused:string[]=[];
@@ -1317,9 +1324,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const unique=[...byPath.values()];
       const links=artifacts.filter(link=>routedArtifactKind(byPath.get(link.path)!)!=="image");
       const paths=[...unique.filter(link=>routedArtifactKind(link)==="pdf"),
-        ...unique.filter(link=>routedArtifactKind(link)==="document").slice(0,3)].map(link=>link.path);
+        ...unique.filter(link=>routedArtifactKind(link)==="document").slice(0,job.noAlbum ? 10 : 3)].map(link=>link.path);
       const albumType=albumKind(unique,link=>routedArtifactKind(link)==="image"?"photo":"document");
-      if (albumType && (job.albumSent || (!job.pdfIndex && !job.imageIndex))) {
+      if (albumType && !job.noAlbum && (job.albumSent || (!job.pdfIndex && !job.imageIndex))) {
         if (!job.albumSent) {
           const files:AlbumMedia[]=[];
           try {
@@ -1349,6 +1356,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           const end=beginTopicSend(store,botId,r.chatId,r.topicId);
           try {
             store.put(key,{...job,state:"sending"});
+            onWay={paths:unique.map(link=>link.path),set:true};
             const sent=await sendAlbum(transport(r.chatId),{...reply,replyTo:reply.replyTo ?? 0},files);
             job.albumSent=sent.messageIds;
             store.put(key,job);
@@ -1360,6 +1368,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       for (let i=job.albumSent ? paths.length : job.pdfIndex??0;i<paths.length;i++) {
         let document;
         const path=paths[i];
+        if (job.filesWent?.includes(path)) {job.pdfIndex=i+1; continue;}
         const kind=routedArtifactKind(byPath.get(path)!);
         try {
           if (executor) {
@@ -1385,9 +1394,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         const docPayload=(html:boolean)=>outboundMessagePayload({...reply,text:caption!==undefined ? (html ? caption : plainFromHtml(caption)) :
           (kind==="pdf" && artifacts.length>1 ? document.name.slice(0,900) : undefined),html:html && caption!==undefined,
           file:{kind:"document",name:document.name,data:document.document}});
+        onWay={paths:[path]};
         const sent=await sendCaptioned(transport(r.chatId),docPayload,caption!==undefined);
         if (!Number.isSafeInteger(sent?.message_id) || !sent.document?.file_id) throw Error("missing_document_receipt");
-        job.pdfIndex=i+1;
+        job.pdfIndex=i+1; went(path);
         if (caption) {job.captionSent=true;store.waiting?.delivered(r.chatId,r.topicId,sent.message_id,plainFromHtml(caption));}
         store.atomic(()=>{
           if (kind==="pdf" && job.taskId) store.put("group:completed-pdf:"+job.taskId,sent.message_id);
@@ -1406,6 +1416,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const imageLinks=artifacts.filter(link=>routedArtifactKind(byPath.get(link.path)!)==="image");
       const images=[...new Set(imageLinks.map(link=>link.path))];
       for (let i=job.albumSent ? images.length : job.imageIndex??0;i<images.length;i++) {
+        if (job.filesWent?.includes(images[i])) {job.imageIndex=i+1; continue;}
         let image;
         try {
           if (executor) {
@@ -1425,9 +1436,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         store.put(key,{...job,state:"sending"});
         const photoPayload=(html:boolean)=>outboundMessagePayload({...reply,text:caption!==undefined && !html ? plainFromHtml(caption) : caption,
           html:html && caption!==undefined,file:{kind:"photo",name:image.name,data:image.photo}});
+        onWay={paths:[images[i]],image:true};
         const sent=await sendCaptioned(transport(r.chatId),photoPayload,caption!==undefined);
         if (!Number.isSafeInteger(sent?.message_id) || !sent.photo?.length) throw Error("missing_photo_receipt");
-        job.imageIndex=i+1;
+        job.imageIndex=i+1; went(images[i]);
         if (caption) {job.captionSent=true;store.waiting?.delivered(r.chatId,r.topicId,sent.message_id,plainFromHtml(caption));}
         store.put(key,job);
       }
@@ -1436,7 +1448,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       for (const link of imageLinks) text=withoutArtifactLink(text,link,
         job.failedImages?.includes(link.path) ? unsent(link,"Изображение недоступно для отправки.") : undefined);
       if (job.captionSent || !text.trim()) {finish("done");continue;}
-      sendingFiles=false;
+      sendingFiles=false; onWay=undefined;
       // The same formatting as a private chat: bold, italic, lists, code and links; plain words if Telegram rejects it.
       const parts=renderTelegramParts(cleanAssistantText(text).trim());
       for (let i=job.part??0;i<parts.length;i++) {
@@ -1463,13 +1475,26 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         store.put(key,job);
         continue;
       }
+      // A set that was not taken as one, or only its beginning: the rest goes one by one, what is there is not repeated.
+      if (error instanceof TelegramFailure && onWay?.set && store.get(key) && (error instanceof PartlySent ||
+          !error.ambiguous && !["telegram_rights","telegram_403"].includes(error.code) && !replyGone(error))) {
+        if (error instanceof PartlySent) onWay.paths.slice(0,error.went).forEach(went);
+        job.noAlbum=true; store.put(key,job);
+        continue;
+      }
       // Refused for good: it certainly did not arrive, and the same words would be refused again.
-      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous) && !["telegram_rights","telegram_403"].includes(error.code) && store.get(key)) {
+      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous || error instanceof PartlySent) && !["telegram_rights","telegram_403"].includes(error.code) && store.get(key)) {
         // The question was deleted by its author meanwhile: nobody waits for the answer.
-        const gone=/message to be replied not found/i.test(error.detail);
+        const gone=replyGone(error);
         if (!gone) store.put(`group:unsure:${botId}:${r.updateId}`,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),
-          refused:sendingFiles && !job.noFiles ? "files" : error.code} satisfies Unsure);
-        if (!gone && sendingFiles && !job.noFiles) {job.noFiles=true; store.put(key,job); continue;}
+          refused:onWay ? "files" : error.code} satisfies Unsure);
+        if (!gone && onWay) {
+          // This file only; the others and the words still go.
+          const [path]=onWay.paths;
+          if (onWay.image) {job.failedImages=[...(job.failedImages??[]),path]; job.imageIndex=(job.imageIndex??0)+1;}
+          else {job.failedPdfs=[...(job.failedPdfs??[]),path]; job.pdfIndex=(job.pdfIndex??0)+1;}
+          store.put(key,job); continue;
+        }
         finish("done");
         continue;
       }
