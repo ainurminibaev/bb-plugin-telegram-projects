@@ -47,3 +47,13 @@ test("BB refuses an ordinary message while another is being answered: the bridge
     assert.equal(asked.length, 2); assert.match(asked[1], /второе/);
   } finally { await b.close(); }
 });
+
+test("two messages answered with one text without a mark: the second is not given again", async () => {
+  const b = await Bridge.open();
+  try {
+    b.start(); await b.pass(2000); const asked: string[] = [];
+    b.agent = words => { asked.push(words); return [{after: 20_000, say: "Ответ " + asked.length}]; };
+    b.say(MIRA, "@bot первое", {}, GROUP); await b.pass(8000); b.say(MIRA, "@bot второе", {}, GROUP); await b.pass(30 * 60_000);
+    assert.equal(asked.length, 1); assert.deepEqual((b.seen["чат " + GROUP] as any[]).map(m => m.text).filter(t => /^Ответ/.test(t ?? "")), ["Ответ 1"]);
+  } finally { await b.close(); }
+});

@@ -166,6 +166,8 @@ type Job = {
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
   /** The turn read last and when it took its first request: what was sent before it is another turn's. */
   turnSeen?:{turn:string;at:number};
+  /** BB has the request of this message: it is in a turn or will be. */ taken?:true;
+  /** BB never took it, so the bot's own «⏳» line under it is not an answer. */ untaken?:true;
   /** For a press: the last reply under the question before the press was given to the agent. */ repliedBefore?:number;
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
@@ -379,22 +381,16 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
   const replies=(r:Asked)=>botMessagesAfter!(r.chatId,r.topicId,r.messageId).filter(m=>m.replyTo===r.messageId);
   // A press carries the number of the question, and what stood under the question before the press is no answer to it.
-  const own=(r:Asked,job:Job|undefined)=>{
-    if (!r.click) return replies(r);
-    const later=replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore);
-    if (!later.length) return later;
-    // Neither is the answer to another press under the same question.
-    const others=new Set(store.list<{chatId?:number;messageId?:number;sentId?:number}>(`group:receipt:${botId}:`)
-      .filter(({key,value})=>value.chatId===r.chatId && value.messageId===r.messageId && !key.endsWith(":"+r.updateId)).map(({value})=>value.sentId));
-    return later.filter(m=>!others.has(m.message));
-  };
+  const own=(r:Asked,job:Job|undefined)=>r.click ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r);
   const answered=(r:Asked)=>{
     try {
       // Only a real Telegram message can be answered already: what the bridge itself gives (a deferred task, a
       // subthread's result — a synthetic update) carries the original message's number and must still run.
       if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
       const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
-      return own(r,job).some(m=>m.message!==job?.voiceEchoId && m.message!==job?.progressId);   // the bot's own «⏳» line is no answer
+      // The agent never saw this press: whatever stands under the question answers something else.
+      if (r.click && job?.untaken) return false;
+      return own(r,job).some(m=>m.message!==job?.voiceEchoId && !((job?.voiceFeedback || job?.untaken) && m.message===job.progressId));
     } catch {return false;}
   };
   // The bot replied to this message with something other than its own live «⏳» line.
@@ -1122,7 +1118,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const events=await sdk.threads.events.list({threadId:r.threadId,afterSeq:String(job.cursor??0),limit:"100",signal,
         types:["client/turn/requested","turn/input/accepted","item/started","item/completed","turn/completed"]});
       for (const e of events) {
-        if (e.type==="client/turn/requested") routes.requested(r.threadId,e.data);
+        if (e.type==="client/turn/requested") {
+          routes.requested(r.threadId,e.data);
+          if (job.token && !job.taken && JSON.stringify(e.data).includes(job.token)) job.taken=true;
+        }
         if (e.scope.kind==="turn") {
           const turn=e.scope.turnId;
           if (e.type==="turn/input/accepted") {
@@ -1264,6 +1263,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             finish("done",undefined,"lost_old");
             continue;
           }
+          if (!job.turnId && !job.taken) {job.untaken=true; store.put(key,job);}
           // The bot's own «⏳» line under the message is not an answer to it.
           if (job.turnId ? answeredBeyond(r,job.progressId) : answered(r)) {job.answer=NO_REPLY; job.state="ready";}
           else if (!job.resubmitted) {
