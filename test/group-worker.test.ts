@@ -735,6 +735,30 @@ test("0.9.76: a turn the bridge started itself (deferred task) that already sent
  }
 });
 
+test("a deferred task that waited behind a schedule's run: what that run sent here is not the task's own answer",async()=>{
+ for (const [when,posted] of [["before its turn",1],["in its turn",0]] as const) {
+ const rows=new Map<string,any>();
+ const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
+   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
+ store.put("group:project:group-project",true); store.put("group:thread:t","group:policy:-1001:3");
+ store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
+ store.put("group:in:5:-10",{ownerId:7,state:"pending",followUp:true,route:{kind:"group",chatId:-1001,topicId:3,senderId:7,threadId:"t",messageId:10,updateId:-10,text:"Q"}});
+ const events:any[]=[];
+ const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0))},
+ send:async(q:any)=>{
+   const now=Date.now(), at=when==="in its turn" ? now+20 : now+5;
+   const event=(type:string,data:any)=>events.push({type,data,seq:events.length+1,createdAt:now+10,scope:{kind:"turn",turnId:"g"}});
+   event("client/turn/requested",{requestId:"g",originPluginId:"telegram-projects",input:q.input}); event("turn/input/accepted",{clientRequestId:"g"});
+   store.put(sentInTurnKey("t"),{chat:-1001,topic:3,at,sent:[{t:sameWords("Статус выпуска"),at}]});
+   event("item/completed",{item:{type:"agentMessage",text:"Напоминаю: договор не подписан."}}); event("turn/completed",{status:"completed"});
+ }}};
+ const sent:any[]=[];
+ const tick=()=>processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{if(m==="sendMessage")sent.push(p.text);return {message_id:20} as T},new AbortController().signal);
+ await tick(); await tick(); await tick();
+ assert.equal(sent.filter(t=>/договор не подписан/.test(t)).length,posted,when);
+ }
+});
+
 test("С137: the owner's answer to a question without a named request keeps the owner as the turn's author; a turn without a person has none",async()=>{
  for (const [who,answer] of [["owner",true],["person",true],["bridge",false]] as const) {
  const rows=new Map<string,any>();
@@ -854,6 +878,11 @@ test("a plugin veto requests only the finished result once and settles the origi
    if (outcome==="no receipt") {
      const key="group:in:5:8";
      store.put(key,{...store.get<any>(key),submittedAt:0});
+     // Behind a schedule's run the request is still in BB's queue: nobody is told that it failed.
+     const before=delivered.length, waiting=[{content:[{text:"route:"+store.get<any>(key).token}]}];
+     (sdk.threads as any).queuedMessages={list:async()=>waiting};
+     await tick(); assert.equal(delivered.length,before); assert.equal(store.get<any>(key).state,"submitted");
+     waiting.length=0; store.put(key,{...store.get<any>(key),submittedAt:0});
    }
    await tick();
    await tick();

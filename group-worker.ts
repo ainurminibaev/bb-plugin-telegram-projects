@@ -131,6 +131,8 @@ type Job = {
   /** С106: the edited message this answer replies to. */
   replyTo?:number;
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
+  /** The turn read last and when it took its first request: what was sent before it is another turn's. */
+  turnSeen?:{turn:string;at:number};
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
   joined?:true;
@@ -753,7 +755,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const latest=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",signal});
       {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
       const {token,label}=routes.labelledIngress(r.threadId,dest);
-      job.busyLabel=label; job.cursor=latest[0]?.seq ?? 0;
+      job.token=token; job.busyLabel=label; job.cursor=latest[0]?.seq ?? 0;
       job.state="submitted"; job.submittedAt=Date.now();
       // Persist before send: even an uncertain SDK receipt must never trigger another request.
       store.put(key,job);
@@ -1041,6 +1043,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           const turn=e.scope.turnId;
           if (e.type==="turn/input/accepted") {
             await acceptRequest(r.threadId,turn,e.data.clientRequestId,e.seq);
+            if (job.turnSeen?.turn!==turn) job.turnSeen={turn,at:e.createdAt ?? 0};
             if (job.turnId===turn && job.answer!==undefined && !job.interim) job.joined=true;
           }
           const label=job.busyLabel;
@@ -1121,7 +1124,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // counts as a repeat for a long answer, and only texts sent during this task count.
               // Only an exact repeat (words, without spacing and formatting) of what the agent sent here during this
               // very turn is skipped; a lost answer is worse than a double one, so any doubt publishes.
-              const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=(job.submittedAt ?? 0));
+              const since=Math.max(job.submittedAt ?? 0,job.turnSeen?.turn===turn ? job.turnSeen.at : 0);
+              const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=since);
               // A deferred task the bridge started itself (no person waiting): any send here in it is the answer.
               // The owner's answer to a group's question is a person's turn: only an exact repeat is skipped.
               const repeated=(here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final))) ||
@@ -1151,6 +1155,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       // A message the thread never took up (no turn, the thread idle) is given once more, then closed honestly.
       if (job.retryAfterPlugin && job.state==="submitted" && events.length<100 && Date.now()-(job.submittedAt ?? 0)>LOST_SUBMIT_MS) {
+        // Still in BB's queue behind a schedule's run: not lost, it will be answered.
+        const queue=job.token ? await sdk.threads.queuedMessages?.list({threadId:r.threadId}).catch(()=>null) : undefined;
+        if (queue===null) continue;
+        if (queue?.some(row=>JSON.stringify(row).includes(job.token!))) {job.submittedAt=Date.now(); store.put(key,job); continue;}
         job.answer=finalUnavailable; job.stage="failed"; job.state="ready";
       }
       // A message never taken up, or whose turn ended with no answer of its own (its final went to another message of

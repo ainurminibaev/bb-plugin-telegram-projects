@@ -517,3 +517,63 @@ test("the conversation's own chat is recognized by any of its names",()=>{
   assert.equal(toOwnChat(f.store,BOT,group,{chat:"Проект"}),false); assert.equal(toOwnChat(f.store,BOT,group,{chat:"Отчёты",topic:"7"}),false);
   assert.equal(toOwnChat(f.store,BOT,{kind:"person",subject:MIRA},{person:"Мира"}),true); assert.equal(toOwnChat(f.store,BOT,{kind:"owner"},{person:"owner"}),false);
 });
+
+// The review before the stand.
+test("--show asked by a person: only the one who asked for the schedule and the owner; a run and a later check have no person",async()=>{
+  const b=binder(); people(b.f.store,MIRA); b.f.to([{chat:MIRA}]); await b.f.pass(); await b.f.run("a","Личный отчёт");
+  for (const [requester,code] of [[GUEST,1],[undefined,1],[MIRA,0],[OWNER,0]] as const) {
+    b.c.turn={id:"now",at:10,requester}; const r=await b.bind("--show"); assert.equal(r.exitCode,code,String(requester));
+    if (code) assert.doesNotMatch((r.stdout ?? "")+(r.stderr ?? ""),/Личный|место/);
+  }
+  b.c.turn=undefined; assert.equal((await b.bind("--show")).exitCode,0);
+});
+test("without a record: a command that may have arrived holds the last message back, and the one who asked is told",async()=>{
+  const f=fixture(); f.store.put(scheduleRequesterKey(BOT,"t",AUTO),MIRA); await f.pass(); f.start("a"); await f.pass();
+  f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? noAnswer() : undefined; await f.cmd("a",{chat:GROUP,topic:7},"Итог"); f.fail=undefined;
+  f.end("a","Итог целиком"); await f.pass(); await f.pass(); f.restart(); await f.pass();
+  assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[MIRA]); assert.match(f.sent[0].text,/могло дойти/); assert.equal(f.show().state,"unknown");
+});
+test("without a record: a last message that may have arrived is not sent again on every pass",async()=>{
+  const f=fixture(); await f.pass(); let tries=0;
+  f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? (tries++,noAnswer()) : undefined;
+  await f.run("a","Итог"); for (let i=0;i<3;i++) await f.pass();
+  assert.equal(tries,1); assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.equal(f.show().state,"unknown");
+});
+test("the message to answer was deleted: a command still delivers",async()=>{
+  const f=fixture(); f.to([{chat:OTHER,replyTo:12}]); await f.pass(); f.start("a"); await f.pass();
+  const [run]=await f.d.commandRuns("t",{id:"a",at:f.time},AUTO), c=f.d.command("t",run,{channel:"telegram",chat:OTHER,topic:0,replyTo:12},"Итог"); let body:any;
+  await c.through(async(_m:any,p:any)=>{ body=p; return {message_id:1,chat:{id:OTHER}}; })("sendMessage",{chat_id:OTHER,text:"Итог",reply_parameters:{message_id:12,allow_sending_without_reply:false}}); c.done();
+  assert.equal(body.reply_parameters.allow_sending_without_reply,true);
+});
+test("a command that reaches Telegram only after the last message went there sends nothing",async()=>{
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
+  const [run]=await f.d.commandRuns("t",{id:"a",at:f.time},AUTO), late=f.d.command("t",run,{channel:"telegram",chat:OTHER,topic:0},"Итог");
+  f.end("a","Итог"); await f.pass(); assert.equal(f.sent.length,1); let called=false;
+  await assert.rejects(late.through(async()=>{ called=true; return {}; })("sendMessage",{chat_id:OTHER,text:"Итог"}),/schedule_result_sent/); late.done();
+  assert.equal(called,false); assert.equal(f.show().state,"delivered");
+});
+test("of two commands at once one is refused and the other calls nothing: the last message is delivered",async()=>{
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
+  const [run]=await f.d.commandRuns("t",{id:"a",at:f.time},AUTO), idle=f.d.command("t",run,{channel:"telegram",chat:OTHER,topic:0},"Итог");
+  f.fail=()=>refuse("telegram_400"); assert.equal(await f.cmd("a",{chat:OTHER},"Итог"),false); f.fail=undefined; idle.done();
+  f.end("a","Итог"); await f.pass(); assert.deepEqual(f.brief(),[[OTHER,0,"Итог"]]); assert.equal(f.show().state,"delivered");
+});
+test("a long result repeated as the last message is not kept as something else",async()=>{
+  const f=fixture(), long="Раздел отчёта, цифры и выводы. ".repeat(300); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
+  await f.cmd("a",{chat:OTHER},long); f.end("a",long); await f.pass(); assert.equal(f.show().places[0].unsentText,undefined);
+});
+test("the requester names a place anew: the owner's stays, their own is replaced; the owner replaces all",async()=>{
+  const b=binder(); people(b.f.store,MIRA); b.f.store.put(scheduleRequesterKey(BOT,"t",AUTO),MIRA); b.schedule.createdAt=5; b.f.to([{chat:GROUP,topic:7}]);
+  await b.bind("--chat","Отчёты","--add"); b.c.turn={id:"now",at:10,requester:MIRA};
+  await b.bind("--here"); assert.deepEqual(b.address().places.map((p:any)=>p.chat),[String(OTHER),String(GROUP)]);
+  assert.equal(placedByOthers(b.f.store,BOT,AUTO,MIRA),true); assert.equal(b.address().by.id,String(MIRA));
+  b.c.turn={id:"now",at:10,requester:OWNER}; await b.bind("--here"); assert.equal(b.address().places.length,1);
+});
+test("binding a subthread's schedule without a place says that its last message goes nowhere",async()=>{
+  assert.match(JSON.parse((await binder({target:"sub"}).bind()).stdout!).note,/назови место/); assert.equal(JSON.parse((await binder().bind()).stdout!).note,undefined);
+});
+test("trouble with one run does not stop the next ones",async()=>{
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.fail=()=>refuse("telegram_403"); f.start("a"); f.end("a","Один"); f.start("b"); f.end("b","Два"); await f.read();
+  let first=true; f.fail=()=>first ? (first=false,refuse("telegram_403")) : undefined; f.reachable=()=>{ throw Error("боль"); };
+  await assert.rejects(f.d.pump(signal,()=>true),/боль/); assert.deepEqual(f.brief(),[[OTHER,0,"Два"]]);
+});

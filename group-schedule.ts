@@ -1,3 +1,4 @@
+import {sendOutcome} from "./send-outcome";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import type {Store,Telegram} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
@@ -128,10 +129,15 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
             } catch (error) {
+              // It may have arrived: not repeated, and the one who asked is told.
+              if (automation && delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown")
+                delivery.own(threadId,turnId,place,{state:"unknown",text});
+              else {
               // Not delivered: the next pass reads this turn again and retries.
               store.del(sentKey(threadId,turnId));
               if (automation) delivery?.own(threadId,turnId,place,{state:"waiting",reason:"отправка не удалась, повторяю",text});
               throw error;
+              }
             }
           }
         }

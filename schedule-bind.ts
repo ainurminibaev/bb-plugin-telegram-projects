@@ -51,6 +51,10 @@ const sameConversation=(store:Store,a:Conversation,b:Conversation)=>a.kind===b.k
   (a.kind==="person" && b.kind==="person" && a.subject===b.subject) ||
   (a.kind==="group" && b.kind==="group" && currentGroup(store,a.chat)===currentGroup(store,b.chat) && (a.topic ?? 0)===(b.topic ?? 0)));
 
+/** Who is recorded as the one who asked for this schedule: with its place and with its permission. */
+const requesters=(store:Store,bot:number,automation:string)=>
+  [scheduleAddress(store,bot,automation)?.by,scheduleRequesterForEdit(store,bot,automation)].filter(v=>v!==undefined);
+
 export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCode:number;stdout?:string;stderr?:string}> {
   const args=parseBindArgs(argv);
   if (!args) return {exitCode:2,stderr:bindUsage};
@@ -60,6 +64,11 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
     // Whose schedule it is comes before anything about it.
     const home=scheduleAddress(store,bot,automation)?.home;
     if (!(home && sameConversation(store,home,caller)) && !await c.schedule(automation,true)) return refusal("schedule_of_another_conversation");
+    // Asked by a person: only the one who asked for the schedule, or the owner. The run itself and later checks have no person.
+    if (turn) {
+      const asked=turn.requester, known=requesters(store,bot,automation);
+      if (!asked || (asked!==owner && !(known.length && known.every(v=>v===asked)))) return refusal(scheduleRequesterRefusal);
+    }
     return {exitCode:0,stdout:JSON.stringify(c.delivery.show(automation,args.run))};
   }
   if (!caller || !turn) return refusal("schedule_requires_current_telegram_request");
@@ -70,14 +79,17 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   const schedule=await c.schedule(automation,true);
   const created=!!schedule && schedule.createdByThreadId===thread && schedule.createdAt>=turn.at;
   // Its place may be changed later by the one who asked for it, or by the owner — in this conversation, by their own message.
-  const recorded=schedule && [scheduleAddress(store,bot,automation)?.by,scheduleRequesterForEdit(store,bot,automation)].filter(v=>v!==undefined);
+  const recorded=schedule && requesters(store,bot,automation);
   if (!schedule || !(created || (named && (by===owner || (!!recorded?.length && recorded.every(v=>v===by))))))
     return refusal("schedule_must_be_created_in_this_turn_and_target_this_thread");
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");
   const target=schedule.execution.targetThreadId;
   const bound=store.get<number>(scheduleRequesterKey(bot,target,automation));
   if (!(bound!==undefined && !created && named) && !recordScheduleRequester(store,bot,owner,target,by,automation)) return refusal(scheduleRequesterRefusal);
-  if (!named) return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation})};
+  // Nobody reads the last message of such a run, so its result has nowhere to go by itself.
+  const unread=(target!==thread || caller.kind==="owner") && !scheduleAddress(store,bot,automation)?.places.length;
+  if (!named) return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,
+    ...(unread && {note:"Последнее сообщение этого расписания само в чат не уходит: назови место (--here, --chat, --topic, --person) или отправляй командой"})})};
   const from={by,home:caller,thread:target};
   const refused=(reason:string)=>{
     // Until a place is named a new schedule's result goes nowhere: not to a wrong place, and not to this chat instead.
@@ -91,7 +103,7 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   const right=await c.right(from,place);
   if (right.reason || right.retry) return refused(right.reason ?? "не удалось проверить права, повтори команду");
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");
-  const row=recordAddress(store,bot,automation,{...from,place,add:args.add});
+  const row=recordAddress(store,bot,automation,{...from,place,add:args.add,owner});
   return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,places:c.delivery.view(row.places)})};
 }
 

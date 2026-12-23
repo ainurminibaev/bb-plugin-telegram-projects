@@ -3467,7 +3467,7 @@ export default async function plugin(bb: BbPluginApi) {
         // A run in a subthread may read its own outcome: it is that conversation's subthread.
         const caller = args.show ? await conversationOf(store,bb.sdk.threads,thread,lifetime.signal) : conversationOfThread(store,thread);
         const byMessage=!!caller && !!started && turnStartedByMessage(store,thread,started.id);
-        const answer=caller && started && !byMessage && !args.show ? await answerOfTurn(thread,started) : undefined;
+        const answer=caller && started && !byMessage ? await answerOfTurn(thread,started) : undefined;
         // Someone else's message joined the answer's turn: no single verified requester to bind.
         const requester=!caller || !started ? undefined
           : answer ? (answerTurnPeople(thread,started.id,answer.by).length===1 ? answer.by : undefined)
@@ -3487,6 +3487,7 @@ export default async function plugin(bb: BbPluginApi) {
         // С147: without a named place a schedule's run writes to its recorded places, one after another.
         const sendTo=async(toPlace?:Place):Promise<{exitCode:number;stdout?:string;stderr?:string}>=>{
         let command:ReturnType<ScheduleDelivery["command"]>|undefined;
+        let unprefixed:string|undefined;   // the agent's own words, without the line the bridge puts before them
         const opt:Record<string,string>={}; let ask=false; let again=false; const files:string[]=[]; const rawButtons:string[]=[];
         const rest=argv.slice(1);
         for (let i=0;i<rest.length;i++) {
@@ -3551,7 +3552,10 @@ export default async function plugin(bb: BbPluginApi) {
             const bare=runs.find(run=>!run.recorded && !run.joined && conversationOfThread(store,threadId));
             if (unnamed && !toPlace) {
               const run=runs[0], places=run.places.length ? run.places : run===bare && !ask ? [own()] : [];
-              if (run.recorded && !places.length) return {exitCode:1,stderr:"schedule_place_not_set: место для результата этого расписания не назначено. "+
+              // Runs of different schedules in one turn: whose result this is, only the agent knows.
+              if (new Set(runs.map(r=>r.places.map(p=>`${p.chat}:${p.topic}`).sort().join())).size>1) return {exitCode:1,stderr:"schedule_place_ambiguous: в этом ходе идут запуски разных расписаний, назови место в команде. Их места: "+
+                [...new Set(runs.flatMap(r=>scheduleDelivery.view(r.places).map(p=>p.place)))].join("; ")};
+              if (!places.length && !ask && run!==bare) return {exitCode:1,stderr:"schedule_place_not_set: место для результата этого расписания не назначено. "+
                 "Назови место в самой команде или попроси того, кто поручил, сказать, куда присылать"};
               if (places.length>1) {
                 if (ask) return {exitCode:2,stderr:"ask_needs_one_place: у расписания несколько мест, назови в команде одно"};
@@ -3564,10 +3568,13 @@ export default async function plugin(bb: BbPluginApi) {
               toPlace=places[0];
             }
             const to=toPlace ?? (()=>{ try { const at=locate(); return at && "target" in at ? at.target : undefined; } catch { return undefined; } })();
+            let limited=false;
             for (const run of runs) {
               const place=to && run.places.find(p=>samePlace(p,to));
               if (place && scheduleDelivery.mayCommand(threadId,run,place)) { hit={run,place}; break; }
+              if (place) limited=true;
             }
+            if (!hit && limited && unnamed) return {exitCode:1,stderr:"schedule_joined_limit: этот запуск вошёл в идущую работу и уже написал сюда три раза. Следующее сообщение отправит следующий запуск"};
             if (!hit && bare && !ask && !rawButtons.length && ((to && samePlace(to,own())) || toOwnChat(store,bot,caller,opt))) hit={run:bare,place:own(),own:true};
             if (hit && !hit.own) {
               const right=await scheduleRight({by:(hit.place as Place&{by:number}).by,home:hit.run.home!},hit.place);
@@ -3660,7 +3667,7 @@ export default async function plugin(bb: BbPluginApi) {
             // Like a delivered result: in the owner's private chat it says which group it comes from.
             if (target.chat===owner && caller?.kind==="group" && (opt.text || opt["text-file"])) {
               const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
-              opt.text="Из "+scheduleDelivery.view([{channel:"telegram",chat:caller.chat,topic:caller.topic ?? 0}])[0].place+":\n\n"+body; delete opt["text-file"];
+              opt.text="Из "+scheduleDelivery.view([{channel:"telegram",chat:caller.chat,topic:caller.topic ?? 0}])[0].place+":\n\n"+body; unprefixed=body; delete opt["text-file"];
             }
           } else if (target.chat===owner && caller?.kind==="group" && !ask && !opt.answer) {
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
@@ -3705,7 +3712,7 @@ export default async function plugin(bb: BbPluginApi) {
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
           const direct=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
           // The owner's own chat gets no last message of a run without a record: nothing to count there.
-          if (hit && !(hit.own && caller?.kind==="owner")) command=scheduleDelivery.command(threadId,hit.run,hit.place,text ?? "");
+          if (hit && !(hit.own && caller?.kind==="owner")) command=scheduleDelivery.command(threadId,hit.run,hit.place,unprefixed ?? text ?? "");
           const tg=command ? command.through(direct) : direct;
           // С56: a PDF as a reply to the scheme picture sent just before (its messageId from the first send).
           const explicitReply=opt["reply-to"] && /^\d+$/.test(opt["reply-to"]) ? Number(opt["reply-to"]) : undefined;

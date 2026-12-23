@@ -6,10 +6,10 @@ import {storeAddress} from "../schedule-records";
 
 // С147: `send` itself in a schedule's run — the ordinary tool: without a named place it writes to the recorded ones.
 const BOT=201, OWNER=101, MIRA=102, GROUP=-902, OTHER=-903, AUTO="auto_demo", PROJECT="proj_demo";
-async function host(o:{thread?:string;parent?:string;joined?:boolean}={}) {
+async function host(o:{thread?:string;parent?:string;joined?:boolean;working?:string}={}) {
   const chat="thr_group", thread=o.thread ?? chat, turn={kind:"turn",turnId:"turn_run"};
   const events:any[]=[
-    ...(o.joined ? [{seq:1,type:"client/turn/requested",data:{requestId:"req_work",initiator:"agent",input:[{type:"text",text:"Work"}]}},
+    ...(o.joined ? [{seq:1,type:"client/turn/requested",data:{requestId:"req_work",...(o.working ? {originPluginId:"automations",initiator:"system"} : {initiator:"agent"}),input:[{type:"text",text:o.working ? `[bb automation due:${o.working}]\n\nWork` : "Work"}]}},
       {seq:2,scope:turn,type:"turn/started",createdAt:Date.now()-60_000},{seq:3,scope:turn,type:"turn/input/accepted",data:{clientRequestId:"req_work"}}] : []),
     {seq:5,createdAt:Date.now()-5000,type:"client/turn/requested",data:{requestId:"req_run",originPluginId:"automations",initiator:"system",
       input:[{type:"text",text:`[bb automation due:${AUTO}]\n\nReport`}]}},
@@ -21,8 +21,8 @@ async function host(o:{thread?:string;parent?:string;joined?:boolean}={}) {
       events:{list:async({types,order,limit,afterSeq,beforeSeq}:any)=>events
         .filter(e=>types.includes(e.type) && (afterSeq===undefined || e.seq>Number(afterSeq)) && (beforeSeq===undefined || e.seq<Number(beforeSeq)))
         .sort((a,b)=>order==="asc" ? a.seq-b.seq : b.seq-a.seq).slice(0,Number(limit))}},
-    plugins:{callRpc:async({method}:any)=>{
-      const row={id:AUTO,name:"Отчёт",projectId:PROJECT,createdAt:105,createdByThreadId:thread,enabled:true,execution:{mode:"agent",targetThreadId:thread}};
+    plugins:{callRpc:async({method,input}:any)=>{
+      const row={id:input?.automationId ?? AUTO,name:"Отчёт",projectId:PROJECT,createdAt:105,createdByThreadId:thread,enabled:true,execution:{mode:"agent",targetThreadId:thread}};
       return method==="automations_list" ? [row] : row; }}}} as any);
   const prior=globalThis.fetch, sent:any[]=[];
   const f={failing:undefined as number|undefined,sent,put:(_:string,__:unknown)=>{},
@@ -48,8 +48,10 @@ async function host(o:{thread?:string;parent?:string;joined?:boolean}={}) {
   }
   return {...f,fail:(chat:number|undefined)=>{ f.failing=chat; },
     bound:(by=MIRA)=>f.put(`schedule:req:${BOT}:${thread}:${AUTO}`,by),
-    places:(...chats:number[])=>f.put(`schedule:to:${BOT}:${AUTO}`,storeAddress({by:MIRA,home:{kind:"group",chat:GROUP,topic:0} as any,thread,at:1,
-      places:chats.map(chat=>({channel:"telegram" as const,chat,topic:0,by:chat===OTHER ? OWNER : MIRA}))}))};
+    places:(...chats:number[])=>f.put(`schedule:to:${BOT}:${AUTO}`,address(chats)),
+    other:(id:string,...chats:number[])=>f.put(`schedule:to:${BOT}:${id}`,address(chats))};
+  function address(chats:number[]) { return (storeAddress({by:MIRA,home:{kind:"group",chat:GROUP,topic:0} as any,thread,at:1,
+      places:chats.map(chat=>({channel:"telegram" as const,chat,topic:0,by:chat===OTHER ? OWNER : MIRA}))})); }
 }
 const json=(r:{stdout?:string})=>JSON.parse(r.stdout ?? "{}");
 
@@ -89,4 +91,21 @@ test("a run that joined the work of a busy subthread finds its schedule's place"
   const h=await host({thread:"thr_sub",parent:"thr_group",joined:true});
   try { h.places(GROUP); const r=await h.send("--text","Статус: половина готова"); assert.equal(r.exitCode,0,r.stderr); assert.deepEqual(h.sent,[[GROUP,"Статус: половина готова"]]); }
   finally { await h.end(); }
+});
+test("a subthread's run without a recorded place: a clear answer instead of a refusal by rights; after three joined messages — the limit",async()=>{
+  const h=await host({thread:"thr_sub",parent:"thr_group"});
+  try { const r=await h.send("--text","Отчёт"); assert.match(r.stderr!,/schedule_place_not_set/); assert.deepEqual(h.sent,[]); } finally { await h.end(); }
+  const j=await host({thread:"thr_sub",parent:"thr_group",joined:true});
+  try {
+    j.places(GROUP); for (let i=1;i<4;i++) assert.equal((await j.send("--text","Статус "+i)).exitCode,0);
+    const r=await j.send("--text","Статус 4"); assert.match(r.stderr!,/schedule_joined_limit/); assert.equal(j.sent.length,3);
+  } finally { await j.end(); }
+});
+test("runs of two schedules in one turn: a bare send asks for the place, a named one goes",async()=>{
+  const h=await host({thread:"thr_sub",parent:"thr_group",joined:true,working:"auto_work"});
+  try {
+    h.other("auto_work",GROUP); h.places(OTHER);
+    const r=await h.send("--text","Итог работы"); assert.match(r.stderr!,/schedule_place_ambiguous/); assert.match(r.stderr!,/Отчёты/); assert.deepEqual(h.sent,[]);
+    const named=await h.send("--chat",String(OTHER),"--text","Статус"); assert.equal(named.exitCode,0,named.stderr); assert.deepEqual(h.sent,[[OTHER,"Статус"]]);
+  } finally { await h.end(); }
 });

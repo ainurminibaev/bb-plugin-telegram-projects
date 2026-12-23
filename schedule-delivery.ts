@@ -9,7 +9,7 @@ import {formattedCaption,plainFromHtml,sendFormattedFile,sendFormattedText,sendO
 import {ReplyRoutes,stripTelegramMarkers} from "./reply-routing";
 import {accessList,groupOnModeration,hasAccess} from "./rights";
 import {automationOfRequest,startingRequest} from "./schedule-requester";
-import {sendRefusal} from "./send-command";
+import {scheduleRequesterForEdit,sendRefusal} from "./send-command";
 import {sendOutcome} from "./send-outcome";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 
@@ -67,10 +67,12 @@ export function scheduleAddress(store:Store,bot:number,automation:string):Schedu
 }
 
 export function recordAddress(store:Store,bot:number,automation:string,
-  args:{by:number;home:Conversation;thread:string;place?:Place;add?:boolean},now=Date.now()):ScheduleAddress {
-  const before=args.add ? scheduleAddress(store,bot,automation) : undefined;
-  const places=args.place ? [...(before?.places ?? []).filter(p=>!samePlace(p,args.place!)),{...args.place,by:args.by}] : [];
-  const row:ScheduleAddress={by:before?.by ?? args.by,home:args.home,thread:args.thread,places,at:now};
+  args:{by:number;home:Conversation;thread:string;place?:Place;add?:boolean;owner?:number},now=Date.now()):ScheduleAddress {
+  const before=scheduleAddress(store,bot,automation);
+  // Naming a place anew replaces one's own; what the owner named stays until the owner changes it.
+  const kept=(before?.places ?? []).filter(p=>args.add || (args.owner!==undefined && args.by!==args.owner && p.by===args.owner));
+  const places=args.place ? [...kept.filter(p=>!samePlace(p,args.place!)),{...args.place,by:args.by}] : [];
+  const row:ScheduleAddress={by:(args.add || kept.length ? before?.by : undefined) ?? args.by,home:args.home,thread:args.thread,places,at:now};
   store.put(addressKey(bot,automation),storeAddress(row));
   return row;
 }
@@ -410,6 +412,9 @@ export class ScheduleDelivery {
       {automation:run.automation,thread,turn:run.turn,at:run.at,outs:[],...(run.joined && {ended:run.at,saved:this.now()})} as ScheduleRun;
     const begin=()=>{
       if (called) return;
+      // The run ended while the command was being prepared, and its last message is already on its way there.
+      if (this.run(bot,thread,run.turn)?.outs.some(o=>samePlace(o,place) && !o.command && o.state!=="failed" && o.state!=="no_right"))
+        throw Error("schedule_result_sent: ход уже закончился, его последнее сообщение ушло в это место");
       called=true;
       if (run.joined) {
         const use=this.joinedUse(thread,run,place);
@@ -423,6 +428,9 @@ export class ScheduleDelivery {
     const through=(tg:Telegram):Telegram=>async(method,body)=>{
       if (!/^send(?!ChatAction)/.test(method)) return tg(method,body);
       begin();
+      // The message to answer comes from the record and may be deleted by now: the result still goes.
+      const reply=(body as any)?.reply_parameters;
+      if (place.replyTo && reply?.message_id===place.replyTo) body={...body as any,reply_parameters:{...reply,allow_sending_without_reply:true}};
       try {
         const answer:any=await tg(method,body);
         ids.push(...[answer].flat().map(m=>m?.message_id).filter(Number.isSafeInteger));
@@ -436,9 +444,10 @@ export class ScheduleDelivery {
     const done=()=>{
       const left=(this.sending.get(key) ?? 1)-1;
       if (left>0) this.sending.set(key,left); else this.sending.delete(key);
-      if (!called) return;
+      if (!called && left>0) return;
       const now=row(), out=now.outs.find(o=>samePlace(o,place) && o.command);
-      if (!out) return;
+      // The last of several commands settles the place also when it called nothing: the others were refused.
+      if (!out || (!called && !out.sending)) return;
       const before=!out.sending;   // an earlier command had already settled it
       if (ids.length || unknown) {
         delete out.sending; delete out.steps;
@@ -465,8 +474,9 @@ export class ScheduleDelivery {
   /** The last message differs from what the run itself sent there: it is not posted, but kept to be seen. */
   private leftover(run:ScheduleRun) {
     if (!run.unsent) return;
-    const words=sameWords(run.unsent);
-    for (const out of run.outs) if (out.command && !out.sending) { if (out.said?.includes(words)) delete out.unsent; else out.unsent=true; }
+    // Both texts are kept cut: of a long one only the beginning can be compared.
+    const words=sameWords(run.unsent), cut=run.unsent.length>=UNSENT_LIMIT;
+    for (const out of run.outs) if (out.command && !out.sending) { if (out.said?.some(said=>said===words || (cut && said.startsWith(words)))) delete out.unsent; else out.unsent=true; }
   }
   /**
    * The result of a run without a recorded place is about to go to its own chat. «busy» — a command there is still being
@@ -574,6 +584,9 @@ export class ScheduleDelivery {
     const row=this.s.get<StoredAddress>(addressKey(bot,automation));
     if (row) this.s.put(addressKey(bot,automation),storeAddress(change(loadAddress(row))));
   }
+  private unrecorded(bot:number,run:ScheduleRun,owner:number):ScheduleAddress {
+    return {by:scheduleRequesterForEdit(this.s,bot,run.automation) ?? owner,home:conversationOfThread(this.s,run.thread) ?? {kind:"owner"},thread:run.thread,places:[],at:run.at};
+  }
   /** Told to the one who asked for the schedule; to the owner when their private chat is closed or is what failed. */
   private noticeTo(address:ScheduleAddress,owner:number,failed:{chat:number}[],text:string):Notice {
     const own=address.by===owner || (this.d.reachable(address.by) && !failed.some(o=>o.chat===address.by));
@@ -590,14 +603,16 @@ export class ScheduleDelivery {
     const wrote=run.outs.filter(o=>o.command), served=wrote.some(o=>samePlace(o,place));
     const row:ScheduleRun={...run,ended:run.ended ?? this.now(),outs:served ? wrote : [...wrote,out],
       ...(served && state==="failed" && {state}),...(text && {text:text.slice(0,TEXT_HEAD)})};
-    this.s.put(runKey(bot,thread,turn),storeRun(row));
-    this.s.del(openPrefix(bot)+thread+":"+turn);
+    // A doubt is told by the next pass (tell); everything else is only kept.
+    if (state==="unknown") this.save(bot,{...row,saved:row.saved ?? this.now()});
+    else { this.s.put(runKey(bot,thread,turn),storeRun(row)); this.s.del(openPrefix(bot)+thread+":"+turn); }
     this.prune(bot,run.automation);
   }
 
   async pump(signal:AbortSignal,allowed:()=>boolean) {
     const bot=this.d.bot(); if (!bot || this.pumping) return;
     this.pumping=true;
+    let trouble:unknown;
     try {
       await this.tellHeld();
       await this.sweep(bot);
@@ -610,9 +625,12 @@ export class ScheduleDelivery {
           if (this.now()-run.at>KEEP_MS) this.save(bot,{...run,ended:this.now(),state:"failed",reason:"ход не завершился"});
           continue;
         }
-        for (const out of run.outs) if (out.state==="waiting" && allowed()) await this.send(bot,run,out);
-        await this.tell(bot,run);
+        try {
+          for (const out of run.outs) if (out.state==="waiting" && allowed()) await this.send(bot,run,out);
+          await this.tell(bot,run);
+        } catch (error) { trouble??=error; }   // one run's trouble does not stop the others
       }
+      if (trouble) throw trouble;
     } finally { this.pumping=false; }
   }
   private settle(bot:number,run:ScheduleRun,out:Out,state:PlaceState,reason?:string) {
@@ -683,8 +701,9 @@ export class ScheduleDelivery {
   private async tell(bot:number,run:ScheduleRun) {
     const owner=this.d.owner(); if (!owner) return;
     if (!run.notice && !run.noticed && run.outs.length && run.outs.every(o=>o.state!=="waiting")) {
-      const address=scheduleAddress(this.s,bot,run.automation);
       const failed=run.outs.filter(badly);
+      // Without a record only a doubt is told: the last message was held back because of it.
+      const address=scheduleAddress(this.s,bot,run.automation) ?? (failed.some(o=>o.state==="unknown") ? this.unrecorded(bot,run,owner) : undefined);
       const told=(o:Out)=>address?.places.find(p=>samePlace(p,o))?.told;
       const fresh=failed.filter(o=>o.state==="unknown" || told(o)!==o.reason);
       run.noticed=true;
