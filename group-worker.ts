@@ -1008,8 +1008,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     // С105: a message the bot has already replied to — after a pause, a restart or a late delivery — is not given again.
     // A press not given yet cannot be answered: what came under the question meanwhile answers another press.
     if (job.state==="pending" && !(r.click && !job.submittedAt && !job.resubmitted) && answered(r)) {job.answer=NO_REPLY; job.state="ready";}
-    if (job.state==="pending" && r.click && job.repliedBefore===undefined && botMessagesAfter) {
-      try {job.repliedBefore=Math.max(0,...replies(r).map(m=>m.message)); store.put(key,job);} catch {/* the archive is not needed to give the press */}
+    if (job.state==="pending" && r.click && !job.submittedAt && (!job.resubmitted || job.untaken) && botMessagesAfter) {
+      // Taken anew until the press is given: an answer to another one may come while it waits.
+      try {const before=Math.max(0,...replies(r).map(m=>m.message)); if (job.repliedBefore!==before) {job.repliedBefore=before; store.put(key,job);}} catch {/* the archive is not needed to give the press */}
     }
     if (job.state==="pending") {
       let thread = await sdk.threads.get({threadId:r.threadId,signal});
