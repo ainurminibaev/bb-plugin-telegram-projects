@@ -68,7 +68,6 @@ export function nextSyntheticId(store:Store) {
 }
 
 export const sentInTurnKey=(threadId:string)=>"group:sent-in-turn:"+threadId;
-/** Text compared by its words only, so formatting and spacing do not make a repeat look new. */
 /**
  * С50: slow work (a voice transcription, a file download) started once per key and taken when ready. Returns
  * undefined while it still runs, so the worker goes on with the other chats instead of waiting.
@@ -1117,14 +1116,15 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // A deferred task the bridge started itself (no person waiting): any send here in it is the answer.
               // The owner's answer to a group's question is a person's turn: only an exact repeat is skipped.
               const repeated=(here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final))) ||
-                (!!final && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},job.submittedAt).includes(final) ||
-                  sameWords(promisedWords(store,r.threadId,r) ?? "")===final));
+                (!!final && !localArtifacts(job.answer ?? "",{relative:true}).length && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},job.submittedAt).includes(final) ||
+                  sameWords(promisedWords(store,r.threadId,r,job.submittedAt) ?? "")===final));
               if (e.data.status!=="completed") {job.answer="Не получилось сделать — повторите или уточните, пожалуйста."; job.stage="failed";}
               else if (repeated) job.answer=NO_REPLY;
               // С79: no service line; the reaction stays. Silence only when the agent gave this message nothing: its
               // text outside other messages' answer blocks is taken above, so a mixed message never ends here.
               else if (job.turnId!==turn || !job.answer?.trim()) job.answer=NO_REPLY;
-              else if (r.updateId>0 && job.answer.trim()!==NO_REPLY && await pluginJoined(r.threadId,turn,e.seq)) {
+              // An answer written before the notice came is this message's own: it goes as it is.
+              else if (!job.joined && r.updateId>0 && job.answer.trim()!==NO_REPLY && await pluginJoined(r.threadId,turn,e.seq)) {
                 store.put(key,{...requestFinal(job),progressId:job.progressId});
                 continue jobs;
               }

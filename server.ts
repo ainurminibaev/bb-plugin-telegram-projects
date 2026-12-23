@@ -729,7 +729,7 @@ export default async function plugin(bb: BbPluginApi) {
   const isPromiseNoteInput = (ctx: Parameters<typeof handoffDispatch>[1]) =>
     ctx.originPluginId === "telegram-projects" &&
     ctx.input.blocks.some(b => b.type === "text" && typeof b.text === "string" && b.text.startsWith(PROMISE_NOTE_MARKER));
-  const steerPromiseNote = (threadId: string, note: (turn?: "telegram" | "other") => string) => {
+  const steerPromiseNote = (threadId: string, note: (turn?: "chat" | "nowhere") => string) => {
     const now = Date.now();
     if (now - (promiseNoteSteered.get(threadId) ?? 0) < 3000) return;
     promiseNoteSteered.set(threadId, now);
@@ -741,12 +741,15 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           const t = await bb.sdk.threads.get({threadId, signal: lifetime.signal}) as {status?: string};
           if (t.status !== "active") continue;
-          const request = await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal)
-            .then(turn => turn && startingRequest(bb.sdk.threads.events, threadId, turn, lifetime.signal)).catch(() => undefined);
+          const turn = await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal).catch(() => undefined);
+          const request = turn && await startingRequest(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
+          // A subthread's outcome or an answered question continues a person's task; a group's schedule writes to the group.
+          const goes = request && (request.originPluginId === "telegram-projects" || new ReplyRoutes(store).destination(threadId, turn!.id)?.kind === "telegram"
+            ? "chat" as const : !request.originPluginId && request.initiator !== "system" ? "nowhere" as const : undefined);
           await bb.sdk.threads.send({
             threadId, mode: "steer",
             input: [{type: "text", visibility: "agent-only", mentions: [],
-              text: note(request && (request.originPluginId === "telegram-projects" ? "telegram" : "other"))}],
+              text: note(goes)}],
           });
           return;
         } catch { /* thread idle or rejected start-turn; never start a new turn */ }
@@ -3752,8 +3755,8 @@ export default async function plugin(bb: BbPluginApi) {
             const same=prev && prev.chat===target.chat && prev.topic===target.topic;
             store.put(sentInTurnKey(ctx.threadId),{chat:target.chat,topic:target.topic,at:Date.now(),
               sent:[...(same ? (prev.sent ?? []).filter(x=>Date.now()-x.at<6*3600_000) : []),{t:sameWords(text),at:Date.now()}].slice(-10)});
-          } else if (!ask && text?.trim() && (caller?.kind==="person" ? caller.subject===target.chat : caller?.kind==="owner" && target.chat===owner))
-            rememberOwnSend(store,ctx.threadId,target,text);
+          } else if (!ask && !opt.answer && (caller?.kind==="person" ? caller.subject===target.chat : caller?.kind==="owner" && target.chat===owner))
+            rememberOwnSend(store,ctx.threadId,target,text ?? "");
           const incomplete=mismatches.some(m=>m.incomplete);
           const note=mismatches.length ? mismatches.map(m=>m.note).join(". ")+". Не повторяй отправку автоматически."
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;

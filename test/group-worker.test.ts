@@ -948,6 +948,7 @@ for (const privateChat of [false,true]) for (const [name,steps,expected] of [
  ["an interim word, work and NO_REPLY",["Сейчас посмотрю","joined","note","tool","NO_REPLY"],[]],
  ["NO_REPLY with nothing joined",["Здесь отвечать нечего","NO_REPLY"],[]],
  ["the same words already sent by command",["command:Ответ на вопрос","joined","note","Ответ на вопрос."],[]],
+ ["the answer before another plugin's notice goes as it is",["Ответ на вопрос","plugin","NO_REPLY"],["Ответ на вопрос"]],
 ] as const) test(`lost answer in ${privateChat ? "a person's private chat" : "a group"}: ${name}`,async()=>{
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
@@ -967,6 +968,7 @@ for (const privateChat of [false,true]) for (const [name,steps,expected] of [
    joins("g",{originPluginId:"telegram-projects",initiator:"user",input:q.input});
    for (const step of steps) {
      if (step==="joined") joins("agent",{initiator:"agent",senderThreadId:"other",input:[{type:"text",text:"от другого треда"}]});
+     else if (step==="plugin") joins("plugin",{originPluginId:"limit-guard",initiator:"user",input:[{type:"text",text:"лимит"}]});
      else if (step==="note") joins("note",{originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:PROMISE_NOTE_MARKER+"\nНедавние обращения"}]});
      else if (step==="tool") event("item/started",{item:{type:"commandExecution",command:"true"}});
      else if (step.startsWith("command:")) rememberOwnSend(store as any,"t",{chat,topic},step.slice(8),Date.now()+1000);

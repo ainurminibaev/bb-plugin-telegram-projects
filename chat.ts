@@ -165,6 +165,10 @@ type Inbox = {
 type PairedAlbumItem = ChatInput & {bindingRevision?:string};
 /** How long to wait before checking whether BB took a message whose hand-over was not confirmed. */
 const UNCERTAIN_CHECK_MS = 120_000;
+/** Steps after which an agent's earlier message is a word between steps. */
+const WORK_ITEMS = ["commandExecution", "mcpToolCall", "toolCall", "fileChange", "webSearch"];
+/** What is kept about a turn's answer until the turn ends. */
+const CANDIDATE_MARKS = ["", "-time", "-interim", "-joined", "-dropped"];
 const dispatchKey = (updateId: number) => "chat:in-dispatch:" + updateId;
 type PairedAlbumSource = {messageIds:number[];files:AlbumMedia[];expires:number;albumKey:string};
 type QuestionDelivery = {
@@ -3108,19 +3112,24 @@ export class ChatBridge {
   private lostAnswer(b: Binding, turnId: string, event: {type: string; seq: number; data: any}, ownText?: string) {
     const route = b.threadId ? this.routes.lostTask(b.threadId, turnId) : undefined;
     if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
-    const key = "chat:candidate:" + b.revision + ":" + turnId;
+    const mark = (name: string) => "chat:candidate" + name + ":" + b.revision + ":" + turnId;
+    if (event.type === "item/started" && WORK_ITEMS.includes(event.data.item.type) && this.s.get(mark("")) !== undefined) this.s.put(mark("-interim"), true);
     if (event.type === "item/completed" && event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
       const text = ownText ?? event.data.item.text;
-      if (hasAssistantReply(text)) this.s.put(key, text);
+      if (this.s.get(mark("-interim"))) { this.s.del(mark("")); this.s.del(mark("-interim")); }
+      if (hasAssistantReply(text)) this.s.put(mark(""), text);
     }
     if (event.type !== "turn/completed") return;
-    const written = this.s.get<string>(key);
-    for (const name of ["", "-time", "-interim", "-joined"]) this.s.del("chat:candidate" + name + ":" + b.revision + ":" + turnId);
-    if (event.data.status !== "completed" || !written || !hasAssistantReply(written)) return;
-    if (ownSends(this.s, b.threadId!, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).length || promisedWords(this.s, b.threadId!, route) ||
+    const written = this.s.get<string>(mark("")), interim = this.s.get(mark("-interim"));
+    for (const name of CANDIDATE_MARKS) this.s.del(mark(name));
+    if (event.data.status === "completed" && !interim && written && hasAssistantReply(written)) this.sayLost(b, route, event.seq);
+  }
+  /** One line under the question, unless it has been answered some other way in this turn. */
+  private sayLost(b: Binding, route: Extract<ReplyRoute, {kind: "telegram"}>, seq: number) {
+    if (ownSends(this.s, b.threadId!, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).length || promisedWords(this.s, b.threadId!, route, b.turnStartedAt) ||
         this.s.list<Outbox>("chat:out:event:" + b.revision + ":").some(({value}) => value.taskRoute?.kind === "telegram" && value.taskRoute.messageId === route.messageId)) return;
     this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined,
-      "lost:" + b.revision + ":" + event.seq, false, undefined, route);
+      "lost:" + b.revision + ":" + seq, false, undefined, route);
   }
   private recoverNativeBusy(b: Binding, turnId: string, completedSeq: number) {
     if (!this.nativeBusyBinding(b)) return;
@@ -3255,7 +3264,7 @@ export class ChatBridge {
           }
           if (event.type === "turn/started" && event.scope.kind === "turn") {
             this.s.put("reply:active-turn:" + b.threadId, event.scope.turnId);
-            b.activity = undefined; b.toolActivity = undefined; b.turnStartedAt = Date.now();
+            b.activity = undefined; b.toolActivity = undefined; b.turnStartedAt = event.createdAt ?? Date.now();
           }
           if (event.type === "turn/completed" && event.scope.kind === "turn") {
             this.s.put("reply:ended-turn:" + b.threadId, event.scope.turnId);
@@ -3276,8 +3285,13 @@ export class ChatBridge {
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
             const interimKey = "chat:candidate-interim:" + b.revision + ":" + event.scope.turnId;
             if (this.s.get(interimKey)) {
-              this.s.del("chat:candidate:" + b.revision + ":" + event.scope.turnId);
-              this.s.del("chat:candidate-joined:" + b.revision + ":" + event.scope.turnId);
+              // The agent worked on after it: a word between steps, not the answer. If something joined in between, it may have
+              // been the answer after all: silence at the end is then reported.
+              const written = b.revision + ":" + event.scope.turnId;
+              if (this.s.get("chat:candidate-joined:" + written) && hasAssistantReply(this.s.get<string>("chat:candidate:" + written) ?? ""))
+                this.s.put("chat:candidate-dropped:" + written, true);
+              this.s.del("chat:candidate:" + written);
+              this.s.del("chat:candidate-joined:" + written);
               this.s.del(interimKey);
             }
             // Answers to messages that joined the turn and promised answers come in blocks, alone or in one message
@@ -3354,15 +3368,7 @@ export class ChatBridge {
           }
           if (event.type === "item/started") {
             const item = event.data.item;
-            if (
-              [
-                "commandExecution",
-                "mcpToolCall",
-                "toolCall",
-                "fileChange",
-                "webSearch",
-              ].includes(item.type)
-            ) {
+            if (WORK_ITEMS.includes(item.type)) {
               const presentation =
                 "presentation" in item ? item.presentation : undefined;
               b.toolActivity = stepLabel(item as never) ?? ""; // "" — work without a plain-words label
@@ -3379,8 +3385,7 @@ export class ChatBridge {
               void this.serviceReaction(b.topicId, b.threadId, "failed").catch(() => {});
             if (event.data.status !== "completed") {
               const candidate = b.revision + ":" + event.scope.turnId;
-              this.s.del("chat:candidate:" + candidate);
-              this.s.del("chat:candidate-time:" + candidate);
+              for (const name of CANDIDATE_MARKS) this.s.del("chat:candidate" + name + ":" + candidate);
             }
           }
           if (
@@ -3431,8 +3436,9 @@ export class ChatBridge {
               // command in it, its final (a report about that send) does not go — the command's message is the delivery.
               // The same words already went to this chat in this turn, by command or as a promised answer: not a second time.
               const words = sameWords(cleanAssistantText(body));
-              const given = !!words && route.chatId === this.d.owner() && (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
-                sameWords(promisedWords(this.s, b.threadId, route) ?? "") === words);
+              const given = !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
+                (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
+                  sameWords(promisedWords(this.s, b.threadId, route, b.turnStartedAt) ?? "") === words);
               if (given || this.noticeTurnSentHere(b.threadId, turnId, route)) {
                 this.s.atomic(() => {
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});
@@ -3444,12 +3450,9 @@ export class ChatBridge {
                   this.routes.claimFinal(b.threadId!, turnId, native, {route, outboxKey, native:true});
                   this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || native.length));
                 });
-              }
+              } else if (this.s.get("chat:candidate-dropped:" + candidate)) this.sayLost(b, route, event.seq);
             }
-            this.s.del(k);
-            this.s.del(timeKey);
-            this.s.del("chat:candidate-interim:" + candidate);
-            this.s.del("chat:candidate-joined:" + candidate);
+            for (const name of CANDIDATE_MARKS) this.s.del("chat:candidate" + name + ":" + candidate);
             this.recoverNativeBusy(b,event.scope.turnId,event.seq);
           }
           // A stopped run: a short line in a person's words (С79), under the request when it is known.

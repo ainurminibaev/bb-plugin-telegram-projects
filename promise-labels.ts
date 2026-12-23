@@ -22,6 +22,7 @@ export type PromiseLabel = {
   createdAt: number;
   expiresAt: number;
   lastDeliveredWords?: string;
+  lastDeliveredAt?: number;
   kind: "owner" | "group";
 };
 
@@ -145,17 +146,17 @@ export function markPromiseDelivered(store: Store, threadId: string, label: stri
   const key = promiseLabelKey(threadId, label);
   const entry = store.get<PromiseLabel>(key);
   if (!entry) return;
-  store.put(key, { ...entry, lastDeliveredWords: normalizePromiseWords(body) });
+  store.put(key, { ...entry, lastDeliveredWords: normalizePromiseWords(body), lastDeliveredAt: Date.now() });
 }
 
-/** The words already delivered as a promised answer to this message, if any. */
-export function promisedWords(store: Store, threadId: string, message: { chatId: number; messageId?: number }) {
+/** The words delivered since then as a promised answer to this message, if any. */
+export function promisedWords(store: Store, threadId: string, message: { chatId: number; messageId?: number }, since: number | undefined) {
   return store.list<PromiseLabel>(promiseLabelPrefix(threadId)).map(r => r.value)
-    .find(l => l?.lastDeliveredWords && l.chatId === message.chatId && l.messageId === message.messageId)?.lastDeliveredWords;
+    .find(l => l?.lastDeliveredWords && since !== undefined && (l.lastDeliveredAt ?? 0) >= since && l.chatId === message.chatId && l.messageId === message.messageId)?.lastDeliveredWords;
 }
 
-/** turn — who began the turn the note joins: its last message goes to the chat or it does not. */
-export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: "telegram" | "other"): string {
+/** turn — where the last message of the turn the note joins goes; not given when the bridge does not know yet. */
+export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: "chat" | "nowhere"): string {
   if (!labels.length) return "";
   const lines = labels.slice(0, MAX_RECENT_LABELS).map(l => {
     const who = l.senderName ? ` от ${l.senderName}` : "";
@@ -164,10 +165,10 @@ export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: "
   });
   return [
     PROMISE_NOTE_MARKER,
-    (turn === "telegram" ? "Этот ход начат сообщением из Telegram: его обычный итог, как всегда, уйдёт ответом на это сообщение, без метки. " +
+    (turn === "chat" ? "Обычный итог этого хода, как всегда, уйдёт в чат ответом на сообщение, с которого началась работа, без метки. " +
         "Метки ниже — для ответа на другое недавнее обращение. "
-      : turn === "other" ? "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уходит. "
-      : "Если этот ход начат сообщением из Telegram, его обычный итог уйдёт ответом на это сообщение, без метки; если нет — в чат не уйдёт. ") +
+      : turn === "nowhere" ? "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уходит. "
+      : "Обычный итог этого хода идёт туда же, куда и без этой отметки; повторять его в блоке с меткой не нужно. ") +
       "Если нужно доставить обещанный ответ человеку по недавнему обращению (действует 24 ч), напиши отдельное сообщение строго в формате:\n" +
       "[telegram-answer:<метка>]\n<текст ответа>\n[/telegram-answer]\n" +
       "Недавние обращения людей в этом чате:",

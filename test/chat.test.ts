@@ -3982,7 +3982,11 @@ for (const [name, steps, expected] of [
   ["an answer written before the note, then NO_REPLY to the thread's message", ["Ответ на вопрос", "joined", "note", "NO_REPLY"], ["Ответ на вопрос"]],
   ["a later answer replaces the earlier one", ["Ответ на вопрос", "joined", "Полный ответ"], ["Полный ответ"]],
   ["a word between steps, then work and NO_REPLY stays silent", ["Сейчас посмотрю", "tool", "joined", "note", "NO_REPLY"], []],
-  ["a word, a joined message, then work and NO_REPLY stays silent", ["Сейчас посмотрю", "joined", "note", "tool", "NO_REPLY"], []],
+  ["a text, a joined message, then work and NO_REPLY: not taken for the answer, but not silence either", ["Сейчас посмотрю", "joined", "note", "tool", "NO_REPLY"], [LOST]],
+  ["the same with the real answer after the work", ["Сейчас посмотрю", "joined", "note", "tool", "Ответ на вопрос"], ["Ответ на вопрос"]],
+  ["the same with the answer sent by command", ["Сейчас отправлю", "joined", "tool", "command:Ответ на вопрос", "NO_REPLY"], []],
+  ["the same words with a file link are not a repeat", ["command:Готово: отчёт", "Готово: [отчёт](/nowhere/report.pdf)"], ["Готово: report.pdf"]],
+  ["an unknown input, a word, work and NO_REPLY stays silent", ["unknown", "Сейчас посмотрю", "tool", "NO_REPLY"], []],
   ["NO_REPLY with nothing joined is the agent's own silence", ["Здесь отвечать нечего", "NO_REPLY"], []],
   ["the same words sent by command are not sent again", ["command:Ответ на вопрос", "joined", "note", "**Ответ** на вопрос."], []],
   ["other words after a command still go", ["command:Файл отправил", "joined", "note", "Ответ на вопрос"], ["Ответ на вопрос"]],
@@ -4011,18 +4015,18 @@ for (const [name, steps, expected] of [
       push({type:"turn/input/accepted",scope,data:{clientRequestId:requestId}});
     };
     joins("q", {originPluginId:"telegram-projects",initiator:"user",input:dispatch.input});
-    push({type:"turn/started",scope,data:{}});
-    f.setEvents(events); await f.bridge.observe();
+    push({type:"turn/started",scope,data:{},createdAt:Date.now() - 60_000});
     for (const step of steps) {
       if (step === "joined") joins("agent", {initiator:"agent",senderThreadId:"thr_other",input:[{type:"text",text:"от другого треда"}]});
       else if (step === "note") joins("note", {originPluginId:"telegram-projects",initiator:"user",target:{kind:"steer",expectedTurnId:"asked"},
         input:[{type:"text",visibility:"agent-only",text:"[bb-telegram-promise-note]\nНедавние обращения…"}]});
       else if (step === "unknown") joins("odd", {originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:"что-то ещё"}]});
       else if (step === "tool") push({type:"item/started",scope,data:{item:{type:"commandExecution",id:"c1",command:"true"}}});
-      else if (step.startsWith("command:")) rememberOwnSend(f.store, "thr_one", {chat:question.chatId,topic:0}, step.slice(8), Date.now() + 1);
+      else if (step.startsWith("command:")) rememberOwnSend(f.store, "thr_one", {chat:question.chatId,topic:0}, step.slice(8), Date.now() - 30_000);
       else push({type:"item/completed",scope,data:{item:{type:"agentMessage",text:step.replace("LABEL", label)}}});
     }
     push({type:"turn/completed",scope,data:{status:"completed"}});
+    // Read only now, as after a restart: what was sent meanwhile still belongs to this turn.
     f.setEvents(events);
     await f.bridge.observe(); await f.bridge.flush(); await f.bridge.observe(); await f.bridge.flush();
     const sent = f.sent.filter(m => m.method === "sendMessage" && !m.text?.startsWith("⏳"));
