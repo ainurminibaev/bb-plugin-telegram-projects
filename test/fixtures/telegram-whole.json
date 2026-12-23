@@ -2115,7 +2115,16 @@
  "сотрудник: группу закрыли посреди хода участника": [
   {
    "чат -1001": [
-    "печатает…"
+    "печатает…",
+    {
+     "method": "sendMessage",
+     "id": 1003,
+     "reply_parameters": {
+      "message_id": 1001,
+      "allow_sending_without_reply": true
+     },
+     "text": "Жду решения владельца."
+    }
    ],
    "знаки в чате -1001": [
     {
@@ -2141,6 +2150,29 @@
       "Итог хода в этом разговоре уходит человеку, чьё сообщение начало ход; ответ другому треду отправляй командой bb thread tell, не итогом.",
       "Group taskId: <id2>. Include this ID in internal approval requests to the owner coordinator. Файл для отправки в этот чат клади в outputs/<id2>/8/ — оттуда он уходит и ссылкой в ответе, и командой send --file; старый файл (сделанный раньше) сначала скопируй в эту папку."
      ]
+    }
+   ],
+   "чат 101": [
+    {
+     "method": "sendMessage",
+     "id": 1002,
+     "text": "Нужно разрешение. Откуда: «Стройка».\nИсходная просьба: https://t.me/c/1/1001\nНужно выполнить команду\n\nls\nРазрешить один раз?",
+     "reply_markup": {
+      "inline_keyboard": [
+       [
+        {
+         "text": "✅ Разрешить один раз",
+         "callback_data": "na:y:ask-2"
+        }
+       ],
+       [
+        {
+         "text": "❌ Отказать",
+         "callback_data": "na:n:ask-2"
+        }
+       ]
+      ]
+     }
     }
    ]
   }
@@ -2354,10 +2386,10 @@
      "mode": "queue-if-active",
      "permission": "auto",
      "input": [
-      "[Мост Telegram] Владелец ответил на твой вопрос кнопкой в Telegram: «да».\nВопрос был: «Вопрос из группы «Стройка».\nРазре… <610 знаков, 03cd4e8f5db6>",
-      "[bb-telegram-reply-route:<id3>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer in… <1701 знаков, 1f51978edb87>",
+      "[Мост Telegram] Владелец ответил на твой вопрос кнопкой в Telegram: «да».\nВопрос был: «Вопрос из группы «Стройка».\nРазре… <699 знаков, 3da3740456de>",
+      "[bb-telegram-reply-route:<id3.5>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer … <1703 знаков, 49c0b2e6aee6>",
       "Правила группы «Стройка»: обращаться к тебе могут все участники группы; отвечаешь только когда тебя отметили или ответил… <6081 знаков, 411922b3762e>",
-      "Group taskId: <id4>. Include this ID in internal approval requests to the owner coordinator. Файл для отправки в этот чат клади в outputs/<id4>/8/ — оттуда он уходит и ссылкой в ответе, и командой send --file; старый файл (сделанный раньше) сначала скопируй в эту папку."
+      "Group taskId: <id4.5>. Include this ID in internal approval requests to the owner coordinator. Файл для отправки в этот чат клади в outputs/<id4.5>/8/ — оттуда он уходит и ссылкой в ответе, и командой send --file; старый файл (сделанный раньше) сначала скопируй в эту папку."
      ]
     }
    ],
@@ -2372,11 +2404,11 @@
        [
         {
          "text": "Да",
-         "callback_data": "oa:y:<hex8>"
+         "callback_data": "oa:y:<hex4>"
         },
         {
          "text": "Нет",
-         "callback_data": "oa:n:<hex8>"
+         "callback_data": "oa:n:<hex4>"
         }
        ]
       ]
@@ -2418,7 +2450,7 @@
   {
    "итог": {
     "код": 0,
-    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex8>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
+    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex4>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
    }
   }
  ],
@@ -2465,10 +2497,10 @@
      "mode": "queue-if-active",
      "permission": "auto",
      "input": [
-      "[Мост Telegram] Владелец ответил на твой вопрос кнопкой в Telegram: «нет».\nВопрос был: «Вопрос из группы «Стройка».\nРазрешите отправить смету?\nОтветьте кнопкой или ответом на это сообщение.».\nЭто ответ самого владельца. Продолжи дело по нему; твой ответ уйдёт сюда сам — одним сообщением человеку: что решено и что сделано.\nПод вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: `bb telegram-projects ask-outcome --next \"другой путь или сообщу просившему\"`.",
-      "[bb-telegram-reply-route:<id3>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer in… <1701 знаков, 1f51978edb87>",
+      "[Мост Telegram] Владелец ответил на твой вопрос кнопкой в Telegram: «нет».\nВопрос был: «Вопрос из группы «Стройка».\nРазрешите отправить смету?\nОтветьте кнопкой или ответом на это сообщение.».\nЭто ответ самого владельца. Продолжи дело по нему; твой ответ уйдёт сюда сам — одним сообщением человеку: что решено и что сделано.\nПод вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: `bb telegram-projects ask-outcome --next \"другой путь или сообщу просившему\" --ask <hex4>`.",
+      "[bb-telegram-reply-route:<id3.5>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer … <1703 знаков, 49c0b2e6aee6>",
       "Правила группы «Стройка»: обращаться к тебе могут все участники группы; отвечаешь только когда тебя отметили или ответил… <6081 знаков, 411922b3762e>",
-      "Group taskId: <id4>. Include this ID in internal approval requests to the owner coordinator. Файл для отправки в этот чат клади в outputs/<id4>/8/ — оттуда он уходит и ссылкой в ответе, и командой send --file; старый файл (сделанный раньше) сначала скопируй в эту папку."
+      "Group taskId: <id4.5>. Include this ID in internal approval requests to the owner coordinator. Файл для отправки в этот чат клади в outputs/<id4.5>/8/ — оттуда он уходит и ссылкой в ответе, и командой send --file; старый файл (сделанный раньше) сначала скопируй в эту папку."
      ]
     }
    ],
@@ -2483,11 +2515,11 @@
        [
         {
          "text": "Да",
-         "callback_data": "oa:y:<hex8>"
+         "callback_data": "oa:y:<hex4>"
         },
         {
          "text": "Нет",
-         "callback_data": "oa:n:<hex8>"
+         "callback_data": "oa:n:<hex4>"
         }
        ]
       ]
@@ -2529,7 +2561,7 @@
   {
    "итог": {
     "код": 0,
-    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex8>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
+    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex4>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
    }
   }
  ],
