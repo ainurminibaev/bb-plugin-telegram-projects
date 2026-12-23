@@ -1,0 +1,76 @@
+// A Bitrix24 portal in memory, answering as the live one did on the check of 23.12.2026: one queue of events per user,
+// buttons that say their words from the one who pressed, no event for a mention of someone outside the task's chat.
+export const WEBHOOK = "https://portal.example/rest/50/secretkey/";
+type Message = {id: number; chat: number; author: number; text: string; params: Record<string, any>; files?: any[]};
+export class FakePortal {
+  users: Record<number, any> = {50: {id: 50, name: "Агент"}, 7: {id: 7, name: "Хозяин"}, 9: {id: 9, name: "Мира"}, 11: {id: 11, name: "Гость", extranet: true}};
+  chats: Record<number, {id: number; type: string; name: string; entityType: string; entityId: string; users: number[]}> = {
+    100: {id: 100, type: "private", name: "", entityType: "", entityId: "", users: [50, 7]},
+    101: {id: 101, type: "private", name: "", entityType: "", entityId: "", users: [50, 9]},
+    42: {id: 42, type: "chat", name: "Стройка", entityType: "", entityId: "", users: [50, 7, 9, 11]},
+    43: {id: 43, type: "chat", name: "Чужой чат", entityType: "", entityId: "", users: [50, 9]},
+    44: {id: 44, type: "tasksTask", name: "Смета", entityType: "TASKS_TASK", entityId: "501", users: [7]}};
+  messages: Message[] = []; calls: {method: string; params: any}[] = []; subscribed = false;
+  queue: any[] = []; files: Record<string, {name: string; body: string; extra?: object}> = {};
+  /** Breaks the next call of a method: an error of the portal, or a break of the line before or after the work is done. */
+  trouble: Record<string, {error?: string; line?: "refused" | "lost"; always?: true}> = {};
+  private last = 1000; private event = 0;
+  private dialog(id: string) { const n = Number(id.replace(/^chat/, "")); return id.startsWith("chat") ? this.chats[n] : Object.values(this.chats).find(c => c.type === "private" && c.users.includes(n))!; }
+  private happened(type: string, chat: number, data: object) {
+    const c = this.chats[chat];
+    if (!this.subscribed || !c.users.includes(50)) return;
+    const {users, ...shown} = c;
+    this.queue.push({eventId: ++this.event, type, date: new Date().toISOString(), data: {chat: {...shown, dialogId: c.type === "private" ? String(users.find(u => u !== 50)) : "chat" + chat}, language: "ru", additionalMessages: [], ...data}});
+  }
+  say(chat: number, author: number, text: string, params: Record<string, any> = {}, more: object = {}) {
+    const m: Message = {id: ++this.last, chat, author, text, params};
+    if (params.FILE_ID) m.files = params.FILE_ID.map((id: string) => ({id: Number(id), name: this.files[id].name, size: Buffer.byteLength(this.files[id].body), type: "file", extension: this.files[id].name.split(".").pop(), ...this.files[id].extra}));
+    this.messages.push(m);
+    const original = params.REPLY_ID && this.messages.find(x => x.id === Number(params.REPLY_ID));
+    this.happened("ONIMV2MESSAGEADD", chat, {message: {id: m.id, chatId: chat, authorId: author, date: new Date().toISOString(), text, isSystem: author === 0, forward: null, params, ...more}, user: this.users[author],
+      additionalMessages: original ? [{id: original.id, authorId: original.author, text: original.text}] : []});
+    return m.id;
+  }
+  change(id: number, text: string) { const m = this.messages.find(x => x.id === id)!; m.text = text; this.happened("ONIMV2MESSAGEUPDATE", m.chat, {message: {id, chatId: m.chat, authorId: m.author, text, isSystem: false, params: {}}, user: this.users[m.author]}); }
+  erase(id: number) { const m = this.messages.find(x => x.id === id)!; this.happened("ONIMV2MESSAGEDELETE", m.chat, {messageId: id, user: this.users[m.author]}); }
+  join(chat: number, user: number) { this.chats[chat].users.push(user); this.happened("ONIMV2JOINCHAT", chat, {user: this.users[user]}); }
+  press(id: number, title: string, by: number) {
+    const m = this.messages.find(x => x.id === id)!, b = m.params.KEYBOARD.BUTTONS.find((x: any) => x.TEXT === title);
+    return this.say(m.chat, by, b.ACTION_VALUE);
+  }
+  private run(method: string, p: any): unknown {
+    switch (method) {
+      case "user.current": return {ID: "50", NAME: "Агент", LAST_NAME: ""};
+      case "im.v2.Event.subscribe": return this.subscribed = true;
+      case "im.v2.Event.unsubscribe": this.subscribed = false; this.queue = []; return true;
+      case "im.v2.Event.get": {
+        if (p.offset) this.queue = this.queue.filter(e => e.eventId >= p.offset);
+        const events = this.queue.slice(0, p.limit ?? 100);
+        return {events, nextOffset: events.length ? events.at(-1).eventId + 1 : p.offset ?? 0, hasMore: this.queue.length > events.length};
+      }
+      case "im.message.add": return this.say(this.dialog(p.DIALOG_ID).id, 50, p.MESSAGE, {...(p.REPLY_ID && {REPLY_ID: String(p.REPLY_ID)}), ...(p.KEYBOARD && {KEYBOARD: p.KEYBOARD})});
+      case "im.message.update": { const m = this.messages.find(x => x.id === p.MESSAGE_ID); if (!m) throw "MESSAGE_ID_ERROR"; if (m.author !== 50) throw "CANT_EDIT_MESSAGE"; if (p.MESSAGE) m.text = p.MESSAGE; if (p.KEYBOARD) m.params.KEYBOARD = p.KEYBOARD === "N" ? undefined : p.KEYBOARD; return true; }
+      case "im.message.delete": case "im.message.like": case "im.dialog.writing": return true;
+      case "im.dialog.users.list": return this.dialog(p.DIALOG_ID).users.map(id => ({id}));
+      case "im.dialog.messages.get": { const m = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id > p.FIRST_ID).slice(0, p.LIMIT); return {messages: m, files: m.flatMap(x => x.files ?? [])}; }
+      case "im.v2.File.upload": { const id = String(900 + Object.keys(this.files).length); this.files[id] = {name: p.fields.name, body: Buffer.from(p.fields.content, "base64").toString()}; return {file: {id: Number(id)}, messageId: this.say(this.dialog(p.dialogId).id, 50, p.fields.message ?? "", {FILE_ID: [id]})}; }
+      case "im.v2.File.download": if (!this.files[p.fileId]) throw "FILE_NOT_FOUND"; return {downloadUrl: "https://portal.example/rest/download.json?token=" + p.fileId};
+      default: throw "ERROR_METHOD_NOT_FOUND";
+    }
+  }
+  fetch = (async (url: any, init: any) => {
+    const at = String(url);
+    if (at.includes("/rest/download.json")) return new Response(this.files[at.split("token=")[1]].body);
+    if (!at.startsWith(WEBHOOK)) throw Error("не тот адрес");
+    const method = at.slice(WEBHOOK.length), params = JSON.parse(init.body), t = this.trouble[method];
+    this.calls.push({method, params});
+    if (t && !t.always) delete this.trouble[method];
+    if (t?.line === "refused") throw Object.assign(TypeError("fetch failed"), {cause: {code: "ECONNREFUSED"}});
+    if (t?.error) return Response.json({error: t.error, error_description: "подробности портала"}, {status: 400});
+    try {
+      const result = this.run(method, params);
+      if (t?.line === "lost") throw Object.assign(TypeError("fetch failed"), {cause: {code: "ECONNRESET"}});
+      return Response.json({result, time: {}});
+    } catch (error) { if (typeof error === "string") return Response.json({error}, {status: 400}); throw error; }
+  }) as typeof fetch;
+}

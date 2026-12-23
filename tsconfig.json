@@ -24,6 +24,7 @@
     "server.ts",
     "app.tsx",
     "model.ts",
-    "adapters.ts"
+    "adapters.ts",
+    "channel-bitrix/server.ts"
   ]
 }
