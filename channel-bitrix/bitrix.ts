@@ -1,21 +1,25 @@
 import {randomInt} from "node:crypto";
-import {readFile, writeFile} from "node:fs/promises";
-import {basename, join} from "node:path";
+import {readFile, stat, writeFile} from "node:fs/promises";
+import {join} from "node:path";
 import type {Attachment, Button, Capabilities, Channel, ChannelEvent, Person, Place, Receipt, Refusal} from "../channels/channel";
 import {NO_TOPIC} from "../channels/channel";
-import {fromBb, toBb} from "./bbcode";
+import {channelEvent} from "../channels/remote";
+import {fromBb, plain, toBb} from "./bbcode";
 import {Portal, PortalError} from "./portal";
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};
 /** What is open, as the bridge answered: the owner's private chat and the named chats. */
 export type Open = {owner: string; chats: string[]};
-type Pressable = {chat: string; message: string; options: Record<string, string>; at: number};
+type Pressable = {chat: string; message?: string; options: Record<string, string>; at: number};
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
-  CHAT_NOT_FOUND: "missing", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
+  CHAT_NOT_FOUND: "missing", CHAT_ID: "missing", CHAT_ID_EMPTY: "missing", USER_NOT_FOUND: "missing", CANCELED: "rights", message_too_long: "format", buttons_with_file: "unsupported", no_local_file: "missing", MESSAGE_EMPTY: "format", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
   FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", network: "unavailable", timeout: "unavailable"};
-const BUTTONS_MS = 7 * 86400_000, LIKES = new Set(["👍", "❤", "❤️", "🔥", "👌", "🙏", "🎉", "✅"]);
+const BUTTONS_MS = 7 * 86400_000, LIKES = new Set(["👍", "❤", "❤️"]);
+/** The portal cuts a longer message without a word. */
+const MESSAGE_MAX = 20_000;
+const TRANSIENT = new Set(["network", "timeout", "QUERY_LIMIT_EXCEEDED", "OPERATION_TIME_LIMIT"]);
 
 /**
  * Bitrix24, where the agent is an ordinary user of the portal. The portal collects the user's events itself; the adapter
@@ -24,9 +28,9 @@ const BUTTONS_MS = 7 * 86400_000, LIKES = new Set(["👍", "❤", "❤️", "�
  */
 export class BitrixChannel implements Channel {
   readonly name = "bitrix"; readonly title = "Битрикс24";
-  readonly capabilities: Capabilities = {buttons: true, edit: true, remove: true, reactions: true, cleanRemove: false, maxTextLength: 18_000, maxFileBytes: 100_000_000, numericIds: false};
+  readonly capabilities: Capabilities = {buttons: true, edit: true, remove: true, reactions: true, cleanRemove: false, maxTextLength: 18_000, maxFileBytes: 50_000_000, numericIds: false};
   private me?: Person;
-  constructor(private portal: Portal, private kept: Kept) {}
+  constructor(private portal: Portal, private kept: Kept, private log: (line: string) => void = () => {}) {}
 
   async self(): Promise<Person> {
     if (this.me) return this.me;
@@ -40,14 +44,24 @@ export class BitrixChannel implements Channel {
     const offset = await this.kept.get<number>("offset");
     const got = await this.portal.call<{events: any[]; nextOffset: number; hasMore: boolean}>("im.v2.Event.get", {limit: 100, ...(offset && {offset})});
     const events: ChannelEvent[] = [];
-    for (const raw of got.events) { const event = await this.event(raw, open); if (event) events.push(event); }
+    for (const raw of got.events) {
+      let event: ChannelEvent | undefined;
+      try { event = await this.event(raw, open); }
+      catch (error) { if (error instanceof PortalError) throw error; this.log(`event ${raw?.eventId} of type ${raw?.type} skipped: not readable`); continue; }
+      // One event the bridge would refuse must not hold those after it.
+      if (event && !channelEvent.safeParse(event).success) { this.log(`event ${raw.eventId} of type ${raw.type} skipped: wrong form`); continue; }
+      if (event) events.push(event);
+    }
     if (events.length) await give(events);
     // The next request with this number confirms the portion.
     if (got.nextOffset) await this.kept.set("offset", got.nextOffset);
     return got.hasMore;
   }
+  /** Safe to repeat: what was collected stays. */
   subscribe = () => this.portal.call("im.v2.Event.subscribe", {}, "write");
   /** Stops the collecting; what was collected is deleted by the portal. */
+  /** Another account or portal: nothing known of the former one is true for it. A foreign number would delete its events unread. */
+  async forget() { this.me = undefined; for (const key of ["offset", ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:")]) await this.kept.delete(key); }
   async unsubscribe() { await this.portal.call("im.v2.Event.unsubscribe", {}, "write"); await this.kept.delete("offset"); }
 
   async event(raw: any, open: Open): Promise<ChannelEvent | undefined> {
@@ -59,11 +73,12 @@ export class BitrixChannel implements Channel {
     const at = Date.parse(message?.date ?? raw.date) || Date.now(), me = (await this.self()).id;
     if (raw.type === "ONIMV2MESSAGEDELETE") return data.messageId ? {type: "delete", place, id: String(data.messageId)} : undefined;
     if (raw.type === "ONIMV2JOINCHAT") return data.user?.id ? {type: "member", place, ...title, id: String(raw.eventId), at, person: person(data.user), joined: true} : undefined;
-    if (!message || message.isSystem || !message.authorId || String(message.authorId) === me) return undefined;
-    const from = person(data.user?.id ? data.user : {id: message.authorId}), said = fromBb(String(message.text ?? ""));
+    if (!message || message.isSystem || !message.authorId) return undefined;
+    if (String(message.authorId) === me) { await this.own(id, message); return undefined; }
+    const from = person(String(data.user?.id) === String(message.authorId) ? data.user : {id: message.authorId}), said = fromBb(String(message.text ?? ""));
     if (raw.type === "ONIMV2MESSAGEUPDATE") return {type: "edit", place, id: String(message.id), at, from, text: said.text};
     if (raw.type !== "ONIMV2MESSAGEADD") return undefined;
-    const pressed = await this.pressed(id, said.text);
+    const pressed = message.forward ? undefined : await this.pressed(id, said.text);
     if (pressed) return {type: "button", place, id: String(message.id), messageId: pressed.message, from, data: pressed.data};
     const replied = message.params?.REPLY_ID && String(message.params.REPLY_ID);
     const original = replied && (data.additionalMessages ?? []).find((m: any) => String(m.id) === replied);
@@ -71,12 +86,22 @@ export class BitrixChannel implements Channel {
     return {type: "message", place, ...title, id: String(message.id), at, from, text: said.text,
       ...(files.length && {attachments: await this.files(id, String(message.id), files)}),
       ...(replied && {replyTo: {id: replied, ...(original?.authorId && {from: String(original.authorId)}), ...(original?.text && {text: fromBb(String(original.text)).text})}}),
-      ...(message.forward && {forwardedFrom: String(message.forward.userName ?? "").slice(0, 200)}),
-      ...(said.mentions.length && {mentions: said.mentions})};
+      ...(message.forward && {forwardedFrom: ""}),
+      ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)})};
   }
+  private asked = new Map<string, number>();
   /** An event has only the numbers of its files; their names and kinds come with the message itself. */
   private async files(chat: string, message: string, ids: string[]): Promise<Attachment[]> {
-    const found = await this.portal.call<{files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: chat, FIRST_ID: Number(message) - 1, LIMIT: 1}).catch(() => undefined);
+    let found: {files?: any[]} | undefined;
+    try { found = await this.portal.call<{files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: chat, FIRST_ID: Number(message) - 1, LIMIT: 1}); }
+    catch (error) {
+      // A short failure is waited out, or a voice note would stay a nameless file; a lasting one does not hold the queue.
+      const tries = (this.asked.get(message) ?? 0) + 1;
+      if (this.asked.size > 100) this.asked.clear();
+      this.asked.set(message, tries);
+      if (error instanceof PortalError && TRANSIENT.has(error.code) && tries < 4) throw error;
+    }
+    this.asked.delete(message);
     return ids.slice(0, 20).map(id => {
       const f = found?.files?.find(x => String(x.id) === id), ext = String(f?.extension ?? "").toLowerCase();
       const kind = f?.isVoiceNote ? "voice" : f?.type === "image" || f?.image ? "image" : f?.type === "video" ? "video" : "file";
@@ -86,18 +111,45 @@ export class BitrixChannel implements Channel {
   }
 
   // ---- buttons: a press is an ordinary message of the one who pressed, tied to the question by the code in it ----
-  private async keyboard(buttons: Button[][]) {
-    const code = String(randomInt(1000, 1_000_000)), options: Record<string, string> = {};
-    const rows = buttons.map(row => row.map(b => { const said = `${b.text} · ${code}`; options[said] = b.data; return {TEXT: b.text, ACTION: "SEND", ACTION_VALUE: said, DISPLAY: "LINE"}; }));
-    return {code, options, BUTTONS: rows.flatMap((row, i) => i ? [{TYPE: "NEWLINE"}, ...row] : row)};
+  private async keyboard(chat: string, buttons: Button[][], message?: string) {
+    let code: string;
+    do code = String(randomInt(100_000, 1_000_000)); while (await this.kept.get("buttons:" + code));
+    const options: Record<string, string> = {};
+    const rows = buttons.map(row => row.map(b => {
+      const label = b.text.replace(/[\[\]]/g, "").trim() || "•";
+      let said = `${label} · ${code}`;
+      for (let n = 2; options[said] !== undefined; n++) said = `${label} (${n}) · ${code}`;
+      options[said] = b.data;
+      return {TEXT: label, ACTION: "SEND", ACTION_VALUE: said, DISPLAY: "LINE"};
+    }));
+    // Kept before it is sent: if the answer to the sending is lost, the number is learnt from the message itself (own()).
+    await this.kept.set("buttons:" + code, {chat, options, at: Date.now(), ...(message && {message})} satisfies Pressable);
+    return {code, BUTTONS: rows.flatMap((row, i) => i ? [{TYPE: "NEWLINE"}, ...row] : row)};
+  }
+  private async bind(code: string, message: string) {
+    const known = await this.kept.get<Pressable>("buttons:" + code);
+    if (known) { await this.kept.set("buttons:" + code, {...known, message}); await this.kept.set("keys-of:" + message, code); }
+  }
+  /** The agent's own message seen in the queue: its buttons get the number of their question. */
+  private async own(chat: string, message: any) {
+    const said = [message.params?.KEYBOARD ?? []].flat().find((b: any) => typeof b?.ACTION_VALUE === "string")?.ACTION_VALUE;
+    const code = / · (\d{6})$/.exec(said ?? "")?.[1], known = code && await this.kept.get<Pressable>("buttons:" + code);
+    if (known && known.chat === chat && !known.message) await this.bind(code, String(message.id));
+  }
+  private async unkey(message: string) {
+    const code = await this.kept.get<string>("keys-of:" + message);
+    if (code) { await this.kept.delete("buttons:" + code); await this.kept.delete("keys-of:" + message); }
   }
   private async pressed(chat: string, said: string) {
-    const code = / · (\d{4,6})$/.exec(said)?.[1];
+    const code = / · (\d{6})$/.exec(said)?.[1];
     const known = code && await this.kept.get<Pressable>("buttons:" + code);
-    return known && known.chat === chat && known.options[said] !== undefined ? {message: known.message, data: known.options[said]} : undefined;
+    return known && known.message && known.chat === chat && Object.hasOwn(known.options, said) ? {message: known.message, data: known.options[said]} : undefined;
   }
   async tidy(now = Date.now()) {
-    for (const key of await this.kept.list("buttons:")) if (now - ((await this.kept.get<Pressable>(key))?.at ?? 0) > BUTTONS_MS) await this.kept.delete(key);
+    for (const key of await this.kept.list("buttons:")) {
+      const known = await this.kept.get<Pressable>(key);
+      if (now - (known?.at ?? 0) > BUTTONS_MS) { await this.kept.delete(key); if (known?.message) await this.kept.delete("keys-of:" + known.message); }
+    }
   }
 
   // ---- out ----
@@ -109,29 +161,49 @@ export class BitrixChannel implements Channel {
       return {ok: false, code: REFUSED[error.code] ?? "failed", reason: error.code, ...(error.retryAfter && {retryAfter: error.retryAfter})};
     }
   }
+  private words(body: {html?: string; text: string} | undefined) {
+    const words = body ? body.html ? toBb(body.html) : plain(body.text) : "";
+    // «format»: the bridge gives the same words again without marks, which is shorter.
+    if (words.length > MESSAGE_MAX) throw new PortalError("message_too_long", false);
+    return words;
+  }
+  /** The portal's upload knows neither an answer nor buttons: a file goes without the answer mark, with buttons it is refused. */
+  private async upload(o: Parameters<Channel["send"]>[0], words: string) {
+    if (o.buttons?.length) throw new PortalError("buttons_with_file", false);
+    const size = await stat(o.file!.path).then(s => s.size, () => undefined);
+    if (size === undefined) throw new PortalError("no_local_file", false);
+    if (size > this.capabilities.maxFileBytes) throw new PortalError("FILE_TOO_LARGE", false);
+    const content = (await readFile(o.file!.path)).toString("base64");
+    const sent = await this.portal.call<{messageId: number}>("im.v2.File.upload", {dialogId: o.place.chat, fields: {name: o.file!.name, content, ...(words && {message: words})}}, "upload");
+    return String(sent.messageId);
+  }
   send: Channel["send"] = o => this.done(async () => {
-    const words = o.body ? o.body.html ? toBb(o.body.html) : o.body.text : "", replyTo = o.replyTo && {REPLY_ID: Number(o.replyTo)};
-    if (o.file) {
-      const content = (await readFile(o.file.path)).toString("base64");
-      const sent = await this.portal.call<any>("im.v2.File.upload", {dialogId: o.place.chat, fields: {name: o.file.name, content, ...(words && {message: words})}}, "write");
-      return String(sent.messageId ?? "file" + sent.file?.id);
-    }
-    const keys = o.buttons?.length ? await this.keyboard(o.buttons) : undefined;
-    const id = String(await this.portal.call<number>("im.message.add", {DIALOG_ID: o.place.chat, MESSAGE: words, ...replyTo, ...(keys && {KEYBOARD: {BUTTONS: keys.BUTTONS}})}, "write"));
-    if (keys) await this.kept.set("buttons:" + keys.code, {chat: o.place.chat, message: id, options: keys.options, at: Date.now()} satisfies Pressable);
+    const words = this.words(o.body);
+    if (o.file) return this.upload(o, words);
+    const keys = o.buttons?.length ? await this.keyboard(o.place.chat, o.buttons) : undefined;
+    const add = (reply: boolean) => this.portal.call<number>("im.message.add", {DIALOG_ID: o.place.chat, MESSAGE: words, ...(reply && {REPLY_ID: Number(o.replyTo)}), ...(keys && {KEYBOARD: {BUTTONS: keys.BUTTONS}})}, "write");
+    const id = String(await add(!!o.replyTo).catch(error => {
+      // The message answered to is gone: the portal refused before sending, so the answer goes on its own.
+      if (o.replyTo && error instanceof PortalError && !error.left && /^REPLY_/.test(error.code)) return add(false);
+      throw error;
+    }));
+    if (keys) await this.bind(keys.code, id);
     return id;
   });
   edit: Channel["edit"] = o => this.done(async () => {
-    const keys = o.buttons?.length ? await this.keyboard(o.buttons) : undefined;
-    await this.portal.call("im.message.update", {MESSAGE_ID: Number(o.id), ...(o.body && {MESSAGE: o.body.html ? toBb(o.body.html) : o.body.text}),
-      ...(o.buttons && {KEYBOARD: keys ? {BUTTONS: keys.BUTTONS} : "N"})}, "write");
-    if (keys) await this.kept.set("buttons:" + keys.code, {chat: o.place.chat, message: o.id, options: keys.options, at: Date.now()} satisfies Pressable);
+    const words = this.words(o.body);
+    if (o.body && !words.trim()) throw new PortalError("MESSAGE_EMPTY", false);   // for the portal an empty text is a deletion
+    const keys = o.buttons?.length ? await this.keyboard(o.place.chat, o.buttons, o.id) : undefined;
+    await this.portal.call("im.message.update", {MESSAGE_ID: Number(o.id), ...(o.body && {MESSAGE: words}), ...(o.buttons && {KEYBOARD: keys ? {BUTTONS: keys.BUTTONS} : "N"})}, "write");
+    if (o.buttons) await this.unkey(o.id);
+    if (keys) await this.bind(keys.code, o.id);
     return o.id;
   });
   remove: Channel["remove"] = o => this.done(async () => { await this.portal.call("im.message.delete", {MESSAGE_ID: Number(o.id)}, "write"); return o.id; });
   /** The portal's old call has one reaction, «like». Another one is refused, not replaced by it. */
   react: Channel["react"] = async o => o.emoji !== null && !LIKES.has(o.emoji) ? {ok: false, code: "unsupported", reason: "only_like"} :
-    this.done(async () => { await this.portal.call("im.message.like", {MESSAGE_ID: Number(o.id), ACTION: o.emoji === null ? "minus" : "plus"}, "write"); return o.id; });
+    this.done(async () => { await this.portal.call("im.message.like", {MESSAGE_ID: Number(o.id), ACTION: o.emoji === null ? "minus" : "plus"}, "write")
+      .catch(error => { if ((error as PortalError).code !== "WITHOUT_CHANGES") throw error; }); return o.id; });
   async working(o: {place: Place}) { await this.portal.call("im.dialog.writing", {DIALOG_ID: o.place.chat}, "write").catch(() => {}); }
   fetch: Channel["fetch"] = async o => {
     const [chat, file] = o.ref.split(":");
@@ -139,17 +211,26 @@ export class BitrixChannel implements Channel {
       const {downloadUrl} = await this.portal.call<{downloadUrl: string}>("im.v2.File.download", {dialogId: chat, fileId: Number(file)});
       const bytes = await this.portal.download(downloadUrl, o.maxBytes);
       if (bytes === "too_large") return {refused: "too_large"};
-      const path = join(o.dir, basename(o.name).replace(/^\.+/, "") || "file");
+      const path = join(o.dir, "file");   // its own name is known to the bridge
       await writeFile(path, bytes, {mode: 0o600});
       return {path, size: bytes.length};
-    } catch { return {refused: "missing"}; }
+    } catch (error) {
+      if (error instanceof PortalError && !TRANSIENT.has(error.code) && !/^http_5/.test(error.code)) return {refused: "missing"};
+      throw error;
+    }
   };
   member: Channel["member"] = async o => {
     if (o.place.direct) return o.place.chat === o.person;
-    const users = await this.portal.call<{id: number}[]>("im.dialog.users.list", {DIALOG_ID: o.place.chat});
-    return users.some(u => String(u.id) === o.person);
+    for (let last = 0, page = 0; page < 100; page++) {
+      const users = await this.portal.call<{id: number}[]>("im.dialog.users.list", {DIALOG_ID: o.place.chat, LIMIT: 200, LAST_ID: last});
+      if (users.some(u => String(u.id) === o.person)) return true;
+      const next = Math.max(last, ...users.map(u => Number(u.id)));
+      if (users.length < 200 || next === last) return false;
+      last = next;
+    }
+    return false;
   };
 }
-/** A guest of another organization is marked at once: he never gets a colleague's rights. */
-const person = (u: any): Person => ({id: String(u.id), ...(u.name && {name: String(u.name).slice(0, 200)}), ...(u.bot && {bot: true as const}),
-  ...((u.extranet || u.connector || u.type === "extranet" || u.type === "collaber") && {external: true as const})});
+/** Whoever is not plainly a colleague is marked as external: a guest must never pass for one, an unknown kind neither. */
+const person = (u: any): Person => ({id: String(u.id), ...(u.name && {name: String(u.name).slice(0, 200)}), ...((u.bot || u.type === "bot") && {bot: true as const}),
+  ...((u.extranet || u.connector || !["user", "bot"].includes(u.type)) && {external: true as const})});

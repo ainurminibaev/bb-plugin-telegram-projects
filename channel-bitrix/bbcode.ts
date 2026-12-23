@@ -1,9 +1,17 @@
+/**
+ * The portal has no way to write a mark as plain text, so a mark that came with the words — a link that answers for the one
+ * who pressed it, a file of the Drive, a call to everybody — gets an invisible character inside and stays words. Naming one
+ * person of the portal is left: that is how a colleague is called.
+ */
+export const plain = (text: string) => text.replace(/\[(?=[/*a-z]|$)/gi, "[\u200b")
+  .replace(/\[\u200bUSER=(\d+)\]([^\[\]]{1,200})\[\u200b\/USER\]/g, "[USER=$1]$2[/USER]");
+
 /** The bridge's words for a message (<b> <i> <u> <s> <code> <pre> <blockquote> <a>) in the portal's own marks. */
 export function toBb(html: string): string {
   let quote = 0;
   const out = html.split(/(<[^>]+>)/).map(piece => {
     const tag = /^<(\/?)([a-z]+)([^>]*)>$/.exec(piece);
-    if (!tag) { const text = entities(piece); return quote ? text.replace(/\n/g, "\n>>") : text; }
+    if (!tag) { const text = plain(entities(piece)); return quote ? text.replace(/\n/g, "\n>>") : text; }
     const [, close, name, rest] = tag;
     if (["b", "i", "u", "s"].includes(name)) return `[${close}${name.toUpperCase()}]`;
     if (name === "pre") return `[${close}CODE]`;

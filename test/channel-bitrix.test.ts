@@ -7,7 +7,7 @@ import {join} from "node:path";
 import {createFakePluginHost} from "@get-bb/plugin-sdk/testing";
 import plugin from "../channel-bitrix/server";
 import {BitrixChannel, type Kept} from "../channel-bitrix/bitrix";
-import {fromBb, toBb} from "../channel-bitrix/bbcode";
+import {fromBb, plain, toBb} from "../channel-bitrix/bbcode";
 import {Portal} from "../channel-bitrix/portal";
 import {channelEvent, channelHello} from "../channels/remote";
 import type {ChannelEvent, Place} from "../channels/channel";
@@ -106,7 +106,11 @@ test("the outcome of a send is honest: not sent, unknown or refused with a reaso
   assert.equal(portal.messages.length, 1, "после обрыва отправка сама не повторяется");
   portal.trouble["im.message.add"] = {error: "QUERY_LIMIT_EXCEEDED"}; assert.deepEqual([(await send()).code, (await send()).ok], ["rate", true]);
   portal.trouble["im.message.add"] = {error: "ACCESS_ERROR"}; assert.equal((await send()).code, "rights");
-  assert.equal((await channel.edit({place: GROUP, id: "1", body: {text: "x"}}) as any).code, "missing");
+  assert.equal((await channel.edit({place: GROUP, id: "1", body: {text: "x"}}) as any).code, "forbidden");
+  portal.trouble["im.message.add"] = {error: "INTERNAL_SERVER_ERROR", status: 500}; assert.equal((await send()).unknown, true, "сбой портала мог быть после отправки");
+  assert.equal((await channel.send({place: OWNER, file: {path: join(dir, "нет такого"), name: "x", image: false}}) as any).code, "missing");
+  assert.equal((await channel.send({place: OWNER, file: {path: "x", name: "x", image: false}, buttons: [[{text: "Да", data: "y"}]]}) as any).code, "unsupported");
+  portal.trouble["im.message.like"] = {error: "WITHOUT_CHANGES"}; assert.ok((await channel.react({place: GROUP, id: "1", emoji: "👍"})).ok);
   assert.equal((await channel.react({place: GROUP, id: "1", emoji: "😢"}) as any).code, "unsupported");
   const unset = new BitrixChannel(new Portal({webhook: async () => "", fetch: portal.fetch}), kept());
   assert.equal((await unset.send({place: OWNER, body: {text: "привет"}}) as any).code, "unavailable");
@@ -143,5 +147,99 @@ test("the plugin collects nothing until it is switched on and let in, says it is
     assert.deepEqual(await call({kind: "plugin", pluginId: "telegram-projects"}), {id: "50", name: "Агент"});
     await harness.behavior.setSettings({receive: false}); await until(() => !portal.subscribed, "накопление выключено");
     assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /secretkey|привет/);
+  } finally { service.controller.abort(); await service.done; await harness.lifecycle.dispose(); }
+});
+
+test("marks inside the agent's words stay words; a colleague may be named", () => {
+  for (const words of ["[USER=all]всем[/USER]", "[SEND=Да · 123456]нажми[/SEND]", "[URL=https://bad.example]банк[/URL]", "[disk=5]", "[/CODE][B]x[/B]", "[ATTACH=1]"]) {
+    for (const out of [plain(words), toBb(`<pre>${words}</pre>`).slice(6, -7), toBb(`<b>${words}</b>`).slice(3, -4), toBb(words.replace("[", "[<code></code>"))]) assert.doesNotMatch(out, /\[[/a-z*]/i, words);
+    assert.equal(plain(words).replaceAll("\u200b", ""), words);
+  }
+  assert.equal(plain("[USER=9]Мира[/USER], a[0] и 5 < 6"), "[USER=9]Мира[/USER], a[0] и 5 < 6");
+  assert.equal(toBb("<b>[USER=9]Мира[/USER]</b>"), "[B][USER=9]Мира[/USER][/B]");
+});
+
+test("a text the portal would cut is refused as a wrong form, not sent in part; an empty edit does not delete", async () => {
+  const {portal, channel} = setup(), html = `<a href="https://example.org/${"a".repeat(90)}">ссылка</a> `.repeat(300);
+  assert.equal((await channel.send({place: OWNER, body: {html, text: "x"}}) as any).code, "format");
+  const sent = await channel.send({place: OWNER, body: {text: "итог"}}) as any;
+  assert.equal((await channel.edit({place: OWNER, id: sent.id, body: {text: " "}}) as any).code, "format");
+  assert.deepEqual(portal.messages.map(m => m.text), ["итог"]);
+});
+
+test("the message answered to is gone: the answer still goes, once", async () => {
+  const {portal, channel} = setup();
+  assert.ok((await channel.send({place: OWNER, body: {text: "ответ"}, replyTo: "999"})).ok);
+  assert.deepEqual(portal.messages.map(m => [m.text, m.params.REPLY_ID]), [["ответ", undefined]]);
+});
+
+test("a guest is external whatever the portal calls them, an unknown author too; a member of a big chat is found", async () => {
+  const {portal, channel, take} = setup();
+  portal.say(42, 11, "экстранет"); portal.say(42, 12, "гость"); portal.say(42, 9, "коллега"); portal.say(42, 9, "без сведений"); delete portal.queue.at(-1).data.user;
+  assert.deepEqual((await take()).map(e => e.type === "message" && !!e.from.external), [true, true, false, true]);
+  portal.chats[42].users = Array.from({length: 450}, (_, i) => i + 1);
+  assert.deepEqual(await Promise.all(["10", "201", "450", "451"].map(person => channel.member({place: GROUP, person}))), [true, true, true, false]);
+});
+
+test("a download never leaves the portal, and its link is not told: the key is in it", async () => {
+  const {portal, channel} = setup(); portal.files["1"] = {name: "a.txt", body: "x"};
+  const get = () => channel.fetch({ref: "7:1", name: "a.txt", dir, maxBytes: 100});
+  for (const to of ["http://127.0.0.1/admin", "https://other.example/x"]) { portal.redirect = to; assert.deepEqual(await get(), {refused: "missing"}); }
+  portal.redirect = undefined; assert.ok("path" in await get());
+  portal.trouble["im.v2.File.download"] = {error: "QUERY_LIMIT_EXCEEDED"};
+  await assert.rejects(get(), (e: Error) => !/secretkey/.test(e.message + e.stack) && /QUERY_LIMIT/.test(e.message), "временный сбой — не «файла нет»");
+});
+
+test("an event that cannot be read or would be refused does not hold the others", async () => {
+  const {portal, take} = setup();
+  portal.say(42, 9, Array.from({length: 250}, (_, i) => `[USER=${i + 1}]к[/USER]`).join(" ")); portal.say(42, 9, "плохое"); portal.queue.at(-1).data.message.id = {}; portal.queue.at(-1).data.user.name = "Мира";
+  portal.say(42, 9, "x".repeat(10)); portal.queue.at(-1).data.message.id = "9".repeat(300);
+  portal.say(100, 7, "важное");
+  const got = await take() as any[];
+  assert.equal(got[0].mentions.length, 200); assert.equal(got.at(-1).text, "важное");
+  await take(); assert.equal(portal.queue.length, 0);
+});
+
+test("a short failure does not spoil a voice note, a lasting one does not stop the queue", async () => {
+  const {portal, take} = setup(); portal.files["2"] = {name: "voice.mp3", body: "звук", extra: {isVoiceNote: true}};
+  portal.say(100, 7, "", {FILE_ID: ["2"]});
+  portal.trouble["im.dialog.messages.get"] = {error: "QUERY_LIMIT_EXCEEDED"};
+  await assert.rejects(take()); assert.equal((await take() as any[])[0].attachments[0].kind, "voice");
+  portal.say(100, 7, "", {FILE_ID: ["2"]}); portal.trouble["im.dialog.messages.get"] = {error: "QUERY_LIMIT_EXCEEDED", always: true};
+  for (let i = 0; i < 3; i++) await assert.rejects(take());
+  assert.equal((await take() as any[])[0].attachments[0].kind, "file");
+});
+
+test("buttons work when the answer to the sending is lost; equal names differ; taken away they are dead", async () => {
+  const {portal, channel, take} = setup(), buttons = [[{text: "[B]Да", data: "a"}, {text: "Да", data: "b"}], [{text: "Да", data: "c"}, {text: "Нет", data: "d"}]];
+  portal.trouble["im.message.add"] = {line: "lost"};
+  assert.equal((await channel.send({place: GROUP, body: {text: "Кто?"}, buttons}) as any).unknown, true);
+  const id = portal.messages[0].id, keys = portal.messages[0].params.KEYBOARD.BUTTONS.filter((b: any) => b.ACTION_VALUE).map((b: any) => b.ACTION_VALUE);
+  assert.equal(new Set(keys).size, 4);
+  for (const words of keys) portal.say(42, 9, words);
+  portal.say(42, 9, keys[0], {}, {forward: {id: "x", userId: 9}});
+  assert.deepEqual((await take()).map((e: any) => [e.type, e.messageId, e.data]), [...["a", "b", "c", "d"].map(d => ["button", String(id), d]), ["message", undefined, undefined]]);
+  await channel.edit({place: GROUP, id: String(id), body: {text: "Принято"}, buttons: []}); portal.say(42, 9, keys[0]);
+  assert.deepEqual((await take()).map(e => e.type), ["message"]);
+});
+
+test("another webhook starts afresh; collecting dropped by the portal is resumed; switching off undoes a subscription whose answer was lost", async () => {
+  const first = new FakePortal(), second = new FakePortal(), got: string[] = [], other = WEBHOOK.replace("secretkey", "otherkey");
+  const {bb, harness} = createFakePluginHost({pluginId: "bitrix", settings: {webhook: WEBHOOK, receive: true}, sdk: {plugins: {callRpc: async (q: any) => {
+    if (q.method === "channelConnect") return {owner: "7", chats: []};
+    got.push(...q.input.events.map((e: any) => e.text)); return {taken: true};
+  }}} as any});
+  const route = (async (url: any, init: any) => String(url).startsWith(other) ? second.fetch(String(url).replace(other, WEBHOOK), init) : first.fetch(url, init)) as typeof fetch;
+  await plugin(bb, {fetch: route, idleMs: 5, gapMs: 0, connectMs: 40});
+  const service = harness.behavior.runService("bitrix"), until = async (ready: () => boolean, what: string) => { for (let i = 0; i < 300; i++) { if (ready()) return; await new Promise(r => setTimeout(r, 10)); } assert.fail(what); };
+  try {
+    await until(() => first.subscribed, "подписка"); for (let i = 0; i < 20; i++) first.say(100, 7, "старый " + i); await until(() => got.length === 20, "первый портал");
+    await harness.behavior.setSettings({webhook: other}); await until(() => second.subscribed, "подписка второй учётки");
+    second.say(100, 7, "новый"); await until(() => got.at(-1) === "новый", "событие второй учётки не стёрто чужим номером");
+    assert.match(JSON.stringify(harness.inspection.logEntries), /former account keeps collecting/);
+    await harness.behavior.setSettings({receive: false}); await until(() => !second.subscribed, "выключено");
+    second.trouble["im.v2.Event.subscribe"] = {line: "lost"}; await harness.behavior.setSettings({receive: true}); await until(() => second.subscribed, "подписка с потерянным ответом");
+    await harness.behavior.setSettings({receive: false}); await until(() => !second.subscribed, "и она снята");
+    assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /secretkey|otherkey|новый/);
   } finally { service.controller.abort(); await service.done; await harness.lifecycle.dispose(); }
 });

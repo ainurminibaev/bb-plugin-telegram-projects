@@ -77,7 +77,7 @@ export interface Channel {
   react(o: {place: Place; id: string; emoji: string | null}): Promise<Receipt>;
   /** «Is typing»; best effort. */
   working(o: {place: Place}): Promise<void>;
-  /** Saves an attachment into the directory; over the limit it is refused, never cut. */
+  /** Saves an attachment into the directory; over the limit it is refused, never cut. Throws when it could not be asked for now. */
   fetch(o: {ref: string; name: string; dir: string; maxBytes: number}): Promise<{path: string; size: number} | {refused: "too_large" | "missing"}>;
   /** Whether this account is in the chat now. */
   member(o: {place: Place; person: string}): Promise<boolean>;
