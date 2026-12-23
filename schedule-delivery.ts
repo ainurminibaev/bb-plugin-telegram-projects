@@ -71,7 +71,9 @@ export function recordAddress(store:Store,bot:number,automation:string,
   const before=scheduleAddress(store,bot,automation);
   // Naming a place anew replaces one's own; what the owner named stays until the owner changes it.
   const kept=(before?.places ?? []).filter(p=>args.add || (args.owner!==undefined && args.by!==args.owner && p.by===args.owner));
-  const places=args.place ? [...kept.filter(p=>!samePlace(p,args.place!)),{...args.place,by:args.by}] : [];
+  // The owner's place named again by someone else is still the owner's.
+  const held=args.owner!==undefined && args.by!==args.owner && args.place ? kept.find(p=>p.by===args.owner && samePlace(p,args.place!)) : undefined;
+  const places=args.place ? held ? kept : [...kept.filter(p=>!samePlace(p,args.place!)),{...args.place,by:args.by}] : [];
   const row:ScheduleAddress={by:(args.add || kept.length ? before?.by : undefined) ?? args.by,home:args.home,thread:args.thread,places,at:now};
   store.put(addressKey(bot,automation),storeAddress(row));
   return row;
@@ -186,6 +188,8 @@ export class ScheduleDelivery {
   private caught=new Set<string>();
   /** Commands of runs that Telegram has not answered yet. */
   private sending=new Map<string,number>();
+  /** Places a command of this process has begun to write to: after a restart nobody waits for those answers. */
+  private begun=new Set<string>();
   constructor(private d:DeliveryDeps) {}
   private get s() { return this.d.store; }
   private now() { return this.d.now?.() ?? Date.now(); }
@@ -413,15 +417,19 @@ export class ScheduleDelivery {
     const begin=()=>{
       if (called) return;
       // The run ended while the command was being prepared, and its last message is already on its way there.
-      if (this.run(bot,thread,run.turn)?.outs.some(o=>samePlace(o,place) && !o.command && o.state!=="failed" && o.state!=="no_right"))
-        throw Error("schedule_result_sent: ход уже закончился, его последнее сообщение ушло в это место");
+      if (this.run(bot,thread,run.turn)?.outs.some(o=>samePlace(o,place) && !o.command && ["waiting","delivered","unknown"].includes(o.state)))
+        throw Error("schedule_result_sent: ход уже закончился, его последнее сообщение ушло в это место, повторять не нужно");
       called=true;
       if (run.joined) {
         const use=this.joinedUse(thread,run,place);
         this.s.put(use,{at:this.now(),n:(this.s.get<{n:number}>(use)?.n ?? 0)+1});
       }
       const now=row();
-      if (now.outs.some(o=>samePlace(o,place) && o.command)) return;
+      const earlier=now.outs.find(o=>samePlace(o,place) && o.command);
+      if (earlier && !(earlier.sending && !this.begun.has(key))) return;
+      this.begun.add(key);
+      // Begun before a restart and never answered: it may have arrived, whatever happens to this command.
+      if (earlier) { delete earlier.sending; earlier.state="unknown"; earlier.at=this.now(); earlier.said??=[]; return this.save(bot,now); }
       // Written before the call: after a stop in the middle it is known that something may have gone.
       this.save(bot,{...now,outs:[...now.outs,{...place,state:"waiting",command:true,sending:true,step:0,tries:0,messageIds:[]}]});
     };
@@ -445,9 +453,11 @@ export class ScheduleDelivery {
       const left=(this.sending.get(key) ?? 1)-1;
       if (left>0) this.sending.set(key,left); else this.sending.delete(key);
       if (!called && left>0) return;
+      const begun=this.begun.has(key);
+      if (left<=0) this.begun.delete(key);
       const now=row(), out=now.outs.find(o=>samePlace(o,place) && o.command);
       // The last of several commands settles the place also when it called nothing: the others were refused.
-      if (!out || (!called && !out.sending)) return;
+      if (!out || (!called && (!out.sending || !begun))) return;
       const before=!out.sending;   // an earlier command had already settled it
       if (ids.length || unknown) {
         delete out.sending; delete out.steps;
@@ -609,6 +619,13 @@ export class ScheduleDelivery {
     this.prune(bot,run.automation);
   }
 
+  /** A message of a turn without a schedule that may have arrived: not repeated, the owner is told once. */
+  doubt(thread:string,turn:string,place:{chat:number;topic:number},text:string) {
+    const bot=this.d.bot(), at=this.now(); if (!bot) return;
+    this.save(bot,{automation:"",thread,turn,at,ended:at,saved:at,text:text.slice(0,TEXT_HEAD),
+      outs:[{channel:"telegram",...place,state:"unknown",step:0,tries:0,messageIds:[],at}]});
+  }
+
   async pump(signal:AbortSignal,allowed:()=>boolean) {
     const bot=this.d.bot(); if (!bot || this.pumping) return;
     this.pumping=true;
@@ -712,7 +729,7 @@ export class ScheduleDelivery {
         const lines=fresh.map(o=>`— ${this.d.placeName(o)}: `+(o.state==="unknown"
           ? "Telegram не ответил, сообщение могло дойти. Проверьте чат, сам я его не повторю."
           : (o.messageIds.length ? "ушла только часть: " : "не отправлено: ")+(o.reason ?? "ошибка")+"."));
-        run.notice=this.noticeTo(address,owner,failed,`Результат расписания${await this.named(run.automation,run.thread)} дошёл не везде.\n${lines.join("\n")}\nНачало сообщения: «${begins}»`);
+        run.notice=this.noticeTo(address,owner,failed,`${run.automation ? `Результат расписания${await this.named(run.automation,run.thread)} дошёл` : "Сообщение дошло"} не везде.\n${lines.join("\n")}\nНачало сообщения: «${begins}»`);
       }
       this.patchAddress(bot,run.automation,row=>({...row,places:row.places.map(p=>{
         const out=run.outs.find(o=>samePlace(o,{chat:currentGroup(this.s,p.chat),topic:p.topic}));
@@ -770,7 +787,8 @@ export class ScheduleDelivery {
     }
   }
 
-  show(automation:string,only?:string) {
+  /** texts: false — places, states and numbers only. */
+  show(automation:string,only?:string,texts=true) {
     const bot=this.d.bot(); if (!bot) return;
     const address=scheduleAddress(this.s,bot,automation);
     const view=(p:{chat:number;topic:number;replyTo?:number})=>({place:this.d.placeName(p),chat:p.chat,topic:topicOf(p.topic),...(p.replyTo && {replyTo:p.replyTo})});
@@ -780,9 +798,9 @@ export class ScheduleDelivery {
         const overall=!r.ended ? "running" as const : r.state==="failed" || !r.outs.length ? r.state : undefined;
         const listed:(Place&Partial<Out>)[]=[...r.outs,...(address?.places ?? []).filter(p=>(!r.ended || r.state || !r.outs.length) && !r.outs.some(o=>samePlace(o,p)))];
         const places=listed.map(o=>({...view(o),state:o.state ?? (r.ended ? r.state : "running") ?? "no_place",
-          messageIds:o.messageIds ?? [],...(o.command && {sentByRun:true}),...(o.text && {text:o.text}),...(o.unsent && {unsentText:r.unsent}),...(o.at && {at:new Date(o.at).toISOString()}),...(o.reason && {reason:o.reason})}));
+          messageIds:o.messageIds ?? [],...(o.command && {sentByRun:true}),...(texts && o.text && {text:o.text}),...(o.unsent && {unsentText:texts ? r.unsent : "есть, виден в запуске этого расписания"}),...(o.at && {at:new Date(o.at).toISOString()}),...(o.reason && {reason:o.reason})}));
         return {run:r.turn,at:new Date(r.at).toISOString(),state:overall ?? rank.find(s=>places.some(p=>p.state===s)) ?? "silent",
-          ...(r.reason && {reason:r.reason}),text:r.text ?? "",places};
+          ...(r.reason && {reason:r.reason}),...(texts && {text:r.text ?? ""}),places};
       });
     return {automationId:automation,placed:!!address?.places.length,places:(address?.places ?? []).map(view),runs};
   }

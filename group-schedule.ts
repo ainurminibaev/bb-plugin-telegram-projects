@@ -130,8 +130,8 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
             } catch (error) {
               // It may have arrived: not repeated, and the one who asked is told.
-              if (automation && delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown")
-                delivery.own(threadId,turnId,place,{state:"unknown",text});
+              if (delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown")
+                automation ? delivery.own(threadId,turnId,place,{state:"unknown",text}) : delivery.doubt(threadId,turnId,place,text);
               else {
               // Not delivered: the next pass reads this turn again and retries.
               store.del(sentKey(threadId,turnId));

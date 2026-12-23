@@ -577,3 +577,34 @@ test("trouble with one run does not stop the next ones",async()=>{
   let first=true; f.fail=()=>first ? (first=false,refuse("telegram_403")) : undefined; f.reachable=()=>{ throw Error("боль"); };
   await assert.rejects(f.d.pump(signal,()=>true),/боль/); assert.deepEqual(f.brief(),[[OTHER,0,"Два"]]);
 });
+test("a command still being prepared when the run ended in silence goes through",async()=>{
+  const f=fixture(); await f.pass(); f.start("a"); await f.pass();
+  const [run]=await f.d.commandRuns("t",{id:"a",at:f.time},AUTO), late=f.d.command("t",run,{channel:"telegram",chat:GROUP,topic:7},"Итог");
+  f.end("a","NO_REPLY"); await f.pass(); let called=false;
+  await late.through(async()=>{ called=true; return {message_id:9,chat:{id:GROUP}}; })("sendMessage",{chat_id:GROUP,message_thread_id:7,text:"Итог"}); late.done();
+  assert.equal(called,true); assert.equal(f.show().state,"delivered");
+});
+test("a restart while Telegram answered a command: another command that is refused or calls nothing does not clear the doubt",async()=>{
+  for (const refused of [true,false]) {
+    const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
+    await f.cmd("a",{chat:OTHER},"Итог",{hold:true}); f.restart();
+    if (refused) { f.fail=()=>refuse("telegram_400"); await f.cmd("a",{chat:OTHER},"Итог"); f.fail=undefined; }
+    else { const [run]=await f.d.commandRuns("t",{id:"a",at:f.time},AUTO); f.d.command("t",run,{channel:"telegram",chat:OTHER,topic:0},"Итог").done(); }
+    f.end("a","Итог"); await f.pass(); await f.pass();
+    assert.equal(f.sent.filter((p:any)=>p.chat_id===OTHER).length,1,String(refused)); assert.equal(f.show().state,"unknown");
+  }
+});
+test("the requester names the owner's own place: it stays the owner's",async()=>{
+  const b=binder(); people(b.f.store,MIRA); b.f.store.put(scheduleRequesterKey(BOT,"t",AUTO),MIRA); b.schedule.createdAt=5; b.f.to([{chat:GROUP,topic:7}]);
+  await b.bind("--chat","Отчёты","--add"); b.c.turn={id:"now",at:10,requester:MIRA};
+  for (const keys of [["--chat","Отчёты"],["--chat","Отчёты","--add"],["--here"]]) { await b.bind(...keys); assert.equal(placedByOthers(b.f.store,BOT,AUTO,MIRA),true,keys.join(" ")); }
+});
+test("a message of a turn without a schedule that may have arrived is not repeated; the owner is told",async()=>{
+  const f=fixture(); f.d.doubt("t","x",{chat:GROUP,topic:7},"Подтред закончил"); await f.pass(); await f.pass();
+  assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/Сообщение дошло не везде[^]*Подтред закончил/);
+});
+test("--show in a turn without a person: the words only for this schedule's own run",async()=>{
+  const b=binder(); b.f.to([{chat:MIRA}]); await b.f.pass(); await b.f.run("a","Личный отчёт"); b.c.turn=undefined;
+  const other=(await b.bind("--show")).stdout!; assert.doesNotMatch(other,/Личный отчёт/); assert.equal(JSON.parse(other).runs[0].places[0].state,"delivered");
+  b.c.runOf=async(id:string)=>id===AUTO; assert.match((await b.bind("--show")).stdout!,/Личный отчёт/);
+});

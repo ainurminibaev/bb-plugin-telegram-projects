@@ -42,6 +42,8 @@ export type BindContext={
   turn?:{id:string;at:number;requester?:number};
   /** The schedule, if it is aimed at this conversation's thread (or, when asked, at its subthread). */
   schedule:(automation:string,subthreads:boolean)=>Promise<BindSchedule|undefined>;
+  /** The current turn is (or was joined by) a run of this schedule. */
+  runOf?:(automation:string)=>Promise<boolean>;
   sameTurn:()=>Promise<boolean>;
   right:(from:{by:number;home:Conversation},place:Place)=>Promise<Right>;
   delivery:ScheduleDelivery;
@@ -69,7 +71,8 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
       const asked=turn.requester, known=requesters(store,bot,automation);
       if (!asked || (asked!==owner && !(known.length && known.every(v=>v===asked)))) return refusal(scheduleRequesterRefusal);
     }
-    return {exitCode:0,stdout:JSON.stringify(c.delivery.show(automation,args.run))};
+    // The words belong to the schedule's own runs: another turn without a person may be working for anyone.
+    return {exitCode:0,stdout:JSON.stringify(c.delivery.show(automation,args.run,!!turn || !!await c.runOf?.(automation)))};
   }
   if (!caller || !turn) return refusal("schedule_requires_current_telegram_request");
   // Someone else's message joined the turn: no single verified requester to bind.

@@ -3476,6 +3476,8 @@ export default async function plugin(bb: BbPluginApi) {
           ...(started && (byMessage || answer) && {turn:{id:started.id,at:started.at,requester}}),
           schedule:(id,subthreads)=>automationInThread(bb.sdk,thread,id,lifetime.signal,movedScheduleProject(store,bot,thread,id),subthreads),
           sameTurn:async()=>started?.id===(await activeTurn(bb.sdk.threads.events,thread,lifetime.signal))?.id && ownerId()===owner && botId()===bot && !stateTransferBusy,
+          runOf:async id=>!!started && !byMessage && !answer && ((await automationStartingTurn(bb.sdk.threads.events,thread,started,lifetime.signal))?.id===id ||
+            (await scheduleDelivery.commandRuns(thread,started)).some(run=>run.automation===id)),
           right:scheduleRight});
       }
       if(argv[0]==="send"){
