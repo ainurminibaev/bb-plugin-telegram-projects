@@ -57,7 +57,7 @@ export function channelStore(base: Store, channel: Pick<Channel, "name" | "title
 }
 
 const CODE: Record<Refusal, string> = {rights: "telegram_rights", forbidden: "telegram_403", format: "telegram_400", rate: "telegram_429",
-  missing: "telegram_400", unsupported: "channel_unsupported", too_large: "telegram_413", failed: "telegram_400"};
+  missing: "telegram_400", unsupported: "channel_unsupported", too_large: "telegram_413", failed: "telegram_400", unavailable: "telegram_429"};
 type Choices = {options: Button[]; at: number};
 
 export type PortOptions = {
@@ -136,6 +136,7 @@ export class ChannelPort implements ChannelScope {
     const thread = topic ? {is_topic_message: true, message_thread_id: topic} : {};
     const who = (p: Person) => ({id: this.number("person", p.id), is_bot: p.bot === true, first_name: p.name ?? "участник"});
     const next = () => { const n = (this.store.get<number>("update-last") ?? 0) + 1; this.store.put("update-last", n); return n; };
+    if (event.type === "member") return undefined;   // not used by the common part yet
     if (event.type === "delete") { this.forget(chat, topic, this.number("message", event.id)); return undefined; }
     if (event.type === "button") return this.once(`button:${event.id}`) ? this.press(next(), event.id, who(event.from), where, thread, this.number("message", event.messageId), event.data) : undefined;
     const message = {message_id: this.number("message", event.id), date: Math.floor(event.at / 1000), chat: where, from: who(event.from), ...thread};

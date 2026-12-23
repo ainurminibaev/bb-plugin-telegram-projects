@@ -4,7 +4,7 @@ import {join} from "node:path";
 import {serveChannel} from "../channels/remote";
 import {NO_TOPIC, type Capabilities, type Channel, type ChannelEvent, type Person, type Place, type Receipt} from "../channels/channel";
 
-export const PLAIN: Capabilities = {buttons: false, edit: true, remove: true, reactions: false, threads: false, cleanRemove: false,
+export const PLAIN: Capabilities = {buttons: false, edit: true, remove: true, reactions: false, cleanRemove: false,
   numericIds: true, maxTextLength: 2000, maxFileBytes: 1000};
 export class TrainingChannel implements Channel {
   sent: {op: string; chat: string; id?: string; text?: string; html?: string; file?: string; replyTo?: string; buttons?: string[]}[] = [];

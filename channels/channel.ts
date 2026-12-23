@@ -4,7 +4,10 @@
 
 /** «No topics»: the chat itself. A channel without topics always uses it. */
 export {NO_TOPIC} from "../place";
-/** A place in the channel. direct — a private chat with one person: then `chat` is that person's id. */
+/**
+ * A place in the channel. chat — the id the channel itself sends by, the same as in DeliveryPlace (place.ts): a private
+ * chat and a group never share one ("7" and "chat42"). direct — a private chat with one person: then `chat` is that person's id.
+ */
 export type Place = {chat: string; topic: string; direct?: true};
 /** An account of the channel. external — a guest from another organization; bot — a program, not a person. */
 export type Person = {id: string; name?: string; bot?: true; external?: true};
@@ -19,13 +22,23 @@ export type ChannelEvent =
       replyTo?: {id: string; from?: string; text?: string}; forwardedFrom?: string; mentions?: string[]}
   | {type: "edit"; place: Place; id: string; at: number; from: Person; text: string}
   | {type: "delete"; place: Place; id: string}
-  | {type: "button"; place: Place; id: string; messageId: string; from: Person; data: string};
+  | {type: "button"; place: Place; id: string; messageId: string; from: Person; data: string}
+  /** Someone — the agent itself too — was added to the chat or left it. by — who did it, when the channel tells. */
+  | {type: "member"; place: Place; title?: string; id: string; at: number; person: Person; joined: boolean; by?: Person};
+
+/**
+ * How an adapter keeps in touch. Times are milliseconds. It calls the bridge's channelConnect at its start and every
+ * minute: the answer is what is open now — events of other places are dropped by the adapter unread — and a bridge that
+ * was restarted knows the channel again. An event is confirmed to the messenger only after channelEvents took it;
+ * «channel_not_connected» means: connect and give the same events again. A repeated event does no harm.
+ */
 
 /**
  * The outcome of a request. unknown — it may have been done (a timeout after sending): never repeated.
- * refused — certainly not done, and why: the layer turns it into words for people and the agent.
+ * refused — certainly not done, and why: the layer turns it into words for people and the agent. After «rate» and
+ * «unavailable» (the adapter or the channel could not be reached, nothing left) the same request may be made again.
  */
-export type Refusal = "rights" | "forbidden" | "format" | "rate" | "missing" | "unsupported" | "too_large" | "failed";
+export type Refusal = "rights" | "forbidden" | "format" | "rate" | "missing" | "unsupported" | "too_large" | "failed" | "unavailable";
 export type Receipt = {ok: true; id: string} | {ok: false; unknown: true; reason: string} |
   {ok: false; unknown?: false; code: Refusal; reason: string; retryAfter?: number};
 
@@ -34,7 +47,7 @@ export type Receipt = {ok: true; id: string} | {ok: false; unknown: true; reason
  * buttons — numbered answers; edit, remove, react — a refusal the agent sees; a longer text goes in several messages.
  */
 export type Capabilities = {
-  buttons: boolean; edit: boolean; remove: boolean; reactions: boolean; threads: boolean;
+  buttons: boolean; edit: boolean; remove: boolean; reactions: boolean;
   /** A removed message leaves no trace in the chat, so the live «⏳» line may be shown and taken away. */
   cleanRemove: boolean;
   /** Text of one message, in characters as people see them. */

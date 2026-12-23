@@ -7,7 +7,7 @@ import {join} from "node:path";
 import {ChannelPort} from "../channels/port";
 import {readChannelSettings} from "../channels/host";
 import {splitHtml} from "../channels/html";
-import {channelEvent, remoteChannel} from "../channels/remote";
+import {channelEvent, channelHello, remoteChannel} from "../channels/remote";
 import {scopedStore} from "../channels/scope";
 import type {Channel} from "../channels/channel";
 import type {Store} from "../model";
@@ -54,6 +54,8 @@ test("a send that broke on the way is unknown, a refused one is a plain failure"
   const broken = remoteChannel({callRpc: async () => { throw Error("socket closed"); }} as any, "x", hello);
   const receipt = await broken.send({place: {chat: "7", topic: "0", direct: true}, body: {text: "привет"}});
   assert.equal(receipt.ok, false); assert.equal((receipt as any).unknown, true);
+  const absent = remoteChannel({callRpc: async () => { throw Object.assign(Error("no such plugin"), {code: "not_found"}); }} as any, "x", hello);
+  assert.equal((await absent.send({place: {chat: "7", topic: "0", direct: true}, body: {text: "привет"}}) as any).code, "unavailable");
   const hung = remoteChannel({callRpc: () => new Promise(() => {})} as any, "x", hello, 30);
   assert.equal((await hung.send({place: {chat: "7", topic: "0", direct: true}, body: {text: "привет"}}) as any).unknown, true);
 });
@@ -85,6 +87,8 @@ test("settings that cannot be read open nothing; an event of a wrong form is ref
   assert.deepEqual(readChannelSettings("[{\"plugin\":\"x\",\"owner\":\"7\"}]"), [{plugin: "x", owner: "7", chats: []}]);
   assert.equal(channelEvent.safeParse(said("7", "7", "да")).success, true);
   assert.equal(channelEvent.safeParse({...said("7", "7", "да"), admin: true}).success, false);
+  assert.equal(channelEvent.safeParse(said("7", "7", "да", {at: 1_800_000_000})).success, false, "секунды вместо миллисекунд");
+  assert.equal(channelHello.safeParse({...new TrainingChannel().hello(), name: "telegram"}).success, false);
 });
 
 test("a long answer is cut between tags, every part is whole", () => {
