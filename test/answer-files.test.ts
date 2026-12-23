@@ -20,7 +20,7 @@ test("a picture is refused after a document went: only the picture is called not
   assert.equal(docs, 1); assert.doesNotMatch(shown, /нет права/); assert.doesNotMatch(shown, /Смета \(/);
   assert.match(shown, /План \(изображение недоступно для отправки\)/, shown);
   const owner = said(b, OWNER).filter(t => /ушёл не целиком/.test(t));
-  assert.deepEqual(owner, ["Ответ в «Стройка» для Мира ушёл не целиком: Telegram не принял вложение. Оно есть в треде этого разговора."]);
+  assert.deepEqual(owner, ["Ответ в «Стройка» для Мира ушёл не целиком: Telegram не принял вложения. Они есть в треде этого разговора."]);
 }));
 
 test("a set is refused as one: its files go one by one", () => bench(async b => {
@@ -30,5 +30,14 @@ test("a set is refused as one: its files go one by one", () => bench(async b => 
   b.say(MIRA, "@bot пришли", {}, GROUP); await b.pass(60_000);
   assert.deepEqual(tried, ["sendMediaGroup", "sendDocument", "sendDocument"]);
   assert.equal(said(b, GROUP).filter(t => /Оба файла здесь/.test(t)).length, 1, JSON.stringify(seen(b, GROUP)));
+  assert.equal(said(b, OWNER).filter(t => /ушёл не целиком/.test(t)).length, 1);
+}));
+
+test("none of the files is taken: the owner is told once, not once for a file", () => bench(async b => {
+  const files = ["a.csv", "b.csv", "c.csv"].map(n => file(b, n));
+  b.fail = m => /^send(Doc|Media)/.test(m) ? {code: 413, description: "Request Entity Too Large"} : undefined;
+  b.agent = () => [{after: 1000, say: "Вот все.\n\n" + files.map(f => `[${f.split("/").at(-1)}](${f})`).join("\n")}];
+  b.say(MIRA, "@bot пришли", {}, GROUP); await b.pass(90_000);
+  assert.equal(said(b, GROUP).filter(t => /Вот все/.test(t)).length, 1);
   assert.equal(said(b, OWNER).filter(t => /ушёл не целиком/.test(t)).length, 1);
 }));

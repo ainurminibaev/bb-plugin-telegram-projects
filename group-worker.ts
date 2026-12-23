@@ -80,7 +80,7 @@ export async function tellUnsure(store:Store,bot:number,owner:number,transport:(
     let told=false;
     for (const to of [...curators(store).filter(id=>id!==owner && u.chatId!==owner),owner]) {
       try { await transport(to)("sendMessage",{chat_id:to,text:u.refused==="files" ?
-        `Ответ${what} ушёл не целиком: ${messengerName()} не принял вложение. Оно есть в треде этого разговора.` : u.refused ? `Не смог отправить ответ${what}: ${refusedWords(u.refused)}. Сам ответ есть в треде этого разговора.` :
+        `Ответ${what} ушёл не целиком: ${messengerName()} не принял вложения. Они есть в треде этого разговора.` : u.refused ? `Не смог отправить ответ${what}: ${refusedWords(u.refused)}. Сам ответ есть в треде этого разговора.` :
         `Не знаю, дошёл ли мой ответ${what}: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста.`}); told=true; break; }
       catch { /* the next one */ }
     }
@@ -157,6 +157,7 @@ type Job = {
   /** Telegram refused a file here for lack of rights: the answer goes as text only. */
   /** Media are forbidden here: the answer goes as text. */ noFiles?:true;
   /** The set was not taken as one: its files go one by one. */ noAlbum?:true;
+  /** Some file of the answer was refused. */ filesRefused?:true;
   /** Files of the answer that are in the chat already. */ filesWent?:string[];
   /** 0.9.75: this message went into the turn of an earlier one of the same person. */
   mergedInto?:number;
@@ -629,6 +630,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         // An interrupted Telegram send requires the original payload for reconciliation.
         store.put(receiptKey,state==="sending"?job:{state,...(sourceDenied && {reason:"source_unavailable"}),...(closed && {reason:closed}),chatId:r.chatId,topicId:r.topicId,
           messageId:r.messageId,threadId:r.threadId,turnId:job.turnId,sentId,...(job.albumSent && {albumMessageIds:job.albumSent})});
+        const unsure=`group:unsure:${botId}:${r.updateId}`;
+        if (job.filesRefused && state==="done" && !store.get(unsure))
+          store.put(unsure,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),refused:"files"} satisfies Unsure);
         if (job.progressId) store.put(`group:cleanup:${botId}:${r.updateId}`,{chatId:r.chatId,messageId:job.progressId});
         store.del(`group:examples:${botId}:${r.updateId}`);
         store.del(key);
@@ -1493,10 +1497,11 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous || error instanceof PartlySent) && !["telegram_rights","telegram_403"].includes(error.code) && store.get(key)) {
         // The question was deleted by its author meanwhile: nobody waits for the answer.
         const gone=replyGone(error);
-        if (!gone) store.put(`group:unsure:${botId}:${r.updateId}`,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),
-          refused:onWay ? "files" : error.code} satisfies Unsure);
+        if (!gone && !onWay) store.put(`group:unsure:${botId}:${r.updateId}`,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),
+          refused:error.code} satisfies Unsure);
         if (!gone && onWay) {
-          // This file only; the others and the words still go.
+          // This file only; the others and the words still go. It is told once, when the answer is over (finish).
+          job.filesRefused=true;
           const [path]=onWay.paths;
           if (onWay.image) {job.failedImages=[...(job.failedImages??[]),path]; job.imageIndex=(job.imageIndex??0)+1;}
           else {job.failedPdfs=[...(job.failedPdfs??[]),path]; job.pdfIndex=(job.pdfIndex??0)+1;}

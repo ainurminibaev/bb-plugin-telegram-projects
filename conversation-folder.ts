@@ -47,7 +47,8 @@ export async function foldersTrouble(root:string,home:string,codexHome?:string) 
   if (!root) return "не задана папка для разговоров: нужна настройка conversationFoldersRoot или folders в записи канала";
   if (!isAbsolute(root)) return `папка для разговоров «${root}» должна быть полным путём`;
   const {constants}=await import("node:fs");
-  try { await mkdir(root,{recursive:true,mode:0o700}); await access(root,constants.W_OK|constants.X_OK); }
+  // Only the last folder of the path is made here: a mistyped path must not grow into a new tree.
+  try { await mkdir(root,{mode:0o700}).catch(error=>{ if (error?.code!=="EEXIST") throw error; }); await access(root,constants.W_OK|constants.X_OK); }
   catch (error) { return `папка для разговоров «${root}» недоступна (${(error as {code?:string}).code ?? "ошибка"})`; }
   if (!await guardReachesFolders(home,codexHome)) return "не установлена защита разговоров с гостями (guest-thread-guard): её ставит setup.py платформы";
   return undefined;
