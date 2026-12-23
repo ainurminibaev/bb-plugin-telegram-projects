@@ -59,6 +59,23 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
   }
 }
 
+type Unsure={chatId:number;senderName?:string;at:number;retryAt?:number};
+/** An answer that may or may not have arrived is not sent twice; a person is told to look, once the messenger answers again. */
+export async function tellUnsure(store:Store,bot:number,owner:number,transport:(chat:number)=>Telegram,now=Date.now()) {
+  for (const {key,value:u} of store.list<Unsure>(`group:unsure:${bot}:`)) {
+    if (now-u.at>86400_000) {store.del(key);continue;}
+    if ((u.retryAt??0)>now) continue;
+    const title=store.get<{title?:string}>(`visibility:${bot}:group:${u.chatId}`)?.title ?? String(u.chatId);
+    const what=u.chatId<0 ? ` в «${title}»${u.senderName ? " для "+u.senderName : ""}` : u.chatId===owner ? "" : ` в личку${u.senderName ? " — "+u.senderName : ""}`;
+    let told=false;
+    for (const to of [...curators(store).filter(id=>id!==owner && u.chatId!==owner),owner]) {
+      try { await transport(to)("sendMessage",{chat_id:to,text:`Не знаю, дошёл ли мой ответ${what}: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста.`}); told=true; break; }
+      catch { /* the next one */ }
+    }
+    if (told) store.del(key); else store.put(key,{...u,retryAt:now+60_000});
+  }
+}
+
 /**
  * 0.9.79: a number for a job the bridge makes itself (a further labelled answer, a watched final): negative, so it never
  * meets a Telegram update, unique, and growing in time — the queue goes by number, so later answers go later.
@@ -142,6 +159,8 @@ type Job = {
   /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
   turnEndedAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
+  /** The answer certainly did not leave: when to send it again, and since when it is being tried. */
+  sendRetryAt?:number; sendFirstAt?:number;
   fastDecideState?:"waiting"|"pass"|"drop"; fastDecideWaitUntil?:number;
   pdfIndex?:number; failedPdfs?:string[];
   albumSent?:number[];
@@ -578,6 +597,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     store.put(key,w);
   }
   const passAt=Date.now();   // one time for the pass: a chat's later message never gets ahead of the one that waits
+  await tellUnsure(store,botId,owner,transport);
   jobs: for (const {key} of pending) {
     const job=store.get<Job>(key);
     if (!job) continue;
@@ -597,11 +617,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       });
     };
     if (job.state==="done" || job.state==="revoked" || job.state==="sending") {
+      if (job.state==="sending") store.put(`group:unsure:${botId}:${r.updateId}`,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now()} satisfies Unsure);
       finish(job.state);
       continue;
     }
     if (job.verifyRetryAt!==undefined && job.verifyRetryAt>Date.now()) continue;
     if (waitsForThread(store,r.threadId,job.state==="pending",passAt)) continue;
+    if (job.state==="ready" && (job.sendRetryAt ?? 0)>Date.now()) continue;
     const allowed=()=>{
       const p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
       sourceDenied=!sourcesVisible(p?.deliverySources,botId,r.chatId,r.topicId);
@@ -1419,6 +1441,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         else {job.part=i+1; store.put(key,{...job,state:"ready",part:i+1});}
       }
     } catch (error) {
+      // Certainly not sent (asked to wait, or no connection was made): `job` still holds what is left to send. For a day.
+      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous && error.code==="telegram_429") && store.get(key)
+          && Date.now()-(job.sendFirstAt ??= Date.now())<86400_000) {
+        job.sendRetryAt=Date.now()+1000*error.retryAfter;
+        store.put(key,job);
+        continue;
+      }
       // С113: Telegram does not let the bot write here (no right to post, removed from the chat) — the answer cannot be
       // delivered, and retrying forever helps nobody: one line to the curator (or the owner) says what is missing.
       if (!(error instanceof TelegramFailure) || error.ambiguous || !["telegram_rights","telegram_403"].includes(error.code)) throw error;

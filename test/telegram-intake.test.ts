@@ -23,6 +23,20 @@ test("Telegram is away for long: no message is put aside", () => bench(async b =
   assert.equal(b.rows("intake:aside:").length, 0);
 }));
 
+test("an answer to a group that Telegram asked to hold back goes later, once", () => bench(async b => {
+  let n = 0; b.fail = (m, body) => m === "sendMessage" && body.text === "Готово." && ++n <= 2 ? {code: 429, description: "Too Many Requests", retry: 7} : undefined;
+  b.say(MIRA, "@bot привет", {}, GROUP); await b.pass(90_000);
+  assert.equal(n, 3); assert.equal(said(b, GROUP).filter(t => t === "Готово.").length, 1);
+}));
+
+test("an answer cut off on the way is not repeated, and a person is told — when the line is back", () => bench(async b => {
+  let cut = false; b.fail = (m, body) => m === "sendMessage" && (cut ||= body.text === "Готово.") ? "network" : undefined;
+  b.say(MIRA, "@bot привет", {}, GROUP); await b.pass(30_000);
+  b.fail = () => undefined; const before = said(b, OWNER).length; await b.pass(120_000);
+  assert.equal(said(b, GROUP).filter(t => t === "Готово.").length, 1);   // the one that was cut off
+  const told = said(b, OWNER).slice(before); assert.equal(told.length, 1); assert.match(told[0], /Не знаю, дошёл ли мой ответ в «Стройка» для Мира/);
+}));
+
 test("a subthread of any depth belongs to its conversation; a circle is an error, not an ordinary thread", async () => {
   const store = {get: () => undefined, list: (p: string) => p === "chat:binding:" ? [{key: p + 0, value: {threadId: "t0"}}] : []} as unknown as Store;
   const threads = {get: async ({threadId}: {threadId: string}) => ({parentThreadId: threadId === "ring" ? "ring" : "t" + (Number(threadId.slice(1)) - 1)})} as any;
