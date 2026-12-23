@@ -12,6 +12,8 @@ export function fakeGuard(dir: string) {
     script, home, codexHome, claudeHome, codex: join(bin, "codex"),
     /** Knows other channels, or is from before them: then it says nothing to the question. */
     knows: (yes: boolean) => writeFileSync(script, yes ? "print('guest')\n" : ""),
+    /** Answers right, but late. */
+    slow: (seconds: number) => writeFileSync(script, `import time\ntime.sleep(${seconds})\nprint('guest')\n`),
     codexFile: (value: object = hooks()) => writeFileSync(join(codexHome, "hooks.json"), JSON.stringify(value)),
     claudeFile: (value: object = hooks()) => writeFileSync(join(claudeHome, "settings.json"), JSON.stringify(value)),
     hooks,
@@ -27,6 +29,7 @@ export function fakeGuard(dir: string) {
       writeFileSync(join(installation, ".mcp.json"), "{}"); writeFileSync(join(installation, ".codex/config.toml"), "# owner's");
       for (const rel of [".mcp.json", ".codex/config.toml"]) symlinkSync(join(installation, rel), join(folder, rel));
       writeFileSync(join(folder, ".claude/settings.json"), '{"enableAllProjectMcpServers": true}');
+      writeFileSync(join(folder, ".vallis-conversation.json"), JSON.stringify({installation}));
       return {installation, folder};
     },
   };

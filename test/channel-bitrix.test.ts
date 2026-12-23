@@ -154,7 +154,7 @@ test("the plugin collects nothing until it is switched on and let in, says it is
     await new Promise(r => setTimeout(r, 60)); assert.equal(portal.calls.length, 0, "выключенный не обращается к порталу");
     await harness.behavior.setSettings({receive: true});
     await until(() => /channel_not_allowed/.test(JSON.stringify(harness.inspection.logEntries)), "причина в журнале"); assert.equal(portal.subscribed, false);
-    why = "channel_not_ready: нет защиты"; await until(() => /channel_not_ready/.test(JSON.stringify(harness.inspection.logEntries)), "нет защиты"); assert.equal(portal.subscribed, false);
+    why = "Plugin telegram-projects: rpc failed: channel_not_ready: нет защиты"; await until(() => /channel_not_ready/.test(JSON.stringify(harness.inspection.logEntries)), "нет защиты"); assert.equal(portal.subscribed, false);
     allowed = true; await until(() => portal.subscribed, "подписка");
     portal.say(100, 7, "привет"); await until(() => events.length === 1, "событие у моста");
     portal.trouble["im.v2.Event.get"] = {error: "INTERNAL_SERVER_ERROR"}; portal.say(100, 7, "после сбоя"); await until(() => events.length === 2, "событие после сбоя"); assert.ok(connects >= 2);

@@ -1,7 +1,7 @@
 // С138: a channel is served only behind a guard that both agents really run.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
+import {mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {guardWatch, UNSURE} from "../channels/guard";
@@ -58,7 +58,7 @@ test("the owner's folder may hold hooks and settings of its own; a permission gi
   const a = account();
   try {
     writeFileSync(join(a.installation, ".codex/hooks.json"), "{}"); writeFileSync(join(a.installation, ".claude/settings.json"), '{"hooks": {}}');
-    writeFileSync(join(a.folder, ".claude/settings.local.json"), '{"permissions": {"allow": ["Read"]}}');
+    writeFileSync(join(a.folder, ".claude/settings.local.json"), '{"$schema": "x", "permissions": {"allow": ["Read"]}}');
     assert.equal(await a.check(a.installation), undefined); assert.equal(await a.check(a.folder), undefined);
   } finally { a.end(); }
 });
@@ -71,4 +71,28 @@ test("a guard replaced while Codex was answering is not taken for the good one",
 test("one failure of Codex is not known to be good, and is asked again", async () => {
   const a = account();
   try { a.codexSays(null); assert.equal(await a.check(a.folder), UNSURE); a.codexSays(); assert.equal(await a.check(a.folder), undefined); } finally { a.end(); }
+});
+
+test("a guard that has not managed to answer is not an old one: it is asked again and no turn is stopped for it", async () => {
+  const a = account(), check = guardWatch({...a, answerMs: 300, installation: async () => a.installation});
+  try { a.slow(1.5); assert.equal(await check(), UNSURE); a.knows(true); assert.equal(await check(), undefined); a.knows(false); assert.match(String(await check()), /обнови платформу/); } finally { a.end(); }
+});
+
+test("when the owner's folder has moved the links of a conversation's folder follow it, and only those the bridge made", async () => {
+  const a = account(), now = join(a.dir, "moved"), check = guardWatch({...a, installation: async () => now});
+  try {
+    renameSync(a.installation, now);
+    assert.equal(await check(a.folder), undefined);
+    for (const rel of [".mcp.json", ".codex/config.toml"]) assert.equal(readlinkSync(join(a.folder, rel)), join(now, rel));
+    assert.deepEqual(JSON.parse(readFileSync(join(a.folder, ".vallis-conversation.json"), "utf8")), {installation: now});
+    // A mark somebody changed does not make his links the installation's.
+    writeFileSync(join(a.dir, "mine.json"), "{}"); rmSync(join(a.folder, ".mcp.json")); symlinkSync(join(a.dir, "mine.json"), join(a.folder, ".mcp.json"));
+    writeFileSync(join(a.folder, ".vallis-conversation.json"), JSON.stringify({installation: a.dir}));
+    assert.match(String(await check(a.folder)), /\.mcp\.json/);
+  } finally { a.end(); }
+});
+
+test("without the owner's folder a conversation waits and the reason says so", async () => {
+  const a = account(), check = guardWatch({...a, installation: async () => undefined});
+  try { assert.match(String(await check(a.folder)), /личка в Telegram ещё не привязана/); assert.equal(await check(), undefined); } finally { a.end(); }
 });

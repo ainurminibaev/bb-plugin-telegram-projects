@@ -1,5 +1,5 @@
 import {execFile, spawn} from "node:child_process";
-import {lstat, readFile, realpath, stat} from "node:fs/promises";
+import {lstat, readFile, readlink, realpath, rename, stat, symlink, writeFile} from "node:fs/promises";
 import {homedir} from "node:os";
 import {join} from "node:path";
 
@@ -10,12 +10,15 @@ import {join} from "node:path";
  */
 export type GuardPlaces = {home?: string; codexHome?: string; claudeHome?: string; codex?: string;
   /** The folder a conversation's own folder takes its connections from, by links (conversation-folder.ts). */
-  installation?: () => Promise<string | undefined>};
+  installation?: () => Promise<string | undefined>;
+  /** How long the guard may take to answer. */
+  answerMs?: number};
 /** For the account, or for a turn in the folder of a conversation too: what lies there may switch the guard off as well. */
 export type Guard = (folder?: string) => Promise<string | undefined>;
 /** Not found out: no turn begins, but a running one is not stopped for one failure to ask. */
 export const UNSURE = "не удалось проверить защиту разговоров с гостями";
 const MISSING = "не установлена защита разговоров с гостями (guest-thread-guard): её ставит setup.py платформы";
+const NO_OWNER = "папка владельца не известна: его личка в Telegram ещё не привязана к проекту, без неё настройки папки разговора не проверить";
 const RECHECK_MS = 10 * 60_000, SCRIPT = /^python3 (\/.*guest-thread-guard\.py)$/;
 type Hooks = {disableAllHooks?: unknown; hooks?: {PreToolUse?: {matcher?: unknown; hooks?: {command?: unknown}[]}[]}};
 type Listed = {command?: string; eventName?: string; enabled?: boolean; trustStatus?: string};
@@ -42,13 +45,27 @@ function codexHooks(codex: string, codexHome: string, cwds: string[], timeoutMs 
     say({id: 1, method: "initialize", params: {clientInfo: {name: "telegram-projects", version: "1"}}});
   });
 }
-const knowsChannels = (script: string) => new Promise<boolean>(resolve => {
-  execFile("python3", [script, "--channels"], {timeout: 10_000}, (error, out) => resolve(!error && String(out).trim() === "guest")).stdin?.end();
+/** An older guard answers something else or nothing; one that was not started or did not manage in time has said nothing yet. */
+const knowsChannels = (script: string, timeout: number) => new Promise<boolean>((resolve, reject) => {
+  execFile("python3", [script, "--channels"], {timeout}, (error, out) =>
+    error && (error.killed || typeof error.code !== "number") ? reject(Error("guard_did_not_answer")) : resolve(!error && String(out).trim() === "guest")).stdin?.end();
 });
 
 /** The agents' settings in a conversation's folder: what each file may hold when only the bridge has written there. */
 const FOLDER_FILES = [".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".codex/config.toml", ".mcp.json"] as const;
-const FOLDER_KEYS = ["enableAllProjectMcpServers", "enabledMcpjsonServers", "permissions"];
+const FOLDER_KEYS = ["$schema", "enableAllProjectMcpServers", "enabledMcpjsonServers", "permissions"];
+/** The links to the installation's connections are made once: when the installation's folder has moved, they follow it. */
+async function followInstallation(folder: string, installation: string) {
+  const marker = JSON.parse(await readFile(join(folder, ".vallis-conversation.json"), "utf8").catch(() => "{}")) as {installation?: unknown};
+  if (typeof marker?.installation !== "string" || marker.installation === installation) return;
+  for (const rel of [".codex/config.toml", ".mcp.json"]) {
+    const at = join(folder, rel), next = `${at}.${process.pid}.new`;
+    if (await readlink(at).catch(() => "") !== join(marker.installation, rel)) continue;
+    await symlink(join(installation, rel), next); await rename(next, at);
+  }
+  const marked = join(folder, ".vallis-conversation.json"), next = `${marked}.${process.pid}.new`;
+  await writeFile(next, JSON.stringify({installation}) + "\n", {mode: 0o600}); await rename(next, marked);
+}
 async function folderTrouble(folder: string, installation: string): Promise<string | undefined> {
   const real = (path: string) => realpath(path).catch(() => undefined);
   if (await real(folder) === await real(installation)) return undefined;   // the owner's own settings, closed to guests by the guard
@@ -88,7 +105,7 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
   /** Every file the answer rests on; a link is marked by what it leads to and by itself. */
   async function mark(folder: string) {
     const scripts = scriptsOf([await registered(codexFile), await registered(claudeFile)]).filter(s => s !== undefined);
-    const files = [codexFile, join(codexHome, "config.toml"), claudeFile, localFile, ...scripts, ...folder ? [".claude", ".codex", ...FOLDER_FILES].map(rel => join(folder, rel)) : []];
+    const files = [codexFile, join(codexHome, "config.toml"), claudeFile, localFile, ...scripts, ...folder ? [".claude", ".codex", ".vallis-conversation.json", ...FOLDER_FILES].map(rel => join(folder, rel)) : []];
     const line = (s: {ino: number; size: number; mtimeMs: number; ctimeMs: number}) => `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
     return (await Promise.all(files.map(async path => `${path}:${await stat(path).then(line, () => "-")}:${await lstat(path).then(s => s.isSymbolicLink() ? line(s) : "", () => "-")}`))).join("\n");
   }
@@ -96,10 +113,11 @@ export function guardWatch(places: GuardPlaces = {}): Guard {
     const codex = await registered(codexFile), claude = await registered(claudeFile), local = await registered(localFile);
     if (claude === "off" || local === "off") return "у Claude Code отключены проверки (disableAllHooks), и защита разговоров с гостями не работает";
     if (codex === "off" || !codex.length || !claude.length) return MISSING;
-    for (const script of scriptsOf([codex, claude])) if (!script || !await knowsChannels(script)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
+    for (const script of scriptsOf([codex, claude])) if (!script || !await knowsChannels(script, places.answerMs ?? 10_000)) return "защита разговоров с гостями (guest-thread-guard) не знает других каналов: обнови платформу";
     if (folder) {
       const installation = await places.installation?.();
-      if (!installation) return UNSURE;
+      if (!installation) return NO_OWNER;
+      await followInstallation(folder, installation).catch(() => {});
       const trouble = await folderTrouble(folder, installation);
       if (trouble) return trouble;
     }

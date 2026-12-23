@@ -78,7 +78,8 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           if (signal.aborted) return;
           open = undefined; failures++;
           // Codes only: the words of another's error may hold the words of a message.
-          const code = error instanceof PortalError ? error.code : /^[a-z][a-z_]{2,60}/.exec(String((error as Error)?.message ?? ""))?.[0];
+          // BB puts words of its own before what the bridge has answered.
+          const words = String((error as Error)?.message ?? ""), code = error instanceof PortalError ? error.code : (/\bchannel_[a-z_]{2,60}/.exec(words) ?? /^[a-z][a-z_]{2,60}/.exec(words))?.[0];
           const said = code ?? "bridge_error";
           if (said !== told) { told = said; warn(said); }
           // The bridge does not know this channel any more, and not for a moment: the portal stops collecting for nobody.
