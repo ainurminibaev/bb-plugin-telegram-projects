@@ -306,7 +306,7 @@ test("after the stop, or with another account's webhook, nothing leaves; the ref
 
 test("marks made to be slow are read at once", () => {
   for (const s of ["[USER=" + "1".repeat(20_000), "[USER=1".repeat(2800), "[USER=1]".repeat(2500), "[URL=a]".repeat(2800), "[CHAT=".repeat(3300)]) {
-    const from = performance.now(); fromBb(s); assert.ok(performance.now() - from < 300, s.slice(0, 16) + " " + Math.round(performance.now() - from));
+    const from = process.cpuUsage().user; fromBb(s); const ms = (process.cpuUsage().user - from) / 1000; assert.ok(ms < 300, s.slice(0, 16) + " " + Math.round(ms));   // its own time: the machine may be busy
   }
 });
 
