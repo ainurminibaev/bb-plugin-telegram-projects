@@ -1,0 +1,286 @@
+// The whole bridge on a bench: the real plugin with its services, a Bot API in memory, a scripted BB and a clock of its own.
+// What is recorded is only what is seen from outside — the calls to Telegram by chat, what the agents were given, what BB
+// was asked to do — so the record outlives any rebuilding inside.
+import {mock} from "node:test";
+import {existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import childProcess from "node:child_process";
+import {syncBuiltinESMExports} from "node:module";
+import {join} from "node:path";
+import {createFakePluginHost} from "@get-bb/plugin-sdk/testing";
+import plugin from "../server";
+
+export const OWNER = 101, BOT = 201, MIRA = 102, GUEST = 103, GROUP = -1001, OTHER = -1002;
+export const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9WQAAAAASUVORK5CYII=", "base64");
+const people: Record<number, string> = {[OWNER]: "Хозяин", [MIRA]: "Мира", [GUEST]: "Гость"};
+const START = Date.UTC(2026, 11, 23, 9, 0, 0);
+/** Calls that only ask; they are no behaviour anybody sees. */
+const READS = new Set(["getMe", "getUpdates", "getChat", "getChatMember", "getChatAdministrators", "getChatMemberCount", "getForumTopicIconStickers",
+  "setMyCommands", "setMyDescription", "setMyShortDescription", "setChatMenuButton"]);
+
+/**
+ * No program of this machine may be started from the bench: some of them are paid for, some talk to people. The bridge
+ * may swallow the refusal, so it is remembered and fails the test at its end.
+ */
+let bench: {dir: string; started: string[]} | undefined;
+const stop = (file: unknown) => {
+  if (!bench || String(file).startsWith(bench.dir + "/")) return;
+  bench.started.push(String(file)); throw Error("a real program in the bench: " + file);
+};
+const spawns = (childProcess as any).ChildProcess.prototype, spawnReal = spawns.spawn;
+spawns.spawn = function (options: any) { stop(options.file); return spawnReal.call(this, options); };
+for (const name of ["spawnSync", "execFileSync", "execSync"] as const) {
+  const real = (childProcess as any)[name];
+  (childProcess as any)[name] = (file: string, ...rest: unknown[]) => { stop(file); return real(file, ...rest); };
+}
+syncBuiltinESMExports();
+
+export type Step = {after?: number; say?: string; tool?: Record<string, unknown>; ask?: any; end?: "completed" | "failed" | "interrupted"; run?: () => unknown};
+type Thread = {id: string; projectId: string; title: string; status: string; events: any[]; seq: number; queue: any[]; turn?: string; parentThreadId?: string};
+type Failure = {code: number; description?: string; retry?: number} | "network";
+
+export class Bridge {
+  seen: Record<string, unknown[]> = {};
+  threads = new Map<string, Thread>();
+  interactions: any[] = [];
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "whole-bridge-")));
+  files = new Map<string, Buffer>();
+  /** What the agent does with a turn, by the words it was given. */
+  agent: (words: string, thread: string) => Step[] = () => [{after: 3000, say: "Готово."}];
+  fail: (method: string, body: any) => Failure | undefined = () => undefined;
+  /** Rights of people in chats, as Telegram tells them. */
+  member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
+  private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
+  private poll: (() => void) | undefined; private changed = new Set<(e: any) => void>();
+  private host!: ReturnType<typeof createFakePluginHost>; private services: {controller: AbortController; done: Promise<void>}[] = [];
+  private fetch = globalThis.fetch; private env = {...process.env}; private commands = 0;
+
+  private note(who: string, what: unknown) { (this.seen[who] ??= []).push(what); }
+  static async open(settings: Record<string, unknown> = {}) {
+    const b = new Bridge();
+    mkdirSync(join(b.dir, "outputs"));
+    // Nothing of this machine takes part: no programs, no home folder, no settings of a bot that works here.
+    for (const name of Object.keys(process.env)) if (/^(BB_|CODEX_|CLAUDE)/.test(name)) delete process.env[name];
+    process.env.HOME = b.dir;
+    bench = {dir: b.dir, started: []};
+    b.program("bb", "exit 1"); b.program("decide", "cat > /dev/null; exit 1");
+    mock.timers.enable({apis: ["setTimeout", "setInterval", "Date"], now: START});
+    b.host = createFakePluginHost({pluginId: "telegram-projects", settings: {enabled: true, chatEnabled: true, botToken: BOT + ":fixture", appUrl: "https://bb.example",
+        cliPath: join(b.dir, "bb"), decideCommand: join(b.dir, "decide"), ...settings},
+      sdk: b.sdk() as any} as any);
+    globalThis.fetch = b.api as any;
+    await plugin(b.host.bb);
+    b.put("owner:id", OWNER); b.put("bot:id", BOT); b.put("bot:username", "bot");
+    b.thread("thr_owner"); b.thread("thr_group"); b.thread("thr_other");
+    b.put("chat:binding:0", {topicId: 0, projectId: "proj", threadId: "thr_owner", ready: true, revision: "r-owner", cursor: 0});
+    for (const [chat, thread, title] of [[GROUP, "thr_group", "Стройка"], [OTHER, "thr_other", "Отчёты"]] as const) {
+      b.put(`group:policy:${chat}:0`, {chatId: chat, topicId: 0, threadId: thread, projectId: "proj", botId: BOT, botUsername: "bot", ownerId: OWNER, revision: "r" + chat,
+        ownerOnly: false, requireMention: true, inOwnerProject: true, includeTopicContext: true, acceptAfterSecond: 1});
+      b.put("group:thread:" + thread, `group:policy:${chat}:0`);
+      b.put(`visibility:${BOT}:group:${chat}`, {chat, title});
+      b.put(`rights:${BOT}:added:${chat}`, "[null,false]");   // the owner was told about this chat long ago
+      b.access(chat, {data: chat === GROUP ? "insiders" : "internal", ...(chat === GROUP && {memory: "separate"})});
+    }
+    b.put(`rights:${BOT}:access`, [{id: MIRA, name: "Мира"}]);
+    b.put(`employee:private:access:${BOT}:${OWNER}:${MIRA}`, {state: "approved"});
+    return b;
+  }
+  /** A program the bridge calls: what it does, in shell; every call is noted. */
+  program(name: string, does: string) { writeFileSync(join(this.dir, name), `#!/bin/sh\necho "$@" >> "${this.dir}/${name}.calls"\n${does}\n`, {mode: 0o755}); }
+  calls(name: string) { const f = join(this.dir, name + ".calls"); return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n") : []; }
+  put(key: string, value: unknown) { this.host.bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)").run(key, JSON.stringify(value)); }
+  /** Settings of a group: by default everybody may ask, outsiders get the general view. */
+  access(chat: number, extra: Record<string, unknown> = {}) { this.put(`rights:${BOT}:group:${chat}`, {version: 1, who: "all", reply: "mention", members: "read", zones: [], note: "", workingTools: true, ...extra}); }
+  rows(prefix: string) { return (this.host.bb.storage.database().prepare("SELECT key,value FROM state WHERE key GLOB ? ORDER BY key").all(prefix + "*") as any[]).map(r => ({key: r.key, value: JSON.parse(r.value)})); }
+  thread(id: string, extra: Partial<Thread> = {}) { const t = {id, projectId: "proj", title: id, status: "idle", events: [], seq: 0, queue: [], ...extra}; this.threads.set(id, t); return t; }
+
+  start() { for (const s of ["telegram-ingress", "telegram-chat", "rights-consent"]) this.services.push(this.host.harness.behavior.runService(s)); }
+  /** Lets time go by. The clock stands while a file is read or a program answers: how fast this machine is must not show. */
+  async pass(ms: number) {
+    const busy = () => (process as any).getActiveResourcesInfo().some((r: string) => /^(FSReq|FileHandle|ProcessWrap|Process$|WorkReq|ZLIB)/i.test(r));
+    for (let t = 0; t < ms; t += 100) {
+      mock.timers.tick(100);
+      const end = performance.now() + 10_000;
+      for (let quiet = 0; quiet < 6 && performance.now() < end; quiet++) { await new Promise(r => setImmediate(r)); if (busy()) quiet = -1; }
+      // A command reads and sends files in ways that cannot be seen from here; it gets a moment, and more clock only if it asks for it.
+      for (const moment = performance.now() + 150; this.commands && performance.now() < moment;) await new Promise(r => setImmediate(r));
+    }
+  }
+  async stop() { for (const s of this.services) s.controller.abort(); this.poll?.(); await this.pass(300); this.services = []; }
+  async restart() { await this.stop(); this.host = await this.host.harness.lifecycle.reload(plugin as any) as any; this.start(); }
+  async close() {
+    const started = bench?.started ?? [];
+    await this.stop(); await this.host.harness.lifecycle.dispose(); bench = undefined;
+    globalThis.fetch = this.fetch; mock.timers.reset(); for (const name of Object.keys(process.env)) if (!(name in this.env)) delete process.env[name]; Object.assign(process.env, this.env); rmSync(this.dir, {recursive: true, force: true});
+    if (started.length) throw Error("the bench tried to start real programs: " + [...new Set(started)].join(", "));
+  }
+  async cli(thread: string, ...argv: string[]) {
+    this.commands++;
+    try { return await this.host.harness.behavior.runCli(argv, {threadId: thread, projectId: "proj", cwd: this.dir} as any); } finally { this.commands--; }
+  }
+
+  // ---- Telegram
+  private give(u: any) { this.updates.push({update_id: ++this.update, ...u}); this.poll?.(); }
+  /** An update as it is, of any form. */
+  raw(update: any) { this.give(update); }
+  say(from: number, text: string | undefined, extra: any = {}, chat: number = from) {
+    const id = ++this.message, group = chat < 0;
+    const entities = text?.startsWith("@bot") ? [{type: "mention", offset: 0, length: 4}] : text?.startsWith("/") ? [{type: "bot_command", offset: 0, length: text.split(" ")[0].length}] : undefined;
+    this.give({message: {message_id: id, date: Math.floor(Date.now() / 1000), chat: group ? {id: chat, type: "supergroup", title: "Стройка"} : {id: chat, type: "private"},
+      from: {id: from, first_name: people[from], is_bot: false}, ...(text !== undefined && {text}), ...(entities && {entities}), ...extra}});
+    return id;
+  }
+  edit(from: number, id: number, text: string, chat: number = from) {
+    this.give({edited_message: {message_id: id, date: Math.floor(Date.now() / 1000), edit_date: Math.floor(Date.now() / 1000), chat: {id: chat, type: chat < 0 ? "supergroup" : "private"},
+      from: {id: from, first_name: people[from], is_bot: false}, text}});
+  }
+  /** Presses a button of the latest message in the chat whose label has these words. */
+  press(from: number, words: string, chat: number = from) { this.pressAs(from, words, chat); }
+  /** The same by somebody the card was not sent to. */
+  pressAs(from: number, words: string, chat: number) {
+    const shown = [...(this.seen["чат " + chat] ?? [])].reverse() as any[];
+    for (const m of shown) for (const b of (m.reply_markup?.inline_keyboard ?? []).flat())
+      if (String(b.text).includes(words) && b.callback_data) {
+        this.give({callback_query: {id: "cb" + ++this.n, from: {id: from, first_name: people[from], is_bot: false}, data: b.callback_data,
+          message: {message_id: m.message_id ?? m.id, date: Math.floor(Date.now() / 1000), chat: {id: chat, type: chat < 0 ? "supergroup" : "private"}, text: m.text}}});
+        return;
+      }
+    throw Error("no button «" + words + "» in " + chat);
+  }
+  lastId(chat: number) { return ([...(this.seen["чат " + chat] ?? [])].reverse() as any[]).find(m => m.id)?.id as number; }
+  private api = async (url: any, init: any) => {
+    const path = String(url), method = path.split("/").at(-1)!;
+    if (path.includes("/file/bot")) { const f = this.files.get(path.split("/files/")[1]); return f ? new Response(new Uint8Array(f)) : new Response("", {status: 404}); }
+    const body: any = {};
+    if (init?.body instanceof FormData) for (const [k, v] of init.body.entries()) body[k] = typeof v === "string" ? (/^[[{]|^-?\d+$/.test(v) ? JSON.parse(v) : v) : `<файл ${(v as File).name}, ${(v as File).size} байт>`;
+    else Object.assign(body, JSON.parse(String(init?.body ?? "{}")));
+    const ok = (result: unknown) => Response.json({ok: true, result});
+    if (method === "getUpdates") {
+      const ready = () => this.updates.filter(u => u.update_id >= (body.offset ?? 0));
+      if (!ready().length) await new Promise<void>(r => { const end = () => { clearTimeout(timer); r(); }; const timer = setTimeout(end, 25_000); this.poll = end; init.signal?.addEventListener("abort", end, {once: true}); });
+      init.signal?.throwIfAborted();
+      return ok(ready());
+    }
+    if (method === "getMe") return ok({id: BOT, username: "bot", has_topics_enabled: false, can_read_all_group_messages: true});
+    if (method === "getChatMember") return ok({status: this.member(body.chat_id, body.user_id), user: {id: body.user_id, first_name: people[body.user_id] ?? "Бот"}});
+    if (method === "getChat") return ok({id: body.chat_id, type: body.chat_id < 0 ? "supergroup" : "private", title: "Стройка"});
+    if (method === "getChatAdministrators") return ok([{status: "creator", user: {id: OWNER}}]);
+    if (method === "getFile") return ok({file_id: body.file_id, file_size: this.files.get(body.file_id)?.length, file_path: "files/" + body.file_id});
+    // Marks are put in the background and may come before or after a neighbouring message: they have an order of their own.
+    const {chat_id, ...rest} = body, who = (method === "setMessageReaction" ? "знаки в чате " : "чат ") + chat_id;
+    if (method === "sendChatAction") { if (!(this.seen[who] ??= []).includes("печатает…")) this.note(who, "печатает…"); return ok(true); }
+    const failure = this.fail(method, body);
+    if (failure && failure !== "network") {
+      this.note(who, {[method]: rest, отказ: failure.code});
+      return Response.json({ok: false, error_code: failure.code, description: failure.description ?? "", ...(failure.retry && {parameters: {retry_after: failure.retry}})}, {status: failure.code});
+    }
+    const sends = /^(send|copy|forward)/.test(method), id = sends ? ++this.message : undefined;
+    if (!READS.has(method)) this.note(who, {method, ...(id && {id}), ...rest, ...(failure && {обрыв: true})});
+    if (failure) throw new TypeError("fetch failed");
+    if (!sends) return ok(true);
+    const one = (message_id: number, extra: any = {}) => ({message_id, date: Math.floor(Date.now() / 1000), chat: {id: chat_id}, from: {id: BOT, is_bot: true, first_name: "Бот"},
+      ...(body.message_thread_id && {message_thread_id: body.message_thread_id}), ...(body.reply_parameters && {reply_to_message: {message_id: body.reply_parameters.message_id}}), ...extra});
+    if (method === "sendMediaGroup") return ok(body.media.map((m: any, i: number) => one(i ? ++this.message : id!, {media_group_id: "g" + id, ...(m.type === "photo" ? {photo: [{file_id: "p" + i}]} : {document: {file_id: "d" + i}})})));
+    // Telegram gives back the words without the markup, and the file by its name and size.
+    const plain = (t: unknown) => typeof t === "string" ? (body.parse_mode === "HTML" ? t.replace(/<[^>]+>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&") : t) : undefined;
+    const file = init?.body instanceof FormData ? [...init.body.values()].find(v => typeof v !== "string") as File | undefined : undefined;
+    const caption = body.caption === undefined ? {} : {caption: plain(body.caption)};
+    return ok(one(id!, method === "sendDocument" ? {document: {file_id: "d", file_name: file?.name, file_size: file?.size}, ...caption}
+      : method === "sendPhoto" ? {photo: [{file_id: "p", width: 1, height: 1, file_size: file?.size}], ...caption} : {text: plain(body.text)}));
+  };
+
+  // ---- BB
+  private event(t: Thread, type: string, data: any, turn?: string) {
+    t.events.push({id: `${t.id}-${t.seq + 1}`, threadId: t.id, type, data, seq: ++t.seq, createdAt: Date.now(), scope: turn ? {kind: "turn", turnId: turn} : {kind: "thread"}});
+    for (const f of this.changed) f({id: t.id});
+  }
+  /** A turn somebody else began: a schedule, another thread, the person in BB. */
+  begin(id: string, input: any[], from: Record<string, unknown>) { return this.turn(this.threads.get(id)!, input, from); }
+  private async turn(t: Thread, input: any[], from: Record<string, unknown>) {
+    const turn = `turn-${++this.n}`, request = `request-${this.n}`;
+    t.turn = turn; t.status = "active";
+    this.event(t, "client/turn/requested", {requestId: request, target: {kind: "new-turn"}, input, ...from});
+    this.event(t, "turn/started", {}, turn); this.event(t, "turn/input/accepted", {clientRequestId: request}, turn);
+    void this.play(t, turn, this.agent(input.map((b: any) => b.text ?? "").join("\n"), t.id));
+    return request;
+  }
+  private async play(t: Thread, turn: string, steps: Step[]) {
+    let ended = false;
+    for (const [i, s] of steps.entries()) {
+      await new Promise(r => setTimeout(r, s.after ?? 1000));
+      if (t.turn !== turn) return;
+      if (s.run) await s.run();
+      if (s.tool) this.event(t, "item/started", {item: s.tool}, turn);
+      if (s.ask) {
+        // Codex asks by its plugin's form: the turn goes on, and the form does not name it.
+        const {origin, ...payload} = s.ask;
+        const row = {id: "ask-" + ++this.n, threadId: t.id, status: "pending", payload, createdAt: Date.now(), ...(origin ? {origin} : {turnId: turn})};
+        this.interactions.push(row);
+        if (origin) this.event(t, "thread/extensionState/updated", {kind: "provider-codex/async-question", payload: payload.data}, turn);
+        for (const f of this.changed) f({id: t.id, changes: ["interactions-changed"]});
+        while (!origin && row.status === "pending") await new Promise(r => setTimeout(r, 500));
+      }
+      if (s.say !== undefined) this.event(t, "item/completed", {item: {id: `item-${++this.n}`, type: "agentMessage", text: s.say}}, turn);
+      if (s.end || i === steps.length - 1) { ended = true; this.end(t, turn, s.end ?? "completed"); break; }
+    }
+    if (!ended) this.end(t, turn, "completed");
+  }
+  private end(t: Thread, turn: string, status: string) {
+    t.status = "idle"; t.turn = undefined;
+    this.event(t, "turn/completed", {status}, turn);
+    const next = t.queue.shift();
+    if (next) void this.turn(t, next.input, next.from);
+  }
+  private sdk() {
+    const find = (id: string) => { const t = this.threads.get(id); if (!t) throw Object.assign(Error("not found"), {status: 404}); return t; };
+    const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: "claude-code", visibility: "visible", environmentId: "env",
+      parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
+    const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
+    const settle = (id: string, how: unknown) => { const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
+    const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
+    return {
+      subscribe,
+      projects: {list: async () => [{id: "proj", name: "Дом", kind: "standard"}], get: async () => ({id: "proj", name: "Дом", kind: "standard"})},
+      environments: {get: async () => ({id: "env", path: this.dir, hostId: "host"}), list: async () => []},
+      hosts: {list: async () => [{id: "host", name: "Tru", status: "connected"}], get: async () => ({id: "host", name: "Tru", status: "connected"})},
+      providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
+      system: {usageLimits: async () => ({providers: []}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
+      plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
+      threads: {
+        get: async ({threadId}: any) => shown(find(threadId)), list: async () => [...this.threads.values()].map(shown),
+        defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
+        spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});
+          await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
+        stop: async ({threadId}: any) => { const t = find(threadId); this.note("BB", {стоп: threadId}); if (t.turn) this.end(t, t.turn, "interrupted"); },
+        send: async (a: any) => {
+          const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"};
+          this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
+          if (!t.turn) return void await this.turn(t, a.input, from);
+          if (!a.mode.startsWith("steer")) { t.queue.push({input: a.input, from}); return; }
+          const request = `request-${++this.n}`;
+          this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input: a.input, ...from}, t.turn);
+          this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+        },
+        queue: {list: async () => []},
+        queuedMessages: {list: async ({threadId}: any) => find(threadId).queue.map((q, i) => ({id: "q" + i, input: q.input, content: q.input})), setGroupBoundary: async () => {}},
+        events: {list: async (q: any) => {
+          let rows = find(q.threadId).events.filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
+          if (q.order === "desc") rows = [...rows].reverse();
+          return structuredClone(rows.slice(0, Number(q.limit ?? 100)));
+        }},
+        interactions: {
+          list: async ({threadId}: any) => structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
+          get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
+          resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
+            settle(a.interactionId, a.value);
+            const row = this.interactions.find(i => i.id === a.interactionId), t = this.threads.get(row.threadId)!;
+            if (!row.origin || !t.turn) return;   // Codex: the answer joins the running turn as a request of its plugin
+            const request = `request-${++this.n}`;
+            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input: [], originPluginId: "provider-codex", initiator: "user"});
+            this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+          }, cancel: async (a: any) => settle(a.interactionId, "отменён"),
+        },
+      },
+    };
+  }
+}

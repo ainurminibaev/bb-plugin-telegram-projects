@@ -415,7 +415,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     for await (const e of earlierEvents(threadId,through+1,["client/turn/requested"])) {
       if (e.type!=="client/turn/requested" || !joined.delete(e.data.requestId)) continue;
       const req=e.data;
-      if (req.originPluginId && req.originPluginId!=="telegram-projects" &&
+      // The person's answer to Codex's question continues this very task: it has the task's own route.
+      if (req.originPluginId && req.originPluginId!=="telegram-projects" && routes.routeOf(threadId,req.requestId)?.kind!=="telegram" &&
           !(req.initiator==="system" && req.systemMessageKind?.startsWith("child-"))) return true;
       if (!joined.size) break;
     }

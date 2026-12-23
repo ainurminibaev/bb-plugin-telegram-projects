@@ -78,7 +78,7 @@ import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedB
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
 import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
-import { handleConsentCallback, watchConsents } from "./consent";
+import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
 import {
@@ -502,7 +502,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     consentMinutes: {
       type: "number",
-      label: "Сколько минут ждать согласия на действие участника без доступа",
+      label: "Сколько минут ждать ответа на вопрос агента в группе и разрешения владельца",
       default: 30,
     },
     language: {
@@ -933,6 +933,11 @@ export default async function plugin(bb: BbPluginApi) {
   const consentContext = (signal: AbortSignal) => ({
     store, sdk: bb.sdk, bot: botId()!, owner: ownerId()!, ttlMs: consentTtlMs, signal,
     tg: (chat: number) => telegram(botToken, signal, 15_000, () => chat, apiRoot),
+    placeName: ({ chat, topic }: { chat: number; topic: number }) => {
+      if (chat > 0) return `личка «${personName(store, botId()!, chat)}»`;
+      const name = topic > 1 ? forumName(store, botId()!, chat, topic) ?? "тема " + topic : forumName(store, botId()!, chat, 0);
+      return `«${movedTitle(chat) ?? String(chat)}»${name ? " / " + name : ""}`;
+    },
   });
   let nextUpgradeCheck = 0;
   let stateTransferBusy = false;
@@ -4424,12 +4429,18 @@ export default async function plugin(bb: BbPluginApi) {
         function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
         signal.addEventListener("abort", done, { once: true });
       });
-      while (!signal.aborted) {
-        const cfg = await settings.get();
-        if (cfg.enabled && cfg.chatEnabled && botId() && ownerId() && !stateTransferBusy)
-          await watchConsents(consentContext(signal)).catch(() => {});
-        await pause(4000);
-      }
+      const unsubscribe = bb.sdk.subscribe({ event: "thread:changed", callback: (e) => {
+        if (e.id && (e.changes?.includes("interactions-changed") || e.metadata?.eventTypes?.includes("system/interaction/lifecycle"))) noticeAsked(store, e.id);
+      } });
+      let everywhere = true;   // what was asked while the bridge was off
+      try {
+        while (!signal.aborted) {
+          const cfg = await settings.get();
+          if (cfg.enabled && cfg.chatEnabled && botId() && ownerId() && !stateTransferBusy)
+            await watchConsents({ ...consentContext(signal), everywhere }).then(() => { everywhere = false; }).catch(() => {});
+          await pause(4000);
+        }
+      } finally { unsubscribe(); }
     },
   });
   bb.background.service("legacy-group-schedules", {
