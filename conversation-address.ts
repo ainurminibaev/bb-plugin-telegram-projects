@@ -1,4 +1,5 @@
 import type { Store } from "./model";
+import { moveAnswerCards } from "./owner-ask";
 import { expectScheduleMove, moveSchedulePermissions, recoverSchedulePermissions } from "./legacy-group-schedules";
 
 /**
@@ -25,6 +26,9 @@ export function conversationMoved(store: Store, address: ConversationAddress, pr
     if (back && sameAddress(back, address)) store.del(formerPrefix + current);
   }
   if (previous && previous !== current) store.put(formerPrefix + previous, { ...address, since: now } satisfies Former);
+  // Questions answered in it and still awaiting an outcome go along — also when no thread led it for a while.
+  if (current) for (const {key, value} of store.list<Former>(formerPrefix))
+    if (sameAddress(value, address)) moveAnswerCards(store, key.slice(formerPrefix.length), current);
 }
 
 export function formerThreads(store: Store) {

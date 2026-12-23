@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askedFor, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+import {askedFor, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
   acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
+import {conversationMoved} from "../conversation-address";
+import {TelegramFailure} from "../model";
 
 const OWNER = 7, BOT = 5, VIKTOR = 21, MEMBER = 22;
 function memory() {
@@ -372,4 +374,49 @@ test("the work waits for another person: one «Жду …» under the question, 
   await sweepOutcomes(s as never, BOT, () => tg, idle, now + 15 * day);
   await sweepOutcomes(s as never, BOT, () => tg, idle, now + 16 * day);
   assert.deepEqual(calls.map(c => c[1]), [WAITED_OUT]);
+});
+
+test("waiting is known before the line is posted: a lost answer or a refusal never turns into «Не вышло» or a second line", async () => {
+  const s = memory(), sent: string[] = []; let failure: Error | undefined;
+  s.put("group:policy:-1001:68", {threadId: "thr_group", botId: BOT});
+  const tg = (async (method: string, body: any) => {
+    if (failure) { const e = failure; failure = undefined; throw e; }
+    sent.push(`${method}:${body.text}`); return {message_id: 500 + sent.length};
+  }) as any;
+  const ask = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, "Спросить Петра?");
+  await acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver: async () => true},
+    {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 9, chat: {id: OWNER}}}});
+  sent.length = 0;
+  const wait = (who: string) => postWaiting(s as never, BOT, () => tg, openCardOfThread(s as never, BOT, "thr_group")!, who);
+  const sweep = () => sweepOutcomes(s as never, BOT, () => tg, async () => true, Date.now() + 3600_000);
+  failure = new TelegramFailure("telegram_403");             // refused for certain: said by the next try
+  await assert.rejects(wait("Петра")); await sweep();
+  assert.deepEqual(sent, []);
+  assert.equal((await wait("Петра")).posted, true);
+  failure = new TelegramFailure("telegram_network", 30, true);   // unknown: not repeated
+  await assert.rejects(wait("Анну"));
+  assert.equal((await wait("Анну")).posted, false); await sweep();
+  assert.deepEqual(sent, ["sendMessage:Жду Петра."]);
+  failure = new TelegramFailure("telegram_400");             // the line was deleted: a new one
+  await wait("Олю"); await wait("Игоря");
+  assert.deepEqual(sent.slice(1), ["sendMessage:Жду Олю.", "editMessageText:Жду Игоря."]);
+  // The conversation moved to another thread, by way of none: the outcome is given from there.
+  const home = {channel: "telegram", chat: -1001, topic: 68};
+  conversationMoved(s as never, home, "thr_group", null); conversationMoved(s as never, home, null, "thr_new");
+  assert.equal(openCardOfThread(s as never, BOT, "thr_new", ask.id)?.waiting?.who, "Игоря");
+  assert.equal(openCardOfThread(s as never, BOT, "thr_group"), undefined);
+});
+
+test("the words of an outcome are not guessed at, and it goes under a question with a fitting answer", async () => {
+  assert.deepEqual(parseOutcome(["--waiting", "ответа", "Петра", "--ask", "a1"]), {kind: "waiting", text: "ответа Петра", ask: "a1"});
+  assert.deepEqual(parseOutcome(["--ask=a1", "--done", "вместо --done пишу --failed"]), {kind: "done", text: "вместо --done пишу --failed", ask: "a1"});
+  for (const bad of [[], ["--done"], ["--done", "письмо ушло", "--waiting", "Петра"], ["--done", "да", "--ask"], ["--ask", "--done", "да"], ["готово"]])
+    assert.equal(parseOutcome(bad), undefined, bad.join(" "));
+  assert.deepEqual(["Жду: Петра.", "ждут решения Анны", "жду", "решения — жду"].map(waitedFor), ["Петра", "ждут решения Анны", "", "решения — жду"]);
+  const s = memory(), at = Date.now();
+  const card = (ask: string, answer: string, more = {}) => s.put(`ask:card:${BOT}:${ask}`, {ask, chat: OWNER, message: 9, answer, thread: "t", at, ...more});
+  card("yes", "да", {waiting: {who: "Петра", at}}); card("no", "нет", {at: at + 1});
+  assert.equal(openCardOfThread(s as never, BOT, "t", undefined, "done")?.ask, "yes");
+  assert.equal(openCardOfThread(s as never, BOT, "t", undefined, "next")?.ask, "no");
+  assert.match(answerOutcomeLine("да", "button", "a1"), /--done "что сделано" --ask a1/);
 });

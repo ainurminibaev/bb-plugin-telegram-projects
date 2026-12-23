@@ -27,7 +27,7 @@ import {rememberOwnSend,sameWords} from "./own-send";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
+import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -3419,14 +3419,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (argv[0]==="ask-outcome") {
         // С137: the outcome of the work the owner allowed (or refused) with a button, under his question.
-        const bot=botId(),kinds={"--done":"done","--failed":"failed","--next":"next","--waiting":"waiting"} as const;
-        const at=argv.indexOf("--ask"),askId=at>0?argv[at+1]:undefined,words=at>0?argv.filter((_,i)=>i!==at&&i!==at+1):argv;
-        const kind=kinds[words[1] as keyof typeof kinds],text=words.slice(2).join(" ").trim();
-        if (!kind || !text || at>0 && !askId) return {exitCode:2,stderr:"usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]"};
+        const bot=botId(),said=parseOutcome(argv.slice(1));
+        if (!said || said.kind==="waiting" && !waitedFor(said.text)) return {exitCode:2,stderr:OUTCOME_USAGE};
+        const {kind,text}=said;
         if (stateTransferBusy || !bot || !ctx.threadId) return {exitCode:1,stderr:"ask_outcome_unavailable"};
-        const card=openCardOfThread(store,bot,ctx.threadId,askId);
+        const card=openCardOfThread(store,bot,ctx.threadId,said.ask,kind);
         if (!card) return {exitCode:1,stderr:"no_answered_question: в этом разговоре нет вопроса, на который ответили кнопкой и ещё ждут итога. Ответь просившему как обычно."};
         if (kind==="next" && card.answer==="да") return {exitCode:2,stderr:"answer_was_yes: ответили «да» — итог --done или --failed"};
+        if (kind==="waiting" && card.answer==="нет") return {exitCode:2,stderr:"answer_was_no: ответили «нет», ждать нечего — скажи, что дальше: --next"};
         const tg=(chat:number)=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot);
         try {
           if (kind==="waiting") {
@@ -3434,7 +3434,7 @@ export default async function plugin(bb: BbPluginApi) {
             return {exitCode:0,stdout:JSON.stringify({[posted?"posted":"already"]:line,ask:card.ask,note:`Вопрос остаётся открытым. Дождёшься — итог туда же: ask-outcome --done "…" --ask ${card.ask}`})};
           }
           const line=await postOutcome(store,bot,tg,card,kind,text);
-          return {exitCode:0,stdout:JSON.stringify({posted:line,note:"Итог под вопросом. Человеку, который просил, ответь как обычно."})};
+          return {exitCode:0,stdout:JSON.stringify({posted:line,ask:card.ask,note:"Итог под вопросом. Человеку, который просил, ответь как обычно."})};
         } catch (error) { return {exitCode:1,stderr:"telegram_failed: "+String((error as Error).message).slice(0,200)}; }
       }
       if (argv[0]==="check-data-access") {

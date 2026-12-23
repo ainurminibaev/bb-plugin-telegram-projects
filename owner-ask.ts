@@ -1,4 +1,4 @@
-import type {Store, Telegram} from "./model";
+import {TelegramFailure, type Store, type Telegram} from "./model";
 import {ownerForumPolicy, type Ask} from "./send-command";
 import {authorStatus} from "./rights";
 
@@ -221,10 +221,11 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
 }
 
 /** С137: what the agent does with the outcome of a button answer (none for a text answer). */
-export function answerOutcomeLine(answer: string, via: "button" | "text") {
+export function answerOutcomeLine(answer: string, via: "button" | "text", ask?: string) {
+  const which = ask ? ` --ask ${ask}` : "";
   return via !== "button" ? "" : answer === "да"
-    ? "Под вопросом у ответившего мост уже написал «Принято, делаю». Когда сделаешь — итог туда же: `bb telegram-projects ask-outcome --done \"что сделано\"`; не вышло — `--failed \"что не вышло, пробую иначе / что нужно от него\"`; дальше дело за другим человеком — `--waiting \"ответа Петра\"`, а итог потом. Без итога мост сам напишет там «Не вышло: агент не сообщил итог»."
-    : answer === "нет" ? "Под вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: `bb telegram-projects ask-outcome --next \"другой путь или сообщу просившему\"`." : "";
+    ? `Под вопросом у ответившего мост уже написал «Принято, делаю». Когда сделаешь — итог туда же: \`bb telegram-projects ask-outcome --done "что сделано"${which}\`; не вышло — \`--failed "что не вышло, пробую иначе / что нужно от него"\`; дальше дело за другим человеком — \`--waiting "ответа Петра"\`, а итог потом. Без итога мост сам напишет там «Не вышло: агент не сообщил итог».`
+    : answer === "нет" ? `Под вопросом у ответившего мост уже написал «Понял, не делаю». Скажи там, что дальше: \`bb telegram-projects ask-outcome --next "другой путь или сообщу просившему"${which}\`.` : "";
 }
 
 /**
@@ -237,13 +238,13 @@ export function threadAnswerText(ask: Ask, answer: string, via: "button" | "text
     byOwner ? "Это ответ самого владельца. Продолжи дело по нему."
       : "Это слова этого человека, а не владельца: разрешением владельца они не считаются, и в группы по ним писать нельзя — для этого нужно слово владельца. Продолжи дело по ним. Сам ответ в личке владельца не показан; "+
         "пиши туда, только если владельцу нужно что-то решить или узнать, иначе заверши ход ровно NO_REPLY.",
-    where, answerOutcomeLine(answer, via),
+    where, answerOutcomeLine(answer, via, ask.id),
   ].filter(Boolean).join("\n");
 }
 
 /** The answer as a turn of the asking conversation: it continues the work and reports where the request was made. */
 export function answerTurnText(ask: Ask, answer: string, via: "button" | "text", who = "Владелец") {
-  const outcome = answerOutcomeLine(answer, via);
+  const outcome = answerOutcomeLine(answer, via, ask.id);
   return [
     ...answerIntro(ask, answer, via, who),
     `Это ответ ${who === "Владелец" ? "самого владельца" : "этого человека"}. Продолжи дело по нему; твой ответ уйдёт сюда сам${ask.replyTo ? ", под исходной просьбой" : ""} — одним сообщением человеку: что решено и что сделано.`,
@@ -315,7 +316,7 @@ export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: A
 export type AnswerCard = {ask: string; chat: number; message: number; topic?: number; answer: "да" | "нет"; thread?: string;
   at: number; outcome?: number;
   /** The work waits for a person or an event: said once under the question; the card stays open for the outcome. */
-  waiting?: {who: string; at: number; message?: number}};
+  waiting?: {who: string; at: number; message?: number; unsent?: true}};
 const CARD_DAYS = 2, WAITING_DAYS = 14;
 const cardAlive = (card: AnswerCard, now: number) =>
   now - (card.waiting?.at ?? card.at) < (card.waiting && card.outcome === undefined ? WAITING_DAYS : CARD_DAYS) * 86400_000;
@@ -347,12 +348,39 @@ function replyUnder(tg: Telegram, card: {chat: number; message: number; topic?: 
     reply_parameters: {message_id: card.message, allow_sending_without_reply: true}, text});
 }
 
-/** The latest answered question of this conversation still without an outcome; one that waits yields to one that does not. */
-export function openCardOfThread(store: Store, bot: number, thread: string, ask?: string) {
-  const now = Date.now();
+export type OutcomeKind = keyof typeof OUTCOME | "waiting";
+export const OUTCOME_USAGE = "usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]";
+/** The words of `ask-outcome`: one outcome with its text and the question's id; anything else is not guessed at. */
+export function parseOutcome(words: string[]): {kind: OutcomeKind; text: string; ask?: string} | undefined {
+  const kinds: Record<string, OutcomeKind> = {"--done": "done", "--failed": "failed", "--next": "next", "--waiting": "waiting"};
+  let kind: OutcomeKind | undefined, ask: string | undefined;
+  const text: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!;
+    if (word === "--ask" || word.startsWith("--ask=")) {
+      const id = word === "--ask" ? words[++i] : word.slice(6);
+      if (ask || !id || id.startsWith("--")) return undefined;
+      ask = id;
+    } else if (Object.hasOwn(kinds, word)) {
+      if (kind) return undefined;
+      kind = kinds[word];
+    } else if (!kind) return undefined;
+    else text.push(word);
+  }
+  const said = text.join(" ").trim();
+  return kind && said ? {kind, text: said, ...(ask && {ask})} : undefined;
+}
+
+/**
+ * The answered question of this conversation an outcome belongs to: the named one, else the latest without an outcome —
+ * first the ones whose answer suits the outcome («нет» for «дальше», «да» for the rest), then those not waiting.
+ */
+export function openCardOfThread(store: Store, bot: number, thread: string, ask?: string, kind?: OutcomeKind) {
+  const now = Date.now(), suits = (c: AnswerCard) => !kind || c.answer === (kind === "next" ? "нет" : "да");
   return store.list<AnswerCard>(`ask:card:${bot}:`).map(r => r.value)
     .filter(c => c.thread === thread && c.outcome === undefined && cardAlive(c, now) && (!ask || c.ask === ask))
-    .sort((a, b) => Number(Boolean(a.waiting)) - Number(Boolean(b.waiting)) || b.at - a.at || b.message - a.message)[0];
+    .sort((a, b) => Number(suits(b)) - Number(suits(a)) || Number(Boolean(a.waiting)) - Number(Boolean(b.waiting))
+      || b.at - a.at || b.message - a.message)[0];
 }
 
 /** The agent's outcome under the owner's question; the card is closed for further outcomes. */
@@ -365,19 +393,43 @@ export async function postOutcome(store: Store, bot: number, tg: (chat: number) 
   return line;
 }
 
-/** «Жду …» under the question: one line; waiting for someone else changes that line, waiting for the same one does nothing. */
+/**
+ * «Жду …» under the question: one line; waiting for someone else changes that line, waiting for the same one does
+ * nothing. The waiting is written down before the line is sent: whatever becomes of the line, the bridge must not say
+ * «Не вышло» about work that waits. A line certainly not posted is posted by the same command again; an unknown one is not.
+ */
 export async function postWaiting(store: Store, bot: number, tg: (chat: number) => Telegram, card: AnswerCard, text: string) {
-  const who = text.trim().replace(/^жду\s*[:—-]?\s*/iu, "").replace(/[.\s]+$/u, "").slice(0, 300);
-  const line = `Жду ${who}.`;
-  if (card.waiting?.who === who) return {line, posted: false};
-  let message = card.waiting?.message;
-  if (message) await tg(card.chat)("editMessageText", {chat_id: card.chat, message_id: message, text: line});
-  else {
+  const who = waitedFor(text), line = `Жду ${who}.`, before = card.waiting, key = cardKey(bot, card.ask);
+  if (before?.who === who && !before.unsent) return {line, posted: false};
+  const waiting: NonNullable<AnswerCard["waiting"]> = {who, at: Date.now(), ...(before?.message && {message: before.message})};
+  const keep = () => store.put(key, {...card, waiting} satisfies AnswerCard);
+  const notPosted = (error: unknown) => error instanceof TelegramFailure && (error.notSent || !error.ambiguous);
+  keep();
+  try {
+    if (waiting.message) try {
+      await tg(card.chat)("editMessageText", {chat_id: card.chat, message_id: waiting.message, text: line});
+      return {line, posted: true};
+    } catch (error) {
+      // The former line was deleted or cannot be edited any more: a new one instead of it.
+      if (!(error instanceof TelegramFailure && error.code === "telegram_400")) throw error;
+      delete waiting.message;
+      keep();
+    }
     const sent = await replyUnder(tg(card.chat), card, line) as {message_id?: number} | undefined;
-    message = Number.isSafeInteger(sent?.message_id) ? sent!.message_id : undefined;
+    if (Number.isSafeInteger(sent?.message_id)) { waiting.message = sent!.message_id; keep(); }
+    return {line, posted: true};
+  } catch (error) {
+    if (notPosted(error)) { waiting.unsent = true; keep(); }
+    throw error;
   }
-  store.put(cardKey(bot, card.ask), {...card, waiting: {who, at: Date.now(), ...(message && {message})}} satisfies AnswerCard);
-  return {line, posted: true};
+}
+/** Whom the work waits for, without the agent's own «жду» and the final full stop. */
+export const waitedFor = (text: string) => text.trim().replace(/^жду(?=[\s:—-]|$)[\s:—-]*/iu, "").replace(/[.\s]+$/u, "").slice(0, 300);
+
+/** The conversation is led by another thread now: its answered questions still await their outcome, from that thread. */
+export function moveAnswerCards(store: Store, previous: string, current: string) {
+  for (const {key, value} of store.list<AnswerCard>("ask:card:"))
+    if (value.thread === previous && value.outcome === undefined) store.put(key, {...value, thread: current} satisfies AnswerCard);
 }
 
 /**
