@@ -1,3 +1,6 @@
+import {setAccess} from "../rights";
+import {rememberOwnSend,sameWords} from "../own-send";
+import {PROMISE_NOTE_MARKER} from "../promise-labels";
 import {queueAnswerTurn} from "../owner-ask";
 import {rememberAsk} from "../send-command";
 import {mkdtemp, mkdir, rm, writeFile} from "node:fs/promises";
@@ -11,7 +14,7 @@ import {sendRefusal} from "../send-command";
 import {ReplyRoutes} from "../reply-routing";
 import assert from "node:assert/strict";
 import {acceptGroupUpdate} from "../ingress";
-import {bindGroupTopic,groupCliRestricted,processGroupInputs,sameWords,sentInTurnKey,tellCannotAnswer} from "../group-worker";
+import {bindGroupTopic,groupCliRestricted,processGroupInputs,sentInTurnKey,tellCannotAnswer} from "../group-worker";
 import {startAddedIntroduction} from "../group-result";
 import {TelegramFailure} from "../model";
 import {curatorsKey} from "../topic-mode";
@@ -936,6 +939,46 @@ test("0.9.77: a message the agent wrote before working on is interim — not the
  if (expected===null) assert.equal(sent.filter(t=>/Посчитаю/.test(t)).length,0,"the note between calls is not an answer");
  else assert.ok(sent.some(t=>t.includes(expected)),String(then));
  }
+});
+
+// The bridge's own note about promised answers joins a person's turn after another thread's message: the person's answer stays theirs.
+for (const privateChat of [false,true]) for (const [name,steps,expected] of [
+ ["the answer after the note",["joined","note","Ответ на вопрос"],["Ответ на вопрос"]],
+ ["the answer before the note, then NO_REPLY",["Ответ на вопрос","joined","note","NO_REPLY"],["Ответ на вопрос"]],
+ ["an interim word, work and NO_REPLY",["Сейчас посмотрю","joined","note","tool","NO_REPLY"],[]],
+ ["NO_REPLY with nothing joined",["Здесь отвечать нечего","NO_REPLY"],[]],
+ ["the same words already sent by command",["command:Ответ на вопрос","joined","note","Ответ на вопрос."],[]],
+] as const) test(`lost answer in ${privateChat ? "a person's private chat" : "a group"}: ${name}`,async()=>{
+ const rows=new Map<string,any>();
+ const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
+   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
+ const chat=privateChat ? 7 : -1001, topic=privateChat ? 0 : 3, owner=privateChat ? 9 : 7;
+ if (privateChat) {store.put("rights:install-kind","employee");setAccess(store as any,5,[{id:7,name:"Fixture"}]);}
+ bindGroupTopic(store as any,{chatId:chat,topicId:topic,threadId:"t",botId:5,botUsername:"bot",ownerId:owner,acceptAfterSecond:0,
+   requireMention:false,ownerOnly:!privateChat,revision:"rev",...(privateChat && {privateChat:true})} as any,"group-project");
+ assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,date:Math.floor(Date.now()/1000)+5,chat:privateChat ? {type:"private",id:7} : {type:"supergroup",id:-1001},from:{id:7},
+   ...(!privateChat && {is_topic_message:true,message_thread_id:3}),text:"как править?"}},owner,5));
+ const events:any[]=[];
+ const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>{
+   const found=events.filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) && (!q.types || q.types.includes(e.type))); return q.order==="desc" ? found.reverse() : found; }},
+ send:async(q:any)=>{
+   const event=(type:string,data:any,scope:any={kind:"turn",turnId:"g"})=>events.push({type,data,seq:events.length+1,scope,createdAt:Date.now()});
+   const joins=(requestId:string,data:any)=>{event("client/turn/requested",{requestId,...data},{kind:"thread"});event("turn/input/accepted",{clientRequestId:requestId});};
+   joins("g",{originPluginId:"telegram-projects",initiator:"user",input:q.input});
+   for (const step of steps) {
+     if (step==="joined") joins("agent",{initiator:"agent",senderThreadId:"other",input:[{type:"text",text:"от другого треда"}]});
+     else if (step==="note") joins("note",{originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:PROMISE_NOTE_MARKER+"\nНедавние обращения"}]});
+     else if (step==="tool") event("item/started",{item:{type:"commandExecution",command:"true"}});
+     else if (step.startsWith("command:")) rememberOwnSend(store as any,"t",{chat,topic},step.slice(8),Date.now()+1000);
+     else event("item/completed",{item:{type:"agentMessage",text:step}});
+   }
+   event("turn/completed",{status:"completed"});
+ }}};
+ const sent:any[]=[];
+ const tick=()=>processGroupInputs(store as any,sdk as any,owner,5,()=>async <T>(m:string,p:any)=>{if(m==="sendMessage" && !/^⏳/.test(p.text))sent.push(p);return {message_id:sent.length+20,chat:{id:p.chat_id},text:p.text} as T},new AbortController().signal);
+ for (let i=0;i<4;i++) await tick();
+ assert.deepEqual(sent.map(p=>p.text),[...expected]);
+ if (expected.length) assert.equal(sent[0].reply_parameters?.message_id,10);
 });
 
 test("0.9.67: an interim message the agent sent («взял») never hides the turn's real result; a failed turn says so",async()=>{

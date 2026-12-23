@@ -1,3 +1,4 @@
+import {PROMISE_NOTE_MARKER} from "./promise-labels";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./model";
@@ -380,7 +381,13 @@ export class ReplyRoutes {
       return true;
     }
     const token = this.markerId(data.input ?? []);
-    if (!token) return false;
+    if (!token) {
+      // The bridge's own note about promised answers joins a running turn; it is nobody's task and must not take the
+      // turn's answer away from the person who asked.
+      if (data.input?.some(part => part.type === "text" && part.text?.startsWith(PROMISE_NOTE_MARKER)))
+        this.unroutedNotice(threadId, data.requestId);
+      return false;
+    }
     const ingress = this.store.get<{threadId: string; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string}>("reply:ingress:" + token);
     if (!ingress || ingress.threadId !== threadId ||
         (ingress.requestId && ingress.requestId !== data.requestId)) return false;
@@ -539,6 +546,12 @@ export class ReplyRoutes {
     if (!turn || turn.ambiguous || !turn.requestIds.length) return undefined;
     const route = this.store.get<ReplyRoute>(this.requestKey(threadId, turn.requestIds[0]));
     return this.cancelled(route) ? route : undefined;
+  }
+  /** The person's message that began a turn which lost its address: its last message goes nowhere. */
+  lostTask(threadId: string, turnId: string) {
+    const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId));
+    const route = turn?.ambiguous ? this.store.get<ReplyRoute>(this.requestKey(threadId, turn.requestIds[0])) : undefined;
+    return route?.kind === "telegram" && route.messageId && !this.cancelled(route) ? route : undefined;
   }
   destination(threadId: string, turnId: string): ReplyRoute | undefined {
     const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId));

@@ -8,6 +8,7 @@ import {isolatedFile,localFileInput,maxEncodedImages,maxGroupAttachments,readSav
 import {awaitProjectProposal} from "./owner-selection";
 import {answerOfUpdate} from "./owner-ask";
 import {NO_REPLY} from "./group-result";
+import {ownSends,sameWords} from "./own-send";
 import {sourcesVisible} from "./source-access";
 import {randomUUID} from "node:crypto";
 import {statSync} from "node:fs";
@@ -20,7 +21,7 @@ import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedArtifactKind,routedCaption} from "./routed-message";
 import {ReplyRoutes, routeMarker, busyAnswerText, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
-import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promiseWatchKey, recordPromiseLabel, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
+import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promisedWords, promiseWatchKey, recordPromiseLabel, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
 import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
@@ -68,7 +69,6 @@ export function nextSyntheticId(store:Store) {
 
 export const sentInTurnKey=(threadId:string)=>"group:sent-in-turn:"+threadId;
 /** Text compared by its words only, so formatting and spacing do not make a repeat look new. */
-export const sameWords=(text:string)=>text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
 /**
  * С50: slow work (a voice transcription, a file download) started once per key and taken when ready. Returns
  * undefined while it still runs, so the worker goes on with the other chats instead of waiting.
@@ -132,6 +132,8 @@ type Job = {
   replyTo?:number;
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
+  /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
+  joined?:true;
   /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
   turnEndedAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
@@ -1029,7 +1031,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (e.type==="client/turn/requested") routes.requested(r.threadId,e.data);
         if (e.scope.kind==="turn") {
           const turn=e.scope.turnId;
-          if (e.type==="turn/input/accepted") await acceptRequest(r.threadId,turn,e.data.clientRequestId,e.seq);
+          if (e.type==="turn/input/accepted") {
+            await acceptRequest(r.threadId,turn,e.data.clientRequestId,e.seq);
+            if (job.turnId===turn && job.answer!==undefined && !job.interim) job.joined=true;
+          }
           const label=job.busyLabel;
           if (job.retryAfterPlugin) {
             if (label && routes.sameTask(routes.busyAnswer(r.threadId,turn,label),dest)) {
@@ -1095,8 +1100,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // blocks only leaves the answer as it was.
               const own=label ? busyAnswerText(text,label) : undefined;
               const mine=own ?? (rest===text ? text : stripTelegramMarkers(rest).trim() ? rest : undefined);
-              if (job.interim) {delete job.answer; delete job.interim;}
-              if (mine) {job.turnId=turn; job.answer=mine;}
+              if (job.interim) {delete job.answer; delete job.interim; delete job.joined;}
+              const silent=(answer:string|undefined)=>[NO_REPLY,""].includes(stripTelegramMarkers(answer ?? "").trim());
+              if (mine && !(job.joined && silent(mine) && !silent(job.answer))) {job.turnId=turn; job.answer=mine; delete job.joined;}
             }
             if (e.type==="turn/completed") {
               const wrote=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(r.threadId));
@@ -1110,7 +1116,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=(job.submittedAt ?? 0));
               // A deferred task the bridge started itself (no person waiting): any send here in it is the answer.
               // The owner's answer to a group's question is a person's turn: only an exact repeat is skipped.
-              const repeated=here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final));
+              const repeated=(here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final))) ||
+                (!!final && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},job.submittedAt).includes(final) ||
+                  sameWords(promisedWords(store,r.threadId,r) ?? "")===final));
               if (e.data.status!=="completed") {job.answer="Не получилось сделать — повторите или уточните, пожалуйста."; job.stage="failed";}
               else if (repeated) job.answer=NO_REPLY;
               // С79: no service line; the reaction stays. Silence only when the agent gave this message nothing: its

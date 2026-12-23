@@ -1,3 +1,5 @@
+import {rememberOwnSend} from "../own-send";
+import {recordPromiseLabel} from "../promise-labels";
 import {createHash} from "node:crypto";
 import { formerThreads } from "../conversation-address";
 import {bindGroupTopic} from "../group-worker";
@@ -3969,5 +3971,63 @@ for (const [name, final, expectA, expectB] of [
     }
     if (expectA) assert.equal(texts.filter(t => t === expectA).length, 1, "the turn's own answer goes once");
     else assert.ok(!texts.some(t => t.includes("ответ A")), "A stays silent");
+  } finally { f.cleanup(); }
+});
+
+// The note about promised answers (server.ts, steerPromiseNote) joins a turn when another thread writes into it.
+// That turn was asked by a person: its answer must still reach the person, once.
+const LOST = "Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз.";
+for (const [name, steps, expected] of [
+  ["the final answer after the note", ["joined", "note", "Ответ на вопрос"], ["Ответ на вопрос"]],
+  ["an answer written before the note, then NO_REPLY to the thread's message", ["Ответ на вопрос", "joined", "note", "NO_REPLY"], ["Ответ на вопрос"]],
+  ["a later answer replaces the earlier one", ["Ответ на вопрос", "joined", "Полный ответ"], ["Полный ответ"]],
+  ["a word between steps, then work and NO_REPLY stays silent", ["Сейчас посмотрю", "tool", "joined", "note", "NO_REPLY"], []],
+  ["a word, a joined message, then work and NO_REPLY stays silent", ["Сейчас посмотрю", "joined", "note", "tool", "NO_REPLY"], []],
+  ["NO_REPLY with nothing joined is the agent's own silence", ["Здесь отвечать нечего", "NO_REPLY"], []],
+  ["the same words sent by command are not sent again", ["command:Ответ на вопрос", "joined", "note", "**Ответ** на вопрос."], []],
+  ["other words after a command still go", ["command:Файл отправил", "joined", "note", "Ответ на вопрос"], ["Ответ на вопрос"]],
+  ["the same words given as a promised answer go once", ["joined", "note", "[telegram-answer:LABEL]\nОтвет на вопрос\n[/telegram-answer]", "Ответ на вопрос"], ["Ответ на вопрос"]],
+  ["a promised answer and NO_REPLY go once", ["joined", "note", "[telegram-answer:LABEL]\nОтвет на вопрос\n[/telegram-answer]", "NO_REPLY"], ["Ответ на вопрос"]],
+  ["an unknown input took the address: the failure is said under the question", ["Ответ на вопрос", "unknown", "NO_REPLY"], [LOST]],
+  ["an unknown input, the answer written after it", ["unknown", "Ответ на вопрос"], [LOST]],
+  ["an unknown input, but the answer went by command", ["command:Ответ на вопрос", "unknown", "Готово"], []],
+  ["an unknown input, but the answer went as a promised one", ["unknown", "[telegram-answer:LABEL]\nОтвет на вопрос\n[/telegram-answer]", "Готово"], ["Ответ на вопрос"]],
+  ["an unknown input and a silent turn", ["unknown", "NO_REPLY"], []],
+] as const) test(`lost answer: ${name}`, async () => {
+  const f = fixture();
+  try {
+    f.store.put("chat:binding:0", {topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"lost",ready:true,cursor:0});
+    const question = f.input("Как править?", 0);
+    await f.bridge.handle(question);
+    const dispatch = f.calls.filter(c => c[0] === "send").at(-1)?.[1];
+    const label = recordPromiseLabel(f.store, {threadId:"thr_one",chatId:question.chatId,topicId:0,messageId:question.messageId,updateId:question.updateId,
+      botId:0,ownerId:question.chatId,excerpt:"Как править?",afterSeq:0,kind:"owner"});
+    const scope = {kind:"turn",turnId:"asked"};
+    let seq = 0;
+    const events: any[] = [];
+    const push = (event: object) => events.push({seq:++seq, ...event});
+    const joins = (requestId: string, data: object) => {
+      push({type:"client/turn/requested",scope:{kind:"thread"},data:{requestId,...data}});
+      push({type:"turn/input/accepted",scope,data:{clientRequestId:requestId}});
+    };
+    joins("q", {originPluginId:"telegram-projects",initiator:"user",input:dispatch.input});
+    push({type:"turn/started",scope,data:{}});
+    f.setEvents(events); await f.bridge.observe();
+    for (const step of steps) {
+      if (step === "joined") joins("agent", {initiator:"agent",senderThreadId:"thr_other",input:[{type:"text",text:"от другого треда"}]});
+      else if (step === "note") joins("note", {originPluginId:"telegram-projects",initiator:"user",target:{kind:"steer",expectedTurnId:"asked"},
+        input:[{type:"text",visibility:"agent-only",text:"[bb-telegram-promise-note]\nНедавние обращения…"}]});
+      else if (step === "unknown") joins("odd", {originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:"что-то ещё"}]});
+      else if (step === "tool") push({type:"item/started",scope,data:{item:{type:"commandExecution",id:"c1",command:"true"}}});
+      else if (step.startsWith("command:")) rememberOwnSend(f.store, "thr_one", {chat:question.chatId,topic:0}, step.slice(8), Date.now() + 1);
+      else push({type:"item/completed",scope,data:{item:{type:"agentMessage",text:step.replace("LABEL", label)}}});
+    }
+    push({type:"turn/completed",scope,data:{status:"completed"}});
+    f.setEvents(events);
+    await f.bridge.observe(); await f.bridge.flush(); await f.bridge.observe(); await f.bridge.flush();
+    const sent = f.sent.filter(m => m.method === "sendMessage" && !m.text?.startsWith("⏳"));
+    assert.deepEqual(sent.map(m => m.text), [...expected]);
+    if (expected.length) assert.equal(sent[0].reply_parameters?.message_id, question.messageId);
+    assert.equal(f.store.list("chat:candidate").length, 0, "nothing left behind");
   } finally { f.cleanup(); }
 });

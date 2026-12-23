@@ -1,6 +1,7 @@
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
-import { markPromiseDelivered, normalizePromiseWords, recordPromiseLabel, resolvePromiseLabel } from "./promise-labels";
+import { ownSends, sameWords } from "./own-send";
+import { markPromiseDelivered, normalizePromiseWords, promisedWords, recordPromiseLabel, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
@@ -3100,6 +3101,27 @@ export class ChatBridge {
     return !!wrote && wrote.chat === route.chatId && wrote.topic === (route.topicId ?? 0) &&
       (wrote.sent ?? []).some(x => x.at >= (typeof since === "number" ? since : 0));
   }
+  /**
+   * A turn begun by a person's message lost its address (something the bridge does not know joined it): the answer goes
+   * nowhere. The person is told so once, unless this message has been answered some other way.
+   */
+  private lostAnswer(b: Binding, turnId: string, event: {type: string; seq: number; data: any}, ownText?: string) {
+    const route = b.threadId ? this.routes.lostTask(b.threadId, turnId) : undefined;
+    if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
+    const key = "chat:candidate:" + b.revision + ":" + turnId;
+    if (event.type === "item/completed" && event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
+      const text = ownText ?? event.data.item.text;
+      if (hasAssistantReply(text)) this.s.put(key, text);
+    }
+    if (event.type !== "turn/completed") return;
+    const written = this.s.get<string>(key);
+    for (const name of ["", "-time", "-interim", "-joined"]) this.s.del("chat:candidate" + name + ":" + b.revision + ":" + turnId);
+    if (event.data.status !== "completed" || !written || !hasAssistantReply(written)) return;
+    if (ownSends(this.s, b.threadId!, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).length || promisedWords(this.s, b.threadId!, route) ||
+        this.s.list<Outbox>("chat:out:event:" + b.revision + ":").some(({value}) => value.taskRoute?.kind === "telegram" && value.taskRoute.messageId === route.messageId)) return;
+    this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined,
+      "lost:" + b.revision + ":" + event.seq, false, undefined, route);
+  }
   private recoverNativeBusy(b: Binding, turnId: string, completedSeq: number) {
     if (!this.nativeBusyBinding(b)) return;
     for (const {key,value:source} of this.nativeBusySources(b,turnId)) {
@@ -3218,6 +3240,9 @@ export class ChatBridge {
           if (event.type === "turn/input/accepted" && event.scope.kind === "turn") {
             this.routes.accept(b.threadId, event.scope.turnId, event.data.clientRequestId);
             this.nativeBusyAccepted(b,event.data.clientRequestId,event.scope.turnId,event.seq);
+            const written = b.revision + ":" + event.scope.turnId;
+            if (this.s.get("chat:candidate:" + written) !== undefined && !this.s.get("chat:candidate-interim:" + written))
+              this.s.put("chat:candidate-joined:" + written, true);
             if (this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId)) {
               // When the notice was taken into the turn: a send by command after it belongs to this turn.
               if (!this.s.get("reply:notification-turn:" + b.threadId + ":" + event.scope.turnId))
@@ -3252,6 +3277,7 @@ export class ChatBridge {
             const interimKey = "chat:candidate-interim:" + b.revision + ":" + event.scope.turnId;
             if (this.s.get(interimKey)) {
               this.s.del("chat:candidate:" + b.revision + ":" + event.scope.turnId);
+              this.s.del("chat:candidate-joined:" + b.revision + ":" + event.scope.turnId);
               this.s.del(interimKey);
             }
             // Answers to messages that joined the turn and promised answers come in blocks, alone or in one message
@@ -3301,6 +3327,7 @@ export class ChatBridge {
             }
           }
           if (event.scope.kind !== "turn" || !this.canDeliver(b, event.scope.turnId)) {
+            if (event.scope.kind === "turn") this.lostAnswer(b, event.scope.turnId, event, ownText);
             if (event.type === "turn/completed" && event.scope.kind === "turn" && event.data.status === "completed")
               this.recoverNativeBusy(b,event.scope.turnId,event.seq);
             // The stop button cancels the request's route, so the run is no longer «ours» to answer;
@@ -3366,7 +3393,12 @@ export class ChatBridge {
             const text = ownText ?? event.data.item.text;
             b.activity = hasAssistantReply(text) ? cleanAssistantText(splitChildResultClaims(text).body).slice(0, 600) : undefined;
             const candidate = b.revision + ":" + event.scope.turnId;
-            this.s.atomic(() => {
+            // «NO_REPLY» to what joined the turn later does not take back an answer already written in it. A word between
+            // steps is not such an answer: work after it has removed it above (candidate-interim).
+            const written = !hasAssistantReply(text) && this.s.get("chat:candidate-joined:" + candidate)
+              ? this.s.get<string>("chat:candidate:" + candidate) : undefined;
+            if (!written || !hasAssistantReply(written)) this.s.atomic(() => {
+              this.s.del("chat:candidate-joined:" + candidate);
               this.s.put("chat:candidate:" + candidate, text);
               if (event.createdAt !== undefined)
                 this.s.put("chat:candidate-time:" + candidate, event.createdAt);
@@ -3397,7 +3429,11 @@ export class ChatBridge {
               const outboxKey = "chat:out:" + id;
               // A turn started by a subthread's completion, not by a person: if the conversation already wrote here by
               // command in it, its final (a report about that send) does not go — the command's message is the delivery.
-              if (this.noticeTurnSentHere(b.threadId, turnId, route)) {
+              // The same words already went to this chat in this turn, by command or as a promised answer: not a second time.
+              const words = sameWords(cleanAssistantText(body));
+              const given = !!words && route.chatId === this.d.owner() && (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
+                sameWords(promisedWords(this.s, b.threadId, route) ?? "") === words);
+              if (given || this.noticeTurnSentHere(b.threadId, turnId, route)) {
                 this.s.atomic(() => {
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});
                   this.routes.finalDelivered(outboxKey);
@@ -3413,6 +3449,7 @@ export class ChatBridge {
             this.s.del(k);
             this.s.del(timeKey);
             this.s.del("chat:candidate-interim:" + candidate);
+            this.s.del("chat:candidate-joined:" + candidate);
             this.recoverNativeBusy(b,event.scope.turnId,event.seq);
           }
           // A stopped run: a short line in a person's words (С79), under the request when it is known.

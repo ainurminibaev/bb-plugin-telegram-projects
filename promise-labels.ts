@@ -148,7 +148,14 @@ export function markPromiseDelivered(store: Store, threadId: string, label: stri
   store.put(key, { ...entry, lastDeliveredWords: normalizePromiseWords(body) });
 }
 
-export function formatRecentLabelsNote(labels: readonly PromiseLabel[]): string {
+/** The words already delivered as a promised answer to this message, if any. */
+export function promisedWords(store: Store, threadId: string, message: { chatId: number; messageId?: number }) {
+  return store.list<PromiseLabel>(promiseLabelPrefix(threadId)).map(r => r.value)
+    .find(l => l?.lastDeliveredWords && l.chatId === message.chatId && l.messageId === message.messageId)?.lastDeliveredWords;
+}
+
+/** turn — who began the turn the note joins: its last message goes to the chat or it does not. */
+export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: "telegram" | "other"): string {
   if (!labels.length) return "";
   const lines = labels.slice(0, MAX_RECENT_LABELS).map(l => {
     const who = l.senderName ? ` от ${l.senderName}` : "";
@@ -157,7 +164,10 @@ export function formatRecentLabelsNote(labels: readonly PromiseLabel[]): string 
   });
   return [
     PROMISE_NOTE_MARKER,
-    "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уходит. " +
+    (turn === "telegram" ? "Этот ход начат сообщением из Telegram: его обычный итог, как всегда, уйдёт ответом на это сообщение, без метки. " +
+        "Метки ниже — для ответа на другое недавнее обращение. "
+      : turn === "other" ? "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уходит. "
+      : "Если этот ход начат сообщением из Telegram, его обычный итог уйдёт ответом на это сообщение, без метки; если нет — в чат не уйдёт. ") +
       "Если нужно доставить обещанный ответ человеку по недавнему обращению (действует 24 ч), напиши отдельное сообщение строго в формате:\n" +
       "[telegram-answer:<метка>]\n<текст ответа>\n[/telegram-answer]\n" +
       "Недавние обращения людей в этом чате:",

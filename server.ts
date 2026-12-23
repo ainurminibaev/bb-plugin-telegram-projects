@@ -22,7 +22,8 @@ import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} fro
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,sendRefusal,sendTargets,curatorTarget,conversationMayAttach,childMadeFile} from "./send-command";
 import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
-import {editedInTurnKey,sameWords,sentInTurnKey} from "./group-worker";
+import {editedInTurnKey,sentInTurnKey} from "./group-worker";
+import {rememberOwnSend,sameWords} from "./own-send";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
@@ -728,7 +729,7 @@ export default async function plugin(bb: BbPluginApi) {
   const isPromiseNoteInput = (ctx: Parameters<typeof handoffDispatch>[1]) =>
     ctx.originPluginId === "telegram-projects" &&
     ctx.input.blocks.some(b => b.type === "text" && typeof b.text === "string" && b.text.startsWith(PROMISE_NOTE_MARKER));
-  const steerPromiseNote = (threadId: string, note: string) => {
+  const steerPromiseNote = (threadId: string, note: (turn?: "telegram" | "other") => string) => {
     const now = Date.now();
     if (now - (promiseNoteSteered.get(threadId) ?? 0) < 3000) return;
     promiseNoteSteered.set(threadId, now);
@@ -740,9 +741,12 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           const t = await bb.sdk.threads.get({threadId, signal: lifetime.signal}) as {status?: string};
           if (t.status !== "active") continue;
+          const request = await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal)
+            .then(turn => turn && startingRequest(bb.sdk.threads.events, threadId, turn, lifetime.signal)).catch(() => undefined);
           await bb.sdk.threads.send({
             threadId, mode: "steer",
-            input: [{type: "text", visibility: "agent-only", text: note, mentions: []}],
+            input: [{type: "text", visibility: "agent-only", mentions: [],
+              text: note(request && (request.originPluginId === "telegram-projects" ? "telegram" : "other"))}],
           });
           return;
         } catch { /* thread idle or rejected start-turn; never start a new turn */ }
@@ -769,8 +773,7 @@ export default async function plugin(bb: BbPluginApi) {
       } satisfies PromiseWatch);
       wake?.();
     }
-    const note = formatRecentLabelsNote(labels);
-    if (note) steerPromiseNote(threadId, note);
+    steerPromiseNote(threadId, turn => formatRecentLabelsNote(labels, turn));
   };
   bb.experimental_hooks.on("message.dispatch", async ctx => {
     if (isPromiseNoteInput(ctx)) {
@@ -3749,7 +3752,8 @@ export default async function plugin(bb: BbPluginApi) {
             const same=prev && prev.chat===target.chat && prev.topic===target.topic;
             store.put(sentInTurnKey(ctx.threadId),{chat:target.chat,topic:target.topic,at:Date.now(),
               sent:[...(same ? (prev.sent ?? []).filter(x=>Date.now()-x.at<6*3600_000) : []),{t:sameWords(text),at:Date.now()}].slice(-10)});
-          }
+          } else if (!ask && text?.trim() && (caller?.kind==="person" ? caller.subject===target.chat : caller?.kind==="owner" && target.chat===owner))
+            rememberOwnSend(store,ctx.threadId,target,text);
           const incomplete=mismatches.some(m=>m.incomplete);
           const note=mismatches.length ? mismatches.map(m=>m.note).join(". ")+". Не повторяй отправку автоматически."
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
