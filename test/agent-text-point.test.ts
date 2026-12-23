@@ -8,6 +8,7 @@ import {agentText} from "../outbound-message";
 // conversion itself — every such file is named here with the reason. A new file that sends directly must be added
 // here on purpose, after a look at where its text comes from.
 const ALLOWED: Record<string, string> = {
+  "archived-thread.ts": "the bridge's own line to the owner: a chat's conversation is deleted or stays in the archive",
   "outbound-message.ts": "the conversion itself (agentText, sendFormattedText, sendFormattedFile, captions, edits)",
   "chat.ts": "the owner's chat: renders through renderTelegramParts, falls back to plainFromHtml; its own service lines",
   "group-worker.ts": "group answers: parts of renderTelegramParts, captions through formattedCaption, plainFromHtml fallback",

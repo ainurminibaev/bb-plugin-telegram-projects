@@ -85,8 +85,8 @@ export const english: Record<string, string> = {
     "”. For a separate conversation, create a Telegram topic and use /project there.",
   "Не получилось передать ваше сообщение — повторите его, пожалуйста.":
     "I couldn't pass your message on — please send it again.",
-  "Разговор BB, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз.":
-    "The BB conversation this chat was linked to has been deleted, so your message was not passed on. Choose “New chat” or “Chats” and send it again.",
+  "Разговор, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз.":
+    "The conversation this chat was linked to has been deleted, so your message was not passed on. Choose “New chat” or “Chats” and send it again.",
   "Сейчас не могу ответить: меня ещё не до конца настроили. Я уже сообщил тем, кто меня настраивает.":
     "I can't answer right now: my setup isn't finished yet. I've already told the people who set me up.",
   "Сначала привяжи эту тему командой /project. В теме SMS сообщения не отправляются агенту.":

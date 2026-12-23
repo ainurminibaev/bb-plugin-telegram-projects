@@ -1373,7 +1373,7 @@ export class ChatBridge {
       return true;
     } catch (e) {
       if (!threadMissing(e) && (e as Error)?.message !== "thread_archived") throw e;
-      this.enqueue(input.topicId, this.tr("Разговор BB, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз."),
+      this.enqueue(input.topicId, this.tr("Разговор, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз."),
         undefined, "gone:" + input.updateId);
       return false;
     }

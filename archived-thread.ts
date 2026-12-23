@@ -42,8 +42,8 @@ export async function tellThreadUnavailable(store: Store, bot: number, owner: nu
   const place = r.chatId > 0 ? `личном чате${r.senderName ? " с " + r.senderName : ""}` : `«${title ?? r.chatId}»`;
   const from = r.senderName ? " от " + r.senderName : "";
   const text = why === "gone"
-    ? `Не могу ответить в ${place}: разговор BB, к которому привязан чат, удалён. Сообщение${from} осталось без ответа. Подключите чат к другому разговору.`
-    : `Пока не могу ответить в ${place}: разговор BB, к которому привязан чат, в архиве и не возвращается. Сообщение${from} ждёт. Верните разговор из архива, и я отвечу.`;
+    ? `Не могу ответить в ${place}: разговор, к которому привязан чат, удалён. Сообщение${from} осталось без ответа. Подключите чат к другому разговору.`
+    : `Пока не могу ответить в ${place}: разговор, к которому привязан чат, в архиве и не возвращается. Сообщение${from} ждёт. Верните разговор из архива, и я отвечу.`;
   try { await transport(owner)("sendMessage", { chat_id: owner, text }); store.put(key, why); } catch { /* said with the next message */ }
 }
 
