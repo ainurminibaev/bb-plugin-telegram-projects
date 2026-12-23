@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { telegram } from "../adapters";
 import { TelegramFailure } from "../model";
-import { authorOfTurn, deleteRefusal, turnAuthorKey, turnMixedKey, turnStartedByMessage } from "../delete-command";
+import { authorOfTurn, deleteRefusal, turnAuthorKey, turnMixedKey, turnParticipantsKey, turnPeople, turnStartedByMessage } from "../delete-command";
 import { ReplyRoutes } from "../reply-routing";
 import { missingRightRefusal } from "../forum-commands";
 
@@ -55,10 +55,10 @@ test("С80: the owner's word lives only in a turn his Telegram message started",
   assert.equal(authorOfTurn(store, "t", "turn2"), undefined, "a task from BB after the owner's message does not inherit his word");
   assert.equal(authorOfTurn(store, "t", undefined), undefined);
   // 0.9.77 review: a guest's turn runs, the owner writes in the same chat and his message joins it — the turn stays the guest's.
-  routes.record("t", "guest", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 2 });
+  routes.record("t", "guest", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 2, messageId: 12 } as any);
   routes.accept("t", "turn3", "guest");
   store.put(turnAuthorKey("t", 2), 555);
-  routes.record("t", "owner-busy", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 3 });
+  routes.record("t", "owner-busy", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 3, messageId: 13 } as any);
   store.put(turnAuthorKey("t", 3), OWNER);
   routes.accept("t", "turn3", "owner-busy");
   assert.notEqual(authorOfTurn(store, "t", "turn3"), OWNER, "the owner's message joining a guest's turn lends it no word");
@@ -72,4 +72,17 @@ test("С80: the owner's word lives only in a turn his Telegram message started",
   assert.equal(turnStartedByMessage(store, "t", "turn4"), false);
   assert.equal(turnStartedByMessage(store, "t", "turn1"), true);
   assert.equal(turnStartedByMessage(store, "t", "turn2"), false, "a turn from BB");
+  // Everyone whose words are in the turn, however it began.
+  assert.deepEqual(turnPeople(store, "t", "turn1"), [OWNER, 555], "a guest joined the owner's turn");
+  assert.deepEqual(turnPeople(store, "t", "turn2"), [], "a schedule or a subthread's outcome");
+  store.put(turnParticipantsKey("t", "turn2"), [555, 556]);
+  assert.deepEqual(turnPeople(store, "t", "turn2"), [555, 556], "people who wrote into it are named");
+  assert.deepEqual(turnPeople(store, "t", "turn4", OWNER), [OWNER], "an answer to the conversation's question");
+  routes.markForwardedTurn("t", "turn3");
+  assert.equal(turnStartedByMessage(store, "t", "turn3"), false);
+  assert.deepEqual(turnPeople(store, "t", "turn3"), [555, OWNER], "two mixed messages, one forwarded: both senders are named");
+  routes.record("t", "unrecorded", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 9 });
+  routes.accept("t", "turn5", "unrecorded");
+  assert.equal(turnPeople(store, "t", "turn5"), undefined, "a person's message without a recorded author");
+  assert.equal(turnPeople(store, "t", "turn4"), undefined, "a deferred task: whose words it carries is not recorded");
 });

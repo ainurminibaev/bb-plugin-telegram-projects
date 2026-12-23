@@ -13,7 +13,7 @@ import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy
 import {handleDelegatedForumCommand} from "./forum-delegation";
 import {applyForumTopicChange,handleOwnerForumCommand,missingRightRefusal} from "./forum-commands";
 import {ReplyRoutes} from "./reply-routing";
-import {sendParticipants,authorOfTurn,starterOfTurn,turnStartedByMessage,turnMixedKey,turnParticipantsKey,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
+import {sendParticipants,turnPeople,authorOfTurn,starterOfTurn,turnStartedByMessage,turnMixedKey,turnParticipantsKey,deleteLog,deleteRefusal,ownMessageChat} from "./delete-command";
 import {placeOf,turnAuthorOf} from "./turn-author";
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
@@ -2479,7 +2479,26 @@ export default async function plugin(bb: BbPluginApi) {
       input:z.object({threadId:z.string().min(1)}).strict(),
       output:z.object({by:z.number(),role:z.enum(["owner","access","member"]),place:z.string()}).nullable(),
     },
+    // Who may have a case closed: everyone whose words are in the turn. Null — cannot be told now; a subthread is no conversation.
+    turnPeople: {
+      input:z.object({threadId:z.string().min(1)}).strict(),
+      output:z.object({conversation:z.boolean(),people:z.array(z.number()),owner:z.boolean()}).nullable(),
+    },
   }), {
+    turnPeople: async ({threadId},ctx) => {
+      if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
+        throw Error("personal_assistant_plugin_required");
+      const owner=ownerId(),bot=botId();
+      if (stateTransferBusy || !owner || !bot) return null;
+      const caller=conversationOfThread(store,threadId);
+      if (!caller) return {conversation:false,people:[],owner:false};
+      const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
+      if (!started) return null;
+      const answer=turnStartedByMessage(store,threadId,started.id) ? undefined : await answerOfTurn(threadId,started);
+      const people=turnPeople(store,threadId,started.id,answer?.by,caller.kind==="owner" ? owner : undefined);
+      if (!people || ownerId()!==owner || botId()!==bot || stateTransferBusy) return null;
+      return {conversation:true,people,owner:people.includes(owner)};
+    },
     turnAuthor: async ({threadId},ctx) => {
       if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
         throw Error("personal_assistant_plugin_required");
