@@ -4058,3 +4058,27 @@ for (const [name, steps, expected] of [
     assert.equal(f.store.list("chat:candidate").length, 0, "nothing left behind");
   } finally { f.cleanup(); }
 });
+
+test("the owner's message to an archived conversation returns it and reaches the agent; a deleted one is named, not lost silently", async () => {
+  const f = fixture();
+  try {
+    f.store.put("chat:binding:100", {topicId: 100, projectId: "proj_one", threadId: "thr_one", revision: "r", ready: false, cursor: 0});
+    let state: any = {archivedAt: 1};
+    const read = f.sdk.threads.get;
+    f.sdk.threads.get = async (a: any) => ({...await read(a), ...state});
+    f.sdk.threads.unarchive = async (a: any) => { f.calls.push(["unarchive", a.threadId]); state = {}; };
+    await f.bridge.handle(f.input("Продолжим"));
+    assert.deepEqual(f.calls.filter(c => c[0] === "unarchive").map(c => c[1]), ["thr_one"]);
+    assert.equal(f.calls.filter(c => c[0] === "send").length, 1);
+    for (const gone of ["marked", "missing"]) {
+      state = {deletedAt: 1};
+      if (gone === "missing") f.sdk.threads.get = async () => { throw Object.assign(Error("Thread not found"), {code: "thread_not_found"}); };
+      await f.bridge.handle(f.input("Ещё вопрос"));
+    }
+    assert.equal(f.calls.filter(c => c[0] === "send").length, 1);
+    const said = [...f.data].filter(([k]) => k.startsWith("chat:out:")).map(([, v]: any) => JSON.stringify(v)).filter(t => t.includes("удалён"));
+    assert.equal(said.length, 2);
+  } finally {
+    f.cleanup();
+  }
+});

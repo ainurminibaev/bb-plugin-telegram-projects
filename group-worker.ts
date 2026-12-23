@@ -1,3 +1,4 @@
+import {REVIVE_RETRY_MS,returnedThread,tellThreadUnavailable,threadGone,threadMissing,threadServes} from "./archived-thread";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
 import {conversationMoved} from "./conversation-address";
@@ -140,6 +141,8 @@ type Job = {
   answerSeq?:number;
   /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
   turnEndedAt?:number;
+  /** The thread could not be returned from the archive: tried again after this time. */
+  reviveAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   fastDecideState?:"waiting"|"pass"|"drop"; fastDecideWaitUntil?:number;
   pdfIndex?:number; failedPdfs?:string[];
@@ -582,7 +585,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     const r=job.route;
     if (isTopicPaused(store,botId,r.chatId,r.topicId)) continue;
     let sourceDenied=false;
-    const finish=(state:"done"|"revoked"|"sending", sentId?:number, closed?:"lost_old")=>{
+    const finish=(state:"done"|"revoked"|"sending", sentId?:number, closed?:"lost_old"|"thread_gone")=>{
       store.atomic(()=>{
         const receiptKey=`group:receipt:${botId}:${r.updateId}`;
         // An interrupted Telegram send requires the original payload for reconciliation.
@@ -598,6 +601,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       continue;
     }
     if (job.verifyRetryAt!==undefined && job.verifyRetryAt>Date.now()) continue;
+    if (job.reviveAt!==undefined && job.reviveAt>Date.now()) continue;
     const allowed=()=>{
       const p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
       sourceDenied=!sourcesVisible(p?.deliverySources,botId,r.chatId,r.topicId);
@@ -643,11 +647,19 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     const belongsToGroup = (thread: Awaited<ReturnType<typeof sdk.threads.get>>) => {
       const binding = store.get<GroupTopicPolicy>(topicKey);
-      return allowed() && thread.id === r.threadId && !thread.archivedAt && !thread.deletedAt &&
+      return allowed() && thread.id === r.threadId && !thread.deletedAt &&
         thread.visibility === "visible" && !!thread.projectId &&
         !!binding && (!binding.ownerSharedProject || !thread.parentThreadId || binding.conversationBoundTopic) &&
         groupThreadMatches(store,binding,thread.projectId);
     };
+    // The chat's thread for a message a person is waiting on; an archived one is returned (after the access checks).
+    const live = async (thread: Awaited<ReturnType<typeof sdk.threads.get>>) => {
+      const now=await returnedThread(sdk,thread,signal);
+      if (now) {threadServes(store,botId,r.threadId); delete job.reviveAt; return now;}
+      job.reviveAt=Date.now()+REVIVE_RETRY_MS; store.put(key,job);
+      await tellThreadUnavailable(store,botId,owner,r,"archived",transport);
+    };
+    try {
     // 0.9.83: unaddressed message in a group with fast-decision enabled — decide via quick decision service before ack or model turn.
     if (job.state==="pending" && r.fastDecide && job.fastDecideState!=="pass") {
       if (job.fastDecideState==="waiting") {
@@ -752,7 +764,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const thread=await sdk.threads.get({threadId:r.threadId,signal});
       const provider=thread.providerId;
       const role=senderRole(store,botId,owner,r.chatId,r.senderId,provider);
+      if (thread.deletedAt) throw Error("thread_not_found");
       if (executor || role==="none" || !belongsToGroup(thread)) {finish("revoked");continue;}
+      if (!await live(thread)) continue;
       const latest=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",signal});
       {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
       const {token,label}=routes.labelledIngress(r.threadId,dest);
@@ -944,11 +958,16 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     // С105: a message the bot has already replied to — after a pause, a restart or a late delivery — is not given again.
     if (job.state==="pending" && answered(r)) {job.answer=NO_REPLY; job.state="ready";}
     if (job.state==="pending") {
-      const thread = await sdk.threads.get({threadId:r.threadId,signal});
+      let thread = await sdk.threads.get({threadId:r.threadId,signal});
+      if (thread.deletedAt) throw Error("thread_not_found");
       if (!belongsToGroup(thread)) {finish("revoked");continue;}
       const provider=(thread as {providerId?:string}).providerId;
       const role=senderRole(store,botId,owner,r.chatId,r.senderId,provider);
       if (role==="none") {finish("revoked");continue;}
+      const returned=await live(thread);
+      if (!returned) continue;
+      if (!belongsToGroup(returned)) {finish("revoked");continue;}
+      thread=returned;
       // Whose word this message's turn carries; a turn the bridge gives without a message (the bot added) has none.
       // An answer to this conversation's question is its answerer's word even with no message to reply to (С137).
       if (r.messageId>0 || answerOfUpdate(store,r.threadId,r.updateId)) store.put(turnAuthorKey(r.threadId,r.updateId),r.senderId);
@@ -1206,7 +1225,12 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     if (job.state==="ready") try {
       // Ready jobs may be resumed long after submission, including between reply parts.
       if (!allowed()) {finish("revoked");continue;}
-      if (!executor && !belongsToGroup(await sdk.threads.get({threadId:r.threadId,signal}))) {finish("revoked");continue;}
+      if (!executor) {
+        // An archived thread's ready answer still goes out: a person waits for it, and the thread is not needed for that.
+        const thread=await sdk.threads.get({threadId:r.threadId,signal});
+        if (thread.deletedAt) throw Error("thread_not_found");
+        if (!belongsToGroup(thread)) {finish("revoked");continue;}
+      }
       const outputRoot=async()=>{
         const thread=await sdk.threads.get({threadId:r.threadId,signal});
         if (!belongsToGroup(thread) || !thread.environmentId) throw Error("missing_environment");
@@ -1403,6 +1427,12 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       if (r.chatId<0) await tellCannotAnswer(store,botId,owner,r,error.code,transport);   // a private chat: the person blocked the bot
       finish("done");
+    }
+    } catch (error) {
+      // The chat's thread is deleted: this job can never go on, and one chat's loss must not stop the others.
+      if (signal.aborted || !threadMissing(error) || !await threadGone(sdk,r.threadId,signal)) throw error;
+      await tellThreadUnavailable(store,botId,owner,r,"gone",transport);
+      finish("revoked",undefined,"thread_gone");
     }
   }
 }

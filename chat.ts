@@ -1,3 +1,4 @@
+import { threadMissing } from "./archived-thread";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
@@ -1358,6 +1359,25 @@ export class ChatBridge {
     if (this.changeFeed) this.validCache.set(id, {t, at: Date.now()});
     return t;
   }
+  /**
+   * The chat's thread for a message of its person: an archived one is returned, with its history. False: the thread is
+   * deleted and the person was told so. A failure to return it goes the way of any message that could not be handed over.
+   */
+  private async threadBack(b: Binding, input: ChatInput) {
+    try {
+      const t = await this.validThread(b, b.threadId!, true);
+      if (t.archivedAt) {
+        this.validCache.delete(t.id);
+        await this.d.sdk.threads.unarchive({threadId: t.id});
+      }
+      return true;
+    } catch (e) {
+      if (!threadMissing(e) && (e as Error)?.message !== "thread_archived") throw e;
+      this.enqueue(input.topicId, this.tr("Разговор BB, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз."),
+        undefined, "gone:" + input.updateId);
+      return false;
+    }
+  }
   private async sessions(b: Binding, offset = 0) {
     const list = await this.d.sdk.threads.list({
       projectId: b.projectId,
@@ -1825,7 +1845,7 @@ export class ChatBridge {
         return;
       }
       try {
-        await this.validThread(b, b.threadId);
+        if (!await this.threadBack(b, input)) return;
         const questions = await this.d.sdk.threads.interactions.list({threadId: b.threadId, signal: this.d.signal});
         const replyQuestion = input.replyTo && this.s.get("chat:question:" + input.topicId + ":" + input.replyTo);
         if (questions.some(q => interactionOpen(q) && !codexAsyncQuestions(q)) && !replyQuestion) {
@@ -2241,6 +2261,7 @@ export class ChatBridge {
           outputSchema:z.object({version:z.string(),text:z.string()}).nullable()})).catch(() => null)
       : undefined;
     if (b.threadId) {
+      if (!await this.threadBack(b, input)) return;
       const pending = await this.d.sdk.threads.interactions.list({
         threadId: b.threadId,
         signal: this.d.signal,

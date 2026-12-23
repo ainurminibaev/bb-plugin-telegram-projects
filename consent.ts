@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { threadMissing } from "./archived-thread";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen } from "./codex-async-question";
 import { turnPeople } from "./delete-command";
 import type { GroupTopicPolicy } from "./ingress";
@@ -250,8 +251,8 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   return show(ctx, c);
 }
 
-/** BB says the thread itself is gone; any other 404 may pass, and a question closed by mistake would hang for good. */
-const missing = (e: any) => e?.code === "thread_not_found" || /thread.not.found/i.test(String(e?.message ?? e));
+// Only a thread that is gone for certain: a question closed by mistake would hang for good.
+const missing = threadMissing;
 
 /** One pass: shows new questions and requests, tells BB what was decided, closes what nobody answered. False: not every place was seen. */
 export async function watchConsents(ctx: ConsentContext) {
