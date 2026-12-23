@@ -61,7 +61,12 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
   }
 }
 
-type Unsure={chatId:number;senderName?:string;at:number;retryAt?:number};
+type Unsure={chatId:number;senderName?:string;at:number;retryAt?:number;
+  /** Certainly not sent, and why; without it — not known. */
+  refused?:string};
+/** Why a messenger took no answer, in words for people. */
+const refusedWords=(code:string)=>code==="files" ? "вложения не приняты, ушёл только текст" : code==="telegram_413" ? "слишком большой" :
+  code==="channel_unsupported" ? "такого действия там нет" : code==="channel_partly" ? "дошло только начало" : /network|429|5\d\d/.test(code) ? "сутки не было связи" : "сообщение не принято";
 /** An answer that may or may not have arrived is not sent twice; a person is told to look, once the messenger answers again. */
 export async function tellUnsure(store:Store,bot:number,owner:number,transport:(chat:number)=>Telegram,now=Date.now()) {
   for (const {key,value:u} of store.list<Unsure>(`group:unsure:${bot}:`)) {
@@ -71,7 +76,8 @@ export async function tellUnsure(store:Store,bot:number,owner:number,transport:(
     const what=u.chatId<0 ? ` в «${title}»${u.senderName ? " для "+u.senderName : ""}` : u.chatId===owner ? "" : ` в личку${u.senderName ? " — "+u.senderName : ""}`;
     let told=false;
     for (const to of [...curators(store).filter(id=>id!==owner && u.chatId!==owner),owner]) {
-      try { await transport(to)("sendMessage",{chat_id:to,text:`Не знаю, дошёл ли мой ответ${what}: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста.`}); told=true; break; }
+      try { await transport(to)("sendMessage",{chat_id:to,text:u.refused ? `Не смог отправить ответ${what}: ${refusedWords(u.refused)}. Сам ответ есть в треде этого разговора.` :
+        `Не знаю, дошёл ли мой ответ${what}: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста.`}); told=true; break; }
       catch { /* the next one */ }
     }
     if (told) store.del(key); else store.put(key,{...u,retryAt:now+60_000});
@@ -1444,10 +1450,20 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
     } catch (error) {
       // Certainly not sent (asked to wait, or no connection was made): `job` still holds what is left to send. For a day.
-      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous && error.code==="telegram_429") && store.get(key)
+      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous && /^telegram_(?:429|401|404|409)$/.test(error.code)) && store.get(key)
           && Date.now()-(job.sendFirstAt ??= Date.now())<86400_000) {
         job.sendRetryAt=Date.now()+1000*error.retryAfter;
         store.put(key,job);
+        continue;
+      }
+      // Refused for good: it certainly did not arrive, and the same words would be refused again.
+      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous) && !["telegram_rights","telegram_403"].includes(error.code) && store.get(key)) {
+        // The question was deleted by its author meanwhile: nobody waits for the answer.
+        const gone=/message to be replied not found/i.test(error.detail);
+        if (!gone) store.put(`group:unsure:${botId}:${r.updateId}`,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),
+          refused:sendingFiles && !job.noFiles ? "files" : error.code} satisfies Unsure);
+        if (!gone && sendingFiles && !job.noFiles) {job.noFiles=true; store.put(key,job); continue;}
+        finish("done");
         continue;
       }
       // С113: Telegram does not let the bot write here (no right to post, removed from the chat) — the answer cannot be

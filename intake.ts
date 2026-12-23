@@ -7,13 +7,18 @@ export const messengerAway = (error: unknown) => error instanceof TelegramFailur
   (error.ambiguous || /^telegram_(?:network|429|5\d\d)$/.test(error.code));
 
 type Aside = {at: number; reason: string; update: unknown};
-const ASIDE = "intake:aside:", KEPT = 20;
-/** The last ones are kept with the reason, so that a person can see what was not handled and why. */
+const ASIDE = "intake:aside:", KEPT = 20, KEPT_MS = 7 * 86400_000;
+/** The last ones are kept for a week with the reason, so that a person can see what was not handled and why. */
 export function putAside(store: Store, id: string | number, update: unknown, reason: string, now = Date.now()) {
   store.put(`${ASIDE}${String(id).padStart(12, "0")}`, {at: now, reason: reason.slice(0, 300), update} satisfies Aside);
-  for (const {key} of store.list<Aside>(ASIDE).sort((a, b) => b.value.at - a.value.at).slice(KEPT)) store.del(key);
+  tidyAside(store, now);
 }
-export const asideNow = (store: Store) => store.list<Aside>(ASIDE).map(({value}) => ({at: value.at, reason: value.reason}));
+export function tidyAside(store: Store, now = Date.now()) {
+  for (const [i, {key, value}] of store.list<Aside>(ASIDE).sort((a, b) => b.value.at - a.value.at).entries()) if (i >= KEPT || now - value.at > KEPT_MS) store.del(key);
+}
+/** Oldest first. */
+export const asideNow = (store: Store, now = Date.now()) => store.list<Aside>(ASIDE).filter(({value}) => now - value.at <= KEPT_MS)
+  .map(({value}) => ({at: value.at, reason: value.reason})).sort((a, b) => a.at - b.at);
 
 /** Telegram's queue goes strictly in order: how often its first message has failed. True — it has had all its tries. */
 export function failedForGood(store: Store, id: number, error: unknown) {

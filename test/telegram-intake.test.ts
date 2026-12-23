@@ -37,6 +37,16 @@ test("an answer cut off on the way is not repeated, and a person is told — whe
   const told = said(b, OWNER).slice(before); assert.equal(told.length, 1); assert.match(told[0], /Не знаю, дошёл ли мой ответ в «Стройка» для Мира/);
 }));
 
+test("an answer Telegram refused is called refused; the answer to a question deleted meanwhile is nobody's trouble", () => bench(async b => {
+  let why = "Bad Request: message to be replied not found";
+  b.fail = (m, body) => m === "sendMessage" && body.text === "Готово." ? {code: 400, description: why} : undefined;
+  let before = said(b, OWNER).length;
+  b.say(MIRA, "@bot привет", {}, GROUP); await b.pass(60_000); assert.deepEqual(said(b, OWNER).slice(before), []);
+  why = "Bad Request: something else"; b.say(MIRA, "@bot привет ещё раз", {}, GROUP); await b.pass(60_000);
+  assert.deepEqual(said(b, OWNER).slice(before), ["Не смог отправить ответ в «Стройка» для Мира: сообщение не принято. Сам ответ есть в треде этого разговора."]);
+  assert.equal(b.rows("group:in:").length, 0);
+}));
+
 test("a subthread of any depth belongs to its conversation; a circle is an error, not an ordinary thread", async () => {
   const store = {get: () => undefined, list: (p: string) => p === "chat:binding:" ? [{key: p + 0, value: {threadId: "t0"}}] : []} as unknown as Store;
   const threads = {get: async ({threadId}: {threadId: string}) => ({parentThreadId: threadId === "ring" ? "ring" : "t" + (Number(threadId.slice(1)) - 1)})} as any;

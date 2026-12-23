@@ -158,6 +158,7 @@ export function telegram(
         Number(data.parameters?.retry_after) || 30,
         r.status >= 500,
         Number.isSafeInteger(data.parameters?.migrate_to_chat_id) ? data.parameters.migrate_to_chat_id : undefined,
+        false, d.slice(0,200),
       );
     }
     if (sentMessages.observe && (method.startsWith("send") || method.startsWith("edit")))
