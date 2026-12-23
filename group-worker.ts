@@ -1,4 +1,4 @@
-import {returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
+import {ThreadLost,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
 import {conversationMoved} from "./conversation-address";
@@ -577,6 +577,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     store.put(key,w);
   }
+  const passAt=Date.now();   // one time for the pass: a chat's later message never gets ahead of the one that waits
   jobs: for (const {key} of pending) {
     const job=store.get<Job>(key);
     if (!job) continue;
@@ -600,7 +601,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       continue;
     }
     if (job.verifyRetryAt!==undefined && job.verifyRetryAt>Date.now()) continue;
-    if (waitsForThread(store,r.threadId,job.state==="pending")) continue;
+    if (waitsForThread(store,r.threadId,job.state==="pending",passAt)) continue;
     const allowed=()=>{
       const p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
       sourceDenied=!sourcesVisible(p?.deliverySources,botId,r.chatId,r.topicId);
@@ -1431,8 +1432,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       finish("done");
     }
     } catch (error) {
-      // The chat's thread is deleted: this job can never go on, and one chat's loss must not stop the others.
-      if (signal.aborted || !threadMissing(error) || !await threadGone(sdk,r.threadId,signal)) throw error;
+      // The chat's thread is lost: this job can never go on, and one chat's loss must not stop the others.
+      if (signal.aborted || !(error instanceof ThreadLost) && (!threadMissing(error) || !await threadGone(sdk,r.threadId,signal))) throw error;
       if (await tellOwnerGone(store,botId,owner,r,transport)) finish("revoked",undefined,"thread_gone");
     }
   }

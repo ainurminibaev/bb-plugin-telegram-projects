@@ -4104,10 +4104,13 @@ test("a conversation that is not back from the archive keeps the owner's message
     f.bridge.accept(f.input("Второе"));
     for (const ago of [0, 6 * 60_000, 30 * 60_000]) { due(ago); await settle(); }
     const out = () => f.sent.map(p => JSON.stringify(p));
-    assert.equal(f.store.get<any>("chat:in:" + first.updateId).returning, true);
+    assert.equal(f.store.get<any>("chat:in:" + first.updateId).returning, "thr_one");
     assert.equal(f.calls.filter(c => c[0] === "send").length, 0);
     assert.equal(out().filter(t => t.includes("Сообщение не потеряно")).length, 1);
     assert.equal(out().filter(t => /Не удалось безопасно|Не получилось передать/.test(t)).length, 0);
+    f.bridge.accept(f.input("/say /compact"));
+    await settle();
+    assert.equal(f.calls.filter(c => c[0] === "send").length, 0);
     fail = false; due(0);
     await settle();
     due(0); await settle();
@@ -4115,6 +4118,28 @@ test("a conversation that is not back from the archive keeps the owner's message
     assert.ok(given.includes("a.txt") && given.indexOf("Первое") < given.indexOf("Второе") && given.includes("Первое"));
     assert.equal(given.split("Первое").length, 2);
     assert.equal(state.archivedAt, undefined);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a new chat instead of an archived one takes the waiting messages at once, in their order", async () => {
+  const f = fixture();
+  try {
+    const bind = (threadId: string, revision: string) => f.store.put("chat:binding:100", {topicId: 100, projectId: "proj_one", threadId, revision, ready: false, cursor: 0});
+    bind("thr_one", "r");
+    const read = f.sdk.threads.get;
+    f.sdk.threads.get = async (a: any) => ({...await read(a), ...(a.threadId === "thr_one" && {archivedAt: 1})});
+    f.sdk.threads.unarchive = async () => { throw Error("busy"); };
+    const settle = async () => { for (let i = 0; i < 5; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 5)); } };
+    f.bridge.accept(f.input("Первое")); await settle();
+    f.bridge.accept(f.input("Второе")); await settle();
+    assert.equal(f.calls.filter(c => c[0] === "send").length, 0);
+    bind("thr_two", "s");
+    await settle();
+    const sends = f.calls.filter(c => c[0] === "send");
+    assert.deepEqual(sends.map(c => c[1].threadId), ["thr_two", "thr_two"]);
+    assert.ok(JSON.stringify(sends[0][1].input).includes("Первое"));
   } finally {
     f.cleanup();
   }

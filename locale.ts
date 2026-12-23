@@ -87,8 +87,8 @@ export const english: Record<string, string> = {
     "I couldn't pass your message on — please send it again.",
   "Разговор этого чата был в архиве и ещё не вернулся. Сообщение не потеряно: передам его, как только разговор вернётся.":
     "This chat's conversation was archived and is not back yet. Your message is not lost: I'll pass it on as soon as the conversation is back.",
-  "Разговор, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз.":
-    "The conversation this chat was linked to has been deleted, so your message was not passed on. Choose “New chat” or “Chats” and send it again.",
+  "Разговор, к которому привязан этот чат, удалён или не восстанавливается, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз.":
+    "The conversation this chat was linked to has been deleted or cannot be restored, so your message was not passed on. Choose “New chat” or “Chats” and send it again.",
   "Сейчас не могу ответить: меня ещё не до конца настроили. Я уже сообщил тем, кто меня настраивает.":
     "I can't answer right now: my setup isn't finished yet. I've already told the people who set me up.",
   "Сначала привяжи эту тему командой /project. В теме SMS сообщения не отправляются агенту.":

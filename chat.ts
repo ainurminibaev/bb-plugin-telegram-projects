@@ -1,4 +1,4 @@
-import { returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
+import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
@@ -159,8 +159,8 @@ type Inbox = {
   state: "pending" | "claimed" | "done" | "uncertain";
   attempts?: number;
   checkAt?: number;
-  /** Its conversation is on its way back from the archive: the message waits, and the later ones of the chat after it. */
-  returning?: true;
+  /** The conversation on its way back from the archive: the message waits, and the later ones of the chat after it. */
+  returning?: string;
   parts?: ChatInput[];
   phase?: "attachment-download" | "preparing";
   attachmentThreadId?: string;
@@ -1020,7 +1020,8 @@ export class ChatBridge {
    */
   private async checkUncertain() {
     for (const { key, value: r } of this.s.list<Inbox>("chat:in:")) {
-      if (r.state !== "uncertain" || (r.checkAt ?? 0) > Date.now()) continue;
+      const moved = r.returning && r.returning !== this.binding(r.input.topicId)?.threadId;   // the chat goes on elsewhere
+      if (r.state !== "uncertain" || !moved && (r.checkAt ?? 0) > Date.now()) continue;
       const sent = this.s.get<{token: string; threadId: string}>(dispatchKey(r.input.updateId));
       let taken = false;
       if (sent) {
@@ -1095,7 +1096,8 @@ export class ChatBridge {
     const waiting = new Set<number>();
     const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning).map(row => row.value.input.topicId));
     for (const [index, {key, value:r}] of pending.entries()) {
-      if (returning.has(r.input.topicId) && !r.input.callback && (r.input.forwarded || !r.input.text?.trimStart().startsWith("/"))) continue;
+      if (returning.has(r.input.topicId) && !r.input.callback &&
+        (r.input.forwarded || r.input.albumId || !/^\s*\/(?!say\b)/.test(r.input.text ?? ""))) continue;
       if (
         r.state !== "pending" ||
         waiting.has(r.input.topicId) || this.lanes.has(r.input.topicId) ||
@@ -1149,7 +1151,7 @@ export class ChatBridge {
       const p = (parts.length === 1 ? this.handle(r.input) : this.handleInput(r.input, parts))
         .catch((e) => {
           if (e instanceof ThreadReturning) {
-            this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: true,
+            this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: e.message,
               checkAt: threadAway(this.s, e.message)?.at ?? Date.now() });
             return;
           }
@@ -1384,8 +1386,8 @@ export class ChatBridge {
         this.tr("Разговор этого чата был в архиве и ещё не вернулся. Сообщение не потеряно: передам его, как только разговор вернётся.")));
       throw new ThreadReturning(t.id);
     } catch (e) {
-      if (!threadMissing(e) && (e as Error)?.message !== "thread_archived") throw e;
-      this.enqueue(input.topicId, this.tr("Разговор, к которому привязан этот чат, удалён, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз."),
+      if (!(e instanceof ThreadLost) && !threadMissing(e) && (e as Error)?.message !== "thread_archived") throw e;
+      this.enqueue(input.topicId, this.tr("Разговор, к которому привязан этот чат, удалён или не восстанавливается, поэтому сообщение не передано. Выберите «Новый чат» или «Чаты» и отправьте его ещё раз."),
         undefined, "gone:" + input.updateId);
       return false;
     }

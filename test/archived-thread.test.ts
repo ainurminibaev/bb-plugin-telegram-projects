@@ -5,7 +5,7 @@ import {groupTyping,processGroupInputs} from "../group-worker";
 
 type Thread={archivedAt?:number|null;deletedAt?:number|null;missing?:boolean;archivedAfterTurn?:boolean;projectId?:string;
   /** BB removed the folder after archiving; restoring takes a while. */
-  environmentId?:string;canRestoreEnvironment?:boolean};
+  environmentId?:string;canRestoreEnvironment?:boolean;status?:string};
 
 /** Two groups of one bot: thread a serves chat -1001, thread b serves chat -1002. */
 function stand(threads:Record<string,Thread>,failUnarchive=0) {
@@ -114,6 +114,19 @@ test("a thread whose folder BB removed gets it back first; the message goes when
   assert.ok(s.texts(-1001).some(t=>t.includes("Готово по a")));
   assert.equal(s.texts(7).length,0);
 });
+
+for (const [name,thread,ago] of [["cannot be restored",{archivedAt:1,environmentId:"env",status:"idle"},0],
+  ["did not come back in a day",{archivedAt:1,environmentId:"env",status:"starting"},25*3600_000]] as const)
+  test(`a thread whose folder ${name} is lost: one line to the owner, nothing waits for ever`,async()=>{
+    const s=stand({a:{...thread},b:{}});
+    s.write(8,-1001); s.write(9,-1002);
+    await s.tick();
+    if (ago) {s.later(ago); await s.tick();}
+    s.write(10,-1001); s.later(); await s.tick(); await s.tick();
+    assert.equal(s.rows.get("group:receipt:5:8").reason,"thread_gone");
+    assert.equal(s.texts(7).filter(t=>/не восстанавливается/.test(t)).length,1);
+    assert.ok(s.texts(-1002).some(t=>t.includes("Готово по b")));
+  });
 
 test("an owner's topic whose forum is no longer private does not return its thread",async()=>{
   const s=stand({a:{archivedAt:1},b:{}});
