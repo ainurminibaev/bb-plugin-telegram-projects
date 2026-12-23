@@ -368,9 +368,9 @@ test("4: a mistake in the setting is shown, stops nobody and is gone once correc
       await b.connect(c).catch(error => assert.match(String(error), /channel_setting_invalid/));
       await both(wrong);
     }
-    assert.match(await shown(), /Иванов/);
+    await until(async () => /Иванов/.test(await shown()), "ошибка настройки в состоянии");
     await b.harness.behavior.setSettings({channels: JSON.stringify([open(c), open(other)])}); await b.connect(c);
-    assert.doesNotMatch(await shown(), /Иванов|настройка каналов/); await both("после");
+    await until(async () => !/Иванов|настройка каналов/.test(await shown()), "исправленная настройка в состоянии"); await both("после");
   } finally { await b.close(); }
 });
 
