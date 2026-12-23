@@ -47,6 +47,8 @@ export type HostDeps = {
   answers: (port: ChannelPort, update: Record<string, any>, signal: AbortSignal) => Promise<boolean>;
   /** Why no conversation can be made with the settings as they are now, in words for people; nothing — it can. */
   trouble?: (folders: string | undefined) => Promise<string | undefined>;
+  /** Why the conversations of a channel must not run at all now: nothing holds their guests back. */
+  unguarded?: () => Promise<string | undefined>;
   /** Makes the conversation of a place that has none yet. */
   open: (port: ChannelPort, c: {chatId: number; topicId: number; title: string; privateChat: boolean; senderId: number; date: number}, signal: AbortSignal) => Promise<boolean>;
   record: (port: ChannelPort, update: Record<string, any>) => void;
@@ -56,7 +58,8 @@ export type HostDeps = {
   idleMs?: number;
 };
 type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
-  /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number};
+  /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number;
+  /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined};
 /** What has not gone in yet and when it is tried again. */
 type Tries = {n: number; first: number; next: number};
 const HOUR = 3600_000, NOT_CONNECTED_MS = 15 * 60_000;
@@ -66,10 +69,12 @@ export class ChannelHost {
   private live = new Map<string, Live>();
   constructor(private d: HostDeps) {}
   port(name: string) { return this.live.get(name)?.port; }
+  /** The channel's port for what its conversations ask: none while the channel stands still. */
+  serving(name: string) { const l = this.live.get(name); return typeof l?.unguarded === "string" ? undefined : l?.port; }
   ports() { return [...this.live.values()].map(l => l.port); }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
-    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.trouble ?? l.error ?? null, aside: asideNow(l.port.store)}));
+    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.unguarded ?? l.trouble ?? l.error ?? null, aside: asideNow(l.port.store)}));
     const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, error: r.error as string | null, aside: []}));
     const shown = [...live, ...refused];
     // A mistake in the entry of a channel that is not connected has no other line to be seen in.
@@ -99,7 +104,7 @@ export class ChannelHost {
     const port = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log, folders: setting.folders, erase: this.d.erase,
       open: (place: Place) => place.direct ? place.chat === setting.owner : chats.has(place.chat)});
     now?.stop.abort();
-    const live: Live = {wrong, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    const live: Live = {wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
     live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));
@@ -161,7 +166,7 @@ export class ChannelHost {
       const pause = new Promise<void>(resolve => { l.wake = () => { woken = true; resolve(); }; });
       try {
         await this.look(l);
-        await l.port.run(() => this.pass(l.port, signal, l.trouble));
+        if (l.unguarded === undefined) await l.port.run(() => this.pass(l.port, signal, l.trouble));
         l.error = undefined;
       } catch (error) {
         if (signal.aborted) return;
@@ -180,9 +185,13 @@ export class ChannelHost {
   }
   /** A mistake that keeps new conversations from being made is seen at once, not when the first message has waited its hour. */
   private async look(l: Live) {
-    if (!this.d.trouble || !l.trouble && Date.now() - (l.looked ?? 0) < 60_000) return;
+    if (Date.now() - (l.looked ?? 0) < (l.unguarded || l.trouble ? 5000 : 60_000)) return;
     l.looked = Date.now();
-    const trouble = await this.d.trouble(l.setting.folders);
+    const unguarded = await (async () => this.d.unguarded?.())().catch(() => "не удалось проверить защиту разговоров с гостями");
+    if (unguarded && unguarded !== l.unguarded) this.d.log(`${l.port.name}: ${unguarded}`);
+    l.unguarded = unguarded;
+    if (unguarded) return;
+    const trouble = await this.d.trouble?.(l.setting.folders);
     if (trouble && trouble !== l.trouble) this.d.log(`${l.port.name}: ${trouble}`);
     l.trouble = trouble;
   }
@@ -286,7 +295,7 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
   const within = async <T>(thread: string | undefined, run: () => T | Promise<T>, parent?: string | null): Promise<T> => {
     const from = thread && used() ? await channelOf(thread, parent) : undefined;
     if (!from) return run();
-    const port = host()?.port(from.name);
+    const port = host()?.serving(from.name);
     // The channel is not connected now: its conversation must not fall through to Telegram's rights and chats.
     if (!port) throw Error("channel_not_connected: канал этого разговора сейчас не подключён, повтори позже");
     if (!port.serves(from.root)) throw Object.assign(Error("channel_chat_closed: чат этого разговора закрыт в настройках моста"), {channel: from.name});

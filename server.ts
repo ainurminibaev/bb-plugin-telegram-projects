@@ -1,7 +1,7 @@
 import { newThreadEnvironment } from "./thread-environment";
 import {homedir,tmpdir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
-import {ensureConversationProject,foldersTrouble,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
+import {ensureConversationProject,foldersTrouble,guardTrouble,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
 import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
@@ -4301,6 +4301,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             chat:{id:owner,type:"private"},from:{id:owner,is_bot:false,first_name:""},text:a.text}}); }},update) ||
         await handleConsentCallback(channelConsents(port,signal),update as never);
     },
+    unguarded:()=>guardTrouble(homedir(),process.env.CODEX_HOME),
     // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
     trouble:async folders=>foldersTrouble(folders || String((await settings.get()).conversationFoldersRoot ?? "").trim(),homedir(),process.env.CODEX_HOME),
     async open(port,c,signal) {

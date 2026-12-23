@@ -29,7 +29,10 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   const events = new Map<string, any[]>(), turns: Turn[] = [], spawned: any[] = [], telegram: {method: string; body: any}[] = [];
   const home = process.env.HOME, projects = [{id: "proj_owner", sources: [{hostId: "host_files", path: dir}]}];
   // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
-  for (const [folder, file] of [[".codex", "hooks.json"], [".claude", "settings.json"]]) { mkdirSync(join(dir, "home", folder), {recursive: true}); writeFileSync(join(dir, "home", folder, file), '{"hooks":"guest-thread-guard.py"}'); }
+  for (const [folder, file] of [[".codex", "hooks.json"], [".claude", "settings.json"]]) { mkdirSync(join(dir, "home", folder), {recursive: true}); writeFileSync(join(dir, "home", folder, file), JSON.stringify({hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: "python3 " + join(dir, "guest-thread-guard.py")}]}]}})); }
+  /** A guard that knows other channels, or one from before them: it says nothing to the question. */
+  const guard = (knows: boolean) => writeFileSync(join(dir, "guest-thread-guard.py"), knows ? "print('guest')\n" : "");
+  guard(true);
   process.env.HOME = join(dir, "home");
   const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
   let seq = 0, made = 0;
@@ -93,7 +96,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
   let service = harness.behavior.runService("channels");
-  return {native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+  return {guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
     async reload() { service.controller.abort(); await service.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
@@ -151,6 +154,26 @@ test("2: an installation without folders of conversations makes no thread, an as
     await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])}); await b.connect(c);
     await until(() => c.sent.length, "ответ, когда папка появилась", 8000); assert.equal((await shown()).error, null);
     assert.equal(b.projects.find(p => p.id === b.spawned[0].projectId)!.sources[0].path, join(b.dir, "own", "training-person-7"));
+  } finally { await b.close(); }
+});
+
+test("С138: with a guard that takes a channel's conversation for the owner's own the channel stands still, a made conversation too; its messages wait", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c)]);
+  const shown = async () => ((await b.harness.behavior.callRpc("status", null)) as any).channels[0].error;
+  try {
+    await b.connect(c); await b.give(c, said("7", "7", "привет")); await until(() => c.sent.length === 1, "ответ с новой защитой");
+    // The platform was rolled back.
+    b.guard(false); await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])}); await b.connect(c);
+    await until(async () => /не знает других каналов: обнови платформу/.test(await shown()), "причина видна");
+    const turns = b.turns.length; await b.give(c, said("7", "7", "ещё вопрос"));
+    await new Promise(r => setTimeout(r, 1500));
+    assert.equal(b.turns.length, turns, "агент не начал ход"); assert.equal(c.sent.length, 1);
+    const late = await b.hook({thread: {id: b.spawned[0].id ?? b.turns[0].thread, parentThreadId: null}, originPluginId: "automations"});
+    assert.equal(late.action, "wait", "расписание разговора ждёт");
+    b.guard(true); await until(() => c.sent.length === 2, "сообщение не потерялось"); assert.equal(await shown(), null);
+    rmSync(join(b.dir, "home", ".claude", "settings.json"));
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await b.connect(c);
+    await until(async () => /не установлена защита/.test(await shown()), "защиты нет вовсе");
   } finally { await b.close(); }
 });
 
