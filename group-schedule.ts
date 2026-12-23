@@ -1,11 +1,11 @@
 import {sendOutcome} from "./send-outcome";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
-import type {Store,Telegram} from "./model";
+import {TelegramFailure,type Store,type Telegram} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
-import type {ScheduleDelivery} from "./schedule-delivery";
+import {failureWords,RETRY_LIMIT_MS,type ScheduleDelivery} from "./schedule-delivery";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
 // outcome wakes it the same way. The result goes back to the same topic or private chat. NO_REPLY stays silent.
@@ -24,7 +24,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
   const bound:{threadId:string;policy?:GroupTopicPolicy}[]=[...new Map(policies.map(p=>[p.threadId!,{threadId:p.threadId!,policy:p}])).values()];
   const known=new Set(bound.map(b=>b.threadId));
   for (const threadId of delivery?.threads() ?? []) if (!known.has(threadId)) bound.push({threadId});
-  let failure:unknown;
+  let failure:unknown; const now=()=>delivery?.now() ?? Date.now();
   // One thread that cannot be read or answered does not hold the others; its error is still reported.
   for (const row of bound) try {
     let state=await one(row);
@@ -102,7 +102,9 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
         if (run && e.type==="turn/completed") {
           for (const [id,r] of Object.entries(runs)) if (r.turnId===turnId) delete runs[id];
           const automation=run[1].automation;
-          if (delivery && automation && delivery.addressed(automation)) {
+          // A result already on its way stays this turn's own: whoever writes here, or names a place, before the next attempt.
+          const trying=store.get<{parts:number;ids:number[];at:number}>(partKey(threadId,turnId));
+          if (delivery && automation && !trying && delivery.addressed(automation)) {
             await delivery.finished(threadId,turnId,automation,e.data.status,run[1].text ?? "",e.createdAt);
             cursor={seq:e.seq,runs};
             store.put(cursorKey(threadId),cursor);
@@ -112,8 +114,6 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const text=stripTelegramMarkers(run[1].text ?? "").trim();
           // A notice that joined a turn of a Telegram task (a subthread finished while the task ran): that task's own
           // delivery sends the answer; sending it here too gave the topic two identical messages.
-          // A result already on its way stays this turn's own, whoever writes here before the next attempt.
-          const trying=store.get<{parts:number;ids:number[]}>(partKey(threadId,turnId));
           const telegramTask=!trying && (new ReplyRoutes(store).destination(threadId,turnId)?.kind==="telegram" ||
             store.list<{state?:string;route?:{threadId?:string}}>("group:in:").some(({value:j})=>
               j.route?.threadId===threadId && (j.state==="submitted" || j.state==="ready" || j.state==="sending")));
@@ -125,32 +125,38 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
           const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;
           if (wrote==="busy") return;
-          const unsure=()=>{
+          const settle=(state:"unknown"|"failed",reason?:string,messageIds?:number[])=>{
             store.del(partKey(threadId,turnId));
-            automation ? delivery?.own(threadId,turnId,place,{state:"unknown",text}) : delivery?.doubt(threadId,turnId,place,text);
+            delivery?.undelivered(threadId,turnId,place,{state,text,reason,messageIds});
           };
           // The bridge stopped while Telegram was answering: not repeated, and the one who asked is told.
-          if (trying && store.get(sentKey(threadId,turnId))) unsure();
+          if (trying && store.get(sentKey(threadId,turnId))) settle("unknown",undefined,trying.ids);
           if (own && !wrote && allowed()) {
-            store.put(partKey(threadId,turnId),trying ?? {parts:0,ids:[]});
+            store.put(partKey(threadId,turnId),trying ?? {parts:0,ids:[],at:now()});
             store.put(sentKey(threadId,turnId),Date.now());
             const tg=transport(policy.chatId);
+            let ids:number[]|undefined;
             try {
-              const ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text,
-                posted:trying});
+              ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text,posted:trying});
+            } catch (error) {
+              const cause=(error as {cause?:unknown}).cause ?? error, failure=cause instanceof TelegramFailure ? cause : undefined;
+              const went=error instanceof TextPartFailure ? {parts:error.index,ids:error.ids} : {parts:trying?.parts ?? 0,ids:trying?.ids ?? []};
+              // Refused for now: the next pass reads this turn again and continues from the part that did not go.
+              const later=(!failure || failure.notSent || failure.migrateTo || failure.code==="telegram_429") && now()-(trying?.at ?? now())<=RETRY_LIMIT_MS;
+              if (delivery && sendOutcome(cause)==="unknown") settle("unknown",undefined,went.ids);
+              // Refused for good: later results of this conversation must not wait for it.
+              else if (delivery && !later) settle("failed",failureWords(cause),went.ids);
+              else {
+                store.put(partKey(threadId,turnId),{...went,at:trying?.at ?? now()});
+                store.del(sentKey(threadId,turnId));
+                if (automation) delivery?.own(threadId,turnId,place,{state:"waiting",reason:"отправка не удалась, повторяю",text});
+                throw error;
+              }
+            }
+            if (ids) {
               store.del(partKey(threadId,turnId));
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
-            } catch (error) {
-              // It may have arrived: not repeated, and the one who asked is told.
-              if (delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown") unsure();
-              else {
-              // Not delivered: the next pass reads this turn again and continues from the part that did not go.
-              if (error instanceof TextPartFailure) store.put(partKey(threadId,turnId),{parts:error.index,ids:error.ids});
-              store.del(sentKey(threadId,turnId));
-              if (automation) delivery?.own(threadId,turnId,place,{state:"waiting",reason:"отправка не удалась, повторяю",text});
-              throw error;
-              }
             }
           }
         }

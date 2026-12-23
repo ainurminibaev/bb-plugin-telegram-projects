@@ -86,7 +86,7 @@ test("without a record the result goes to its own chat as before, with its outco
   assert.deepEqual(f.brief(),[[GROUP,7,"Итог"]]);
   assert.equal(f.d.show(AUTO).placed,false); assert.equal(f.show().state,"delivered");
   await f.run("b","NO_REPLY"); assert.equal(f.show().state,"silent"); assert.equal(f.sent.length,1);
-  f.fail=()=>refuse("telegram_400"); f.start("c"); f.end("c","Ещё"); await assert.rejects(f.read());
+  f.fail=()=>new TelegramFailure("telegram_429",1); f.start("c"); f.end("c","Ещё"); await assert.rejects(f.read());
   assert.equal(f.show().state,"waiting"); f.fail=undefined; await f.pass();
   assert.equal(f.show().state,"delivered"); assert.equal(f.sent.length,2);
 });
@@ -316,7 +316,7 @@ test("work a person hands over just after the run is theirs even when the bridge
 test("a chat that refuses its own result does not hold results with a place in other threads",async()=>{
   const f=fixture(); f.store.put(`group:policy:${OTHER}:0`,{chatId:OTHER,topicId:0,threadId:"u",botId:BOT}); f.store.put("group:thread:u",`group:policy:${OTHER}:0`);
   f.to([{chat:MIRA}],MIRA,"u"); f.ev("u","turn/completed",{status:"completed"},"old"); await f.pass();
-  f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? refuse("telegram_403") : undefined;
+  f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? new TelegramFailure("telegram_429",1) : undefined;
   f.start("x",{automation:"auto_plain"}); f.end("x","Обычный"); f.start("y",{thread:"u"}); f.end("y","С местом","u");
   await assert.rejects(f.read()); await f.d.pump(signal,()=>true); assert.deepEqual(f.brief(),[[MIRA,0,"С местом"]]);
 });
@@ -597,7 +597,7 @@ test("a restart while Telegram answered a command: another command that is refus
   }
 });
 test("a message of a turn without a schedule that may have arrived is not repeated; the owner is told",async()=>{
-  const f=fixture(); f.d.doubt("t","x",{chat:GROUP,topic:7},"Подтред закончил"); await f.pass(); await f.pass();
+  const f=fixture(); f.d.undelivered("t","x",{chat:GROUP,topic:7},{state:"unknown",text:"Подтред закончил"}); await f.pass(); await f.pass();
   assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/Сообщение дошло не везде[^]*Подтред закончил/);
 });
 test("--show in a turn without a person: the words only for this schedule's own run",async()=>{
@@ -606,12 +606,12 @@ test("--show in a turn without a person: the words only for this schedule's own 
   b.c.runOf=async(id:string)=>id===AUTO; assert.match((await b.bind("--show")).stdout!,/Личный отчёт/);
 });
 test("words written to a person's private chat are not quoted to the owner",async()=>{
-  const f=fixture(); f.d.doubt("t","x",{chat:MIRA,topic:0},"Мира, ваш личный результат"); await f.pass();
+  const f=fixture(); f.d.undelivered("t","x",{chat:MIRA,topic:0},{state:"unknown",text:"Мира, ваш личный результат"}); await f.pass();
   assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/могло дойти/); assert.doesNotMatch(f.sent[0].text,/личный результат|Начало сообщения/);
 });
 test("a doubt in a turn that a schedule joined keeps the record of its run",async()=>{
   const f=fixture(); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Командой");
-  f.d.doubt("t","a",{chat:GROUP,topic:7},"Итог"); await f.pass();
+  f.d.undelivered("t","a",{chat:GROUP,topic:7},{state:"unknown",text:"Итог"}); await f.pass();
   const run=f.d.show(AUTO)!.runs[0] as any; assert.equal(run.run,"a"); assert.deepEqual(run.places.map((p:any)=>[p.chat,p.state]).sort(),[[GROUP,"unknown"],[OTHER,"delivered"]].sort());
 });
 test("without a record: a long result whose next part did not go continues from that part",async()=>{
@@ -629,7 +629,7 @@ test("the owner names the place instead of the requester's: the requester hears 
 });
 test("a doubt about the last message is told even when the run had written there by command",async()=>{
   const f=fixture(); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:GROUP,topic:7},"Командой");
-  f.d.doubt("t","a",{chat:GROUP,topic:7},"Итог"); await f.pass(); await f.pass();
+  f.d.undelivered("t","a",{chat:GROUP,topic:7},{state:"unknown",text:"Итог"}); await f.pass(); await f.pass();
   const told=f.sent.filter((p:any)=>/могло дойти/.test(p.text ?? "")); assert.equal(told.length,1); assert.match(told[0].text,/Итог/);
 });
 test("without a record: a person who writes before the next attempt does not take the result's place",async()=>{
@@ -648,4 +648,25 @@ test("without a record: the bridge stopped while Telegram was answering — not 
   for (const {key} of f.store.list("")) f.store.del(key); for (const [k,v] of state) f.store.put(k,v); f.sent.length=0; f.fail=undefined; f.restart();
   for (let i=0;i<3;i++) await f.pass();
   assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/могло дойти/); assert.equal(f.show().state,"unknown");
+});
+test("without a record: a chat that refuses for good does not hold the next result, and is told once",async()=>{
+  const f=fixture(); await f.pass(); const gone=new TelegramFailure("telegram_403"); let tries=0;
+  f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? (tries++,gone) : undefined;
+  await f.run("a","Итог"); await f.pass(); await f.pass(); assert.equal(tries,1); assert.equal(f.show().state,"failed");
+  await f.run("b","Итог"); await f.pass();
+  const told=f.sent.filter((p:any)=>/не отправлено/.test(p.text ?? "")); assert.equal(told.length,1,"the same refusal is told once"); assert.ok(told[0].chat_id>0);
+  f.fail=undefined; await f.run("c","Снова идёт"); assert.equal(f.sent.at(-1).text,"Снова идёт"); assert.equal(f.show().state,"delivered");
+});
+test("without a record: no connection is retried for an hour, then settled",async()=>{
+  const f=fixture(); await f.pass(); f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? new TelegramFailure("telegram_network",30,true,undefined,true) : undefined;
+  f.start("a"); f.end("a","Итог"); for (let i=0;i<3;i++) await f.pass().catch(()=>{});
+  assert.equal(f.show().state,"waiting"); assert.equal(f.sent.length,0);
+  f.time+=61*60_000; await f.pass(); await f.pass(); assert.equal(f.show().state,"failed"); assert.equal(f.sent.length,1);
+});
+test("without a record: a place named before the next attempt does not take the result away; a failed note after sending does not repeat it",async()=>{
+  const f=fixture(); await f.pass(); let left=1; f.fail=(m:string)=>m==="sendMessage" && left-->0 ? new TelegramFailure("telegram_429",1) : undefined;
+  f.start("a"); f.end("a","Итог"); await f.pass().catch(()=>{}); f.to([{chat:OTHER}]); await f.pass(); await f.pass();
+  assert.deepEqual(f.sent.map((p:any)=>[p.chat_id,p.text]),[[GROUP,"Итог"]]); assert.equal(f.show().state,"delivered");
+  const g=fixture(); await g.pass(); let broken=1; g.store.waiting={completed(){},delivered(){ if (broken-->0) throw Error("database is locked"); }};
+  g.start("a"); g.end("a","Итог"); for (let i=0;i<3;i++) await g.pass().catch(()=>{}); assert.equal(g.sent.filter((p:any)=>p.chat_id===GROUP).length,1);
 });

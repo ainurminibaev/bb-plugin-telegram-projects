@@ -152,7 +152,7 @@ const refusalWords=(reason:string)=>/^bot_is_not_in_this_group/.test(reason) ? "
   : /^group_not_allowed/.test(reason) ? "у того, кто это поручил, нет права писать в эту группу"
   : /^owner_only_with_a_question/.test(reason) ? "отсюда владельцу можно отправить только вопрос"
   : reason.replace(/^[a-z_]+: /,"");
-const failureWords=(error:unknown)=>{
+export const failureWords=(error:unknown)=>{
   const code=error instanceof TelegramFailure ? error.code : "";
   return code==="telegram_rights" ? "боту не хватает прав в этом чате"
     : code==="topic_missing" ? "этой темы больше нет"
@@ -191,7 +191,7 @@ export class ScheduleDelivery {
   private begun=new Set<string>();
   constructor(private d:DeliveryDeps) {}
   private get s() { return this.d.store; }
-  private now() { return this.d.now?.() ?? Date.now(); }
+  now() { return this.d.now?.() ?? Date.now(); }
   private save(bot:number,run:ScheduleRun) {
     this.s.put(runKey(bot,run.thread,run.turn),storeRun(run));
     const open=openPrefix(bot)+run.thread+":"+run.turn;
@@ -603,28 +603,32 @@ export class ScheduleDelivery {
   }
 
   /** A result the bridge sent to the conversation's own chat (a schedule without a record): only its outcome is kept. */
-  own(thread:string,turn:string,place:{chat:number;topic:number},outcome:{state:PlaceState;messageIds?:number[];reason?:string;text?:string}) {
+  own(thread:string,turn:string,place:{chat:number;topic:number},outcome:{state:PlaceState;messageIds?:number[];reason?:string;text?:string},tell=outcome.state==="unknown") {
     const bot=this.d.bot(); const run=bot && this.run(bot,thread,turn);
     if (!bot || !run) return;
     const {text,state,messageIds=[],reason}=outcome;
     const out:Out={channel:"telegram",...place,state,step:0,tries:0,messageIds,at:this.now(),...(reason && {reason})};
     // The next pass of the reader repeats a send that failed: nothing for this class to send.
     const wrote=run.outs.filter(o=>o.command), served=wrote.some(o=>samePlace(o,place));
-    const row:ScheduleRun={...run,ended:run.ended ?? this.now(),outs:served && state!=="unknown" ? wrote : [...wrote,out],
-      ...(served && state==="failed" && {state}),...(text && {text:text.slice(0,TEXT_HEAD)})};
-    // A doubt is told by the next pass (tell); everything else is only kept.
-    if (state==="unknown") this.save(bot,{...row,saved:row.saved ?? this.now()});
+    const row:ScheduleRun={...run,ended:run.ended ?? this.now(),outs:served && !tell ? wrote : [...wrote,out],
+      ...(served && !tell && state==="failed" && {state}),...(text && {text:text.slice(0,TEXT_HEAD)})};
+    // Told by the next pass (tell); everything else is only kept.
+    if (tell) this.save(bot,{...row,saved:row.saved ?? this.now()});
     else { this.s.put(runKey(bot,thread,turn),storeRun(row)); this.s.del(openPrefix(bot)+thread+":"+turn); }
     this.prune(bot,run.automation);
   }
 
-  /** A message of a turn without a schedule that may have arrived: not repeated, the owner is told once. */
-  doubt(thread:string,turn:string,place:{chat:number;topic:number},text:string) {
+  /** A last message to the conversation's own chat that may have arrived or was refused for good: not repeated, told once. */
+  undelivered(thread:string,turn:string,place:{chat:number;topic:number},o:{state:"unknown"|"failed";text:string;reason?:string;messageIds?:number[]}) {
     const bot=this.d.bot(), at=this.now(); if (!bot) return;
-    // A schedule joined this turn: its run already has a record.
-    if (this.run(bot,thread,turn)) return this.own(thread,turn,place,{state:"unknown",text});
-    this.save(bot,{automation:"",thread,turn,at,ended:at,saved:at,text:text.slice(0,TEXT_HEAD),
-      outs:[{channel:"telegram",...place,state:"unknown",step:0,tries:0,messageIds:[],at}]});
+    if (this.run(bot,thread,turn)) return this.own(thread,turn,place,o,true);
+    this.save(bot,{automation:"",thread,turn,at,ended:at,saved:at,text:o.text.slice(0,TEXT_HEAD),
+      outs:[{channel:"telegram",...place,state:o.state,step:0,tries:0,messageIds:o.messageIds ?? [],at,...(o.reason && {reason:o.reason})}]});
+  }
+  /** Without a record of places the same refusal is told once: the run before it met it too. */
+  private refusedBefore(bot:number,run:ScheduleRun,o:Out) {
+    const before=run.automation ? this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===run.automation && r.turn!==run.turn && r.at<=run.at).sort((a,b)=>b.at-a.at)[0] : undefined;
+    return before?.outs.find(p=>p.state==="failed" && samePlace(p,o))?.reason;
   }
 
   async pump(signal:AbortSignal,allowed:()=>boolean) {
@@ -720,9 +724,10 @@ export class ScheduleDelivery {
     const owner=this.d.owner(); if (!owner) return;
     if (!run.notice && !run.noticed && run.outs.length && run.outs.every(o=>o.state!=="waiting")) {
       const failed=run.outs.filter(badly);
-      // Without a record only a doubt is told: the last message was held back because of it.
-      const address=scheduleAddress(this.s,bot,run.automation) ?? (failed.some(o=>o.state==="unknown") ? this.unrecorded(bot,run,owner) : undefined);
-      const told=(o:Out)=>address?.places.find(p=>samePlace(p,o))?.told;
+      // Without a record: a doubt and a refused last message. A refused command has already told the run itself.
+      const recorded=scheduleAddress(this.s,bot,run.automation);
+      const address=recorded ?? (failed.some(o=>o.state==="unknown" || !o.command) ? this.unrecorded(bot,run,owner) : undefined);
+      const told=(o:Out)=>recorded ? recorded.places.find(p=>samePlace(p,o))?.told : this.refusedBefore(bot,run,o);
       const fresh=failed.filter(o=>o.state==="unknown" || told(o)!==o.reason);
       run.noticed=true;
       if (address && fresh.length) {
@@ -776,7 +781,7 @@ export class ScheduleDelivery {
     if (now-(this.s.get<number>(key) ?? 0)<DAY_MS) return;
     this.s.put(key,now);
     const old=<T>(prefix:string,at:(value:T)=>number,keep:number)=>{ for (const r of this.s.list<T>(prefix)) if (now-at(r.value)>keep) this.s.del(r.key); };
-    old<{at:number}>("schedule:request:",v=>v.at,7*DAY_MS); old<{at:number}>("schedule:joined:",v=>v.at,DAY_MS); old<{at:number}>(watchPrefix(bot),v=>v.at,WATCH_MS);
+    old<{at:number}>("schedule:request:",v=>v.at,7*DAY_MS); old<{at:number}>("schedule:joined:",v=>v.at,DAY_MS); old<{at:number}>("group:schedule-part:",v=>v.at,DAY_MS); old<{at:number}>(watchPrefix(bot),v=>v.at,WATCH_MS);
     const recent=new Set<string>();
     for (const {key:at,value} of this.runs(runPrefix(bot))) {
       if (now-value.at<=KEEP_MS) recent.add(value.automation);
