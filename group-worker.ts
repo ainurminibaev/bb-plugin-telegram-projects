@@ -166,8 +166,7 @@ type Job = {
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
   /** The turn read last and when it took its first request: what was sent before it is another turn's. */
   turnSeen?:{turn:string;at:number};
-  /** BB has the request of this message: it is in a turn or will be. */ taken?:true;
-  /** BB never took it, so the bot's own «⏳» line under it is not an answer. */ untaken?:true;
+  /** BB never took this message, so the bot's own «⏳» line under it is not an answer. */ untaken?:true;
   /** For a press: the last reply under the question before the press was given to the agent. */ repliedBefore?:number;
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
@@ -1007,7 +1006,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
     }
     // С105: a message the bot has already replied to — after a pause, a restart or a late delivery — is not given again.
-    if (job.state==="pending" && answered(r)) {job.answer=NO_REPLY; job.state="ready";}
+    // A press not given yet cannot be answered: what came under the question meanwhile answers another press.
+    if (job.state==="pending" && !(r.click && !job.submittedAt && !job.resubmitted) && answered(r)) {job.answer=NO_REPLY; job.state="ready";}
     if (job.state==="pending" && r.click && job.repliedBefore===undefined && botMessagesAfter) {
       try {job.repliedBefore=Math.max(0,...replies(r).map(m=>m.message)); store.put(key,job);} catch {/* the archive is not needed to give the press */}
     }
@@ -1118,10 +1118,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const events=await sdk.threads.events.list({threadId:r.threadId,afterSeq:String(job.cursor??0),limit:"100",signal,
         types:["client/turn/requested","turn/input/accepted","item/started","item/completed","turn/completed"]});
       for (const e of events) {
-        if (e.type==="client/turn/requested") {
-          routes.requested(r.threadId,e.data);
-          if (job.token && !job.taken && JSON.stringify(e.data).includes(job.token)) job.taken=true;
-        }
+        if (e.type==="client/turn/requested") routes.requested(r.threadId,e.data);
         if (e.scope.kind==="turn") {
           const turn=e.scope.turnId;
           if (e.type==="turn/input/accepted") {
@@ -1263,7 +1260,15 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             finish("done",undefined,"lost_old");
             continue;
           }
-          if (!job.turnId && !job.taken) {job.untaken=true; store.put(key,job);}
+          // Given into a running turn, a message has no turn of its own: BB is asked whether it has the request at all.
+          if (job.untaken) {delete job.untaken; store.put(key,job);}
+          if (!job.turnId && job.token) {
+            const asked=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"100",signal,types:["client/turn/requested"]}).catch(()=>null);
+            if (!asked) continue;   // not known: asked again on the next pass
+            // Claimed only when everything asked since the message was given has been read.
+            const oldest=asked.at(-1), whole=asked.length<100 || (oldest!.createdAt ?? Infinity)<(job.submittedAt ?? 0);
+            if (whole && !asked.some(e=>JSON.stringify(e.data ?? null).includes(job.token!))) {job.untaken=true; store.put(key,job);}
+          }
           // The bot's own «⏳» line under the message is not an answer to it.
           if (job.turnId ? answeredBeyond(r,job.progressId) : answered(r)) {job.answer=NO_REPLY; job.state="ready";}
           else if (!job.resubmitted) {

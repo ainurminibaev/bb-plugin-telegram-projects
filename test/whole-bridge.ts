@@ -50,6 +50,8 @@ export class Bridge {
   fail: (method: string, body: any) => Failure | undefined = () => undefined;
   /** BB does not take a message with these words now. */
   refuse: ((words: string) => boolean) | undefined;
+  /** BB does not answer when asked about a thread. */
+  silent = false;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -246,7 +248,7 @@ export class Bridge {
       system: {usageLimits: async () => ({providers: []}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
       threads: {
-        get: async ({threadId}: any) => shown(find(threadId)), list: async () => [...this.threads.values()].map(shown),
+        get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); return shown(find(threadId)); }, list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },

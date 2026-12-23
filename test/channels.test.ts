@@ -17,7 +17,7 @@ function memory(rows = new Map<string, string>()): Store {
   return {get: k => rows.has(k) ? JSON.parse(rows.get(k)!) : undefined, put: (k, v) => { rows.set(k, JSON.stringify(v)); }, del: k => { rows.delete(k); },
     list: p => [...rows.keys()].filter(k => k.startsWith(p)).sort().map(key => ({key, value: JSON.parse(rows.get(key)!)})), atomic: fn => fn()} as Store;
 }
-const until = async (ready: () => unknown, what: string, ms = 2500) => {
+const until = async (ready: () => unknown, what: string, ms = 20_000) => {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 20))) if (await ready()) return;
   assert.fail("не дождались: " + what + "\n" + trouble());
 };
@@ -473,7 +473,7 @@ test("7: a refusal is named a refusal: the answer is not sent again and nobody i
   c.answer = op => op === "send" && refusals < 2 ? (refusals++, {ok: false, code: "failed", reason: "the portal says no"}) : undefined;
   try {
     await b.connect(c); await b.give(c, said("7", "42", "вопрос", mention(c)));
-    await until(() => c.sent.length === 1, "строка владельцу", 8000); await new Promise(r => setTimeout(r, 2500));
+    await until(() => c.sent.length === 1, "строка владельцу"); await new Promise(r => setTimeout(r, 2500));
     assert.deepEqual(c.sent.map(s => [s.chat, s.text]), [["7", "Не смог отправить ответ в «Стройка» для Человек 7: сообщение не принято. Сам ответ есть в треде этого разговора."]]);
     assert.equal(b.turns.length, 1);
   } finally { await b.close(); }

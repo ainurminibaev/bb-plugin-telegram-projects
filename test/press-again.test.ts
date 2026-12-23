@@ -57,3 +57,18 @@ test("two messages answered with one text without a mark: the second is not give
     assert.equal(asked.length, 1); assert.deepEqual((b.seen["чат " + GROUP] as any[]).map(m => m.text).filter(t => /^Ответ/.test(t ?? "")), ["Ответ 1"]);
   } finally { await b.close(); }
 });
+
+test("the second press waits while BB is silent: the answer to the first does not close it", async () => {
+  const b = await Bridge.open();
+  try {
+    b.start(); await b.pass(2000);
+    b.access(GROUP, {who: "access", data: "internal"});
+    b.agent = () => [{after: 1700, run: async () => { await b.cli("thr_group", "send", "--chat", "Стройка", "--text", "Какой цвет?", "--button", "Красный", "--button", "Зелёный"); }, tool: {type: "commandExecution"}}, {after: 1000, say: "NO_REPLY"}];
+    b.say(MIRA, "@bot спроси про цвет", {}, GROUP); await b.pass(25_000);
+    const asked: string[] = [];
+    b.agent = words => { asked.push(words); return [{after: 9000, say: "Записал."}]; };
+    b.press(MIRA, "Красный", GROUP); await b.pass(8000); assert.equal(asked.length, 1);
+    b.silent = true; b.press(MIRA, "Зелёный", GROUP); await b.pass(3000); b.silent = false; await b.pass(60_000);
+    assert.equal(asked.filter(w => /Зелёный/.test(w)).length, 1, "the second press is lost");
+  } finally { await b.close(); }
+});
