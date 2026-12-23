@@ -51,6 +51,20 @@ test("other chats of the agent's account are dropped: not given, not kept, their
   await take(); assert.equal(portal.queue.length, 0, "из очереди они убраны");
 });
 
+test("a stranger's private message is named to the bridge only when asked for, without a word of it; programs, guests by a link and groups never", async () => {
+  const {portal, channel} = setup(), users = portal.users as Record<number, any>;
+  for (const [n, kind] of [[13, {type: "bot", bot: true}], [14, {type: "user", connector: true}], [12, {}], [11, {}]] as const) {
+    users[n] = {id: n, name: "Кто-то", ...users[n], ...kind}; portal.chats[100 + n] = {id: 100 + n, type: "private", name: "", entityType: "", entityId: "", users: [50, n]};
+  }
+  const got: ChannelEvent[] = [], take = (strangers?: boolean) => channel.take({owner: "7", chats: [], ...(strangers && {strangers})}, async e => { got.push(...e.map(x => channelEvent.parse(x))); });
+  portal.say(101, 9, "мой пароль 123"); await take(); assert.deepEqual(got, []);
+  const asked = portal.say(101, 9, "мой пароль 123"); portal.change(asked, "и ещё"); portal.say(101, 50, "ответ самого агента"); portal.say(101, 0, "системное");
+  portal.say(113, 13, "я бот"); portal.say(114, 14, "открытая линия"); portal.say(112, 12, "по ссылке"); portal.say(43, 9, "чужой чат"); portal.say(111, 11, "гость из другой организации");
+  await take(true);
+  assert.deepEqual(got.map((e: any) => [e.type, e.place.chat, e.from, "text" in e]), [["stranger", "9", {id: "9"}, false], ["stranger", "11", {id: "11"}, false]]);
+  assert.doesNotMatch(JSON.stringify(got), /пароль/);
+});
+
 test("events are confirmed only after the bridge took them", async () => {
   const {portal, channel, take} = setup();
   portal.say(100, 7, "важное");

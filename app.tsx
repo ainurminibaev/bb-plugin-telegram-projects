@@ -310,7 +310,7 @@ function Overview(props: {
   const chatCount = data.chatBindings?.length ?? 0;
   const personalChatConnected = data.chatEnabled && chatCount > 0;
   const problems = [data.error, data.chatError, data.ingressError,
-    ...(data.channels ?? []).flatMap((c: { name: string; title: string; error: string | null; aside: number }) => [c.error && `${c.title || c.name || "channels"}: ${c.error}`, c.aside ? t(`${c.title}: не обработано сообщений — ${c.aside}`, `${c.title}: messages not handled — ${c.aside}`) : null])].filter(
+    ...(data.channels ?? []).flatMap((c: { name: string; title: string; error: string | null; aside: number; asideWhy?: string }) => [c.error && `${c.title || c.name || "channels"}: ${c.error}`, c.aside ? t(`${c.title}: не обработано сообщений за неделю — ${c.aside}, последнее: ${c.asideWhy}`, `${c.title}: messages not handled this week — ${c.aside}, the last one: ${c.asideWhy}`) : null])].filter(
     (code) => Boolean(code) && !(code === "topics_not_initialized" && personalChatConnected),
   ) as string[];
   const stats: [string, string][] = [

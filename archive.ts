@@ -178,6 +178,8 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       upsert.run({bot,markdown:null,...row,search:searchText(row.text+" "+(row.fileName??""),row.senderName)});
       return row;
     },
+    /** A message its author deleted: gone from the search too. */
+    erase(bot:number,chat:number,message:number) { db.prepare("DELETE FROM archive WHERE bot=? AND chat=? AND message=?").run(bot,chat,message); },
     /** The bridge's transcript of a voice message: kept with the message and searchable. */
     transcript(bot:number,chat:number,message:number,transcript:string) {
       if (!mayRecord(bot,chat)) return false;

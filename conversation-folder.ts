@@ -189,7 +189,14 @@ export async function restoreConversation(d:{store:Store;bind:(policy:Policy,pro
  * trust card writes; Claude Code: the folder's own .claude/settings.json approves the servers of its .mcp.json.
  * Nothing else in either file changes; an existing trust is left as it is.
  */
-export async function trustConversationFolder(path:string,home:string,codexHome?:string) {
+let trusting:Promise<unknown>=Promise.resolve();
+/** One at a time: Telegram and the channels may open conversations together, and the file of Codex is one for all. */
+export function trustConversationFolder(path:string,home:string,codexHome?:string) {
+  const next=trusting.then(()=>trustFolder(path,home,codexHome));
+  trusting=next.catch(()=>{});
+  return next;
+}
+async function trustFolder(path:string,home:string,codexHome?:string) {
   const {readFile,writeFile,rename,mkdir:mk}=await import("node:fs/promises");
   const codexDir=codexHome || join(home,".codex");
   const config=join(codexDir,"config.toml");

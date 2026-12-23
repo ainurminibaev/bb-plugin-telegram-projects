@@ -84,7 +84,7 @@ test("each channel keeps its own records; shared settings are read and never wri
 
 test("settings that cannot be read open nothing; an event of a wrong form is refused", () => {
   for (const raw of ["", "{", "[{\"plugin\":\"x\"}]", "[{\"plugin\":\"x\",\"owner\":\"7\",\"all\":true}]"]) assert.deepEqual(readChannelSettings(raw).list, []);
-  assert.deepEqual(readChannelSettings("[{\"plugin\":\"x\",\"owner\":\"7\"}]"), {list: [{plugin: "x", owner: "7", chats: []}], broken: []});
+  assert.deepEqual(readChannelSettings("[{\"plugin\":\"x\",\"owner\":\"7\"}]"), {list: [{plugin: "x", owner: "7", chats: [], strangers: false}], broken: []});
   // One wrong entry is named and does not take the others with it.
   const mixed = readChannelSettings("[{\"plugin\":\"x\",\"owner\":\"7\"},{\"plugin\":\"y\"}]");
   assert.deepEqual([mixed.list.length, mixed.broken], [1, ["y"]]); assert.match(mixed.error!, /y: owner/);

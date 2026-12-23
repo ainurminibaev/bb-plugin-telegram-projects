@@ -106,13 +106,16 @@ export async function resolveThreadCaller(args: {
     (isOwner ||
       (positiveInt(botId) && positiveInt(ownerId) && hasAccess(store, botId, ownerId, telegramUserId)));
 
+  // People and chats of another channel are numbered on their own: shown as Telegram's they would be somebody else's.
+  const channel = store.channel?.name;
   return {
+    ...(channel && { channel }),
     threadId,
     rootThreadId: bound.rootThreadId,
     chatKind: bound.kind,
-    chatId,
-    topicId: bound.topicId,
-    telegramUserId,
+    chatId: channel ? 0 : chatId,
+    topicId: channel ? 0 : bound.topicId,
+    telegramUserId: channel ? null : telegramUserId,
     isOwner,
     isAdmin,
     hasBotAccess: botAccess,

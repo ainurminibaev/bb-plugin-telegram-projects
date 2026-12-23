@@ -24,7 +24,9 @@ export type ChannelEvent =
   | {type: "delete"; place: Place; id: string}
   | {type: "button"; place: Place; id: string; messageId: string; from: Person; data: string}
   /** Someone — the agent itself too — was added to the chat or left it. by — who did it, when the channel tells. */
-  | {type: "member"; place: Place; title?: string; id: string; at: number; person: Person; joined: boolean; by?: Person};
+  | {type: "member"; place: Place; title?: string; id: string; at: number; person: Person; joined: boolean; by?: Person}
+  /** Someone who is not served wrote to the agent's private chat; given only while `strangers` is on, and never with the words. */
+  | {type: "stranger"; place: Place; id: string; at: number; from: Person};
 
 /**
  * How an adapter keeps in touch. Times are milliseconds. It calls the bridge's channelConnect at its start and every

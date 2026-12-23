@@ -3,8 +3,9 @@ import {z} from "zod";
 import type {Store} from "../model";
 import {messageTopic} from "../ingress";
 import type {Channel, ChannelEvent, Person, Place} from "./channel";
-import {asideNow, INTAKE_TRIES, messengerAway, putAside} from "../intake";
+import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
 import {ChannelPort, channelThreadKey} from "./port";
+import {answerStranger, tidyStrangers} from "../strangers";
 
 /** The bridge's setting «channels»: which plugins may be channels and what of each is open. Empty — no other channel. */
 const channelSetting = z.object({
@@ -13,6 +14,10 @@ const channelSetting = z.object({
   owner: z.string().min(1).max(100),
   /** Chats served besides the owner's private one, by the channel's id; everything else is dropped unread. */
   chats: z.array(z.string().min(1).max(100)).max(500).default([]),
+  /** Whether a person who is not served gets one polite line a day in the private chat (strangers.ts). */
+  strangers: z.boolean().default(false),
+  /** The folder where this channel's conversations get theirs, if the installation has none for conversations. */
+  folders: z.string().min(1).max(500).optional(),
 }).strict();
 export type ChannelSetting = z.infer<typeof channelSetting>;
 /** `broken` — plugins whose entry cannot be read, «*» when it is not clear whose: they go on as they were, and `error` is shown. */
@@ -43,6 +48,7 @@ export type HostDeps = {
   /** Makes the conversation of a place that has none yet. */
   open: (port: ChannelPort, c: {chatId: number; topicId: number; title: string; privateChat: boolean; senderId: number; date: number}, signal: AbortSignal) => Promise<boolean>;
   record: (port: ChannelPort, update: Record<string, any>) => void;
+  erase?: (bot: number, chat: number, message: number) => void;
   log: (line: string) => void;
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
@@ -50,7 +56,7 @@ export type HostDeps = {
 type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string};
 /** What has not gone in yet and when it is tried again. */
 type Tries = {n: number; first: number; next: number};
-const HOUR = 3600_000;
+const HOUR = 3600_000, NOT_CONNECTED_MS = 15 * 60_000;
 
 /** Runs every connected channel in a loop of its own: a channel that hangs or fails holds nobody else, Telegram least of all. */
 export class ChannelHost {
@@ -60,11 +66,15 @@ export class ChannelHost {
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
     const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.error ?? null, aside: asideNow(l.port.store)}));
-    return [...live, ...[...this.refused].filter(([name]) => !this.live.has(name)).map(([name, error]) => ({name, title: name, error, aside: []}))];
+    const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, error: r.error as string | null, aside: []}));
+    const shown = [...live, ...refused];
+    // A mistake in the entry of a channel that is not connected has no other line to be seen in.
+    return this.settingError && !shown.some(l => l.error === this.settingError) ? [...shown, {name: "", title: "", error: this.settingError, aside: []}] : shown;
   }
   /** The setting a plugin works by now; it stays in force while its new one cannot be read. */
   settingOf(plugin: string) { return [...this.live.values()].find(l => l.setting.plugin === plugin)?.setting; }
-  private refused = new Map<string, string>();
+  private refused = new Map<string, {plugin: string; error: string}>();
+  private settingError?: string;
   /** Loops that were told to stop and may still be ending their last pass. */
   private ending = new Map<string, Promise<void>>();
 
@@ -76,13 +86,13 @@ export class ChannelHost {
     const odd = channel.capabilities.numericIds ? [setting.owner, ...setting.chats].filter(id => !/^[1-9]\d{0,14}$/.test(id)) : [];
     if (odd.includes(setting.owner)) {
       const said = `channel_setting_invalid: номер владельца «${setting.owner}» в канале ${channel.name} неверный`;
-      if (now) now.wrong = said; else this.refused.set(channel.name, said);
+      if (now) now.wrong = said; else this.refused.set(channel.name, {plugin: setting.plugin, error: said});
       throw Error(said);
     }
     this.refused.delete(channel.name);
     const wrong = odd.length ? `неверные номера чатов: ${odd.join(", ")}` : undefined;
     if (now?.key === key) { now.wrong = wrong; return now.port; }
-    const port = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log,
+    const port = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log, folders: setting.folders, erase: this.d.erase,
       open: (place: Place) => place.direct ? place.chat === setting.owner : chats.has(place.chat)});
     now?.stop.abort();
     const live: Live = {wrong, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
@@ -93,6 +103,8 @@ export class ChannelHost {
   }
   /** The settings in force: a plugin taken out of them is closed, a changed owner or list of chats applies at once. */
   keep(settings: ChannelSettings) {
+    this.settingError = settings.error;
+    for (const [name, r] of [...this.refused]) if (!settings.list.some(s => s.plugin === r.plugin) && !settings.broken.length) this.refused.delete(name);
     for (const [name, l] of [...this.live]) {
       const setting = settings.list.find(s => s.plugin === l.setting.plugin);
       if (setting) {
@@ -112,8 +124,26 @@ export class ChannelHost {
   receive(name: string, events: ChannelEvent[]) {
     const l = this.live.get(name);
     if (!l) throw Error("channel_not_connected");
-    l.port.run(() => l.port.receive(events));
+    const strangers = events.filter(e => e.type === "stranger");
+    l.port.run(() => l.port.receive(events.filter(e => e.type !== "stranger")));
     l.wake();
+    if (l.setting.strangers) for (const e of strangers) void this.stranger(l, e);
+  }
+  /** Past the port on purpose: this place is closed for everything else. Nobody waits for it: a failure is only told. */
+  private async stranger(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>) {
+    if (!e.place.direct || e.place.chat !== e.from.id || e.from.id === l.setting.owner || e.from.id === l.self.id) return;
+    try {
+      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, bot: e.from.bot, at: e.at, now: Date.now()},
+        text => l.channel.send({place: e.place, body: {text}})));
+    } catch (error) { this.tell(`${l.port.name}: line to a stranger: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
+  }
+  /** Once for a thread: the owner learns that its schedules do not run any more. */
+  scheduleRefused(name: string, thread: string, title: string) {
+    const port = this.port(name), owner = port?.ownerId(), key = "conversation:schedule-refused:" + thread;
+    if (!port || !owner || port.store.get(key)) return;
+    port.store.put(key, Date.now());
+    void port.run(() => port.transport(owner)("sendMessage", {chat_id: owner, text: `Расписание в разговоре «${title}» не запущено: этот чат закрыт в настройках моста.`}))
+      .catch(error => this.tell(`${name}: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
   }
   wake() { for (const l of this.live.values()) l.wake(); }
   stop() { for (const [name, l] of [...this.live]) this.close(name, l); }
@@ -121,9 +151,10 @@ export class ChannelHost {
   private async loop(l: Live) {
     const signal = l.stop.signal;
     let tidied = 0;
+    signal.addEventListener("abort", () => l.wake(), {once: true});
     while (!signal.aborted) {
       let woken = false;
-      const pause = new Promise<void>(resolve => { l.wake = () => { woken = true; resolve(); }; signal.addEventListener("abort", () => resolve(), {once: true}); });
+      const pause = new Promise<void>(resolve => { l.wake = () => { woken = true; resolve(); }; });
       try {
         await l.port.run(() => this.pass(l.port, signal));
         l.error = undefined;
@@ -133,7 +164,9 @@ export class ChannelHost {
         if (said !== l.error) this.d.log(`${l.port.name}: ${said}`);
         l.error = said;
       }
-      if (Date.now() - tidied > 3600_000) { tidied = Date.now(); l.port.tidy(); }
+      // Cleaning may wait an hour more; the channel may not stop for it.
+      if (Date.now() - tidied > 3600_000) try { tidied = Date.now(); l.port.tidy(); tidyStrangers(l.port.store, tidied); tidyAside(l.port.store, tidied); }
+      catch (error) { this.tell(`${l.port.name}: cleaning: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
       if (woken) continue;
       const timer = setTimeout(l.wake, this.d.idleMs ?? 2000);
       await pause;
@@ -181,7 +214,8 @@ export class ChannelHost {
   private tell(said: string) { if (this.told.has(said)) return; if (this.told.size > 200) this.told.clear(); this.told.add(said); this.d.log(said); }
   private told = new Set<string>();
   private async take(port: ChannelPort, key: string, update: Record<string, any>, signal: AbortSignal) {
-    const m = update.message;
+    const m = update.message, chat = (m ?? update.edited_message ?? update.callback_query?.message)?.chat.id;
+    if (port.closed(chat)) return true;   // closed since it came
     if (update.message || update.edited_message) this.d.record(port, update);
     if (await this.d.answers(port, update, signal)) return true;
     if (update.callback_query) return true;
@@ -238,7 +272,7 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
     const port = host()?.port(from.name);
     // The channel is not connected now: its conversation must not fall through to Telegram's rights and chats.
     if (!port) throw Error("channel_not_connected: канал этого разговора сейчас не подключён, повтори позже");
-    if (!port.serves(from.root)) throw Error("channel_chat_closed: чат этого разговора закрыт в настройках моста");
+    if (!port.serves(from.root)) throw Object.assign(Error("channel_chat_closed: чат этого разговора закрыт в настройках моста"), {channel: from.name});
     return port.run(run);
   };
   const refusal = (error: unknown) => /^channel_(not_connected|chat_closed|unknown)\b/.exec(String((error as Error)?.message))?.[1];
@@ -256,13 +290,24 @@ export function scopedEntries(bb: BbPluginApi, host: () => ChannelHost | undefin
       [name, typeof fn !== "function" ? fn : (input: any, ctx: unknown) => typeof input?.threadId === "string" ? within(input.threadId, () => (fn as any)(input, ctx)) : (fn as any)(input, ctx)])), ...rest)}),
     // BB names the thread's parent itself, so an ordinary dispatch asks it nothing. When the origin cannot be found out the
     // message waits a little in BB's queue. A turn of a channel or a chat that is off goes on: its tools and commands refuse.
+    // A schedule there does not start at all: nobody would ask for its work.
     experimental_hooks: over(bb.experimental_hooks, {on: (event: any, fn: any, ...rest: any[]) => (bb.experimental_hooks.on as any)(event, (ctx: any) =>
       used() ? within(ctx?.thread?.id, () => fn(ctx), ctx?.thread?.parentThreadId).then(answer => { unknownSince.delete(ctx?.thread?.id); return answer; }, (error: Error) => {
-        const why = refusal(error), id = String(ctx?.thread?.id);
+        const why = refusal(error), id = String(ctx?.thread?.id), scheduled = ctx?.originPluginId === "automations";
         if (!why) throw error;
-        if (why !== "unknown") return {action: "proceed"};
+        if (why !== "unknown" && !scheduled) return {action: "proceed"};
+        if (why === "chat_closed") {
+          host()?.scheduleRefused((error as {channel?: string}).channel!, id, String(ctx.thread?.title ?? id));
+          return {action: "reject", message: "The chat of this conversation is closed; its schedules do not run."};
+        }
         if (unknownSince.size > 1000) unknownSince.clear();
         if (!unknownSince.has(id)) unknownSince.set(id, Date.now());
+        // The adapter comes back seconds after a restart; a channel that was switched off does not come back.
+        if (why === "not_connected") {
+          if (Date.now() - unknownSince.get(id)! <= NOT_CONNECTED_MS) return {action: "wait", reason: "Канал этого разговора сейчас не подключён", sendAt: Date.now() + 15_000};
+          unknownSince.delete(id);
+          return {action: "reject", message: "The channel of this conversation is not connected; its schedules do not run."};
+        }
         return Date.now() - unknownSince.get(id)! > 120_000 ? {action: "proceed"} : {action: "wait", reason: "Выясняю, из какого разговора этот тред", sendAt: Date.now() + 10_000};
       }) : fn(ctx), ...rest)}),
   });

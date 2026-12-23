@@ -1,6 +1,7 @@
 import {mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync} from "node:fs";
 import {dirname, join} from "node:path";
-import {acceptGroupUpdate, type GroupTopicPolicy} from "../ingress";
+import {acceptGroupUpdate, contextMediaPrefix, type GroupTopicPolicy} from "../ingress";
+import {historyPrefix} from "../topic-search";
 import {fastDecideEnabledKey} from "../fast-decide";
 import {accessModeKey, agentChainLimitKey, installKindKey} from "../rights";
 import {leadsByDefaultKey} from "../topic-mode";
@@ -34,12 +35,13 @@ export const channelThreadKey = (thread: string) => "channel:thread:" + thread;
  * `closed` — chats taken out of the settings. The common part does not find their conversations, as if access had been
  * taken away: what waits is not given to the agent, ready answers and results of schedules do not go. Nothing is erased.
  */
-export function channelStore(base: Store, channel: Pick<Channel, "name" | "title">, closed: (chat: number) => boolean = () => false): Store {
+export function channelStore(base: Store, channel: Pick<Channel, "name" | "title">, closed: (chat: number) => boolean = () => false, folders?: string): Store {
   const prefix = partOf(channel.name);
-  const hidden = (key: string) => { const chat = /^(?:group:policy|visibility:\d+:group):(-?\d+)/.exec(key)?.[1]; return chat !== undefined && closed(Number(chat)); };
+  // Telegram's queue goes strictly in order, so whatever is below this mark was handled. Here conversations overtake each other.
+  const hidden = (key: string) => { if (key === "ingress:offset") return true; const chat = /^(?:group:policy|visibility:\d+:group):(-?\d+)/.exec(key)?.[1]; return chat !== undefined && closed(Number(chat)); };
   const at = (key: string) => SHARED.has(key) || key.startsWith(OWNER_CHAT) ? key : prefix + key;
   return {
-    channel: {name: channel.name, title: channel.title, ownerChat: "conversation"},
+    channel: {name: channel.name, title: channel.title, ownerChat: "conversation", ...(folders && {folders})},
     get: key => hidden(key) ? undefined : base.get(at(key)),
     put(key, value) {
       if (at(key) === key) throw Error("channel_setting_read_only");
@@ -72,6 +74,10 @@ export type PortOptions = {
   /** A directory only this process writes to: files on their way to the channel and from it. */
   spool: string;
   log?: (line: string) => void;
+  /** Where this channel's conversations get their folders; otherwise — where the installation keeps them. */
+  folders?: string;
+  /** A message was deleted by its author: nothing of it stays for the search. */
+  erase?: (bot: number, chat: number, message: number) => void;
 };
 
 export class ChannelPort implements ChannelScope {
@@ -81,7 +87,7 @@ export class ChannelPort implements ChannelScope {
   constructor(readonly o: PortOptions) {
     const {channel, base} = o;
     this.name = channel.name;
-    this.store = channelStore(base, channel, chat => this.closed(chat));
+    this.store = channelStore(base, channel, chat => this.closed(chat), o.folders);
     base.atomic(() => {
       const known = base.get<string[]>("channel:registry") ?? [];
       if (!known.includes(this.name)) base.put("channel:registry", [...known, this.name]);
@@ -90,6 +96,9 @@ export class ChannelPort implements ChannelScope {
     this.store.put("bot:id", this.bot);
     this.store.put("bot:username", "agent-" + this.name);
     if (o.owner) this.store.put("owner:id", this.number("person", o.owner)); else this.store.del("owner:id");
+    // The conversations stay when the owner's number is corrected; with the former one the intake would refuse them all.
+    const owner = this.ownerId(), policies = partOf(this.name) + "group:policy:";
+    if (owner) for (const {key, value} of base.list<GroupTopicPolicy>(policies)) if (value.ownerId !== undefined && value.ownerId !== owner) base.put(key, {...value, ownerId: owner});
   }
   get title() { return this.o.channel.title; }
   /** Is this chat out of the settings now? One the channel never named is closed too. */
@@ -143,7 +152,7 @@ export class ChannelPort implements ChannelScope {
     const thread = topic ? {is_topic_message: true, message_thread_id: topic} : {};
     const who = (p: Person) => ({id: this.number("person", p.id), is_bot: p.bot === true, first_name: p.name ?? "участник"});
     const next = () => { const n = (this.store.get<number>("update-last") ?? 0) + 1; this.store.put("update-last", n); return n; };
-    if (event.type === "member") return undefined;   // not used by the common part yet
+    if (event.type === "member" || event.type === "stranger") return undefined;   // the common intake has nothing of them
     if (event.type === "delete") { this.once(`message:${chat}:${this.number("message", event.id)}`); this.forget(chat, topic, this.number("message", event.id)); return undefined; }
     if (event.type === "button") return this.once(`button:${event.id}`) ? this.press(next(), event.id, who(event.from), where, thread, this.number("message", event.messageId), event.data) : undefined;
     const message = {message_id: this.number("message", event.id), date: Math.floor(event.at / 1000), chat: where, from: who(event.from), ...thread};
@@ -192,10 +201,22 @@ export class ChannelPort implements ChannelScope {
       if (m?.chat.id === chat && m.message_id === message) this.store.del(key);
     }
     const key = `group:context:${chat}:${topic}`;
-    const lines = this.store.get<{id: number}[]>(key);
-    if (lines?.some(l => l.id === message)) this.store.put(key, lines.filter(l => l.id !== message));
-    for (const {key: job, value} of this.store.list<{state?: string; route?: {chatId: number; messageId: number}}>(`group:in:${this.bot}:`))
-      if (value.state === "pending" && value.route?.chatId === chat && value.route.messageId === message) this.store.del(job);
+    const lines = this.store.get<{id: number}[]>(key), line = lines?.find(l => l.id === message);
+    if (line) this.store.put(key, lines!.filter(l => l !== line));
+    this.store.del(`${historyPrefix(chat, topic)}${message}`);
+    this.store.del(contextMediaPrefix(this.bot, chat, topic) + message);
+    type Files = {messageId: number}[] | undefined;
+    const others = (files: Files) => files?.filter(f => f.messageId !== message);
+    // The line may already stand in a question that has not been given yet: it goes from there word for word.
+    const shown = line && JSON.stringify(line);
+    const without = (text: string) => shown ? text.replace(shown + ",", () => "").replace("," + shown, () => "").replace(shown, () => "") : text;
+    for (const {key: job, value} of this.store.list<{state?: string; route?: {chatId: number; topicId: number; messageId: number; text: string; examples?: Files; precedingExamples?: Files}}>(`group:in:${this.bot}:`)) {
+      const route = value.route;
+      if (value.state !== "pending" || route?.chatId !== chat || route.topicId !== topic) continue;
+      if (route.messageId === message) { this.store.del(job); continue; }
+      this.store.put(job, {...value, route: {...route, text: without(route.text), ...(route.examples && {examples: others(route.examples)}), ...(route.precedingExamples && {precedingExamples: others(route.precedingExamples)})}});
+    }
+    this.o.erase?.(this.bot, chat, message);
   }
   /** Events are on disk before the adapter is told they were taken: a crash loses nothing and repeats nothing. */
   receive(events: ChannelEvent[]) {
@@ -312,7 +333,8 @@ export class ChannelPort implements ChannelScope {
   private done(r: Receipt, partly = false): number {
     if (r.ok) return this.number("message", r.id);
     this.o.log?.(`${this.name}: ${r.unknown ? "unconfirmed" : r.code}: ${r.reason.slice(0, 200)}`);
-    if (r.unknown || partly) throw new TelegramFailure("telegram_network", 30, true);
+    if (r.unknown) throw new TelegramFailure("telegram_network", 30, true);
+    if (partly) throw new TelegramFailure("channel_partly");   // the first part is there: never the whole anew
     throw new TelegramFailure(CODE[r.code], r.retryAfter ?? 30);
   }
   /** The text of one request as the channel's messages: split by its limit, with numbered options where it has no buttons. */

@@ -108,7 +108,7 @@ import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from
 import {interactionOpen,codexAsyncQuestions} from "./codex-async-question";
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import {dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomInt } from "node:crypto";
 import {failedForGood,putAside} from "./intake";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -168,7 +168,7 @@ const statusSchema = z.object({
   privacy: z.object({ mode: z.enum(["on", "off", "unknown"]), text: z.string() }).optional(),
   ingressError: z.string().nullable(),
   /** Other channels: what is connected, what is wrong with each, how many messages could not be handled. */
-  channels: z.array(z.object({name: z.string(), title: z.string(), error: z.string().nullable(), aside: z.number()})).optional(),
+  channels: z.array(z.object({name: z.string(), title: z.string(), error: z.string().nullable(), aside: z.number(), asideWhy: z.string().optional()})).optional(),
   owner: z.number().nullable(),
   menu: z.array(z.object({ command: z.string(), description: z.string() })),
   topics: z.array(
@@ -277,6 +277,8 @@ export const rpcContract = defineRpcContract({
   resolveThreadCaller:{
     input:z.object({threadId:z.string().min(1).max(160)}).strict(),
     output:z.object({
+      /** Another channel than Telegram: its people and chats have no Telegram numbers (telegramUserId null, chatId 0). */
+      channel:z.string().optional(),
       threadId:z.string(),
       rootThreadId:z.string(),
       chatKind:z.enum(["owner","person","group"]),
@@ -525,7 +527,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
     channels: {
       type: "string",
-      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"]}]; пусто — только Telegram",
+      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"strangers\":true — раз в сутки вежливая строка постороннему,\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
       default: "",
     },
     enabled: {
@@ -1038,6 +1040,11 @@ export default async function plugin(rawBb: BbPluginApi) {
         await openInboxDirs(inboxRoot,dir);
         const name=safeTelegramFilename(f.file_name || info.file_path.split("/").at(-1) || "file");
         const path=join(dir,name);
+        if (store.channel) {
+          const saved=await fromChannelSpool(info.file_path,sourcePath=>saveLocalTelegramFile({sourcePath,localRoot:channelSpool,inboxRoot:dir,inboxBase:inboxRoot,
+            threadId,updateId:args.file!.message,fileId:f.file_id!,name,expectedBytes:f.file_size||undefined,signal}));
+          return JSON.stringify({path:saved.path,name,kind:f.file_kind,size:f.file_size});
+        }
         if (checkedApiRoot(await apiRoot())!=="https://api.telegram.org") {
           // A local Telegram server keeps the file on disk and returns its absolute path: copy it with the usual checks.
           if (!cfg.telegramLocalRoot) throw Error("attachment_local_api_required");
@@ -1772,7 +1779,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   /** С76: the conversation's own folder and project, when the installer named the root of such folders. */
   async function ownConversationProject(ownerProjectId:string,c:{chatId:number;title:string;privateChat?:boolean}) {
     const cfg=await settings.get();
-    return ownFolderProject({root:String(cfg.conversationFoldersRoot ?? "").trim(),rulesFile:String(cfg.conversationRulesFile ?? "").trim(),
+    return ownFolderProject({root:store.channel?.folders || String(cfg.conversationFoldersRoot ?? "").trim(),rulesFile:String(cfg.conversationRulesFile ?? "").trim(),
       home:homedir(),codexHome:process.env.CODEX_HOME,store,projects:bb.sdk.projects as any,ownerProjectId},c);
   }
   // Retention of the conversation archive (В2): texts forever, files for archiveFileDays (0 — forever).
@@ -1906,8 +1913,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             "выключите приватность у BotFather (/setprivacy → Disable) или сделайте бота администратором там." : "")};
       })(),
       ingressError,
-      channels:[...(channels?.list() ?? []).map(({name,title,error,aside})=>({name,title,error,aside:aside.length})),
-        ...(channels?.list().length ? [] : [readChannelSettings(cfg.channels).error].flatMap(error=>error ? [{name:"",title:"",error,aside:0}] : []))],
+      channels:(channels?.list() ?? []).map(({name,title,error,aside})=>({name,title,error,aside:aside.length,...(aside.length && {asideWhy:aside.at(-1)!.reason})})),
       owner: ownerId() ?? null,
       menu:
         store.get<{ command: string; description: string }[]>("menu:served") ??
@@ -2810,6 +2816,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (!info.file_path) throw Error("attachment_not_available");
         const root=checkedApiRoot(await apiRoot());
         const name=safeTelegramFilename(file.file_name || info.file_path.split("/").at(-1) || "attachment");
+        if (store.channel) return await fromChannelSpool(info.file_path,async path=>({...await confinedAttachment(channelSpool,path),name}));
         if (root!=="https://api.telegram.org") {
           if (!cfg.telegramLocalRoot) throw Error("attachment_not_available");
           return {...await confinedAttachment(cfg.telegramLocalRoot,info.file_path),name};
@@ -4245,6 +4252,10 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelTyping=new WeakMap<ChannelPort,()=>Promise<void>>();
   const channelScheduled=new WeakMap<ChannelPort,number>();
   const channelReady=async()=>{ const cfg=await settings.get(); return cfg.enabled && cfg.chatEnabled && !stateTransferBusy ? cfg : undefined; };
+  /** A channel gives a file as a copy on this machine; the copy goes once it is read. */
+  async function fromChannelSpool<T>(path:string,use:(path:string)=>Promise<T>):Promise<T> {
+    try { return await use(path); } finally { if (dirname(dirname(path))===channelSpool) await rm(dirname(path),{recursive:true,force:true}); }
+  }
   /** A file of a channel goes through the same checks and into the same inbox as a file of Telegram. */
   async function receiveChannelFile(port:ChannelPort,file:import("./ingress").GroupExample,
     route:Extract<import("./ingress").Ingress,{kind:"group"}>,signal:AbortSignal) {
@@ -4261,6 +4272,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   }
   channels=new ChannelHost({base:telegramStore,spool:channelSpool,
     log:line=>bb.log.warn("Channel "+line),
+    erase:(bot,chat,message)=>{ try { archive?.erase(bot,chat,message); } catch { /* the archive never blocks intake */ } },
     record:(port,update)=>{ try { archive?.record(port.bot,update as never); } catch { /* the archive never blocks intake */ } },
     async answers(port,update,signal) {
       const owner=port.ownerId(), bot=port.bot;
@@ -4275,9 +4287,8 @@ export default async function plugin(rawBb: BbPluginApi) {
     async open(port,c,signal) {
       const cfg=await channelReady();
       if (!cfg) return false;
-      // An assistant keeps the owner's own project for the owner's chat (validateGroupTopicBinding): without folders of
-      // their own the conversations of a channel have nowhere to live, so no thread is made for them.
-      if (store.get(installKindKey)!=="employee" && !String(cfg.conversationFoldersRoot ?? "").trim()) throw Error("channel_needs_conversation_folders");
+      // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
+      if (!store.channel?.folders && !String(cfg.conversationFoldersRoot ?? "").trim()) throw Error("channel_needs_conversation_folders");
       return bindConversation(port.ownerId()!,port.bot,{chatId:c.chatId,topicId:c.topicId,title:c.title,
         ...(c.privateChat ? {privateChat:true,allowedSenderIds:[c.senderId]} : {}),acceptAfterSecond:c.date-1},signal);
     },
@@ -4312,15 +4323,18 @@ export default async function plugin(rawBb: BbPluginApi) {
   bb.rpc.register(defineRpcContract({
     // An adapter introduces itself and learns what is open, so that the rest never leaves it.
     channelConnect:{input:z.object({hello:channelHello,self:z.object({id:z.string().min(1).max(200),name:z.string().max(200).optional()}).strict()}).strict(),
-      output:z.object({owner:z.string(),chats:z.array(z.string())})},
+      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean()})},
     channelEvents:{input:z.object({name:z.string(),events:z.array(channelEvent).max(200)}).strict(),output:z.object({taken:z.literal(true)})},
   }),{
     channelConnect:async({hello,self},ctx)=>{
       const {plugin,setting}=await channelCaller(ctx);
-      if ((channelPlugins.get(hello.name) ?? plugin)!==plugin) throw Error("channel_name_taken");
+      // The channel's records stay with the plugin that made them, also after a restart, while that one is in the settings.
+      const nameKey="channel:plugin:"+hello.name, holder=telegramStore.get<string>(nameKey);
+      if (holder && holder!==plugin && readChannelSettings((await settings.get()).channels).list.some(s=>s.plugin===holder)) throw Error("channel_name_taken");
+      if (holder!==plugin) telegramStore.put(nameKey,plugin);
       channelPlugins.set(hello.name,plugin);
       channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);
-      return {owner:setting.owner,chats:setting.chats};
+      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers};
     },
     channelEvents:async({name,events},ctx)=>{
       const {plugin}=await channelCaller(ctx);

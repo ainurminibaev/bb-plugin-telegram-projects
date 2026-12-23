@@ -2,13 +2,12 @@
 // the way any other would be — by a setting and two calls, without a word about it in the bridge.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, realpathSync, rmSync} from "node:fs";
+import {mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createFakePluginHost, makeMessageDispatchHookContext} from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import {ChannelHost} from "../channels/host";
-import {conversationFolderName} from "../conversation-folder";
 import type {Store} from "../model";
 import {PLAIN, TrainingChannel, said} from "./training-channel";
 import {NO_TOPIC, type ChannelEvent} from "../channels/channel";
@@ -28,15 +27,19 @@ type Turn = {thread: string; words: string; hidden: string; files: string[]};
 async function bridge(channels: TrainingChannel[], setting: object[], agent: (t: Turn) => string = () => "Готово.") {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "channels-")));
   const events = new Map<string, any[]>(), turns: Turn[] = [], spawned: any[] = [], telegram: {method: string; body: any}[] = [];
-  const parents = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
+  const home = process.env.HOME, projects = [{id: "proj_owner", sources: [{hostId: "host_files", path: dir}]}];
+  // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
+  for (const [folder, file] of [[".codex", "hooks.json"], [".claude", "settings.json"]]) { mkdirSync(join(dir, "home", folder), {recursive: true}); writeFileSync(join(dir, "home", folder, file), '{"hooks":"guest-thread-guard.py"}'); }
+  process.env.HOME = join(dir, "home");
+  const parents = new Map<string, string>(), unspawned = {on: false}, projectOf = new Map<string, string>(), broken = new Set<string>(), asked: string[] = [];
   let seq = 0, made = 0;
   const event = (thread: string, type: string, data: any, turn: string) =>
     events.set(thread, [...(events.get(thread) ?? []), {type, data, seq: ++seq, createdAt: Date.now(), scope: {kind: "turn", turnId: turn}}]);
   const sdk = {
     threads: {
-      get: async ({threadId}: any) => (asked.push(threadId), broken.has(threadId)) ? Promise.reject(Error("no answer")) : ({id: threadId, title: threadId, projectId: "proj_owner", visibility: "visible", environmentId: "env", providerId: "codex", status: "idle",
+      get: async ({threadId}: any) => (asked.push(threadId), broken.has(threadId)) ? Promise.reject(Error("no answer")) : ({id: threadId, title: threadId, projectId: projectOf.get(threadId) ?? "proj_owner", visibility: "visible", environmentId: "env", providerId: "codex", status: "idle",
         parentThreadId: parents.get(threadId) ?? null}),
-      spawn: async (q: any) => { spawned.push(q); return {id: "thr_new" + ++made, projectId: q.projectId}; },
+      spawn: async (q: any) => { if (unspawned.on) throw Error("BB does not answer"); spawned.push(q); const id = "thr_new" + ++made; projectOf.set(id, q.projectId); return {id, projectId: q.projectId}; },
       events: {list: async (q: any) => {
         let rows = (events.get(q.threadId) ?? []).filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
         if (q.order === "desc") rows = [...rows].reverse();
@@ -55,7 +58,8 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
       },
     },
     environments: {get: async () => ({id: "env", path: dir, hostId: "host_files"})},
-    projects: {get: async () => ({id: "proj_owner", sources: []}), list: async () => []},
+    projects: {get: async ({projectId}: any) => projects.find(p => p.id === projectId), list: async () => projects,
+      create: async (q: any) => { const p = {id: "proj_new" + projects.length, name: q.name, sources: [q.source]}; projects.push(p); return p; }},
     plugins: {callRpc: async (q: any) => {
       const channel = channels.find(c => "plugin-" + c.name === q.pluginId);
       if (!channel || q.method !== "channelCall") throw Error("no such call");
@@ -63,7 +67,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
     }},
   };
   let {bb, harness} = createFakePluginHost({pluginId: "telegram-projects", settings: {enabled: true, chatEnabled: true, botToken: "123:fake-token",
-    telegramInboxRoot: dir, telegramFileHostId: "host_files", channels: setting.length ? JSON.stringify(setting) : ""}, sdk: sdk as any});
+    telegramInboxRoot: dir, telegramFileHostId: "host_files", conversationFoldersRoot: join(dir, "talks"), channels: setting.length ? JSON.stringify(setting) : ""}, sdk: sdk as any});
   const before = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     telegram.push({method: String(url).split("/").at(-1)!, body: JSON.parse(String(init?.body ?? "{}"))});
@@ -77,12 +81,12 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
   let service = harness.behavior.runService("channels");
-  return {turns, spawned, telegram, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+  return {turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
     async reload() { service.controller.abort(); await service.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
     cli: (thread: string, ...argv: string[]) => harness.behavior.runCli(argv, {threadId: thread, projectId: "proj_owner"} as any),
-    async close() { service.controller.abort(); await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; rmSync(dir, {recursive: true, force: true}); }};
+    async close() { service.controller.abort(); await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; rmSync(dir, {recursive: true, force: true}); }};
 }
 const open = (c: TrainingChannel, chats: string[] = [], owner = "7") => ({plugin: "plugin-" + c.name, owner, chats});
 const mention = (c: TrainingChannel) => ({mentions: [c.me.id]});
@@ -90,7 +94,7 @@ const mention = (c: TrainingChannel) => ({mentions: [c.me.id]});
 test("the owner writes in a new channel: a conversation, an answer, and not a word about Telegram", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c)], () => "Осталось **три дня**.");
   try {
-    assert.deepEqual(await b.connect(c), {owner: "7", chats: []});
+    assert.deepEqual(await b.connect(c), {owner: "7", chats: [], strangers: false});
     await b.give(c, said("7", "7", "сколько осталось?"));
     await until(() => c.sent.some(s => s.op === "send"), "ответ в канале");
     const answer = c.sent.find(s => s.op === "send")!;
@@ -121,14 +125,17 @@ test("closed unless named in the settings: another plugin, another chat, another
   } finally { await b.close(); }
 });
 
-test("an assistant's installation without folders of conversations makes no thread and does not hold the rest", async () => {
+test("2: an installation without folders of conversations makes no thread, an assistant's or an employee's; a folder of the channel's own is enough", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c)]);
   try {
-    b.put("rights:install-kind", "assistant");
+    await b.harness.behavior.setSettings({conversationFoldersRoot: ""});
     await b.connect(c);
     await b.give(c, said("7", "7", "привет"));
     await until(() => /channel_needs_conversation_folders/.test(JSON.stringify(b.harness.inspection.logEntries)), "причина в журнале");
     assert.equal(b.spawned.length, 0); assert.equal(b.turns.length, 0);
+    await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])}); await b.connect(c);
+    await until(() => c.sent.length, "ответ, когда папка появилась", 20_000);
+    assert.equal(b.projects.find(p => p.id === b.spawned[0].projectId)!.sources[0].path, join(b.dir, "own", "training-person-7"));
   } finally { await b.close(); }
 });
 
@@ -226,9 +233,14 @@ test("1, 10: an unknown origin is refused, never taken for Telegram; an ordinary
   } finally { await b.close(); }
 });
 
-test("2: conversations with equal numbers in two channels live in different folders", () => {
-  assert.equal(conversationFolderName("person", 42), "person-42");
-  assert.equal(new Set([conversationFolderName("person", 42), conversationFolderName("person", 42, "training"), conversationFolderName("person", 42, "other"), conversationFolderName("group", 42, "training")]).size, 4);
+test("2: conversations of a channel live in their own folders and projects, apart from the owner's and from another channel's", async () => {
+  const c = new TrainingChannel(), other = new TrainingChannel("other", "Другой"), b = await bridge([c, other], [open(c, ["42"]), open(other, ["42"])]);
+  try {
+    for (const x of [c, other]) { await b.connect(x); await b.give(x, said("7", "7", "личное"), said("7", "42", "общее", mention(x))); await until(() => x.sent.length === 2, "ответы"); }
+    const where = b.spawned.map(q => b.projects.find(p => p.id === q.projectId)!.sources[0].path.slice(b.dir.length + 1)).sort();
+    assert.deepEqual(where, ["talks/other-group-42", "talks/other-person-7", "talks/training-group-42", "talks/training-person-7"]);
+    assert.ok(b.spawned.every(q => q.environment.type !== "reuse"));
+  } finally { await b.close(); }
 });
 
 test("3: a chat taken out of the settings is closed both ways and opens again as it was", async () => {
@@ -300,7 +312,8 @@ test("5: one bad message holds only its own conversation and is put aside with t
     assert.deepEqual(done, ["в другом чате", "work"]);
     for (let i = 0; i < 10; i++) { ahead += 60_000; await host.pass(port, signal); }
     assert.equal(bad, 6); assert.deepEqual(done.filter(d => d !== "work"), ["в другом чате", "за плохим"]);
-    assert.deepEqual(host.list()[0].aside.map(a => a.reason), ["не разобрать"]); assert.match(log.join(), /put aside: не разобрать/);
+    assert.deepEqual(host.list()[0].aside.map(a => a.reason), ["не разобрать"]);
+    ahead += 8 * 86400_000; assert.equal(host.list()[0].aside.length, 0, "через неделю предупреждение уходит"); ahead -= 8 * 86400_000; assert.match(log.join(), /put aside: не разобрать/);
     assert.equal(port.inbox().length, 0); assert.equal(port.store.list("tries:").length, 0);
   } finally { Date.now = real; host.stop(); }
 });
@@ -374,6 +387,150 @@ test("11: deleted before it was handled — the agent never sees it; a file may 
     await b.give(c, gone, {type: "delete", place: gone.place, id: gone.id}, gone, said("7", "7", "верное", {attachments: [{kind: "file", ref: "f1", name: "a.txt", mime: "text/plain"}]}));
     await until(() => c.sent.length, "ответ");
     assert.doesNotMatch(JSON.stringify([b.turns, b.rows()]), /ошибся чатом/);
-    for (let i = 0; i < 2; i++) { const got = JSON.stringify(await b.cli(b.turns[0].thread, "search-history", "--files")); assert.match(got, /a\.txt/); }
+    // Asked for again long after: the same words of the file, and no copy left on the way.
+    const row = JSON.parse(((await b.cli(b.turns[0].thread, "search-history", "--files")) as any).stdout).messages[0];
+    for (let i = 0; i < 2; i++) {
+      const got: any = await b.cli(b.turns[0].thread, "search-history", "--file", `7:${row.message}`);
+      assert.equal(got.exitCode ?? 0, 0, JSON.stringify(got)); assert.equal(readFileSync(JSON.parse(got.stdout).path, "utf8"), "строка");
+    }
+    assert.deepEqual(b.telegram, []);
   } finally { await b.close(); }
+});
+
+test("5: a message put off is not lost when a later one of another chat has gone in", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42", "43"])]);
+  try {
+    await b.connect(c); await b.give(c, said("7", "43", "начни", mention(c))); await until(() => c.sent.length === 1, "разговор в 43");
+    b.unspawned.on = true;
+    await b.give(c, said("7", "42", "ВАЖНОЕ", mention(c)), said("7", "7", "ЛИЧНОЕ")); await new Promise(r => setTimeout(r, 200));
+    await b.give(c, said("9", "43", "обычная реплика"), said("7", "43", "второе", mention(c))); await until(() => c.sent.length === 2, "43 идёт дальше");
+    b.unspawned.on = false;
+    const real = Date.now; Date.now = () => real() + 11 * 60_000;   // an unconfirmed thread is made again in ten minutes
+    try { await until(() => /ВАЖНОЕ/.test(JSON.stringify(b.turns)) && /ЛИЧНОЕ/.test(JSON.stringify(b.turns)), "отложенное дошло", 15_000); } finally { Date.now = real; }
+    assert.equal(b.turns.filter(t => /ВАЖНОЕ/.test(t.words)).length, 1); assert.equal(b.turns.length, 4);
+  } finally { await b.close(); }
+});
+
+test("8: a failure of the storage while cleaning stops neither the channel nor its new connection", async () => {
+  const c = new TrainingChannel(), base = memory(), log: string[] = []; let busy = true, passes = 0;
+  const store: Store = {...base, list: p => { if (busy && /:seen:$/.test(p)) throw Error("SQLITE_BUSY"); return base.list(p); }};
+  const host = new ChannelHost({base: store, spool: tmpdir(), work: async () => { passes++; }, answers: async () => true, open: async () => false, record: () => {}, log: l => log.push(l), idleMs: 5});
+  const step = () => new Promise(r => setTimeout(r, 40));
+  try {
+    host.connect({plugin: "p", owner: "7", chats: [], strangers: false}, c, c.me); await step();
+    let was = passes; await step(); assert.ok(passes > was, "цикл идёт"); assert.match(log.join(), /cleaning: SQLITE_BUSY/);
+    host.connect({plugin: "p", owner: "7", chats: ["42"], strangers: false}, c, c.me); await step(); was = passes; await step(); assert.ok(passes > was, "и с новой настройкой");
+  } finally { busy = false; host.stop(); }
+});
+
+test("3: a schedule of a closed chat or of a channel switched off does not start; the owner is told once; people's turns go on", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
+  const fire = (id: string, more: object = {}, parentThreadId: string | null = null) => b.hook({...makeMessageDispatchHookContext({thread: {id, parentThreadId, title: "Сводка"}} as any), originPluginId: "automations", ...more}) as Promise<any>;
+  const real = Date.now;
+  try {
+    await b.connect(c); await b.give(c, said("7", "42", "начни", mention(c))); await until(() => c.sent.length === 1, "ответ");
+    const root = b.turns[0].thread;
+    assert.notEqual((await fire(root))?.action, "reject", "в открытом чате расписание идёт");
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await b.connect(c);
+    assert.equal((await fire(root)).action, "reject"); assert.equal((await fire("thr_child", {}, root)).action, "reject"); assert.equal((await fire(root)).action, "reject");
+    assert.equal((await fire(root, {originPluginId: null})).action, "proceed");
+    await until(() => c.sent.some(s => s.chat === "7"), "владелец узнал"); assert.equal(c.sent.filter(s => /Расписание в разговоре «Сводка» не запущено/.test(s.text ?? "") && s.chat === "7").length, 2, "по разу на тред");
+    await b.harness.behavior.setSettings({channels: ""}); await b.connect(c).catch(() => {});
+    await until(async () => (await fire(root)).action === "wait", "канал отключён: сначала ждёт", 8000);
+    Date.now = () => real() + 16 * 60_000; assert.equal((await fire(root)).action, "reject");
+  } finally { Date.now = real; await b.close(); }
+});
+
+test("4: the owner's corrected number: conversations made with the wrong one answer the right owner", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"], "70")]);
+  try {
+    await b.connect(c); await b.give(c, said("70", "42", "начни", mention(c))); await until(() => c.sent.length === 1, "разговор с чужим номером");
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c, ["42"])])}); await b.connect(c);
+    await b.give(c, said("70", "42", "я больше не владелец", mention(c)), said("7", "42", "а я владелец", mention(c)));
+    await until(() => c.sent.length === 2, "ответ владельцу"); await new Promise(r => setTimeout(r, 200));
+    assert.equal(b.turns.length, 2); assert.match(b.turns[1].words, /а я владелец/); assert.equal(b.turns[1].thread, b.turns[0].thread);
+  } finally { await b.close(); }
+});
+
+test("4: a mistake in one channel's entry is shown while another works, and goes with the entry", async () => {
+  const c = new TrainingChannel(), other = new TrainingChannel("other", "Другой"), b = await bridge([c, other], [open(c), {plugin: "plugin-other", owner: 7}]);
+  const shown = async () => JSON.stringify((await b.harness.behavior.callRpc("status", null) as any).channels);
+  try {
+    await b.connect(c); await assert.rejects(b.connect(other), /channel_setting_invalid/);
+    await until(async () => /plugin-other: owner/.test(await shown()), "ошибка видна", 7000);
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c), open(other, [], "Иванов")])}); await assert.rejects(b.connect(other), /channel_setting_invalid/);
+    assert.match(await shown(), /Иванов/);
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await until(async () => !/Иванов|plugin-other/.test(await shown()), "ошибка ушла", 7000);
+  } finally { await b.close(); }
+});
+
+test("7: a refusal is named a refusal: the answer is not sent again and nobody is asked whether it came", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]); let refusals = 0;
+  c.answer = op => op === "send" && refusals < 2 ? (refusals++, {ok: false, code: "failed", reason: "the portal says no"}) : undefined;
+  try {
+    await b.connect(c); await b.give(c, said("7", "42", "вопрос", mention(c)));
+    await until(() => c.sent.length === 1, "строка владельцу", 8000); await new Promise(r => setTimeout(r, 2500));
+    assert.deepEqual(c.sent.map(s => [s.chat, s.text]), [["7", "Не смог отправить ответ в «Стройка» для Человек 7: сообщение не принято. Сам ответ есть в треде этого разговора."]]);
+    assert.equal(b.turns.length, 1);
+  } finally { await b.close(); }
+});
+
+test("1: other plugins do not get a channel's person or chat as Telegram's", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c)]);
+  try {
+    await b.connect(c); await b.give(c, said("7", "7", "привет")); await until(() => c.sent.length, "ответ");
+    const who: any = await b.harness.behavior.callRpc("resolveThreadCaller", {threadId: b.turns[0].thread});
+    assert.deepEqual([who.channel, who.telegramUserId, who.chatId, who.isOwner], ["training", null, 0, true]);
+  } finally { await b.close(); }
+});
+
+test("11: a line deleted before its question was given goes out of the question and of the search", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
+  try {
+    await b.connect(c); await b.give(c, said("7", "42", "начни", mention(c))); await until(() => c.sent.length === 1, "разговор");
+    const root = b.turns[0].thread, gone = said("9", "42", "секрет, не туда") as Extract<ChannelEvent, {type: "message"}>;
+    b.broken.add(root);   // BB does not answer about the thread: the question waits
+    await b.give(c, said("9", "42", "первая"), gone, said("9", "42", "третья"), said("7", "42", "что решили?", mention(c)));
+    await until(() => /что решили/.test(JSON.stringify(Object.entries(b.rows()).filter(([k]) => /group:in:/.test(k)))), "вопрос ждёт");
+    assert.match(JSON.stringify(b.rows()), /секрет, не туда/);
+    await b.give(c, {type: "delete", place: gone.place, id: gone.id}); assert.doesNotMatch(JSON.stringify(b.rows()), /секрет, не туда/);
+    b.broken.delete(root); await until(() => b.turns.length === 2, "ход", 15_000);
+    assert.match(b.turns[1].words + b.turns[1].hidden, /первая[^]*третья[^]*что решили/); assert.doesNotMatch(JSON.stringify(b.turns), /секрет/);
+    assert.doesNotMatch(JSON.stringify(await b.cli(root, "search-history", "--query", "секрет")), /не туда/);
+  } finally { await b.close(); }
+});
+
+test("a chat closed while its message waited makes no conversation", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
+  try {
+    await b.connect(c); b.unspawned.on = true; await b.give(c, said("7", "42", "вопрос", mention(c))); await new Promise(r => setTimeout(r, 200));
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await b.connect(c); b.unspawned.on = false;
+    await until(() => !Object.keys(b.rows()).some(k => /inbox:/.test(k)), "очередь пуста", 15_000); assert.equal(b.spawned.length, 0);
+  } finally { await b.close(); }
+});
+
+test("a channel's name stays with its plugin after a restart, until that plugin is out of the settings", async () => {
+  const c = new TrainingChannel(), thief = new TrainingChannel("other"), b = await bridge([c, thief], [open(c), open(thief)]);
+  const steal = () => b.harness.behavior.callRpc("channelConnect", {hello: {...thief.hello(), name: "training"}, self: {id: "77"}}, {experimental_caller: {kind: "plugin", pluginId: "plugin-other"}});
+  try {
+    await b.connect(c); await b.reload(); await assert.rejects(steal(), /channel_name_taken/); await b.connect(c);
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(thief)])}); await steal();
+  } finally { await b.close(); }
+});
+
+test("a stranger gets one polite line a day, only when it is switched on; nothing they wrote is kept, programs get none", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c)]);
+  const from = (id: string, more: object = {}): ChannelEvent => ({type: "stranger", place: {chat: id, topic: NO_TOPIC, direct: true}, id: "m" + Math.random(), at: Date.now(), from: {id, ...more}});
+  const real = Date.now, settle = () => new Promise(r => setTimeout(r, 60));
+  try {
+    await b.connect(c); await b.give(c, from("9")); await settle(); assert.equal(c.sent.length, 0, "выключено");
+    await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), strangers: true}])}); assert.equal((await b.connect(c) as any).strangers, true);
+    await b.give(c, from("9"), from("9"), from("10", {bot: true}), from("7")); await settle(); await b.give(c, from("9")); await settle();
+    assert.deepEqual(c.sent.map(s => [s.chat, s.text]), [["9", "Здравствуйте! Я пока отвечаю не всем. Доступ открывает мой куратор."]]);
+    assert.equal(b.turns.length + b.spawned.length, 0);
+    c.answer = () => ({ok: false, code: "unavailable", reason: "away"}); await b.give(c, from("11")); await settle(); c.answer = () => undefined;
+    await b.give(c, from("11")); await settle(); assert.equal(c.sent.length, 2, "точно не ушло — ответит в следующий раз");
+    Date.now = () => real() + 25 * 3600_000; await b.give(c, from("9")); await settle(); assert.equal(c.sent.length, 3, "на следующий день снова");
+    Date.now = real; await b.give(c, {...from("12"), at: real() - 2 * 86400_000} as ChannelEvent); await settle(); assert.equal(c.sent.length, 3, "на давнее не отвечает");
+  } finally { Date.now = real; await b.close(); }
 });

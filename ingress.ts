@@ -409,7 +409,7 @@ export function releaseGroupAlbums(store:Store,owner:number,bot:number) {
       .map(part=>({messageId:part.messageId,caption:part.caption}));
     const examples=parts.map(part=>part.file);
     const input={...route,examples,albumKey,
-      text:route.text + (otherCaptions.length ? "\nПодписи остальных элементов альбома Telegram: "+JSON.stringify(otherCaptions) : "")};
+      text:route.text + (otherCaptions.length ? `\nПодписи остальных элементов альбома ${messengerName()}: `+JSON.stringify(otherCaptions) : "")};
     const key=`group:in:${bot}:${route.updateId}`;
     if (!store.get(key) && !store.get(`group:receipt:${bot}:${route.updateId}`))
       store.put(key,{route:input,ownerId:owner,revision:bound.revision,state:"pending"});
@@ -590,9 +590,9 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
           const shown=turnWindow(store,route.threadId,message.message_id,recent,{isolated:policy.isolated});
           addressed={...route,waitUntil:undefined,ownText:route.ownText ?? route.text,
             ...(shown.upTo!==undefined && {windowUpTo:shown.upTo}),text:[
-            topicName && "Название темы Telegram (справочные данные): "+JSON.stringify(topicName),
+            topicName && `Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName),
             (shown.lines.length || shown.omitted) && windowHeading(shown)+"\n"+JSON.stringify(shown.lines),
-            route.text || "Передан альбом Telegram.",
+            route.text || `Передан альбом ${messengerName()}.`,
           ].filter(Boolean).join("\n")};
         }
         const key=sourceAlbumKey;
@@ -679,7 +679,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
     if (route.kind !== "group") return;
     const topicName=forumName(store,botId,chatId,topicId);
     if (topicName) route.ownText ??= route.text;
-    if (topicName) route.text="Название темы Telegram (справочные данные): "+JSON.stringify(topicName)+"\n"+route.text;
+    if (topicName) route.text=`Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName)+"\n"+route.text;
     const reply=message.reply_to_message;
     if (reply?.from?.id===botId && reply.chat?.id===chatId && messageTopic(reply)===topicId) {
       const pdf=store.get<{owner:number;threadId:string;path:string;sha256:string;fileId:string}>(

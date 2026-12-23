@@ -6,7 +6,7 @@ import {channelCalls, type Capabilities, type Channel, type ChannelEvent} from "
 export const channelCallInput = z.object({op: z.enum(channelCalls), input: z.unknown()}).strict();
 /** How an adapter introduces itself to the bridge. */
 export const channelHello = z.object({
-  name: z.string().regex(/^[a-z][a-z0-9]{1,15}$/).refine(n => n !== "telegram", "the bridge's own channel"), title: z.string().min(1).max(40),
+  name: z.string().regex(/^[a-z][a-z0-9]{1,15}$/).refine(n => !["telegram", "thread", "registry", "plugin"].includes(n), "a name of the bridge itself"), title: z.string().min(1).max(40),
   capabilities: z.object({buttons: z.boolean(), edit: z.boolean(), remove: z.boolean(), reactions: z.boolean(),
     cleanRemove: z.boolean(), numericIds: z.boolean(), maxTextLength: z.number().int().min(100), maxFileBytes: z.number().int().min(0)}).strict(),
 }).strict();
@@ -27,6 +27,7 @@ export const channelEvent: z.ZodType<ChannelEvent> = z.discriminatedUnion("type"
   z.object({type: z.literal("delete"), place, id}).strict(),
   z.object({type: z.literal("button"), place, id, messageId: id, from: person, data: z.string().max(200)}).strict(),
   z.object({type: z.literal("member"), place, title: z.string().max(255).optional(), id, at: moment, person, joined: z.boolean(), by: person.optional()}).strict(),
+  z.object({type: z.literal("stranger"), place, id, at: moment, from: person}).strict(),
 ]);
 
 const replies: Record<(typeof channelCalls)[number], z.ZodType> = (() => {

@@ -9,8 +9,8 @@ import {Portal, PortalError} from "./portal";
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};
-/** What is open, as the bridge answered: the owner's private chat and the named chats. */
-export type Open = {owner: string; chats: string[]};
+/** What is open, as the bridge answered: the owner's private chat and the named chats; strangers — whether to say that one wrote. */
+export type Open = {owner: string; chats: string[]; strangers?: boolean};
 type Pressable = {chat: string; message?: string; options: Record<string, string>; at: number};
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
@@ -79,7 +79,8 @@ export class BitrixChannel implements Channel {
     const data = raw?.data ?? {}, chat = data.chat, message = data.message;
     if (!chat?.id) return undefined;
     const direct = chat.type === "private", id = direct ? String(chat.dialogId) : "chat" + chat.id;
-    if (direct ? id !== open.owner : !open.chats.includes(id)) return undefined;
+    if (direct && id !== open.owner) return open.strangers ? this.stranger(raw, id) : undefined;
+    if (!direct && !open.chats.includes(id)) return undefined;
     const place: Place = {chat: id, topic: NO_TOPIC, ...(direct && {direct: true as const})}, title = direct || !chat.name ? {} : {title: String(chat.name).slice(0, 255)};
     const at = Date.parse(message?.date ?? raw.date) || Date.now(), me = (await this.self()).id;
     if (raw.type === "ONIMV2MESSAGEDELETE") {
@@ -103,6 +104,13 @@ export class BitrixChannel implements Channel {
       ...(replied && {replyTo: {id: replied, ...(original?.authorId && {from: String(original.authorId)}), ...(original?.text && {text: fromBb(String(original.text)).text})}}),
       ...(message.forward && {forwardedFrom: ""}),
       ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)})};
+  }
+  /** That somebody else wrote, never what. Only a person the portal is sure of: a program or an open line would answer back. */
+  private stranger(raw: any, id: string): ChannelEvent | undefined {
+    const {message, user} = raw.data, by = String(message?.authorId ?? "");
+    if (raw.type !== "ONIMV2MESSAGEADD" || message?.isSystem || by !== id || String(user?.id) !== by) return undefined;
+    if (user.bot || user.connector || !["user", "extranet"].includes(user.type)) return undefined;
+    return {type: "stranger", place: {chat: id, topic: NO_TOPIC, direct: true}, id: String(message.id), at: Date.parse(message.date ?? raw.date) || Date.now(), from: {id}};
   }
   /** Counted for the whole portion, not for a message: many files in it must not hold the queue longer than one. */
   private waits = 0; private nameless = false;
