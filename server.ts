@@ -4301,9 +4301,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (!owner) return false;
       return await acceptOwnerAskCallback({store,bot,owner,tg:port.transport(owner),deliver:deliverOwnerAnswer,tgFor:port.transport},update as never) ||
         await acceptOwnerAskReply({store,bot,owner,deliver:deliverOwnerAnswer,tgFor:port.transport},update) ||
-        await acceptActionButtonCallback({store,bot,owner,tgFor:port.transport,wake:()=>channels?.wake(),
-          deliverOwner:async a=>{ port.accept({update_id:a.updateId,message:{message_id:a.messageId,date:Math.floor(Date.now()/1000),
-            chat:{id:owner,type:"private"},from:{id:owner,is_bot:false,first_name:""},text:a.text}}); }},update) ||
+        await acceptActionButtonCallback({store,bot,owner,tgFor:port.transport,wake:()=>channels?.wake()},update) ||
         await handleConsentCallback(channelConsents(port,signal),update as never);
     },
     unguarded:channelGuard,

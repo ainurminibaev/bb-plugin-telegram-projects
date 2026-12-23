@@ -605,6 +605,21 @@ for (const [chat, name, several] of [["42", "«Стройка»"], ["42", "«С�
     } finally { await b.close(); }
   });
 
+for (const chat of ["42", "7"]) test(`two answers of chat ${chat} wait for the messenger when their thread is deleted: they do not wait for each other`, async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]), ask = (text: string) => b.give(c, said("7", chat, text, mention(c)));
+  const ready = () => Object.entries(b.rows()).filter(([k, v]) => /group:in:/.test(k) && JSON.stringify(v).includes("ready")).length;
+  try {
+    await b.connect(c); await ask("раз"); await until(() => c.sent.length === 1, "разговор");
+    c.answer = op => op === "send" ? {ok: false, code: "unavailable", reason: "away", retryAfter: 2} : undefined;
+    await ask("два"); await until(() => ready() === 1, "первый ответ ждёт", 15_000); await ask("ещё"); await until(() => ready() === 2, "второй ответ ждёт", 15_000);
+    b.lost.add(b.turns[0].thread); c.answer = () => undefined;
+    await until(() => c.sent.length === 2, "строка владельцу", 15_000);
+    assert.equal(c.sent[1].chat, "7"); assert.match(c.sent[1].text!, /^Не могу ответить.*Без ответа осталось сообщений: 2\./s);
+    const turns = b.turns.length; await ask("три"); await until(() => c.sent.length === 3, "новый разговор", 15_000);
+    assert.equal(b.turns.length, turns + 1); assert.notEqual(b.turns.at(-1)!.thread, b.turns[0].thread); assert.equal(ready(), 0);
+  } finally { await b.close(); }
+});
+
 test("a chat closed while its message waited makes no conversation", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
   try {

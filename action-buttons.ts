@@ -99,7 +99,8 @@ export async function acceptActionButtonCallback(
     bot: number;
     owner: number;
     tgFor: (chatId: number) => Telegram;
-    deliverOwner: (args: { chatId: number; topicId: number; messageId: number; updateId: number; text: string }) => Promise<void>;
+    /** The owner's own chat, where it is not a conversation of the group worker; in a channel it is one like any other. */
+    deliverOwner?: (args: { chatId: number; topicId: number; messageId: number; updateId: number; text: string }) => Promise<void>;
     wake?: () => void;
   },
   update: any,
@@ -124,7 +125,7 @@ export async function acceptActionButtonCallback(
     return true;
   }
 
-  const isOwnerDm = record.chatId === deps.owner;
+  const isOwnerDm = record.chatId === deps.owner && !!deps.deliverOwner;
   let policy: GroupTopicPolicy | undefined;
   let allowed = false;
   if (isOwnerDm) {
@@ -168,7 +169,7 @@ export async function acceptActionButtonCallback(
   }
 
   const clickText = formatActionClickText(clickerName, btn, record.messageId, record.textExcerpt);
-  if (isOwnerDm) {
+  if (isOwnerDm && deps.deliverOwner) {
     await deps.deliverOwner({
       chatId: deps.owner,
       topicId: record.topicId,

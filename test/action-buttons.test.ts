@@ -131,3 +131,15 @@ test("a button of a channel's chat whose conversation is gone asks to write inst
   }
   assert.deepEqual(said, Array(2).fill("answerCallbackQuery: Этот разговор удалён. Напишите сообщением — начнётся новый."));
 });
+
+test("in a channel the owner's own press is a job of that chat like any other, marked as a press", async () => {
+  const store = Object.assign(memStore(), {channel: {name: "training"}}); let woken = 0;
+  store.put("group:policy:7:0", {chatId: 7, topicId: 0, botId: 9, threadId: "thr_own", revision: "r1", privateChat: true});
+  rememberActionButtons(store as any, {token: "deadbeef", botId: 9, ownerId: 7, chatId: 7, topicId: 0, messageId: 88, buttons: [{label: "Ок"}], text: "Готово?"});
+  const press = (from: number, update: number) => acceptActionButtonCallback({store: store as any, bot: 9, owner: 7, wake: () => { woken++; }, tgFor: () => async <T>() => ({} as T)},
+    {update_id: update, callback_query: {id: "cb1", data: "ab:deadbeef:0", from: {id: from, is_bot: false, first_name: "А"}, message: {message_id: 88, chat: {id: 7}, text: "Готово?"}}});
+  assert.equal(await press(7, 501), true); assert.equal(await press(8, 502), true);
+  const job = store.get("group:in:9:501") as any;
+  assert.deepEqual([job.state, job.route.threadId, job.route.click, job.route.senderId, woken], ["pending", "thr_own", true, 7, 1]);
+  assert.equal(store.get("group:in:9:502"), undefined);
+});

@@ -1542,16 +1542,18 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (!store.channel) { if (await tellOwnerGone(store,botId,owner,r,transport)) finish("revoked",undefined,"thread_gone"); continue; }
       // A channel's chat goes on in a new conversation. What waited for the lost one is closed with it and counted in the line.
       const others=store.list<Job>(`group:in:${botId}:`).filter(row=>row.key!==key && row.value.route.threadId===r.threadId);
-      if (others.some(({value:o})=>o.state==="ready" || o.state==="sending")) continue;   // an answer made before the loss goes first
-      const waiting=others.filter(({value:o})=>o.state==="pending" || o.state==="submitted");
+      // An answer made before the loss goes first, but only while the thread itself is there: a deleted one lets no answer out,
+      // and two ready answers would wait for each other for ever.
+      const goes=error instanceof ThreadLost;
+      if (others.some(({value:o})=>o.state==="sending" || goes && o.state==="ready")) continue;
+      const waiting=others.filter(({value:o})=>o.state==="pending" || o.state==="submitted" || o.state==="ready");
       if (!await tellOwnerGone(store,botId,owner,r,transport,`Следующее ${r.chatId<0 ? "обращение ко мне" : "сообщение"} там начнёт новый разговор.`,waiting.length)) continue;
-      finish("revoked",undefined,"thread_gone");
-      store.atomic(()=>{ for (const {key:other,value:{route:w,progressId}} of waiting) {
+      // All at once: closed messages with the old conversation still bound would close the next one without a word.
+      store.atomic(()=>{ finish("revoked",undefined,"thread_gone"); for (const {key:other,value:{route:w,progressId}} of waiting) {
         store.put(`group:receipt:${botId}:${w.updateId}`,{state:"revoked",reason:"thread_gone",chatId:w.chatId,topicId:w.topicId,messageId:w.messageId,threadId:w.threadId});
         if (progressId) store.put(`group:cleanup:${botId}:${w.updateId}`,{chatId:w.chatId,messageId:progressId});
         store.del(`group:examples:${botId}:${w.updateId}`); store.del(other);
-      } });
-      forgetLostThread(store,botId,r);
+      } forgetLostThread(store,botId,r); });
     }
   }
 }
