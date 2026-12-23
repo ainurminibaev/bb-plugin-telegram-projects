@@ -1,8 +1,10 @@
 import {defineRpcContract, type BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
-import {channelCallInput, serveChannel} from "../channels/remote";
+import {serveChannel, wire} from "../channels/wire";
 import {BitrixChannel, type Open} from "./bitrix";
 import {accountOf, Portal, PortalError} from "./portal";
+
+const {channelCallInput} = wire(z);
 
 /** The Bitrix24 channel: an adapter only. Who may ask and what may be shown is decided by the bridge. */
 export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetch; idleMs?: number; gapMs?: number; connectMs?: number; refusedMs?: number} = {}) {

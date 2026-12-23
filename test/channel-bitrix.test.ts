@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname, join} from "node:path";
 import {inspect} from "node:util";
 import {createFakePluginHost} from "@get-bb/plugin-sdk/testing";
 import plugin from "../channel-bitrix/server";
@@ -364,4 +364,17 @@ test("another webhook starts afresh; collecting dropped by the portal is resumed
     letIn = false; await until(() => !second.subscribed, "никому не нужное накопление снято");
     assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /secretkey|otherkey|newerkey|новый/);
   } finally { service.controller.abort(); await service.done; await harness.lifecycle.dispose(); }
+});
+
+test("the adapter's plugin is built apart: what it takes from the bridge asks for no package", () => {
+  const seen = new Set<string>(), visit = (file: string) => {
+    if (seen.has(file)) return; seen.add(file);
+    for (const [, kind, from] of readFileSync(file, "utf8").matchAll(/^(?:import|export)\s+(type\s)?[^"']*from\s+"([^"]+)"/gm)) {
+      if (kind) continue;
+      if (from.startsWith(".")) visit(join(dirname(file), from + ".ts"));
+      else if (!file.includes("channel-bitrix")) assert.match(from, /^node:/, `${file}: ${from}`);
+    }
+  };
+  visit(join(import.meta.dirname, "../channel-bitrix/server.ts"));
+  assert.ok([...seen].some(f => f.endsWith("wire.ts")));
 });

@@ -3,9 +3,12 @@ import {readFile, stat, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import type {Attachment, Button, Capabilities, Channel, ChannelEvent, Person, Place, Receipt, Refusal} from "../channels/channel";
 import {NO_TOPIC} from "../channels/channel";
-import {channelEvent} from "../channels/remote";
+import {z} from "zod";
+import {wire} from "../channels/wire";
 import {fromBb, plain, toBb} from "./bbcode";
 import {Portal, PortalError} from "./portal";
+
+const {channelEvent} = wire(z);
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};

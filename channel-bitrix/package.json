@@ -1,0 +1,26 @@
+{
+  "name": "bb-plugin-bitrix-channel",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "description": "Bitrix24 as a channel of Telegram Bridge for BB: an adapter only, the bridge decides who may ask and what may be shown.",
+  "engines": {
+    "bb": ">=0.43",
+    "bbPluginSdk": ">=0.4.87"
+  },
+  "bb": {
+    "name": "Bitrix24 channel",
+    "description": "The agent answers in Bitrix24 chats and tasks through Telegram Bridge for BB.",
+    "branding": {
+      "icon": "MessageSquare"
+    },
+    "server": "./server.ts"
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.132"
+  }
+}
