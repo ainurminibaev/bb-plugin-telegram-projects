@@ -632,3 +632,20 @@ test("a doubt about the last message is told even when the run had written there
   f.d.doubt("t","a",{chat:GROUP,topic:7},"Итог"); await f.pass(); await f.pass();
   const told=f.sent.filter((p:any)=>/могло дойти/.test(p.text ?? "")); assert.equal(told.length,1); assert.match(told[0].text,/Итог/);
 });
+test("without a record: a person who writes before the next attempt does not take the result's place",async()=>{
+  for (const text of ["Итог",["а","б"].map(c=>(c+" ").repeat(1900).trim()).join("\n\n")]) {
+    const f=fixture(); await f.pass(); let left=1; const last=text==="Итог" ? 0 : 1;
+    f.fail=(m:string)=>m==="sendMessage" && f.sent.length===last && left-->0 ? new TelegramFailure("telegram_network",30,true,undefined,true) : undefined;
+    f.start("a"); f.end("a",text); await f.pass().catch(()=>{});
+    f.store.put("group:in:5",{state:"submitted",route:{threadId:"t"}}); await f.pass(); await f.pass();
+    assert.equal(f.sent.length,last+1); assert.equal(f.show().state,"delivered"); assert.equal(f.store.list("group:schedule-part:").length,0);
+  }
+});
+test("without a record: the bridge stopped while Telegram was answering — not repeated, told once",async()=>{
+  const f=fixture(); await f.pass(); let state:any;
+  f.fail=(m:string)=>{ if (m==="sendMessage" && !state) state=f.store.list("").map((r:any)=>[r.key,structuredClone(r.value)]); return undefined; };
+  f.start("a"); f.end("a","Итог"); await f.pass(); assert.ok(state);
+  for (const {key} of f.store.list("")) f.store.del(key); for (const [k,v] of state) f.store.put(k,v); f.sent.length=0; f.fail=undefined; f.restart();
+  for (let i=0;i<3;i++) await f.pass();
+  assert.deepEqual(f.sent.map((p:any)=>p.chat_id),[OWNER]); assert.match(f.sent[0].text,/могло дойти/); assert.equal(f.show().state,"unknown");
+});

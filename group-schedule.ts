@@ -14,7 +14,7 @@ type Run={turnId?:string;text?:string;automation?:string};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
-/** What is already posted of a long result whose next part was refused. */
+/** A result being sent, or refused and waiting for the next pass: how many of its parts are already posted. */
 const partKey=(threadId:string,turnId:string)=>`group:schedule-part:${threadId}:${turnId}`;
 
 export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["sdk"],"threads">,
@@ -112,9 +112,11 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const text=stripTelegramMarkers(run[1].text ?? "").trim();
           // A notice that joined a turn of a Telegram task (a subthread finished while the task ran): that task's own
           // delivery sends the answer; sending it here too gave the topic two identical messages.
-          const telegramTask=new ReplyRoutes(store).destination(threadId,turnId)?.kind==="telegram" ||
+          // A result already on its way stays this turn's own, whoever writes here before the next attempt.
+          const trying=store.get<{parts:number;ids:number[]}>(partKey(threadId,turnId));
+          const telegramTask=!trying && (new ReplyRoutes(store).destination(threadId,turnId)?.kind==="telegram" ||
             store.list<{state?:string;route?:{threadId?:string}}>("group:in:").some(({value:j})=>
-              j.route?.threadId===threadId && (j.state==="submitted" || j.state==="ready" || j.state==="sending"));
+              j.route?.threadId===threadId && (j.state==="submitted" || j.state==="ready" || j.state==="sending")));
           if (!telegramTask) store.waiting?.completed(threadId,turnId,e.data.status==="completed" && (!text || text===NO_REPLY));
           const place={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
           if (automation && (telegramTask || !text || text===NO_REPLY || e.data.status!=="completed"))
@@ -123,23 +125,28 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
           const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;
           if (wrote==="busy") return;
+          const unsure=()=>{
+            store.del(partKey(threadId,turnId));
+            automation ? delivery?.own(threadId,turnId,place,{state:"unknown",text}) : delivery?.doubt(threadId,turnId,place,text);
+          };
+          // The bridge stopped while Telegram was answering: not repeated, and the one who asked is told.
+          if (trying && store.get(sentKey(threadId,turnId))) unsure();
           if (own && !wrote && allowed()) {
+            store.put(partKey(threadId,turnId),trying ?? {parts:0,ids:[]});
             store.put(sentKey(threadId,turnId),Date.now());
             const tg=transport(policy.chatId);
             try {
               const ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text,
-                posted:store.get(partKey(threadId,turnId))});
+                posted:trying});
               store.del(partKey(threadId,turnId));
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
             } catch (error) {
               // It may have arrived: not repeated, and the one who asked is told.
-              if (delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown") {
-                store.del(partKey(threadId,turnId));
-                automation ? delivery.own(threadId,turnId,place,{state:"unknown",text}) : delivery.doubt(threadId,turnId,place,text);
-              } else {
+              if (delivery && sendOutcome((error as {cause?:unknown}).cause ?? error)==="unknown") unsure();
+              else {
               // Not delivered: the next pass reads this turn again and continues from the part that did not go.
-              if (error instanceof TextPartFailure && error.index) store.put(partKey(threadId,turnId),{parts:error.index,ids:error.ids});
+              if (error instanceof TextPartFailure) store.put(partKey(threadId,turnId),{parts:error.index,ids:error.ids});
               store.del(sentKey(threadId,turnId));
               if (automation) delivery?.own(threadId,turnId,place,{state:"waiting",reason:"отправка не удалась, повторяю",text});
               throw error;
