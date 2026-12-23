@@ -163,16 +163,18 @@ test("С138: with a guard that takes a channel's conversation for the owner's ow
   try {
     await b.connect(c); await b.give(c, said("7", "7", "привет")); await until(() => c.sent.length === 1, "ответ с новой защитой");
     // The platform was rolled back.
-    b.guard(false); await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])}); await b.connect(c);
+    b.guard(false); await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), folders: join(b.dir, "own")}])});
+    await assert.rejects(b.connect(c), /channel_not_ready/, "канал не принят: адаптер не начнёт собирать сообщения");
     await until(async () => /не знает других каналов: обнови платформу/.test(await shown()), "причина видна");
-    const turns = b.turns.length; await b.give(c, said("7", "7", "ещё вопрос"));
+    const turns = b.turns.length, more = said("7", "7", "ещё вопрос"); await assert.rejects(b.give(c, more), /channel_not_ready/);
     await new Promise(r => setTimeout(r, 1500));
     assert.equal(b.turns.length, turns, "агент не начал ход"); assert.equal(c.sent.length, 1);
     const late = await b.hook({thread: {id: b.spawned[0].id ?? b.turns[0].thread, parentThreadId: null}, originPluginId: "automations"});
     assert.equal(late.action, "wait", "расписание разговора ждёт");
-    b.guard(true); await until(() => c.sent.length === 2, "сообщение не потерялось"); assert.equal(await shown(), null);
+    b.guard(true); await until(async () => b.connect(c).then(() => true, () => false), "канал снова принят"); await b.give(c, more);
+    await until(() => c.sent.length === 2, "сообщение не потерялось"); assert.equal(await shown(), null);
     rmSync(join(b.dir, "home", ".claude", "settings.json"));
-    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await b.connect(c);
+    await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await assert.rejects(b.connect(c), /channel_not_ready/);
     await until(async () => /не установлена защита/.test(await shown()), "защиты нет вовсе");
   } finally { await b.close(); }
 });

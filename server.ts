@@ -4367,6 +4367,9 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (holder!==plugin) telegramStore.put(nameKey,plugin);
       channelPlugins.set(hello.name,plugin);
       channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);
+      // Shown in the state, but not let in: the adapter must not begin collecting what nobody may read yet.
+      const unready=await channels!.unready(hello.name);
+      if (unready) throw Error("channel_not_ready: "+unready);
       return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers};
     },
     channelEvents:async({name,events},ctx)=>{

@@ -59,7 +59,7 @@ export type HostDeps = {
 };
 type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
   /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number;
-  /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined};
+  /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined; looking?: Promise<void>};
 /** What has not gone in yet and when it is tried again. */
 type Tries = {n: number; first: number; next: number};
 const HOUR = 3600_000, NOT_CONNECTED_MS = 15 * 60_000;
@@ -69,6 +69,12 @@ export class ChannelHost {
   private live = new Map<string, Live>();
   constructor(private d: HostDeps) {}
   port(name: string) { return this.live.get(name)?.port; }
+  /** Why this channel must not be given anything now: its adapter collects nothing for it, what is on the way waits there. */
+  async unready(name: string) {
+    const l = this.live.get(name);
+    if (l?.unguarded === null) await this.look(l);
+    return typeof l?.unguarded === "string" ? l.unguarded : undefined;
+  }
   /** The channel's port for what its conversations ask: none while the channel stands still. */
   serving(name: string) { const l = this.live.get(name); return typeof l?.unguarded === "string" ? undefined : l?.port; }
   ports() { return [...this.live.values()].map(l => l.port); }
@@ -133,6 +139,7 @@ export class ChannelHost {
   receive(name: string, events: ChannelEvent[]) {
     const l = this.live.get(name);
     if (!l) throw Error("channel_not_connected");
+    if (typeof l.unguarded === "string") throw Error("channel_not_ready: " + l.unguarded);
     const strangers = events.filter(e => e.type === "stranger");
     l.port.run(() => l.port.receive(events.filter(e => e.type !== "stranger")));
     l.wake();
@@ -184,7 +191,10 @@ export class ChannelHost {
     }
   }
   /** A mistake that keeps new conversations from being made is seen at once, not when the first message has waited its hour. */
-  private async look(l: Live) {
+  private look(l: Live): Promise<void> {
+    return l.looking ??= this.lookNow(l).finally(() => { l.looking = undefined; });
+  }
+  private async lookNow(l: Live) {
     if (Date.now() - (l.looked ?? 0) < (l.unguarded || l.trouble ? 5000 : 60_000)) return;
     l.looked = Date.now();
     const unguarded = await (async () => this.d.unguarded?.())().catch(() => "не удалось проверить защиту разговоров с гостями");
