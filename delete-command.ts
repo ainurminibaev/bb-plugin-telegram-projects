@@ -84,8 +84,29 @@ export function turnStartedByMessage(store:Store,threadId:string,turnId:string|u
   return route?.kind==="telegram" && !routes.hasForwardedInput(threadId,turnId) && Number((route as {updateId?:number}).updateId)>0;
 }
 
-type TurnRequest={requestId:string;originPluginId?:string;retryOfRequestId?:string|null;
+export type TurnRequest={requestId:string;originPluginId?:string;retryOfRequestId?:string|null;
   input?:readonly {type:string;text?:string;visibility?:string}[]};
+/**
+ * Whose words one request brought from Telegram: the author of its message, or whoever answered a question. "unknown" —
+ * somebody's, but whose is not recorded; "bridge" — written by the bridge itself; undefined — not from Telegram.
+ */
+export function peopleOfRequest(store:Store,thread:string,request:TurnRequest,ownerChatOwner?:number):number|"unknown"|"bridge"|undefined {
+  const routes=new ReplyRoutes(store),known=routes.requestedRoute(thread,request);
+  const route=known ?? (request.retryOfRequestId ? routes.routeOf(thread,request.retryOfRequestId) : undefined);
+  if (route?.kind==="telegram") {
+    const update=Number((route as {updateId?:number}).updateId);
+    return store.get<number>(turnAuthorKey(thread,update)) ?? answerOfUpdate(store,thread,update)?.by ??
+      (ownerChatOwner!==undefined && route.chatId===ownerChatOwner ? ownerChatOwner : "unknown");
+  }
+  if (route) return undefined;
+  const answered=answerOfRequest(store,thread,request);
+  if (answered) return answered.by;
+  // Not the bridge's request — nobody wrote it in Telegram; its note about promises is nobody's words either.
+  if (request.retryOfRequestId || request.originPluginId==="provider-codex") return "unknown";
+  return request.originPluginId==="telegram-projects" &&
+    !request.input?.some(part=>part.type==="text" && part.text?.startsWith(PROMISE_NOTE_MARKER)) ? "bridge" : undefined;
+}
+
 /**
  * Everyone whose words are in a turn, however it began: the author of each of its Telegram messages (forwarded and mixed
  * ones too), whoever answered a question in it, and those who joined it. `requests` are the turn's own, read from BB.
@@ -93,23 +114,11 @@ type TurnRequest={requestId:string;originPluginId?:string;retryOfRequestId?:stri
  */
 export function turnPeople(store:Store,thread:string,turn:string,requests:readonly TurnRequest[]|undefined,ownerChatOwner?:number) {
   if (!requests) return undefined;
-  const routes=new ReplyRoutes(store),people=new Set<number>();
+  const people=new Set<number>();
   for (const request of requests) {
-    const known=routes.requestedRoute(thread,request);
-    const route=known ?? (request.retryOfRequestId ? routes.routeOf(thread,request.retryOfRequestId) : undefined);
-    if (route?.kind==="telegram") {
-      const update=Number((route as {updateId?:number}).updateId);
-      const author=store.get<number>(turnAuthorKey(thread,update)) ?? answerOfUpdate(store,thread,update)?.by ??
-        (route.chatId===ownerChatOwner ? ownerChatOwner : undefined);
-      if (author===undefined) return undefined;
-      people.add(author);
-    } else if (!route) {
-      const answered=answerOfRequest(store,thread,request);
-      if (answered) people.add(answered.by);
-      // Not the bridge's request — nobody wrote it in Telegram; its note about promises is nobody's words either.
-      else if (request.retryOfRequestId || request.originPluginId==="provider-codex" || request.originPluginId==="telegram-projects" &&
-        !request.input?.some(part=>part.type==="text" && part.text?.startsWith(PROMISE_NOTE_MARKER))) return undefined;
-    }
+    const from=peopleOfRequest(store,thread,request,ownerChatOwner);
+    if (typeof from==="string") return undefined;
+    if (from!==undefined) people.add(from);
   }
   const mixed=store.get<number>(turnMixedKey(thread,turn));
   for (const id of store.get<number[]>(turnParticipantsKey(thread,turn)) ?? []) people.add(id);

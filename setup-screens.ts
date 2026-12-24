@@ -7,7 +7,7 @@ import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
 import { introModeKey, type IntroMode } from "./group-presentation";
 import {
-  accessList, activeGroupSettings, groupOnModeration, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT,
+  accessList, activeGroupSettings, groupOnModeration, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT, workingToolsLine,
   pendingGroupKey, type GroupSettings, type MembersMode, type DataAccess,
 } from "./rights";
 
@@ -15,7 +15,7 @@ import {
  * Setup screens in the administrator's private chat: who may give the bot tasks, the groups
  * it is in, and one screen per group. No IDs, versions or internal names. Every tap saves.
  */
-type Membership = { chat: number; title: string; administrator: boolean; inviter?: number; event: number };
+type Membership = { chat: number; title: string; administrator: boolean; inviter?: number; event: number; joined?: number; addedBy?: number };
 type Button = { text: string; callback_data?: string; url?: string };
 export type PendingGroupApproval = {
   chat: number;
@@ -42,6 +42,10 @@ export type SetupContext = {
   role: string;
   /** Д1: invoked when the owner approves a group where an approved user added the bot; mode — how to introduce myself. */
   onApproveGroup?: (pending: PendingGroupApproval, mode?: IntroMode) => Promise<void>;
+  /** С136: this agent's working tools in people's words, from the platform; undefined — it did not say. */
+  workingTools?: () => Promise<string[] | undefined>;
+  /** When somebody last wrote in the group, ms (0 — never); undefined — the archive cannot be read. */
+  lastMessage?: (chat: number) => number | undefined;
 };
 
 const memberships = (store: Store, bot: number) =>
@@ -188,14 +192,16 @@ const DATA_CODE: Record<DataAccess, string> = { internal: "i", insiders: "s", ch
 /** The pressed button: «i», «s», «c»; a card sent before С136 — «w» (work chat) or «g» (general view, the stricter one). */
 export const dataAccessOfCode = (code?: string): DataAccess | undefined =>
   code === "i" || code === "w" ? "internal" : code === "s" ? "insiders" : code === "c" || code === "g" ? "chat" : undefined;
+/** С152: people named for this chat only. */
+const ownHere = (s: GroupSettings) => s.toolsFor?.length && s.data !== "chat" ? [`Свои в этом чате: ${s.toolsFor.map((p) => p.name).join(", ")}.`] : [];
 const dataAccessLines = () => (Object.keys(DATA_ACCESS_LABEL) as DataAccess[]).map((d) => `• ${DATA_ACCESS_LABEL[d]} — ${DATA_ACCESS_HINT[d]}.`);
 
 /** Step 2 card: the chat's data access, which also decides how I introduce myself there (С113, С136). */
-export function groupConfirmScreen(title: string, chat: number, s: GroupSettings, locked?: "assistant") {
+export function groupConfirmScreen(title: string, chat: number, s: GroupSettings, locked?: "assistant", tools?: string[]) {
   return {
     text: [`Настройки группы «${title}»: ${shortGroupChoice(s, locked)}.`, "",
       "Кто в этом чате и какие данные мне здесь можно?",
-      ...dataAccessLines(),
+      ...dataAccessLines(), workingToolsLine(tools),
       "В «только этот чат» я представлюсь коротко, тем, что доступно в этом чате; иначе — полностью, с кнопкой о своих возможностях.",
       "Поменять можно позже: «Поменять настройки»."].join("\n"),
     reply_markup: {
@@ -208,9 +214,10 @@ export function groupConfirmScreen(title: string, chat: number, s: GroupSettings
 }
 
 /** С136: the chat's data access, changed later from the settings. */
-export function dataAccessScreen(title: string, chat: number, s: GroupSettings) {
+export function dataAccessScreen(title: string, chat: number, s: GroupSettings, tools?: string[]) {
   return {
-    text: [`Доступ к данным в «${title}»`, ...dataAccessLines()].join("\n"),
+    text: [`Доступ к данным в «${title}»`, ...dataAccessLines(), workingToolsLine(tools),
+      ...ownHere(s)].join("\n"),
     reply_markup: { inline_keyboard: [
       ...(Object.keys(DATA_ACCESS_LABEL) as DataAccess[]).map((d) => [{ text: (s.data === d ? "✅ " : "") + DATA_ACCESS_LABEL[d], callback_data: `rs:cy:${chat}:${DATA_CODE[d]}` }]),
       [{ text: "← Назад", callback_data: `rs:ce:${chat}` }],
@@ -249,7 +256,8 @@ export function compactGroupScreen(
   rows.push([{ text: "Готово", callback_data: `rs:cd:${chat}` }]);
   return {
     text: [`Группа «${title}»`, `• Кто обращается: ${whoLabel}`, `• Когда отвечаю: ${replyLabel}`,
-      `• Доступ к данным: ${s.data ? `${dataLabel} — ${DATA_ACCESS_HINT[s.data]}` : (s.dataAsBefore ? "как было до этой настройки (рабочие инструменты и память — по своим выключателям)" : "не выбран — сужу по составу чата, при сомнении данных не выношу")}`].join("\n"),
+      `• Доступ к данным: ${s.data ? `${dataLabel} — ${DATA_ACCESS_HINT[s.data]}` : (s.dataAsBefore ? "как было до этой настройки (рабочие инструменты и память — по своим выключателям)" : "не выбран — сужу по составу чата, при сомнении данных не выношу")}`,
+      ...ownHere(s).map((line) => "• " + line)].join("\n"),
     reply_markup: { inline_keyboard: rows },
   };
 }
@@ -314,10 +322,12 @@ export async function requestGroupSetup(
   const lock = openGroupLock(ctx.store);
   await ctx.tg(ctx.owner)("sendMessage", {
     chat_id: ctx.owner,
-    ...groupConfirmScreen(pending.title, pending.chat, s, lock),
+    ...groupConfirmScreen(pending.title, pending.chat, s, lock, await toolsOf(ctx)),
   });
   return true;
 }
+
+const ownerKnowsKey = (bot: number, chat: number) => `rights:${bot}:owner-knows:${chat}`;
 
 function markGroupAddedNotified(ctx: Pick<SetupContext, "store" | "bot">, chat: number) {
   const g = membership(ctx.store, ctx.bot, chat);
@@ -325,6 +335,7 @@ function markGroupAddedNotified(ctx: Pick<SetupContext, "store" | "bot">, chat: 
   const privacy = ctx.store.get<boolean>(privacyKey(ctx.bot));
   const visible = g.administrator || privacy === false;
   ctx.store.put(`rights:${ctx.bot}:added:${chat}`, JSON.stringify([g.event, visible]));
+  if (g.joined !== undefined) ctx.store.put(ownerKnowsKey(ctx.bot, chat), g.joined);   // the owner approved it himself
 }
 
 /** Screen 3: compact card when the bot joins a group (pending-approval groups are skipped until owner approves). */
@@ -341,10 +352,18 @@ export async function notifyGroupsAdded(ctx: SetupContext) {
         date: g.event ?? 0, seesAll: g.administrator || ctx.store.get<boolean>(privacyKey(ctx.bot)) === false }).catch(() => {});
       continue;
     }
+    // Once per joining, whatever changes in the bot's rights there; a failed message is sent on the next pass.
+    if (g.joined !== undefined && g.addedBy && g.addedBy !== ctx.owner && hasAccess(ctx.store, ctx.bot, ctx.owner, g.addedBy)) {
+      const known = ownerKnowsKey(ctx.bot, g.chat), knows = ctx.store.get<number | string>(known);
+      if (knows !== g.joined && knows !== "moved" && await tellOwnerOfGroup(ctx, g.chat, g.title, initNewGroupSettings(ctx, g.chat),
+        { added: await personOf(ctx, g.chat, g.addedBy) })) ctx.store.put(known, g.joined);
+    }
     const key = `rights:${ctx.bot}:added:${g.chat}`;
     const visible = g.administrator || privacy === false;
     const signature = JSON.stringify([g.event, visible]);
     if (ctx.store.get(key) === signature) continue;
+    // The same group under its new number: nothing new to tell.
+    if (ctx.store.get(key) === "moved") { ctx.store.put(key, signature); continue; }
     const rights = await checkBotGroupRights(ctx.tg(g.chat), ctx.bot, ctx.botUsername, g.chat, { title: g.title });
     const recipient = g.inviter && hasAccess(ctx.store, ctx.bot, ctx.owner, g.inviter) ? g.inviter : ctx.owner;
     let s = initNewGroupSettings(ctx, g.chat);
@@ -354,18 +373,19 @@ export async function notifyGroupsAdded(ctx: SetupContext) {
       s = saveGroupSettings(ctx.store, ctx.bot, g.chat, { memory: typeof count === "number" && count <= 2 ? "shared" : "separate" }, "мост при добавлении в группу");
     }
     const lines = [`Подключился к «${g.title}»: ${summaryLine(ctx, s)}.`];
+    if (g.addedBy && g.addedBy !== ctx.owner && recipient === ctx.owner) lines.push(`Кто добавил: ${await personOf(ctx, g.chat, g.addedBy)}.`);
     if (!visible)
       lines.push("Чтобы я видел обсуждение, а не только обращения ко мне, сделайте меня администратором группы.");
     if (!rights.ok && !rights.error && rights.hint) lines.push(rights.hint);
     // С136: no data access value yet — the three values on this same notice, so the owner is not asked twice.
     const choose = s.data ? [] : dataAccessScreen(g.title, g.chat, s).reply_markup.inline_keyboard.slice(0, 3);
-    if (choose.length) lines.push("Доступ к данным в этом чате:", ...dataAccessLines());
+    if (choose.length) lines.push("Доступ к данным в этом чате:", ...dataAccessLines(), workingToolsLine(await toolsOf(ctx)));
     try {
       await ctx.tg(recipient)("sendMessage", { chat_id: recipient, text: lines.join("\n"), reply_markup: { inline_keyboard: [...choose, [
         { text: "Поменять", callback_data: "rs:ce:" + g.chat },
       ]] } });
       ctx.store.put(key, signature);
-      if (choose.length) ctx.store.put(`rights:${ctx.bot}:data-asked:${g.chat}`, Date.now());
+      if (choose.length) ctx.store.put(dataAskedKey(ctx.bot, g.chat), Date.now());
     } catch { continue; /* retried on the next pass */ }
     // Only a group the bot has just joined: an update never posts into an existing group.
     if (visible) await announceInGroup(ctx, g.chat, s);
@@ -373,26 +393,66 @@ export async function notifyGroupsAdded(ctx: SetupContext) {
   await askMissingDataAccess(ctx);
 }
 
+/** Asked about the working tools too (0.9.114): the earlier card and «как было» said nothing about them. */
+const dataAskedKey = (bot: number, chat: number) => `rights:${bot}:data-asked-tools:${chat}`;
+const toolsOf = async (ctx: Pick<SetupContext, "workingTools">) => ctx.workingTools?.().catch(() => undefined);
+const QUIET_MS = 30 * 86400_000;
+
 /**
- * С136: a group served before the data access setting existed, with no value carried over (its introduction was never
- * chosen), gets one card in the owner's private chat with the three values. Asked once per group; the owner may also
- * leave it — the agent then judges by who is in the chat, and in doubt brings no data.
+ * С136: a group with no data access value — never chosen, or kept «как было» — gets one card in the owner's private
+ * chat with the three values and what the working tools are. The platform gives them only where the value is chosen, so
+ * the question comes before the work there stops. Asked once per group; a group silent for a month waits until someone
+ * writes there.
  */
 export async function askMissingDataAccess(ctx: SetupContext) {
   for (const g of memberships(ctx.store, ctx.bot)) {
-    const asked = `rights:${ctx.bot}:data-asked:${g.chat}`;
+    const asked = dataAskedKey(ctx.bot, g.chat);
     if (ctx.store.get(asked) || ctx.store.get(pendingGroupKey(ctx.bot, g.chat)) || groupOnModeration(ctx.store, ctx.bot, g.chat)) continue;
-    const s = activeGroupSettings(ctx.store, ctx.bot, g.chat);
+    const s = activeGroupSettings(ctx.store, ctx.bot, g.chat) ?? defaultGroupSettings();
     const bound = ctx.store.list<GroupTopicPolicy>(`group:policy:${g.chat}:`).some((p) => p.value.botId === ctx.bot);
-    if (!s || s.data || s.dataAsBefore || !bound) continue;
+    if (s.data || !bound || Date.now() - (ctx.lastMessage?.(g.chat) ?? Date.now()) > QUIET_MS) continue;
     const screen = dataAccessScreen(g.title, g.chat, s);
     try {
       await ctx.tg(ctx.owner)("sendMessage", { chat_id: ctx.owner, reply_markup: screen.reply_markup,
-        text: [`В группе «${g.title}» не выбран доступ к данным. Кто в этом чате и какие данные мне здесь можно?`,
-          ...dataAccessLines(), "Пока не выбрано — сужу по составу чата и при сомнении не выношу данные."].join("\n") });
+        text: [`В группе «${g.title}» не выбран доступ к данным. Кто в этом чате и что мне здесь можно?`,
+          ...dataAccessLines(), workingToolsLine(await toolsOf(ctx)),
+          (s.workingTools ?? s.who === "access") ? "Пока не выбрано, действует прежняя настройка: рабочие инструменты там включены."
+            : "Пока не выбрано, рабочие инструменты там выключены или выключатся с ближайшим обновлением."].join("\n") });
       ctx.store.put(asked, Date.now());
     } catch { /* retried on the next pass */ }
   }
+}
+
+async function personOf(ctx: SetupContext, chat: number, id: number) {
+  const known = accessList(ctx.store, ctx.bot).find((p) => p.id === id)?.name;
+  if (known) return known;
+  const m = await ctx.tg(chat)<{ user?: { first_name?: string; last_name?: string } }>("getChatMember", { chat_id: chat, user_id: id }).catch(() => undefined);
+  return [m?.user?.first_name, m?.user?.last_name].filter(Boolean).join(" ") || "Участник группы";
+}
+
+/**
+ * С136 (владелец, 24.12): the owner always learns about a new group, also when someone else added me or chose the data
+ * access: who did it, what access is set, who may talk to me. The first choice completes the same message.
+ */
+async function tellOwnerOfGroup(ctx: SetupContext, chat: number, title: string, s: GroupSettings, by: { added?: string; chose?: string }): Promise<boolean> {
+  const key = `rights:${ctx.bot}:owner-told:${chat}`, told = by.chose ? ctx.store.get<{ message: number; added: string }>(key) : undefined;
+  const added = by.added ?? told?.added;
+  const text = [added ? `Меня добавили в группу «${title}».` : `В группе «${title}» поменяли доступ к данным.`,
+    ...(added ? [`• Кто добавил: ${added}`] : []),
+    `• Доступ к данным: ${s.data ? `${DATA_ACCESS_LABEL[s.data]} — ${DATA_ACCESS_HINT[s.data]}` : "ещё не выбран"}`,
+    ...(by.chose ? [`• Кто выбрал: ${by.chose}`] : []),
+    `• Обращаться ко мне могут: ${WHO_LINE[s.who === "all" && !openGroupLock(ctx.store) ? "all" : "access"]}`].join("\n");
+  const reply_markup = { inline_keyboard: [[{ text: "Поменять", callback_data: `rs:ce:${chat}` }]] };
+  const tg = ctx.tg(ctx.owner);
+  try {
+    if (told) {
+      ctx.store.del(key);
+      if (await tg("editMessageText", { chat_id: ctx.owner, message_id: told.message, text, reply_markup }).then(() => true, () => false)) return true;
+    }
+    const sent = await tg<{ message_id: number }>("sendMessage", { chat_id: ctx.owner, text, reply_markup });
+    if (by.added && !s.data) ctx.store.put(key, { message: sent.message_id, added: by.added });
+    return true;
+  } catch { return false; }
 }
 
 function memoryOf(ctx: Pick<SetupContext, "store" | "bot">, chat: number, s: GroupSettings) {
@@ -585,7 +645,7 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
       ctx.store.put(key, { ...pending, status: "configuring" } satisfies PendingGroupApproval);
       const saved = activeGroupSettings(ctx.store, ctx.bot, targetChat) ?? defaultGroupSettings();
       const lock = openGroupLock(ctx.store);
-      await show(groupConfirmScreen(pending.title, targetChat, saved, lock));
+      await show(groupConfirmScreen(pending.title, targetChat, saved, lock, await toolsOf(ctx)));
       await answer("Одобрено");
       return true;
     }
@@ -612,14 +672,18 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
   let s = activeGroupSettings(ctx.store, ctx.bot, chat) ?? defaultGroupSettings();
   if (action === "cx") {
     ctx.store.del(awaitKey);
-    await show(dataAccessScreen(title, chat, s));
+    await show(dataAccessScreen(title, chat, s, await toolsOf(ctx)));
     await answer();
     return true;
   }
   if (action === "cy") {
     const data = dataAccessOfCode(extra);
+    const before = s.data;
     if (data) s = saveDataAccess(ctx.store, ctx.bot, chat, data);
-    await show(isConfiguringOwner ? groupConfirmScreen(title, chat, s, lock) : compactGroupScreen(ctx, title, chat, s, { locked: lock }));
+    if (data && user === ctx.owner) ctx.store.del(`rights:${ctx.bot}:owner-told:${chat}`);   // chosen: a later change is news again
+    if (data && data !== before && user !== ctx.owner)
+      await tellOwnerOfGroup(ctx, chat, title, s, { chose: await personOf(ctx, chat, user) });
+    await show(isConfiguringOwner ? groupConfirmScreen(title, chat, s, lock, await toolsOf(ctx)) : compactGroupScreen(ctx, title, chat, s, { locked: lock }));
     await answer(data ? "Сохранено" : undefined);
     return true;
   }
@@ -627,7 +691,7 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
     ctx.store.del(awaitKey);
     if (action === "cd" && isConfiguringOwner) {
       // The settings are set; the group is approved by the choice of how I introduce myself there.
-      await show(groupConfirmScreen(title, chat, s, lock));
+      await show(groupConfirmScreen(title, chat, s, lock, await toolsOf(ctx)));
       await answer("Сохранено");
       return true;
     }

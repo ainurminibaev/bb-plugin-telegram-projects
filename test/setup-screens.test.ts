@@ -148,6 +148,59 @@ test("the owner is told once, in plain words, what happens if nothing is changed
   assert.match(notes[0].text,/Доступ к данным в этом чате:/);
 });
 
+test("С136: the owner learns about a group a person with access connected, in one message, and about a later change of access",async()=>{
+  const h=harness("claude-code",[LENA],5);
+  setAccess(h.store as any,BOT,[{id:LENA,name:"Лена"}]);
+  h.store.put(`visibility:${BOT}:group:${CHAT}`,{chat:CHAT,title:"Склад",administrator:true,inviter:LENA,event:4,joined:4,addedBy:LENA});
+  const real=h.ctx.tg; let down=true;
+  h.ctx.tg=(chat:number)=>(async(m:string,p:any)=>{ if (down && chat===OWNER && m==="sendMessage") throw Error("telegram_network"); return real(chat)(m,p); }) as any;
+  await notifyGroupsAdded(h.ctx as any);
+  down=false;
+  await notifyGroupsAdded(h.ctx as any);
+  const toOwner=()=>h.sent.filter(x=>x.chat_id===OWNER && x.method==="sendMessage");
+  assert.equal(toOwner().length,1);
+  assert.match(toOwner()[0].text,/^Меня добавили в группу «Склад»\.\n• Кто добавил: Лена\n• Доступ к данным: ещё не выбран[^]*Обращаться ко мне могут: только те, кто может мне поручать/);
+  assert.ok(h.sent.some(x=>x.chat_id===LENA && /Доступ к данным в этом чате/.test(x.text ?? "")),"the one who added me chooses");
+  await notifyGroupsAdded(h.ctx as any);
+  await h.tap(LENA,`rs:cy:${CHAT}:s`);
+  assert.equal(toOwner().length,1,"the same message is completed");
+  const edited=h.sent.find(x=>x.method==="editMessageText" && x.chat_id===OWNER);
+  assert.match(edited.text,/Кто добавил: Лена\n• Доступ к данным: Есть внешние: своим — всё[^]*Кто выбрал: Лена/);
+  await h.tap(LENA,`rs:cy:${CHAT}:s`);
+  await h.tap(OWNER,`rs:cy:${CHAT}:c`);
+  assert.equal(toOwner().length,1,"nothing changed, or the owner did it");
+  await h.tap(LENA,`rs:cy:${CHAT}:i`);
+  assert.match(toOwner()[1].text,/^В группе «Склад» поменяли доступ к данным\.\n• Доступ к данным: Только свои[^]*Кто выбрал: Лена/);
+  // The bot's rights there change: the same joining, no second message.
+  h.store.put(`visibility:${BOT}:group:${CHAT}`,{chat:CHAT,title:"Склад",administrator:false,inviter:LENA,event:9,joined:4,addedBy:LENA});
+  await notifyGroupsAdded(h.ctx as any);
+  assert.equal(toOwner().length,2);
+});
+
+test("С136: the owner chose after someone else added me — a later change by them comes as a new message",async()=>{
+  const h=harness("claude-code",[LENA],5);
+  setAccess(h.store as any,BOT,[{id:LENA,name:"Лена"}]);
+  h.store.put(`visibility:${BOT}:group:${CHAT}`,{chat:CHAT,title:"Склад",administrator:true,inviter:LENA,event:4,joined:4,addedBy:LENA});
+  await notifyGroupsAdded(h.ctx as any);
+  await h.tap(OWNER,`rs:cy:${CHAT}:c`);
+  await h.tap(LENA,`rs:cy:${CHAT}:i`);
+  const toOwner=h.sent.filter(x=>x.chat_id===OWNER && x.method==="sendMessage");
+  assert.equal(toOwner.length,2);
+  assert.match(toOwner[1].text,/поменяли доступ к данным[^]*Кто выбрал: Лена/);
+});
+
+test("a group the owner connected himself: another administrator changing the bot's rights is not a new group",async()=>{
+  const h=harness("claude-code",[LENA],5), {rememberMembership}=await import("../group-visibility");
+  setAccess(h.store as any,BOT,[{id:LENA,name:"Лена"}]);
+  h.store.del(`visibility:${BOT}:group:${CHAT}`);
+  const change=(id:number,from:number,status:string)=>rememberMembership(h.store as any,BOT,{update_id:id,my_chat_member:{chat:{id:CHAT,type:"supergroup",title:"Склад"},from:{id:from},new_chat_member:{user:{id:BOT},status}}});
+  change(1,OWNER,"member"); await notifyGroupsAdded(h.ctx as any);
+  change(2,LENA,"administrator"); await notifyGroupsAdded(h.ctx as any);
+  assert.ok(!h.sent.some(x=>x.chat_id===OWNER && /Меня добавили/.test(x.text ?? "")));
+  change(3,LENA,"left"); change(4,LENA,"member"); await notifyGroupsAdded(h.ctx as any);
+  assert.equal(h.sent.filter(x=>x.chat_id===OWNER && /Кто добавил: Лена/.test(x.text ?? "")).length,1,"added again by someone else");
+});
+
 test("the welcome tells the owner what to do next",()=>{
   const screen=welcomeScreen({role:"Я — помощник проекта.",botUsername:"acme_bot"});
   assert.match(screen.text,/Сейчас поручения мне можете давать только вы/);

@@ -1010,7 +1010,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
         ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,status:authorStatus(store,botId,owner,r.senderId)});
+        : rulesNote({title,settings,role,senderName,sender:r.senderId,status:authorStatus(store,botId,owner,r.senderId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
       const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если реплика обращена не к тебе (он говорит с другими людьми), ничего не делай и ответь ровно "+NO_REPLY+"." : "";

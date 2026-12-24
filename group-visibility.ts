@@ -6,6 +6,8 @@ type Membership = {
   administrator: boolean;
   inviter?: number;
   event: number;
+  joined?: number;
+  addedBy?: number;
 };
 type Delivery = {
   signature: string;
@@ -40,6 +42,8 @@ export function rememberMembership(store: Store, bot: number, update: any) {
     store.del(notice(bot, chat));
     // С113: added again later, the bot introduces itself again (the owner chooses how once more).
     store.del(`group:introduced:${bot}:${chat}`);
+    store.del(`rights:${bot}:owner-knows:${chat}`);
+    store.del(`rights:${bot}:owner-told:${chat}`);
     return;
   }
   store.put(key, {
@@ -48,6 +52,9 @@ export function rememberMembership(store: Store, bot: number, update: any) {
     administrator: role === "administrator" || role === "creator",
     inviter: change.from?.id,
     event: update.update_id,
+    // Who brought the bot in, kept while its rights there change; unknown for a group remembered before 0.9.114.
+    ...(previous ? previous.joined !== undefined && {joined: previous.joined, addedBy: previous.addedBy}
+      : {joined: update.update_id, addedBy: change.from?.id}),
   } satisfies Membership);
 }
 

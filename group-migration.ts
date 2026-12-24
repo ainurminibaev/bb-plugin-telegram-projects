@@ -62,6 +62,13 @@ export function migrateGroupChat(store:Store,bot:number,from:number,to:number) {
     // Keep the old record too: delayed updates addressed to the old ID must not enter the archive.
     // The same people, the same group: never an automatic announcement after a move.
     if (store.get(`rights:${bot}:announced:${to}`)===undefined) store.put(`rights:${bot}:announced:${to}`,"migrated");
+    // Asked and told once: the same group under its new number.
+    for (const kind of ["data-asked-tools","owner-told"]) {
+      const said=store.get(`rights:${bot}:${kind}:${from}`);
+      if (said!==undefined && store.get(`rights:${bot}:${kind}:${to}`)===undefined) store.put(`rights:${bot}:${kind}:${to}`,said);
+    }
+    for (const kind of ["owner-knows","added"])
+      if (store.get(`rights:${bot}:${kind}:${from}`)!==undefined && store.get(`rights:${bot}:${kind}:${to}`)===undefined) store.put(`rights:${bot}:${kind}:${to}`,"moved");
     store.put(`group:migrated:${from}`,to);
   });
   return moved;

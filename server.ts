@@ -17,7 +17,7 @@ import {sendParticipants,turnPeople,authorOfTurn,starterOfTurn,turnStartedByMess
 import {placeOf,turnAuthorOf} from "./turn-author";
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
-import {basicGroupChats,groupMigration,migrateGroupChat} from "./group-migration";
+import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile} from "./send-command";
@@ -29,6 +29,7 @@ import {ChannelHost,readChannelSettings,scopedEntries} from "./channels/host";
 import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {messengerName,scopedStore} from "./channels/scope";
+import {allowSchedule,allowScheduleUsage,checkTools,turnAskers,leastTrusted} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,threadAnswerText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
@@ -82,7 +83,7 @@ import {guardWatch} from "./channels/guard";
 import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import { accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import {openGroupLock,  accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -106,6 +107,8 @@ import {acceptActionButtonCallback,buildActionKeyboard,newActionButtonToken,pars
 import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,promiseWatchKey,recentPromiseLabels,type PromiseWatch} from "./promise-labels";
 import {fastDecideEnabledKey} from "./fast-decide";
 import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from "./bot-rights";
+import {knowledgeCommand,knowledgeUsage} from "./knowledge-command";
+import {formatGroupMembers,groupMembers,neverOfGroup,type GroupMembers} from "./group-members";
 import {interactionOpen,codexAsyncQuestions} from "./codex-async-question";
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -189,7 +192,7 @@ const groupRightsSchema = z.object({
   version: z.number(), who: z.enum(["access", "all"]), reply: z.enum(["mention", "auto"]),
   members: z.enum(["silent", "read", "propose"]), zones: z.array(z.string().max(64)).max(50), note: z.string().max(500),
   ownerNoMention: z.boolean().optional(), shortName: z.string().max(64).optional(),
-  data: z.enum(["internal", "insiders", "chat"]).optional(), dataAsBefore: z.boolean().optional(),
+  data: z.enum(["internal", "insiders", "chat"]).optional(), dataAsBefore: z.boolean().optional(), toolsFor: z.array(personSchema).max(50).optional(),
 });
 export const rpcContract = defineRpcContract({
   // П28/С60: a plugin of this BB tells the owner something in their private chat, without a model turn.
@@ -205,6 +208,8 @@ export const rpcContract = defineRpcContract({
       members: z.enum(["silent", "read", "propose"]).optional(), zones: z.array(z.string().max(64)).max(50).optional(),
       note: z.string().max(500).optional(), ownerNoMention: z.boolean().optional(),
       shortName: z.string().max(64).optional(),
+      // С152: people without access who may use the working tools in this chat only (the owner's word); [] — nobody.
+      toolsFor: z.array(personSchema).max(50).optional(),
       // С136: the chat's data access set for the owner (on their word) instead of the card; who did it goes into the
       // group's settings log.
       data: z.enum(["internal", "insiders", "chat", "as-before"]).optional(), by: z.string().min(1).max(120).optional() }).strict(),
@@ -277,10 +282,12 @@ export const rpcContract = defineRpcContract({
     output: z.object({name:z.string(),data:z.string()}),
   },
   resolveThreadCaller:{
-    input:z.object({threadId:z.string().min(1).max(160)}).strict(),
+    input:z.object({threadId:z.string().min(1).max(160),askedBy:z.literal(true).optional()}).strict(),
     output:z.object({
       /** Another channel than Telegram: its people and chats have no Telegram numbers (telegramUserId null, chatId 0). */
       channel:z.string().optional(),
+      /** Whose request the current turn is, a subthread's too; absent when it cannot be told. */
+      askedBy:z.array(z.number()).optional(),
       threadId:z.string(),
       rootThreadId:z.string(),
       chatKind:z.enum(["owner","person","group"]),
@@ -958,6 +965,9 @@ export default async function plugin(rawBb: BbPluginApi) {
           inviterName: pending.inviterName, seesAll: pending.seesAll,
         }, signal, mode);
       },
+      workingTools: async () => (await bb.sdk.plugins.callRpc({pluginId:"personal-assistant",method:"workingTools",input:null,
+        outputSchema:z.object({names:z.array(z.string().max(120)).max(20)})}).catch(()=>undefined))?.names,
+      lastMessage: (chat: number) => archive ? (archive.lastIn(botId()!,chat) ?? 0)*1000 : undefined,
     };
   };
   const consentContext = (signal: AbortSignal) => ({
@@ -1553,6 +1563,10 @@ export default async function plugin(rawBb: BbPluginApi) {
     return request ? answerOfRequest(store,threadId,request) : undefined;
   }
   /** The answerer and anyone whose message joined that turn: the turn's rights are the least trusted of them (С112). */
+  function startedBy(threadId:string,turnId:string,ownerChatOwner?:number) {
+    const by=starterOfTurn(store,threadId,turnId,ownerChatOwner),owner=ownerId(),bot=botId();
+    return by===undefined || !owner || !bot ? by : leastTrusted(store,bot,owner,[by,...answerTurnPeople(threadId,turnId,by)]);
+  }
   function answerTurnPeople(threadId:string,turnId:string,by:number) {
     const mixed=store.get<number>(turnMixedKey(threadId,turnId));
     return [...new Set([by,...store.get<number[]>(turnParticipantsKey(threadId,turnId)) ?? [],...(mixed===undefined ? [] : [mixed])])];
@@ -2581,12 +2595,12 @@ export default async function plugin(rawBb: BbPluginApi) {
     rightsGroup: async ({ chatId }) => botId() ? groupSettings(store, botId()!, chatId) ?? null : null,
     rightsGroupSet: async ({ chatId, by, data, ...change }) => {
       if (!botId()) throw Error("bot_unavailable");
+      if ((change as {toolsFor?:unknown[]}).toolsFor?.length && openGroupLock(store)) throw Error("tools_for_people_only_of_an_employee");
       const actor = by ? `вызов платформы: ${by}` : "вызов платформы";
       // С136: a value set here is the same as the owner's button (working tools and memory follow from it);
-      // «as-before» keeps the group as it worked before the setting. Either way the owner gets no card for it.
+      // «as-before» keeps the group as it worked before the setting; the owner is still asked once about the working tools.
       if (data === "as-before") keepDataAsBefore(store, botId()!, chatId, actor);
       else if (data) saveDataAccess(store, botId()!, chatId, data, actor);
-      if (data) store.put(`rights:${botId()}:data-asked:${chatId}`, Date.now());
       const saved = Object.keys(change).length ? saveGroupSettings(store, botId()!, chatId, change, actor)
         : groupSettings(store, botId()!, chatId) ?? saveGroupSettings(store, botId()!, chatId, {}, actor);
       markOwnerMemoryChoice(store, botId()!, chatId, (change as {memory?:unknown}).memory);
@@ -2841,8 +2855,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         throw Error(error instanceof Error && error.message==="attachment_too_large" ? "attachment_too_large" : "attachment_not_available");
       }
     },
-    resolveThreadCaller: async ({threadId})=>{
-      return resolveThreadCaller({
+    resolveThreadCaller: async ({threadId,askedBy})=>{
+      const known=await resolveThreadCaller({
         store,
         threads: bb.sdk.threads,
         threadId,
@@ -2851,6 +2865,10 @@ export default async function plugin(rawBb: BbPluginApi) {
         botId: botId(),
         signal: lifetime.signal,
       });
+      const owner=ownerId(),bot=botId();
+      if (!askedBy || !known || !owner || !bot || store.channel) return known;
+      const asked=await turnAskers({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)])},threadId).catch(()=>undefined);
+      return asked?.people.size && !asked.unknown.length ? {...known,askedBy:[...asked.people]} : known;
     },
     sendIntegrationDm: async ({telegramUserId,text})=>{
       const owner=ownerId(), bot=botId();
@@ -3213,14 +3231,23 @@ export default async function plugin(rawBb: BbPluginApi) {
         summary: "Check the bot's real Telegram rights in connected groups (С117, С114)",
         usage: "bb telegram-projects check-rights [--chat <id|title>] [--json]",
       },
+      {
+        name: "members",
+        summary: "Who is in a connected group: how many, the administrators, known people and bots in it now, how many are unknown (reads only; the owner's conversation or the terminal)",
+        usage: "bb telegram-projects members [--chat <id|title>] [--json]",
+      },
+      {name:"knowledge", summary:"The message archive for this installation's knowledge layer, in pieces (reads only; the installation itself, not a conversation)",
+        usage:knowledgeUsage},
       {name:"bind-schedule", summary:"Bind this schedule to the verified requester of the current Telegram turn and record where the bridge delivers its result (--show: places and outcomes of the last runs)",
         usage:"bb telegram-projects bind-schedule --automation <id> [(--here | --topic <id|name> | --chat <id|name> [--topic <id|name>] | --person <name|owner>) [--reply-to <message>] [--add] | --show [--run <run>]]"},
       {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
         usage:"bb telegram-projects intro"},
       {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next), after «нет» what next, or whom the work waits for (the outcome comes later)",
         usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]"},
-      {name:"check-data-access", summary:"Check whether this turn of a chat with outsiders may use data (people with access only)",
+      {name:"check-data-access", summary:"Check whether the working tools serve this turn of a group: people with access asked for it",
         usage:"bb telegram-projects check-data-access"},
+      {name:"allow-schedule", summary:"The owner's word for one schedule set before the bridge recorded who sets them: it works with the owner's rights",
+        usage:allowScheduleUsage},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
         usage:"bb telegram-projects check-schedule-edit <id> [--stop]"},
       {
@@ -3250,7 +3277,9 @@ export default async function plugin(rawBb: BbPluginApi) {
         const caller=ctx.threadId ? await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal).catch(()=>undefined) : "local";
         return waiting.command(caller,argv);
       }
-      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access","intro","ask-outcome"].includes(argv[0]) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
+      if (!["search-history","send","topic","message","delete","edit","reactions","check-rights","bind-schedule","check-schedule-edit","check-data-access","allow-schedule","intro","ask-outcome"].includes(argv[0]) &&
+          // The owner's conversation may share its project with groups: who asks is decided by the conversation itself, below.
+          !(argv[0]==="members" && ctx.threadId) && (groupCliRestricted(store, ctx.projectId, ctx.threadId) ||
           (ctx.threadId && (await sharedGroupThreads(store,bb.sdk.threads,[ctx.threadId])).has(ctx.threadId))))
         return {exitCode: 1, stderr: "bridge_admin_command_unavailable_in_group"};
       if(argv[0]==="message"){
@@ -3502,10 +3531,23 @@ export default async function plugin(rawBb: BbPluginApi) {
         } catch (error) { return {exitCode:1,stderr:"telegram_failed: "+String((error as Error).message).slice(0,200)}; }
       }
       if (argv[0]==="check-data-access") {
-        // С136, for the platform's guard: may this turn of a «своим — всё» chat use data (catalog, browser, knowledge)?
-        const denied={exitCode:1,stderr:"data_access_insiders_only: в этом чате данные подключений — только когда пишут люди с доступом к тебе. Ответь в общем виде или предложи спросить в личке."};
-        if (stateTransferBusy || !ctx.threadId || argv.length!==1) return denied;
-        return await insiderTurnPeople(ctx.threadId) ? {exitCode:0} : denied;
+        // С136, С152, for the platform's guard: do the working tools serve this turn — did people with access ask for it?
+        const owner=ownerId(),bot=botId(),{threadId}=ctx,signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)]);
+        if (stateTransferBusy || !threadId || !owner || !bot || argv.length!==1) return {exitCode:1,stderr:"tools_asker_unknown"};
+        return await checkTools({store,bot,owner,threads:bb.sdk.threads,signal,
+          conversation:async()=>{
+            const place=await conversationOf(store,bb.sdk.threads,threadId,signal);
+            return place?.kind==="group" && groupOnModeration(store,bot,place.chat) ? undefined : place;
+          },
+          scheduleName:async(id,thread)=>(await schedulesOfThread(thread)).find(s=>s.id===id)?.name as string|undefined,
+          chatTitle:movedTitle,
+          tellOwner:text=>telegram(botToken,new AbortController().signal,15_000,ownerId,apiRoot)("sendMessage",{chat_id:owner,text}),
+        },threadId).catch(()=>({exitCode:1,stderr:"tools_asker_unknown"}));
+      }
+      if (argv[0]==="allow-schedule") {
+        const owner=ownerId(),bot=botId();
+        if (stateTransferBusy || !owner || !bot) return {exitCode:1,stderr:"telegram_not_ready"};
+        return allowSchedule(argv,{store,bot,owner,threads:bb.sdk.threads,signal:lifetime.signal,sdk:bb.sdk},ctx.threadId);
       }
       if (argv[0]==="check-schedule-edit") {
         const denied={exitCode:1,stderr:"schedule_edit_requester_required"};
@@ -3544,7 +3586,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         // Someone else's message joined the answer's turn: no single verified requester to bind.
         const requester=!caller || !started ? undefined
           : answer ? (answerTurnPeople(thread,started.id,answer.by).length===1 ? answer.by : undefined)
-          : byMessage ? starterOfTurn(store,thread,started.id,caller.kind==="owner" ? owner : undefined) : undefined;
+          : byMessage ? startedBy(thread,started.id,caller.kind==="owner" ? owner : undefined) : undefined;
         return bindSchedule(argv,{store,bot,owner,thread,caller,delivery:scheduleDelivery,
           ...(started && (byMessage || answer) && {turn:{id:started.id,at:started.at,requester}}),
           schedule:(id,subthreads)=>automationInThread(bb.sdk,thread,id,lifetime.signal,movedScheduleProject(store,bot,thread,id),subthreads),
@@ -4016,6 +4058,59 @@ export default async function plugin(rawBb: BbPluginApi) {
         const privacyMode=store.get<boolean>(privacyKey(bot)) ?? null;
         if (asJson) return {exitCode:0,stdout:JSON.stringify({ok,bot:username,privacyMode,groups:checks})};
         return {exitCode:0,stdout:formatBotRightsReport(checks)};
+      }
+      if(argv[0]==="knowledge"){
+        // С154: texts of all chats — for the installation's own schedule or terminal; no conversation's thread, the owner's included.
+        if (ctx.threadId) return {exitCode:1,stderr:"not_available_in_a_conversation"};
+        const bot=botId(),owner=ownerId();
+        if (!bot || !owner || !archive || stateTransferBusy) return {exitCode:1,stderr:"archive_unavailable"};
+        return knowledgeCommand(argv.slice(1),{store,bot,owner,archive,tg:chat=>telegram(botToken,lifetime.signal,10_000,()=>chat,apiRoot)})
+          .catch(error=>({exitCode:1,stderr:"knowledge_failed: "+String((error as Error)?.message ?? error).slice(0,200)}));
+      }
+      if(argv[0]==="members"){
+        const bot=botId();
+        if (ctx.threadId) {
+          let caller:Awaited<ReturnType<typeof conversationOf>>|undefined,own=false;
+          try { caller=await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
+            own=caller?.kind==="owner" && await neverOfGroup(store,bb.sdk.threads,ctx.threadId,lifetime.signal); }
+          catch { return {exitCode:1,stderr:"conversation_unavailable"}; }
+          if (!own) return {exitCode:1,stderr:"not_available_in_this_conversation"};
+        }
+        if (!bot) return {exitCode:1,stderr:"bot_not_configured"};
+        if (!(await botToken())) return {exitCode:1,stderr:"bot_token_missing"};
+        const rest=argv.slice(1);
+        let asJson=false,chatArg:string|undefined;
+        for (let i=0;i<rest.length;i++) {
+          if (rest[i]==="--json") asJson=true;
+          else if (rest[i]==="--chat" && rest[i+1]!==undefined) chatArg=rest[++i];
+          else return {exitCode:2,stderr:"unexpected_argument "+rest[i]+"; usage: members [--chat C] [--json]"};
+        }
+        // A group that became a supergroup is one group: it is read by its current number, its former ones only add who wrote there.
+        const connected=new Map<number,{title:string;numbers:Set<number>}>();
+        const connect=(chat:number,title="")=>{
+          if (!Number.isSafeInteger(chat) || chat>=0) return;
+          const now=currentGroup(store,chat),g=connected.get(now) ?? {title:"",numbers:new Set([now])};
+          g.numbers.add(chat); if (title && (chat===now || !g.title)) g.title=title; connected.set(now,g);
+        };
+        for (const {value:g} of store.list<{chat:number;title?:string}>(`visibility:${bot}:group:`)) connect(g.chat,g.title);
+        for (const {value:p} of store.list<GroupTopicPolicy>("group:policy:")) if (p.botId===bot) connect(p.chatId);
+        let targets=[...connected.keys()];
+        if (chatArg!==undefined) {
+          try { targets=[findGroup(store,bot,chatArg)]; }
+          catch (error) { return {exitCode:1,stderr:String((error as Error).message)}; }
+          if (!connected.has(targets[0]!)) return {exitCode:1,stderr:"group_not_connected"};
+        }
+        const groups:GroupMembers[]=[];
+        for (const chatId of targets) {
+          const {title,numbers}=connected.get(chatId)!;
+          if (groups.at(-1)?.busy) { groups.push({chatId,title:title || "группа",inside:[],unchecked:[],error:"telegram_429",busy:true}); continue; }
+          // Those nobody approved, who joined or wrote: the archive has no word of a group on moderation.
+          const strangers=[...numbers].flatMap(n=>store.get<{id:number;name:string;channel?:boolean}[]>(`gm:unknown:${bot}:${n}`) ?? []).filter(p=>!p.channel);
+          const tg=telegram(botToken,lifetime.signal,15_000,()=>chatId,apiRoot);
+          groups.push(await groupMembers(tg,{chatId,title,bot,owner:ownerId(),access:accessList(store,bot),agents:agentBots(store),
+            strangers,writers:archive ? [...numbers].flatMap(n=>archive!.writersOf(bot,n)) : undefined}));
+        }
+        return {exitCode:0,stdout:asJson ? JSON.stringify({groups}) : formatGroupMembers(groups)};
       }
       if(argv[0]==="reactions"){
         // С119: bb telegram-projects reactions [--chat C] [--topic T] [--since 24h|ISO] — people's reactions to the bot's

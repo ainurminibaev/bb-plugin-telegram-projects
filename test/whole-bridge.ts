@@ -56,6 +56,8 @@ export class Bridge {
   deaf: (how: unknown) => boolean = () => false;
   /** BB does not tell who is under a thread. */
   blind = false;
+  /** How many are in a group. */
+  people = 4;
   /** Rights of people in chats, as Telegram tells them. */
   member: (chat: number, user: number) => string = (_c, user) => user === OWNER ? "creator" : "member";
   private updates: any[] = []; private update = 0; private message = 1000; private n = 0;
@@ -172,6 +174,7 @@ export class Bridge {
     if (method === "getMe") return ok({id: BOT, username: "bot", has_topics_enabled: false, can_read_all_group_messages: true});
     if (method === "getChatMember") return ok({status: this.member(body.chat_id, body.user_id), user: {id: body.user_id, first_name: people[body.user_id] ?? "Бот"}});
     if (method === "getChat") return ok({id: body.chat_id, type: body.chat_id < 0 ? "supergroup" : "private", title: "Стройка"});
+    if (method === "getChatMemberCount") return ok(this.people);
     if (method === "getChatAdministrators") return ok([{status: "creator", user: {id: OWNER}}]);
     if (method === "getFile") return ok({file_id: body.file_id, file_size: this.files.get(body.file_id)?.length, file_path: "files/" + body.file_id});
     // Marks are put in the background and may come before or after a neighbouring message: they have an order of their own.

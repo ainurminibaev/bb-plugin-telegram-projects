@@ -142,7 +142,8 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       reply_to INTEGER, album TEXT, file_id TEXT, file_name TEXT, file_kind TEXT, file_size INTEGER,
       text TEXT NOT NULL, search TEXT NOT NULL, PRIMARY KEY(bot,chat,message));
     CREATE INDEX IF NOT EXISTS archive_by_date ON archive(bot,chat,topic,date);
-    CREATE INDEX IF NOT EXISTS archive_by_sender ON archive(bot,sender,date);`);
+    CREATE INDEX IF NOT EXISTS archive_by_sender ON archive(bot,sender,date);
+    CREATE INDEX IF NOT EXISTS archive_by_day ON archive(bot,chat,date);`);
   const columns=(db.prepare("PRAGMA table_info(archive)").all() as {name:string}[]).map(c=>c.name);
   if (!columns.includes("transcript")) db.exec("ALTER TABLE archive ADD COLUMN transcript TEXT");
   if (!columns.includes("file_removed")) db.exec("ALTER TABLE archive ADD COLUMN file_removed INTEGER");
@@ -167,6 +168,16 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
     CREATE INDEX IF NOT EXISTS reactions_by_date ON reactions(bot,chat,date);
     CREATE TRIGGER IF NOT EXISTS archive_reactions_ad AFTER DELETE ON archive BEGIN
       DELETE FROM reactions WHERE bot=OLD.bot AND chat=OLD.chat AND message=OLD.message; END;`);
+  // С154: what a message said before each edit, from 0.9.114 on; goes with the message.
+  db.exec(`CREATE TABLE IF NOT EXISTS archive_edits(
+      bot INTEGER NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS archive_edits_by_message ON archive_edits(bot,chat,message);
+    CREATE TRIGGER IF NOT EXISTS archive_edits_au AFTER UPDATE OF text ON archive WHEN OLD.text<>NEW.text BEGIN
+      INSERT INTO archive_edits VALUES(OLD.bot,OLD.chat,OLD.message,CAST(strftime('%s','now') AS INTEGER),OLD.text); END;
+    CREATE TRIGGER IF NOT EXISTS archive_edits_ad AFTER DELETE ON archive BEGIN
+      DELETE FROM archive_edits WHERE bot=OLD.bot AND chat=OLD.chat AND message=OLD.message; END;`);
+  const moveEdits=db.prepare(`UPDATE archive_edits SET chat=? WHERE bot=? AND chat=? AND NOT EXISTS(
+    SELECT 1 FROM archive a WHERE a.bot=archive_edits.bot AND a.chat=archive_edits.chat AND a.message=archive_edits.message)`);
   const setReaction=db.prepare(`INSERT INTO reactions(bot,chat,message,user,user_name,reactions,date) VALUES(?,?,?,?,?,?,?)
     ON CONFLICT(bot,chat,message,user) DO UPDATE SET reactions=excluded.reactions,date=excluded.date,user_name=excluded.user_name
     WHERE excluded.date>=reactions.date`);
@@ -191,7 +202,7 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       return true;
     },
     /** A basic group that became a supergroup keeps its archive under the new chat ID. */
-    moveChat(bot:number,from:number,to:number) { moveChat.run(to,bot,from); moveReactions.run(to,bot,from); },
+    moveChat(bot:number,from:number,to:number) { moveChat.run(to,bot,from); moveReactions.run(to,bot,from); moveEdits.run(to,bot,from); },
     /**
      * С119: a person changed their reaction to a message (Telegram message_reaction). Kept only for the bot's own
      * messages the archive holds; anonymous reactions (no person) are not kept. Returns whether it was kept.
@@ -308,6 +319,10 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
         : db.prepare("SELECT max(date) AS d FROM archive WHERE bot=? AND chat=? AND topic=? AND sender=?").get(bot,chat,topic,bot)) as {d:number|null}|undefined;
       return row?.d ?? undefined;
     },
+    /** When anyone last wrote in this chat, in Telegram seconds. */
+    lastIn(bot:number,chat:number) {
+      return (db.prepare("SELECT max(date) AS d FROM archive WHERE bot=? AND chat=?").get(bot,chat) as {d:number|null}|undefined)?.d ?? undefined;
+    },
     /** С105: the bot itself wrote in this chat and topic after message N (a final, send, reply or a subthread's message). */
     wroteAfter(bot:number,chat:number,topic:number,message:number) {
       return (db.prepare("SELECT message,reply_to FROM archive WHERE bot=? AND chat=? AND topic=? AND sender=? AND message>? ORDER BY message LIMIT 50")
@@ -353,9 +368,31 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       })();
       return added;
     },
+    /** С154: every chat the archive holds (Telegram only), with its latest title. */
+    chatsOf(bot:number):{chat:number;title:string}[] {
+      return db.prepare("SELECT chat,chat_title AS title,MAX(date) AS last FROM archive WHERE bot=? AND chat_type IN ('private','group','supergroup') GROUP BY chat ORDER BY chat")
+        .all(bot).map(r=>({chat:(r as {chat:number}).chat,title:(r as {title:string}).title}));
+    },
+    /** Days (UTC) with messages, the first one first. */
+    daysOf(bot:number,chat:number) {
+      return (db.prepare("SELECT DISTINCT date(date,'unixepoch') AS day FROM archive WHERE bot=? AND chat=? ORDER BY day").all(bot,chat) as {day:string}[]).map(r=>r.day);
+    },
+    /** All messages of one day (UTC) by number. */
+    rowsOfDay(bot:number,chat:number,day:string) {
+      const from=Date.parse(day+"T00:00:00Z")/1000;
+      return db.prepare(`SELECT message,topic,date,sender,sender_name,reply_to,text,transcript,file_name,file_kind,
+          EXISTS(SELECT 1 FROM archive_edits e WHERE e.bot=archive.bot AND e.chat=archive.chat AND e.message=archive.message) AS edited
+        FROM archive WHERE bot=? AND chat=? AND date>=? AND date<? ORDER BY message`).all(bot,chat,from,from+86400) as {message:number;topic:number;date:number;
+          sender:number;sender_name:string;reply_to:number|null;text:string;transcript:string|null;file_name:string|null;file_kind:string|null;edited:number}[];
+    },
     /** Groups where a person has written: their memberships as the archive knows them. */
     groupsOf(bot:number,person:number) {
       return (db.prepare("SELECT DISTINCT chat FROM archive WHERE bot=? AND sender=? AND chat<0").all(bot,person) as {chat:number}[]).map(r=>r.chat);
+    },
+    /** Who wrote in this chat, the latest first, by the name of their last message. */
+    writersOf(bot:number,chat:number):{id:number;name:string}[] {
+      return db.prepare("SELECT sender AS id,sender_name AS name,MAX(date) AS last FROM archive WHERE bot=? AND chat=? AND sender>0 GROUP BY sender ORDER BY last DESC")
+        .all(bot,chat).map(r=>({id:(r as {id:number}).id,name:(r as {name:string}).name}));
     },
   };
 }
