@@ -83,7 +83,7 @@ import {guardWatch} from "./channels/guard";
 import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import {openGroupLock,  accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -544,7 +544,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
     channels: {
       type: "string",
-      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"strangers\":true — раз в сутки вежливая строка постороннему,\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
+      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"people\":[{\"account\":\"номер человека в канале\",\"person\":номер в Telegram}] — чьи это учётные записи, доступ берётся из списка доступа,\"strangers\":true — раз в сутки вежливая строка постороннему,\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
       default: "",
     },
     enabled: {
@@ -4459,7 +4459,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   bb.rpc.register(defineRpcContract({
     // An adapter introduces itself and learns what is open, so that the rest never leaves it.
     channelConnect:{input:z.object({hello:channelHello,self:z.object({id:z.string().min(1).max(200),name:z.string().max(200).optional()}).strict()}).strict(),
-      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean()})},
+      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean(),people:z.array(z.string()).optional()})},
     channelEvents:{input:z.object({name:z.string(),events:z.array(channelEvent).max(200)}).strict(),output:z.object({taken:z.literal(true)})},
   }),{
     channelConnect:async({hello,self},ctx)=>{
@@ -4471,11 +4471,13 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (holder && holder!==plugin && (named.list.some(s=>s.plugin===holder) || named.broken.some(p=>p==="*" || p===holder))) throw Error("channel_name_taken");
       if (holder!==plugin) telegramStore.put(nameKey,plugin);
       channelPlugins.set(hello.name,plugin);
-      channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);
+      const port=channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);
       // Shown in the state, but not let in: the adapter must not begin collecting what nobody may read yet.
       const unready=await channels!.unready(hello.name);
       if (unready) throw Error("channel_not_ready: "+unready);
-      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers};
+      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers,
+        // With those the channel calls guests now: only their next words show that they are colleagues again.
+        ...(setting.people!==undefined && {people:installKind(telegramStore)==="employee" ? port.linked().map(p=>p.id) : []})};
     },
     channelEvents:async({name,events},ctx)=>{
       const {plugin}=await channelCaller(ctx);

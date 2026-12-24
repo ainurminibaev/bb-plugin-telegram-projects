@@ -29,3 +29,6 @@ export function scopedStore(base: Store): Store {
     atomicBusyExact: fn => { const s = at(); (s.atomicBusyExact ?? s.atomic).call(s, fn); },
   };
 }
+
+/** In the installation's own store: which channel the conversation of this thread belongs to. */
+export const channelThreadKey = (thread: string) => "channel:thread:" + thread;

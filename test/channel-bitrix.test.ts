@@ -131,6 +131,18 @@ test("the outcome of a send is honest: not sent, unknown or refused with a reaso
   assert.equal((await unset.send({place: OWNER, body: {text: "привет"}}) as any).code, "unavailable");
 });
 
+test("private messages of the people the bridge named go in with their words; the rest stay strangers", async () => {
+  const {portal, channel} = setup(), got: ChannelEvent[] = [];
+  portal.chats[111] = {id: 111, type: "private", name: "", entityType: "", entityId: "", users: [50, 11]};
+  const take = (people?: string[]) => channel.take({owner: "7", chats: [], strangers: true, ...(people && {people})}, async e => { got.push(...e.map(x => channelEvent.parse(x))); });
+  await take(["9"]);
+  portal.say(101, 9, "вопрос коллеги"); portal.say(111, 11, "гость"); await take(["9"]);
+  portal.say(101, 9, "доступ сняли"); await take([]);
+  assert.deepEqual(got.map((e: any) => [e.type, e.place.chat, e.text]), [["message", "9", "вопрос коллеги"], ["stranger", "11", undefined], ["stranger", "9", undefined]]);
+  (portal.users as Record<number, any>)[11].name = ""; portal.say(111, 11, "гость без имени"); await take(["11"]);
+  assert.deepEqual((got.at(-1) as any).from, {id: "11", name: "без имени", external: true}, "a card without a name is still a card");
+});
+
 test("marks go both ways, a member is told from a stranger", async () => {
   assert.equal(toBb("<b>Итог</b>: 5 &lt; 6, <a href=\"https://example.org/?a=1&amp;b=2\">план</a>\n<blockquote>раз\nдва</blockquote>"),
     "[B]Итог[/B]: 5 < 6, [URL=https://example.org/?a=1&b=2]план[/URL]\n\n>>раз\n>>два");

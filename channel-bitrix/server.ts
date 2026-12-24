@@ -65,7 +65,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           if (!open || Date.now() - connected > (test.connectMs ?? 10_000)) {
             const self = await channel.self();
             const allowed = await ask("channelConnect", {hello: {name: channel.name, title: channel.title, capabilities: channel.capabilities}, self: {id: self.id, name: self.name}},
-              z.object({owner: z.string(), chats: z.array(z.string()), strangers: z.boolean().optional()})) as Open;
+              z.object({owner: z.string(), chats: z.array(z.string()), people: z.array(z.string()).optional(), strangers: z.boolean().optional()})) as Open;
             // Only when the bridge has let this channel in: events are not collected for nobody. Marked before it is asked, so
             // that switching off undoes it even if the answer was lost; repeated, for the portal may have dropped it.
             if (!open) { await kv.set("subscribed", true); await channel.subscribe(); }

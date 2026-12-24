@@ -12,8 +12,8 @@ const {channelEvent} = wire(z);
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};
-/** What is open, as the bridge answered: the owner's private chat and the named chats; strangers — whether to say that one wrote. */
-export type Open = {owner: string; chats: string[]; strangers?: boolean};
+/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote. */
+export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean};
 type Pressable = {chat: string; message?: string; options: Record<string, string>; at: number};
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
@@ -82,7 +82,7 @@ export class BitrixChannel implements Channel {
     const data = raw?.data ?? {}, chat = data.chat, message = data.message;
     if (!chat?.id) return undefined;
     const direct = chat.type === "private", id = direct ? String(chat.dialogId) : "chat" + chat.id;
-    if (direct && id !== open.owner) return open.strangers ? this.stranger(raw, id) : undefined;
+    if (direct && id !== open.owner && !open.people?.includes(id)) return open.strangers ? this.stranger(raw, id) : undefined;
     if (!direct && !open.chats.includes(id)) return undefined;
     const place: Place = {chat: id, topic: NO_TOPIC, ...(direct && {direct: true as const})}, title = direct || !chat.name ? {} : {title: String(chat.name).slice(0, 255)};
     const at = Date.parse(message?.date ?? raw.date) || Date.now(), me = (await this.self()).id;
@@ -302,6 +302,6 @@ export class BitrixChannel implements Channel {
     return false;
   };
 }
-/** Whoever is not plainly a colleague is marked as external: a guest must never pass for one, an unknown kind neither. */
-const person = (u: any): Person => ({id: String(u.id), ...(u.name && {name: String(u.name).slice(0, 200)}), ...((u.bot || u.type === "bot") && {bot: true as const}),
+/** Whoever is not plainly a colleague is marked as external: a guest must never pass for one, an unknown kind neither. Without a name — the portal gave no card. */
+const person = (u: any): Person => ({id: String(u.id), ...((u.name || u.type) && {name: String(u.name || "без имени").slice(0, 200)}), ...((u.bot || u.type === "bot") && {bot: true as const}),
   ...((u.extranet || u.connector || !["user", "bot"].includes(u.type)) && {external: true as const})});

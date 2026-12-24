@@ -305,3 +305,14 @@ test("the first words of a subthread serve whoever asked for it in its parent's 
   w.parents.set("thr_part", "thr_group"); w.turn("thr_part", spawned);
   assert.equal(await w.refusal("thr_part"), "unknown", "started when nobody was asking");
 });
+
+test("words that come to a Telegram group from another channel's conversation are not the owner's", async () => {
+  const w = world(), agent = (from: string) => ({ initiator: "agent", senderThreadId: from, input: [{ type: "text", text: "ответ" }] });
+  w.turn("thr_work"); w.turn("thr_there"); w.turn("thr_there_part"); w.parents.set("thr_there_part", "thr_there");
+  const own = w.turn("thr_group", agent("thr_work")); assert.equal(await w.refusal(), undefined, "the owner's own thread"); w.end("thr_group", own.turn);
+  w.store.put("channel:thread:thr_there", "bitrix");
+  for (const from of ["thr_there", "thr_there_part"]) {
+    const { turn } = w.turn("thr_group", agent(from));
+    assert.equal(await w.refusal(), "unknown", from); w.end("thr_group", turn);
+  }
+});

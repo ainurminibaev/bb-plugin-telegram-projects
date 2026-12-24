@@ -7,7 +7,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createFakePluginHost, makeMessageDispatchHookContext} from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
-import {ChannelHost} from "../channels/host";
+import {ChannelHost, linkedPeople} from "../channels/host";
 import type {Store} from "../model";
 import {fakeGuard} from "./fake-guard";
 import {PLAIN, TrainingChannel, said} from "./training-channel";
@@ -751,5 +751,100 @@ test("the owner's private chat in a channel is a conversation too: a question an
     await b.give(c, said("7", "7", "1", {replyTo: {id: shown(/Нужно разрешение/)[0].id!, from: c.me.id}} as any)); await until(() => b.native.told.length === 2, "решение");
     assert.equal(b.native.told[1].resolution.decision, "allow_once"); assert.equal(shown(/Нужно разрешение/).length, 1); assert.equal(shown(/Жду решения/).length, 0);
     assert.deepEqual(b.telegram, []);
+  } finally { await b.close(); }
+});
+
+const linked = (c: TrainingChannel, people: object[], chats: string[] = []) => ({...open(c, chats), people});
+const access = (b: any, ...ids: number[]) => b.put(`rights:${BOT}:access`, ids.map(id => ({id, name: "Человек " + id})));
+
+test("people with access write in the channel by the written link only; taken away in Telegram, access is gone here at once", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [linked(c, [{account: "17", person: 101}, {account: "23", person: 102}, {account: "31", person: 103}])]);
+  try {
+    access(b, 101, 102, 555);
+    assert.deepEqual((await b.connect(c) as any).people, ["17", "23"], "103 has no access");
+    await b.give(c, said("17", "17", "вопрос Миры"));
+    await until(() => b.turns.length === 1, "ход связанного человека");
+    await b.give(c, said("23", "23", "вопрос Льва"), said("7", "7", "вопрос владельца"));
+    await until(() => b.turns.length === 3, "у каждого свой ход");
+    assert.equal(new Set(b.turns.map(t => t.thread)).size, 3, "a conversation of its own for everybody");
+    for (const [mine, others] of [["Миры", /вопрос (Льва|владельца)/], ["Льва", /вопрос (Миры|владельца)/], ["владельца", /вопрос (Миры|Льва)/]] as const) {
+      const of = b.turns.filter(t => t.words.includes("вопрос " + mine)); assert.equal(of.length, 1);
+      assert.doesNotMatch(JSON.stringify(of), others);
+      if (mine === "владельца") continue;
+      const found = await b.cli(of[0].thread, "search-history", "вопрос");
+      assert.match(found.stdout, new RegExp("вопрос " + mine), JSON.stringify(found)); assert.doesNotMatch(found.stdout, others, "a private chat of another is not found");
+      for (const chat of mine === "Миры" ? ["23", "7"] : ["17", "7"]) {
+        const named = await b.cli(of[0].thread, "search-history", "вопрос", "--chat", chat);
+        assert.doesNotMatch(JSON.stringify(named), others, "nor by its number");
+      }
+    }
+    // Not linked, linked without access, a Telegram number that is no account here.
+    const before = b.turns.length, sent = c.sent.length;
+    await b.give(c, said("40", "40", "тёзка Человек 101"), said("31", "31", "без доступа"), said("101", "101", "номер телеграма"));
+    access(b, 102);
+    await b.give(c, said("17", "17", "после снятия"));
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(b.turns.length, before); assert.equal(c.sent.slice(sent).filter(s => s.op === "send" && s.chat !== "7" && s.chat !== "23").length, 0);
+    assert.deepEqual((await b.connect(c) as any).people, ["23"]);
+    access(b, 101, 102);
+    await b.give(c, said("17", "17", "снова можно"));
+    await until(() => b.turns.length === before + 1, "доступ вернули");
+    assert.ok(!Object.keys(b.rows()).some(k => /^channel:.*:rights:\d+:access$/.test(k)), "the list is not copied");
+    assert.deepEqual(b.telegram, []);
+  } finally { await b.close(); }
+});
+
+test("a guest of another organization is an outsider though linked; an author without a card keeps the access", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [linked(c, [{account: "17", person: 101}])]);
+  try {
+    access(b, 101); await b.connect(c);
+    const word = (text: string, from: object) => ({...said("17", "17", text), from: {id: "17", ...from}}) as ChannelEvent;
+    await b.give(c, word("без карточки", {external: true}));
+    await until(() => b.turns.length === 1, "без карточки");
+    await b.give(c, word("гость", {name: "Гость", external: true}), word("гость ещё раз", {external: true}));
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(b.turns.length, 1);
+    assert.deepEqual((await b.connect(c) as any).people, ["17"], "the adapter still passes the words on, or the mark would stay for good");
+    assert.match(JSON.stringify(await b.cli("thr_owner", "status", "--json")), /гостями: 17/);
+    await b.give(c, word("теперь сотрудник", {name: "Мира"}));
+    await until(() => b.turns.length === 2, "снова свой");
+  } finally { await b.close(); }
+});
+
+test("a link written twice, the owner's or a wrong one links nobody and is shown; the rest work", async () => {
+  const setting = (people: object[]) => linkedPeople({plugin: "p", owner: "7", chats: [], strangers: false, people} as any, true, OWNER);
+  const {links, wrong} = setting([{account: "17", person: 101}, {account: "17", person: 102}, {account: "18", person: 103}, {account: "19", person: 103},
+    {account: "7", person: 104}, {account: "20", person: OWNER}, {account: "x", person: 105}, {account: 21, person: 106}, {account: "22", person: "107"},
+    {account: "24", person: 0}, {person: 108}, null, {account: "25", person: 109, name: "Мира"}]);
+  assert.deepEqual([...links], [["21", 106], ["25", 109]]); assert.equal(wrong.length, 10);
+  assert.equal(setting([{account: "17", person: 101}, {account: "17", person: "102"}]).links.size, 0, "a slip in one of two does not make the other right");
+  assert.equal(setting([{account: "17", person: 101}, {account: "", person: "101"}]).links.size, 0);
+  const many = setting(Array.from({length: 501}, (_, i) => ({account: String(1000 + i), person: 5000 + i}))); assert.equal(many.links.size, 500); assert.match(many.wrong[0], /больше 500/);
+  for (const people of [{}, "17", null]) { const got = linkedPeople({plugin: "p", owner: "7", chats: [], strangers: false, people} as any, false); assert.deepEqual([got.links.size, got.wrong.length], [0, 1]); }
+  assert.equal(linkedPeople({plugin: "p", owner: "7", chats: [], strangers: false, people: [{account: "чат42", person: 5}]}, false).links.size, 0, "accounts are numbers there");
+  assert.equal(linkedPeople({plugin: "p", owner: "ann", chats: [], strangers: false, people: [{account: "boris", person: 5}]}, false).links.size, 1);
+  const c = new TrainingChannel(), b = await bridge([c], [linked(c, [{account: "17", person: 101}, {account: "18", person: 101}, {account: 5}, {account: "23", person: 102}])]);
+  try {
+    access(b, 101, 102);
+    assert.deepEqual((await b.connect(c) as any).people, ["23"]);
+    assert.match(JSON.stringify(await b.cli("thr_owner", "status", "--json")), /связь людей не действует: .*запись 3.*17.*18/);
+    b.put("rights:install-kind", "assistant");
+    assert.deepEqual((await b.connect(c) as any).people, [], "an assistant works in private for the owner alone");
+    await b.give(c, said("23", "23", "личка помощнику")); await new Promise(r => setTimeout(r, 150)); assert.equal(b.turns.length, 0);
+  } finally { await b.close(); }
+});
+
+test("in an open chat the working tools serve the linked with access, and nobody else", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [linked(c, [{account: "17", person: 101}], ["42"])]);
+  try {
+    access(b, 101); await b.connect(c); b.native.ask = {kind: "user_question", questions: []} as any;
+    await b.give(c, said("17", "42", "@агент посмотри", mention(c)));
+    await until(() => b.turns.length === 1, "ход в чате");
+    const thread = b.turns[0].thread;
+    const check = () => b.cli(thread, "check-data-access");
+    assert.deepEqual([(await check()).exitCode, JSON.parse((await check()).stdout).people], [0, [{id: 17, name: "Человек 101"}]]);
+    access(b);
+    assert.match((await check()).stderr, /^tools_asked_by_outsider/, "taken away while the turn runs");
+    access(b, 101);
   } finally { await b.close(); }
 });

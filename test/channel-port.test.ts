@@ -70,16 +70,19 @@ test("events are kept until they are worked on: a restart neither loses nor repe
 
 test("each channel keeps its own records; shared settings are read and never written", () => {
   const base = memory(), a = port(new TrainingChannel("one"), base), b = port(new TrainingChannel("two"), base);
-  base.put("rights:install-kind", "employee"); base.put("rights:5:access", [{id: 9}]);
-  a.store.put("rights:5:access", [{id: 1}]);
-  assert.deepEqual([a, b].map(p => p.store.get("rights:5:access")), [[{id: 1}], undefined]); assert.notEqual(a.bot, b.bot);
+  base.put("rights:install-kind", "employee"); base.put("rights:5:group:-1", [{id: 9}]);
+  a.store.put("rights:5:group:-1", [{id: 1}]);
+  assert.deepEqual([a, b].map(p => p.store.get("rights:5:group:-1")), [[{id: 1}], undefined]); assert.notEqual(a.bot, b.bot);
   assert.equal(a.store.get("rights:install-kind"), "employee");
   assert.throws(() => a.store.put("rights:install-kind", "assistant"), /channel_setting_read_only/);
   a.store.put("group:thread:thr_1", "-42:0");
   assert.throws(() => b.store.put("group:thread:thr_1", "-42:0"), /thread_belongs_to_other_channel/);
   const scoped = scopedStore(base);
-  assert.deepEqual(scoped.get("rights:5:access"), [{id: 9}]);
-  assert.deepEqual(a.run(() => scoped.get("rights:5:access")), [{id: 1}]);
+  assert.deepEqual(scoped.get("rights:5:group:-1"), [{id: 9}]);
+  assert.deepEqual(a.run(() => scoped.get("rights:5:group:-1")), [{id: 1}]);
+  // The list of access is Telegram's: a channel shows of it only the people whose accounts are written down.
+  base.put("rights:5:access", [{id: 9}]);
+  assert.deepEqual(a.store.get("rights:5:access"), []); assert.throws(() => a.store.put("rights:5:access", [{id: 1}]), /channel_setting_read_only/);
 });
 
 test("settings that cannot be read open nothing; an event of a wrong form is refused", () => {

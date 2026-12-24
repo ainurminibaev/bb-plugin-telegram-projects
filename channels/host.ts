@@ -4,9 +4,11 @@ import type {Store} from "../model";
 import {messageTopic} from "../ingress";
 import type {Channel, ChannelEvent, Person, Place} from "./channel";
 import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
-import {ChannelPort, channelThreadKey} from "./port";
+import {ChannelPort} from "./port";
+import {channelThreadKey} from "./scope";
 import {answerStranger, tidyStrangers} from "../strangers";
 import {type Guard, UNSURE} from "./guard";
+import {accessList, installKind} from "../rights";
 
 /** The bridge's setting «channels»: which plugins may be channels and what of each is open. Empty — no other channel. */
 const channelSetting = z.object({
@@ -15,6 +17,9 @@ const channelSetting = z.object({
   owner: z.string().min(1).max(100),
   /** Chats served besides the owner's private one, by the channel's id; everything else is dropped unread. */
   chats: z.array(z.string().min(1).max(100)).max(500).default([]),
+  /** Whose account of the channel is whose Telegram account in the list of access. Never guessed: no entry — an outsider. */
+  /** Read row by row in linkedPeople: a slip in one closes neither the channel nor the others. */
+  people: z.unknown().optional(),
   /** Whether a person who is not served gets one polite line a day in the private chat (strangers.ts). */
   strangers: z.boolean().default(false),
   /** The folder where this channel's conversations get theirs, if the installation has none for conversations. */
@@ -40,6 +45,30 @@ export function readChannelSettings(raw: unknown): ChannelSettings {
   return out;
 }
 
+const linkedPerson = z.object({account: z.union([z.string().min(1).max(100), z.number().int().positive()]), person: z.number().int().positive()});
+/** The entries that name one person and one account; `wrong` — what is off with the rest, which then link nobody. */
+export function linkedPeople(setting: ChannelSetting, numeric: boolean, telegramOwner?: number) {
+  const wrong: string[] = [], links = new Map<string, number>(), rows: {account: string; person: number}[] = [];
+  const said = setting.people === undefined ? [] : Array.isArray(setting.people) ? setting.people.slice(0, 500) : (wrong.push("people — нужен список"), []);
+  said.forEach((row, i) => {
+    const read = linkedPerson.safeParse(row);
+    if (read.success) rows.push({...read.data, account: String(read.data.account)}); else wrong.push(`запись ${i + 1} — нужны account и person числом`);
+  });
+  // Bitrix counts people with numbers, though its chats are not numbers: the owner's account shows it.
+  numeric ||= /^\d+$/.test(setting.owner);
+  if (Array.isArray(setting.people) && setting.people.length > said.length) wrong.push(`записей больше ${said.length}, остальные не читаются`);
+  // Counted over the rows that cannot be read too: a slip in one of two must not make the other right.
+  const twice = (key: "account" | "person") => new Set((Array.isArray(setting.people) ? setting.people : []).map(r => r?.[key]).filter(v => v !== undefined && v !== null)
+    .map(v => String(v).trim()).filter((one, i, all) => all.indexOf(one) !== i));
+  const accounts = twice("account"), persons = twice("person");
+  for (const {account, person} of rows) {
+    const why = numeric && !/^[1-9]\d{0,14}$/.test(account) ? "номер неверный" : accounts.has(account) ? "записан дважды" : persons.has(String(person)) ? `человек ${person} записан дважды` :
+      account === setting.owner || person === telegramOwner ? "владелец указывается отдельно" : undefined;
+    if (why) wrong.push(`${account} — ${why}`); else links.set(account, person);
+  }
+  return {links, wrong: [...new Set(wrong)]};
+}
+
 export type HostDeps = {
   base: Store; spool: string;
   /** One pass of the common part: give what waits to the agents, send what is ready. */
@@ -58,7 +87,7 @@ export type HostDeps = {
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
 };
-type Live = {port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
+type Live = {/** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
   /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number;
   /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined; looking?: Promise<void>};
 /** What has not gone in yet and when it is tried again. */
@@ -81,7 +110,7 @@ export class ChannelHost {
   ports() { return [...this.live.values()].map(l => l.port); }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
-    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.unguarded ?? l.trouble ?? [...this.spoiled.values()].find(s => s.name === l.port.name)?.why ?? l.error ?? null, aside: asideNow(l.port.store)}));
+    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.unguarded ?? l.trouble ?? [...this.spoiled.values()].find(s => s.name === l.port.name)?.why ?? l.error ?? l.note() ?? null, aside: asideNow(l.port.store)}));
     const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, error: r.error as string | null, aside: []}));
     const shown = [...live, ...refused];
     // A mistake in the entry of a channel that is not connected has no other line to be seen in.
@@ -113,12 +142,25 @@ export class ChannelHost {
       throw Error(said);
     }
     this.refused.delete(channel.name);
+    const base = this.d.base, linked = linkedPeople(setting, channel.capabilities.numericIds, base.get<number>("owner:id"));
     const wrong = odd.length ? `неверные номера чатов: ${odd.join(", ")}` : undefined;
     if (now?.key === key) { now.wrong = wrong; return now.port; }
-    const port = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log, folders: setting.folders, erase: this.d.erase,
-      open: (place: Place) => place.direct ? place.chat === setting.owner : chats.has(place.chat)});
+    // Private chats of people are an employee's; an assistant works in private for the owner alone, as in Telegram.
+    const privately = () => installKind(base) === "employee";
+    const port: ChannelPort = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log, folders: setting.folders, erase: this.d.erase,
+      open: (place: Place) => place.direct ? place.chat === setting.owner || privately() && port.people().some(p => p.id === place.chat) : chats.has(place.chat),
+      // Looked up at every step: access taken away in Telegram is gone here too, and nothing of it is kept in the channel.
+      people: () => {
+        const bot = base.get<number>("bot:id"), access = bot === undefined ? [] : accessList(base, bot);
+        return linked.links.size ? access.flatMap(p => [...linked.links].filter(([, person]) => person === p.id).map(([id]) => ({id, name: p.name}))) : [];
+      }});
     now?.stop.abort();
-    const live: Live = {wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    const note = () => {
+      const guests = port.linked().filter(p => !port.people().some(one => one.id === p.id)).map(p => p.id);
+      return [linked.wrong.length && `связь людей не действует: ${linked.wrong.join("; ").slice(0, 300)}`,
+        guests.length && `связаны, но канал считает их гостями: ${guests.join(", ").slice(0, 100)}`].filter(Boolean).join(" | ") || undefined;
+    };
+    const live: Live = {note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
     live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));

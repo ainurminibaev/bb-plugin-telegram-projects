@@ -11,7 +11,7 @@ import {PartlySent, TelegramFailure, type Store, type Telegram} from "../model";
 import {plainFromHtml} from "../outbound-message";
 import {sentMessages} from "../adapters";
 import {splitHtml} from "./html";
-import {inChannel, type ChannelScope} from "./scope";
+import {channelThreadKey, inChannel, type ChannelScope} from "./scope";
 import {NO_TOPIC, type Button, type Channel, type ChannelEvent, type OutgoingFile, type OutgoingText, type Person, type Place, type Receipt, type Refusal} from "./channel";
 
 /**
@@ -26,19 +26,21 @@ import {NO_TOPIC, type Button, type Channel, type ChannelEvent, type OutgoingFil
 const SHARED = new Set([installKindKey, accessModeKey, agentChainLimitKey, leadsByDefaultKey, windowSinceLastKey, windowCharsKey, fastDecideEnabledKey]);
 /** The project and thread of the owner's own chat: where conversations are made, and what no other place may take. */
 const OWNER_CHAT = "chat:binding:";
+/** Who has access to the agent. One list for all messengers, Telegram's: a channel only knows whose accounts those people have. */
+const ACCESS = /^rights:\d+:access$/;
 /** Bots of Telegram start far below; people of a channel are numbered far below too. */
 const BOT_BASE = 9_000_000_000_000_000;
 /** A message its author deleted. */
 const goneKey = (chat: number, message: number) => `gone:${chat}:${message}`;
 const SEEN_MS = 8 * 86400_000, CHOICE_MS = 7 * 86400_000;
 const partOf = (name: string) => `channel:${name}:`;
-export const channelThreadKey = (thread: string) => "channel:thread:" + thread;
 
 /**
  * `closed` — chats taken out of the settings. The common part does not find their conversations, as if access had been
  * taken away: what waits is not given to the agent, ready answers and results of schedules do not go. Nothing is erased.
  */
-export function channelStore(base: Store, channel: Pick<Channel, "name" | "title">, closed: (chat: number) => boolean = () => false, folders?: string): Store {
+export function channelStore(base: Store, channel: Pick<Channel, "name" | "title">, closed: (chat: number) => boolean = () => false, folders?: string,
+  access: () => {id: number; name: string}[] = () => []): Store {
   const prefix = partOf(channel.name);
   // Telegram's queue goes strictly in order, so whatever is below this mark was handled. Here conversations overtake each other.
   const hidden = (key: string) => { if (key === "ingress:offset") return true; const chat = /^(?:group:policy|visibility:\d+:group):(-?\d+)/.exec(key)?.[1]; return chat !== undefined && closed(Number(chat)); };
@@ -46,9 +48,9 @@ export function channelStore(base: Store, channel: Pick<Channel, "name" | "title
   return {
     channel: {name: channel.name, title: channel.title, ownerChat: "conversation", ...(folders && {folders}),
       deleted: (chat, message) => base.get(partOf(channel.name) + goneKey(chat, message)) !== undefined},
-    get: key => hidden(key) ? undefined : base.get(at(key)),
+    get: <T>(key: string) => hidden(key) ? undefined : ACCESS.test(key) ? access() as T : base.get<T>(at(key)),
     put(key, value) {
-      if (at(key) === key) throw Error("channel_setting_read_only");
+      if (at(key) === key || ACCESS.test(key)) throw Error("channel_setting_read_only");
       // A thread and a project serve one channel. The common part of Telegram sees them as taken, with no place behind the
       // record: there such a thread has no rights, no chat and no archive.
       if (key.startsWith("group:thread:")) {
@@ -75,6 +77,8 @@ export type PortOptions = {
   channel: Channel; base: Store; self: Person; owner?: string;
   /** Which places are served at all. Asked before anything of an event is stored. */
   open: (place: Place, from?: Person) => boolean;
+  /** The channel's accounts of people who have access to the agent at this moment. */
+  people?: () => {id: string; name: string}[];
   /** A directory only this process writes to: files on their way to the channel and from it. */
   spool: string;
   log?: (line: string) => void;
@@ -91,7 +95,8 @@ export class ChannelPort implements ChannelScope {
   constructor(readonly o: PortOptions) {
     const {channel, base} = o;
     this.name = channel.name;
-    this.store = channelStore(base, channel, chat => this.closed(chat), o.folders);
+    this.store = channelStore(base, channel, chat => this.closed(chat), o.folders,
+      () => this.people().map(p => ({id: this.number("person", p.id), name: p.name})));
     base.atomic(() => {
       const known = base.get<string[]>("channel:registry") ?? [];
       if (!known.includes(this.name)) base.put("channel:registry", [...known, this.name]);
@@ -105,6 +110,11 @@ export class ChannelPort implements ChannelScope {
     if (owner) for (const {key, value} of base.list<GroupTopicPolicy>(policies)) if (value.ownerId !== undefined && value.ownerId !== owner) base.put(key, {...value, ownerId: owner});
   }
   get title() { return this.o.channel.title; }
+  /** Accounts written down for people with access. */
+  linked() { return (this.o.people?.() ?? []).filter(p => p.id !== this.o.self.id); }
+  /** Colleagues with access. An account the channel calls a guest of another organization is an outsider, whoever wrote it down. */
+  people() { return this.linked().filter(p => !this.guest(p.id)); }
+  private guest(id: string) { return !!this.o.base.get(partOf(this.name) + "guest:" + id); }
   /** Is this chat out of the settings now? One the channel never named is closed too. */
   closed(chat: number) { try { return !this.o.open(this.placeOf(chat)); } catch { return true; } }
   /** Whether the conversation this thread leads is served. */
@@ -150,6 +160,8 @@ export class ChannelPort implements ChannelScope {
    */
   update(event: ChannelEvent): Record<string, any> | undefined {
     const from = "from" in event ? event.from : undefined;
+    // An author without a card comes without a name: whose guest that is, is not known.
+    if (from?.name && this.guest(from.id) !== !!from.external) from.external ? this.store.put("guest:" + from.id, true) : this.store.del("guest:" + from.id);
     if (!this.o.open(event.place, from) || from?.id === this.o.self.id) return undefined;
     const {chat, topic} = this.address(event.place);
     const where = {id: chat, type: event.place.direct ? "private" : "supergroup", ...("title" in event && event.title && {title: event.title})};

@@ -2,6 +2,7 @@ import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
 import type {Store} from "./model";
 import {conversationOfThread} from "./archive-access";
+import {channelThreadKey} from "./channels/scope";
 import {peopleOfRequest,turnMixedKey,turnParticipantsKey,type TurnRequest} from "./delete-command";
 import {agentBots, groupSettings, hasAccess, hasToolsIn} from "./rights";
 import {automationIdPattern,automationOfRequest} from "./schedule-requester";
@@ -126,6 +127,7 @@ export async function turnAskers(deps: AskersDeps, threadId: string): Promise<As
       if (place) return void out.people.add(place.kind === "owner" ? owner : place.subject);
       // A chat's former thread, or another channel's conversation: whose words those are is not known here.
       if (store.get("group:thread:" + current)) return void out.unknown.push("former_conversation");
+      if (store.get(channelThreadKey(current))) return void out.unknown.push("other_channel");
       current = await parentOf(current);
       // A channel sees only its own conversations: what it does not know there may be a guest of another one.
       if (!current) return void (store.channel ? out.unknown.push("other_channel") : out.people.add(owner));
@@ -161,7 +163,7 @@ export async function turnAskers(deps: AskersDeps, threadId: string): Promise<As
     for (let current: string | undefined = id, depth = 0; current; depth++) {
       const place = conversationOfThread(store, current);
       if (place || depth > 50) return place?.kind !== "owner";
-      if (store.get("group:thread:" + current)) return true;
+      if (store.get("group:thread:" + current) || store.get(channelThreadKey(current))) return true;
       current = await parentOf(current);
     }
     return !!store.channel;
