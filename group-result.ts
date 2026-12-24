@@ -1,4 +1,6 @@
 import {messengerName} from "./channels/scope";
+import {sendBegins,sendEnds,sendLater} from "./unsure";
+import {sendOutcome} from "./send-outcome";
 import {plainFromHtml} from "./outbound-message";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {assertTopicQueueWritable,isTopicPaused} from "./topic-lifecycle";
@@ -23,7 +25,7 @@ export const groupResultStatus = z.object({
   state:z.enum(["queued","started","sent","revoked","unknown","rejected","cancelled","source_unavailable"]), messageId:z.number().optional(),
 });
 type Status = z.infer<typeof groupResultStatus>;
-type Result = Status & {text:string} & {verifyRetryAt?:number;verifyFailures?:number;verifyFirstAt?:number};
+type Result = Status & {text:string} & {verifyRetryAt?:number;verifyFailures?:number;verifyFirstAt?:number;sendFirstAt?:number};
 export type GroupOrigin = {
   owner:number; bot:number; sender:number; chatId:number; topicId:number; messageId:number;
   threadId:string; revision:string; projectId:string; executionToken?:string;
@@ -264,10 +266,11 @@ export async function deliverGroupResults(store:Store,sdk:BbPluginApi["sdk"],
       if (verdict==="retry") {deferVerify();continue;}
       if (!verdict) {finish("revoked");continue;}
     }
-    finish("unknown");
+    // Not known until Telegram answers; a stop of the bridge in the middle is told about after the start.
+    let sent:any;
+    store.atomic(()=>{finish("unknown"); sendBegins(store,bot,"result:"+taskId,{chatId});});
     try {
       // The same formatting as the private chat; plain words if Telegram rejects it.
-      let sent:any;
       for (const [index,part] of renderTelegramParts(cleanAssistantText(text)).entries()) {
         const body={chat_id:chatId,message_thread_id:topicId||undefined,
           ...(index===0 && {reply_parameters:{message_id:origin.messageId,allow_sending_without_reply:false}})};
@@ -278,7 +281,17 @@ export async function deliverGroupResults(store:Store,sdk:BbPluginApi["sdk"],
         });
       }
       if (Number.isSafeInteger(sent?.message_id) && sent.message_id>0) {finish("sent",sent.message_id);store.waiting?.delivered(chatId,topicId,sent.message_id,text);}
+      sendEnds(store,bot,"result:"+taskId);
     } catch (error) {
+      // Nothing of it left: it goes again, for a day.
+      const first=result.sendFirstAt ?? Date.now();
+      if (!sent && sendLater(error) && Date.now()-first<24*3600_000) {
+        store.atomic(()=>{ sendEnds(store,bot,"result:"+taskId,error); store.put(row.key,row.value);
+          store.put(key,{...result,state:"queued",sendFirstAt:first,verifyRetryAt:Date.now()+error.retryAfter*1000}); });
+        continue;
+      }
+      // Its beginning is there, the rest is not: said as such.
+      sendEnds(store,bot,"result:"+taskId,sendOutcome(error)==="unknown" ? error : sent || sendLater(error) ? new TelegramFailure(sent ? "channel_partly" : "telegram_network") : error);
       if (error instanceof TelegramFailure && !error.ambiguous) finish("rejected");
     }
   }

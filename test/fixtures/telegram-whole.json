@@ -1704,16 +1704,7 @@
     {
      "method": "sendMessage",
      "id": 1003,
-     "reply_parameters": {
-      "message_id": 1001,
-      "allow_sending_without_reply": true
-     },
-     "disable_notification": true,
-     "link_preview_options": {
-      "is_disabled": true
-     },
-     "text": "Готово.",
-     "parse_mode": "HTML"
+     "text": "Не знаю, дошёл ли мой ответ: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста."
     }
    ]
   }

@@ -12,6 +12,7 @@ const ALLOWED: Record<string, string> = {
   "outbound-message.ts": "the conversion itself (agentText, sendFormattedText, sendFormattedFile, captions, edits)",
   "chat.ts": "the owner's chat: renders through renderTelegramParts, falls back to plainFromHtml; its own service lines",
   "group-worker.ts": "group answers: parts of renderTelegramParts, captions through formattedCaption, plainFromHtml fallback",
+  "unsure.ts": "the bridge's own line about an answer that may not have arrived; no agent text in it",
   "group-result.ts": "subthread and task results: renderTelegramParts, plainFromHtml fallback",
   "media-album.ts": "albums: captions are file labels",
   "server.ts": "the bridge's own lines (menus, statuses, errors); agent text goes through outbound-message helpers",

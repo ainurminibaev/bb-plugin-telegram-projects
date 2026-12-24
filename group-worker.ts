@@ -11,6 +11,7 @@ import {isolatedFile,localFileInput,maxEncodedImages,maxGroupAttachments,readSav
 import {awaitProjectProposal} from "./owner-selection";
 import {answerOfUpdate} from "./owner-ask";
 import {NO_REPLY} from "./group-result";
+import {sendLater, tellUnsure, type Unsure} from "./unsure";
 import {ownSends,sameWords} from "./own-send";
 import {sourcesVisible} from "./source-access";
 import {randomUUID} from "node:crypto";
@@ -64,30 +65,6 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
 
 /** The message to reply to was deleted. */
 const replyGone=(error:TelegramFailure)=>/message to be replied not found/i.test(error.detail);
-type Unsure={chatId:number;senderName?:string;at:number;retryAt?:number;
-  /** Certainly not sent, and why; without it — not known. */
-  refused?:string};
-/** Why a messenger took no answer, in words for people. */
-const refusedWords=(code:string)=>code==="telegram_413" ? "слишком большой" :
-  code==="channel_unsupported" ? "такого действия там нет" : code==="channel_partly" ? "дошло только начало" : /network|429|5\d\d/.test(code) ? "сутки не было связи" : "сообщение не принято";
-/** An answer that may or may not have arrived is not sent twice; a person is told to look, once the messenger answers again. */
-export async function tellUnsure(store:Store,bot:number,owner:number,transport:(chat:number)=>Telegram,now=Date.now()) {
-  for (const {key,value:u} of store.list<Unsure>(`group:unsure:${bot}:`)) {
-    if (now-u.at>86400_000) {store.del(key);continue;}
-    if ((u.retryAt??0)>now) continue;
-    const title=store.get<{title?:string}>(`visibility:${bot}:group:${u.chatId}`)?.title ?? String(u.chatId);
-    const what=u.chatId<0 ? ` в «${title}»${u.senderName ? " для "+u.senderName : ""}` : u.chatId===owner ? "" : ` в личку${u.senderName ? " — "+u.senderName : ""}`;
-    let told=false;
-    for (const to of [...curators(store).filter(id=>id!==owner && u.chatId!==owner),owner]) {
-      try { await transport(to)("sendMessage",{chat_id:to,text:u.refused==="files" ?
-        `Ответ${what} ушёл не целиком: ${messengerName()} не принял вложения. Они есть в треде этого разговора.` : u.refused ? `Не смог отправить ответ${what}: ${refusedWords(u.refused)}. Сам ответ есть в треде этого разговора.` :
-        `Не знаю, дошёл ли мой ответ${what}: связь оборвалась при отправке. Второй раз не отправляю, чтобы не было двух одинаковых. Проверьте, пожалуйста.`}); told=true; break; }
-      catch { /* the next one */ }
-    }
-    if (told) store.del(key); else store.put(key,{...u,retryAt:now+60_000});
-  }
-}
-
 /**
  * 0.9.79: a number for a job the bridge makes itself (a further labelled answer, a watched final): negative, so it never
  * meets a Telegram update, unique, and growing in time — the queue goes by number, so later answers go later.
@@ -1494,7 +1471,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
     } catch (error) {
       // Certainly not sent (asked to wait, or no connection was made): `job` still holds what is left to send. For a day.
-      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous && /^telegram_(?:429|401|404|409)$/.test(error.code)) && store.get(key)
+      if (sendLater(error) && store.get(key)
           && Date.now()-(job.sendFirstAt ??= Date.now())<86400_000) {
         job.sendRetryAt=Date.now()+1000*error.retryAfter;
         store.put(key,job);

@@ -9,7 +9,9 @@ import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
 import {maxEncodedImages,readSavedImage,type ImageAttachment} from "./group-attachments";
 import {albumCaption,albumKind,albumKey,albumChanged,albumChangedNotice,collectAlbum,copyAlbum,releaseAlbums,sendAlbum, type AlbumMedia} from "./media-album";
-import {claimBusyExact,exactOutboxPrefix,finishBusyExact,startBusyExact,type BusyExactEvidence} from "./busy-exact-outbox";
+import {sendOutcome} from "./send-outcome";
+import {sayUnsure,sendBegins,sendEnds,sendLater} from "./unsure";
+import {claimBusyExact,exactOutboxPrefix,finishBusyExact,retryBusyExact,startBusyExact,type BusyExactEvidence} from "./busy-exact-outbox";
 import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
@@ -542,8 +544,9 @@ export class ChatBridge {
   }
   explicitDeliveryStatus(deliveryId: string) {
     const row = this.s.get<Outbox>("chat:out:explicit:" + deliveryId);
-    const state = !row ? "unknown" : row.sentId && row.sentId > 0 ? "delivered" :
-      row.sentId === -1 ? "cancelled" : row.error ? "retrying" : "queued";
+    // "uncertain" and "rejected" are not "cancelled": the agent must not send the first again.
+    const state = !row ? "unknown" : row.error === "outcome_unknown" ? "uncertain" : row.sentId && row.sentId > 0 ? "delivered" :
+      row.sentId === -1 ? row.error === "telegram_400" ? "rejected" : "cancelled" : row.error ? "retrying" : "queued";
     const prefix = "chat:file:chat:out:explicit:" + deliveryId + ":";
     const files = this.s.list<string | number>(prefix).map(({key, value}) => ({
       name: basename(key.slice(prefix.length)),
@@ -3188,7 +3191,8 @@ export class ChatBridge {
     }
   }
   private async flushNativeBusy(key: string) {
-    const delivery=startBusyExact(this.s,key,row=>!this.albumIsChanged(row));
+    const bot=this.s.get<number>("bot:id") ?? 0;
+    const delivery=startBusyExact(this.s,key,row=>!this.albumIsChanged(row),row=>sendBegins(this.s,bot,key,this.unsureAt(row)));
     if (!delivery) return;
     let sentId: number|undefined;
     try {
@@ -3196,7 +3200,12 @@ export class ChatBridge {
         message_thread_id:delivery.topicId||undefined,disable_notification:true,link_preview_options:{is_disabled:true},
         reply_parameters:{message_id:delivery.taskRoute.messageId,allow_sending_without_reply:false}});
       if (Number.isSafeInteger(receipt?.message_id) && receipt.message_id>0) sentId=receipt.message_id;
-    } catch { /* It may already have reached Telegram. No second attempt. */ }
+      sendEnds(this.s,bot,key);
+    } catch (error) {
+      sendEnds(this.s,bot,key,error);
+      if (sendLater(error)) { retryBusyExact(this.s,key,delivery,Date.now()+error.retryAfter*1000); return; }
+      // It may already have reached Telegram. No second attempt: the owner is told.
+    }
     finishBusyExact(this.s,key,sentId);
   }
   async observe() {
@@ -3710,7 +3719,7 @@ export class ChatBridge {
             distinct.forEach((link,index)=>this.s.put(receiptFor(link.path),sent.messageIds[index]));
           });
         } catch (error) {
-          if (error instanceof TelegramFailure && !error.ambiguous && error.code==="telegram_429") {
+          if (sendLater(error)) {
             this.s.del(addressedAlbumKey);
             throw error;
           }
@@ -3757,7 +3766,7 @@ export class ChatBridge {
               group.forEach((item, index) => this.s.put(receiptFor(item.path), result[index].message_id));
             });
           } catch (error) {
-            if (error instanceof TelegramFailure && !error.ambiguous && error.code === "telegram_429") {
+            if (sendLater(error)) {
               this.s.atomic(() => {
                 this.s.del(albumKey);
                 for (const item of group) this.s.del(receiptFor(item.path));
@@ -3827,7 +3836,7 @@ export class ChatBridge {
           state=result.message_id;
           this.s.put(receipt, state);
         } catch (e) {
-          if (e instanceof TelegramFailure && !e.ambiguous && e.code === "telegram_429") {
+          if (sendLater(e)) {
             this.s.del(receipt); throw e;
           }
           state = this.s.get<string>(receipt) === "uncertain" ? "uncertain" : "failed";
@@ -3900,6 +3909,8 @@ export class ChatBridge {
       }
     }
   }
+  /** Where the owner is told about an answer that may not have arrived: its own topic. */
+  private unsureAt(o: {topicId: number}) { return {chatId: this.d.owner()!, ...(o.topicId && {topicId: o.topicId})}; }
   async flush() {
     await this.flushOwnerNotices();
     let count = 0;
@@ -3953,13 +3964,13 @@ export class ChatBridge {
         const chunks = assistantOutput ? renderTelegramParts(cleanAssistantText(delivered.text).trim()) : splitText(stripTelegramMarkers(delivered.text), 1800);
         // Keep formatted HTML below Telegram's limit even after escaping.
         // Durable per-part receipts prevent already-confirmed parts from replaying.
-        let last = delivered.lastMediaId;
+        let last = delivered.lastMediaId, lost = false;
         for (let index = 0; index < chunks.length; index++) {
           if (!key.startsWith("chat:out:album-late:") && this.albumIsChanged(o)) break;
           const partKey = "chat:receipt:" + key + ":" + index;
           const old = this.s.get<number>(partKey);
           if (old) {
-            last = old;
+            if (old > 0) last = old; else { last ||= -1; lost = true; }
             continue;
           }
           const source=this.replyTarget(o)?.replyTo;
@@ -3981,6 +3992,16 @@ export class ChatBridge {
               : undefined);
           let result: any;
           let edited = Boolean(editId);
+          // An answer whose fate is not known (the connection broke, the bridge stopped in the middle) is not sent twice:
+          // the owner is told. Service lines, edits and questions with buttons are repeated as before.
+          const once = assistantOutput && !editId, going = "chat:sending:" + partKey, bot = this.s.get<number>("bot:id") ?? 0;
+          // One line for an answer, whatever number of its parts was lost and however often the rest is tried again.
+          const unknown = () => {
+            this.s.atomic(() => { this.s.put(partKey, -1); this.s.del(going); if (!lost) sayUnsure(this.s, bot, key, this.unsureAt(o)); });
+            last ||= -1; lost = true;
+          };
+          if (once && this.s.get(going)) { unknown(); continue; }
+          if (once) this.s.put(going, Date.now());
           try {
             result = await this.d.tg(
               editId
@@ -4009,15 +4030,19 @@ export class ChatBridge {
                 ...payload,
                 // Telegram refused the formatting: plain words without marks, whatever the source (0.9.77).
                 text: plainFromHtml(chunks[index]),
+              }).catch(error => {
+                if (!once || sendOutcome(error) !== "unknown") { this.s.del(going); throw error; }
               });
-            } else throw e;
+              if (!result) { unknown(); continue; }
+            } else if (once && sendOutcome(e) === "unknown") { unknown(); continue; }
+            else { this.s.del(going); throw e; }
           }
           last = edited ? editId! : result.message_id;
-          this.s.put(partKey, last);
+          this.s.atomic(() => { this.s.put(partKey, last); this.s.del(going); });
         }
         this.s.atomic(() => {
-          this.s.put(key, { ...o, sentId: last || -1, text: "", keys: undefined });
-          if (last > 0 && o.coversChildResults) this.routes.finalDelivered(key);
+          this.s.put(key, { ...o, sentId: last || -1, text: "", keys: undefined, error: lost ? "outcome_unknown" : undefined });
+          if ((last > 0 || lost) && o.coversChildResults) this.routes.finalDelivered(key);
         });
         // A delivery to the conversation where the last error was clears it.
         if (last > 0 && this.lastError && (this.lastError.topicId === undefined || this.lastError.topicId === o.topicId))
@@ -4029,10 +4054,13 @@ export class ChatBridge {
         if (question && last > 0)
           this.s.put("chat:question:" + o.topicId + ":" + last, question);
       } catch (e) {
-        if (o.coversChildResults && e instanceof TelegramFailure && !e.ambiguous && e.code === "telegram_400") {
-          // Telegram explicitly rejected even the plain-text fallback. Release
-          // these child results to the report path instead of retrying forever.
-          this.s.put(key, {...o, sentId:-1, text:"", keys:undefined, error:e.code});
+        // Refused even as plain words: the same words would be refused for ever. The owner is told where the answer is;
+        // child results it covered are released to the report path.
+        if ((o.coversChildResults || key.startsWith("chat:out:event:") || key.startsWith("chat:out:explicit:")) && e instanceof TelegramFailure && !e.ambiguous && e.code === "telegram_400") {
+          this.s.atomic(() => {
+            this.s.put(key, {...o, sentId:-1, text:"", keys:undefined, error:e.code});
+            sayUnsure(this.s, this.s.get<number>("bot:id") ?? 0, key, {...this.unsureAt(o), refused: e.code});
+          });
           continue;
         }
         this.s.put(key, {

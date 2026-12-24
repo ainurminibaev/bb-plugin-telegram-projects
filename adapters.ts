@@ -89,6 +89,17 @@ export function neverConnected(cause:any):boolean {
 /** Sent bot messages, for the conversation archive. Set once by the bridge. */
 export const sentMessages: { observe?: (message: any) => void } = {};
 
+/** BB gives a stopping plugin five seconds. A send that has started is let finish in them: cut off, nobody would know
+ * whether it arrived (22.12: an answer lost at an update of the bridge). One that has not started never leaves. */
+const SEND_GRACE_MS=4_000;
+function settling(stop:AbortSignal) {
+  const late=new AbortController();
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  const wait=()=>{timer=setTimeout(()=>late.abort(),SEND_GRACE_MS);};
+  stop.addEventListener("abort",wait,{once:true});
+  return {signal:late.signal,done(){clearTimeout(timer);stop.removeEventListener("abort",wait);}};
+}
+
 export function telegram(
   token: TokenSource,
   signal: AbortSignal,
@@ -109,8 +120,11 @@ export function telegram(
     // An explicitly addressed message must never be redirected to another chat.
     if (hasDestination && body.chat_id !== undefined && String(body.chat_id) !== String(chatId))
       throw Error("telegram_chat_mismatch");
-    const secret = await token();
-    const endpoint = telegramApiRoot(await apiRoot());
+    const sends = method.startsWith("send") && method !== "sendChatAction";
+    let secret: string, endpoint: string;
+    try { secret = await token(); endpoint = telegramApiRoot(await apiRoot()); }
+    // The token or the address cannot be read just now (a start): an answer has certainly not left and goes later.
+    catch (error) { throw sends ? new TelegramFailure(String((error as Error)?.message ?? error), 30, true, undefined, true) : error; }
     const payload: Record<string, unknown> = { ...body,
       ...(hasDestination ? { chat_id: chatId } : {}) };
     const multipart = Object.values(payload).some(v => v instanceof Blob);
@@ -120,24 +134,28 @@ export function telegram(
       if (value instanceof Blob) form.append(key, value, String(body[`${key}_filename`] || "attachment"));
       else if (!key.endsWith("_filename")) form.append(key, typeof value === "object" ? JSON.stringify(value) : String(value));
     }
+    if (sends && signal.aborted) throw new TelegramFailure("telegram_network", 1, true, undefined, true);
+    const life = sends ? settling(signal) : undefined;
     let r: Response;
+    let data: any;
+    try {
     try {
       r = await fetch(`${endpoint}/bot${secret}/${method}`, {
         method: "POST",
         headers: multipart ? undefined : { "content-type": "application/json" },
         body: multipart ? form : JSON.stringify(payload),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+        signal: AbortSignal.any([life?.signal ?? signal, AbortSignal.timeout(timeoutMs)]),
       });
     } catch (error) {
       // No connection was made: the request did not leave, so it is not «possibly delivered».
       throw new TelegramFailure("telegram_network", 30, true, undefined, neverConnected((error as any)?.cause));
     }
-    let data: any;
     try {
       data = await r.json();
     } catch {
       throw new TelegramFailure("telegram_invalid_response", 30, true);
     }
+    } finally { life?.done(); }
     if (!data.ok) {
       const d = String(data.description ?? "");
       if (

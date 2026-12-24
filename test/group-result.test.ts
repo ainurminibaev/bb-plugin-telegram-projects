@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {isDirectOwnerRequest,resolveGroupMessage,inspectGroupTask,deliverGroupResults, queueGroupResult, queueGroupReminder, type GroupOrigin} from "../group-result";
-import type {Store, Telegram} from "../model";
+import {TelegramFailure, type Store, type Telegram} from "../model";
+import {tellUnsure} from "../unsure";
 
 function fixture(snapshot?:string) {
   const rows=new Map<string,unknown>(snapshot ? JSON.parse(snapshot) : []);
@@ -46,6 +47,29 @@ test("restart across an ambiguous Telegram write leaves an unknown outcome",asyn
   assert.ok(atSend);
   const after=fixture(atSend);
   await after.tick();assert.deepEqual(after.queue(),{state:"unknown"});assert.equal(after.sent.length,0);
+});
+
+test("an approved result is not lost without a word: not sent goes again, not known and refused are told about",async()=>{
+  const told=async(f:ReturnType<typeof fixture>,now=Date.now())=>{const lines:string[]=[];
+    await tellUnsure(f.store,1,2,to=>async<T>(_:string,p:Record<string,unknown>)=>{lines.push(to+": "+p.text);return {message_id:1} as T;},now);return lines;};
+  // The connection was not made: later, once.
+  const f=fixture(); f.queue();
+  await f.tick(async()=>{throw new TelegramFailure("telegram_network",0,true,undefined,true);});
+  assert.deepEqual(f.queue(),{state:"queued"}); assert.deepEqual(await told(f),[]);
+  await f.tick(); await f.tick(); assert.equal(f.sent.length,1); assert.deepEqual(await told(f,Date.now()+3600_000),[]);
+  // It broke in the middle: no second send, one line to the owner naming the chat.
+  const g=fixture(); g.queue();
+  await g.tick(async()=>{throw new TelegramFailure("telegram_network",0,true);});
+  await g.tick(); assert.equal(g.sent.length,0);
+  const lines=await told(g); assert.equal(lines.length,1); assert.match(lines[0],/^2: Не знаю, дошёл ли мой ответ в «-1001»/); assert.deepEqual(await told(g),[]);
+  // The bridge stopped in the middle: told after the start, not while a send may still be going.
+  const h=fixture(); h.queue(); let atSend="";
+  await h.tick(async<T>()=>{atSend=h.snapshot();return {message_id:5} as T;});
+  assert.deepEqual(await told(h,Date.now()+3600_000),[]);
+  const after=fixture(atSend); await after.tick(); assert.deepEqual(await told(after),[]);
+  assert.match((await told(after,Date.now()+200_000))[0],/Не знаю, дошёл ли/); assert.equal(after.sent.length,0);
+  const r=fixture(); r.queue(); await r.tick(async()=>{throw new TelegramFailure("telegram_413");});
+  assert.match((await told(r))[0],/Не смог отправить ответ.*слишком большой/);
 });
 
 test("due reminders use the original group and survive restart without duplicate sends",async()=>{

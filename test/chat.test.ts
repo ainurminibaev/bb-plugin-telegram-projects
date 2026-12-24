@@ -1,4 +1,5 @@
 import {rememberOwnSend} from "../own-send";
+import {tellUnsure} from "../unsure";
 import {recordPromiseLabel} from "../promise-labels";
 import {createHash} from "node:crypto";
 import { formerThreads } from "../conversation-address";
@@ -3267,6 +3268,7 @@ for (const outcome of ["saved", "wrong-selector", "conflicting", "unknown-receip
       const recovered=rows.find(row=>row.value.taskRoute.messageId===inputs[1].messageId)?.value;
       if (!rebound) {
         assert.equal(recovered?.busyExact,uncertain?"unknown":"sent");
+        assert.equal(f.store.list("group:unsure:").length,uncertain?1:0);   // not known: the owner is told
         assert.equal(recovered?.evidence.completedSeq,8);
         assert.equal(recovered?.evidence.itemSeq,status?undefined:6);
       }
@@ -4143,4 +4145,72 @@ test("a new chat instead of an archived one takes the waiting messages at once, 
   } finally {
     f.cleanup();
   }
+});
+
+test("an answer in the owner's chat: not sent goes again, not known is told about and never sent twice", async () => {
+  const ready = async (outcome?: TelegramFailure) => {
+    const f = fixture(); f.store.put("bot:id", 1);
+    await f.bridge.handle(f.input("Как дела?")); await f.bridge.flush(); f.sent.length = 0;
+    const key = "chat:out:explicit:one", topicId = f.store.list<any>("chat:binding:")[0].value.topicId;
+    f.store.put(key, {topicId, text: "Готово.", at: 1, retryAt: 0});
+    if (outcome) f.failNextDelivery(outcome, 1);
+    return {f, key, topicId, again: async () => { const o = f.store.get<any>(key); f.store.put(key, {...o, retryAt: 0}); await f.restart().flush(); },
+      answers: () => f.sent.filter(m => m.text === "Готово.").length,
+      told: async (now = Date.now()) => { const lines: any[] = []; await tellUnsure(f.store, 1, OWNER_ID, () => async (_: string, p: any) => { lines.push(p); return {message_id: 1} as any; }, now); return lines; }};
+  };
+  const later = await ready(new TelegramFailure("telegram_network", 1, true, undefined, true));
+  await later.f.bridge.flush(); assert.equal(later.answers(), 0);
+  await later.again(); await later.again(); assert.equal(later.answers(), 1); assert.deepEqual(await later.told(Date.now() + 3600_000), []);
+  const broke = await ready(new TelegramFailure("telegram_network", 1, true));
+  await broke.f.bridge.flush(); await broke.again(); assert.equal(broke.answers(), 0);
+  const lines = await broke.told(); assert.equal(lines.length, 1);
+  assert.match(lines[0].text, /^Не знаю, дошёл ли мой ответ: связь оборвалась/); assert.equal(lines[0].message_thread_id, broke.topicId);
+  assert.deepEqual(await broke.told(), []);
+  // The bridge stopped in the middle: what was written down before the send is all that is left.
+  const stopped = await ready();
+  const at = new Map(stopped.f.data); let mid: Map<string, any> | undefined; const push = stopped.f.sent.push.bind(stopped.f.sent);
+  stopped.f.sent.push = (m: any) => { if (m.text === "Готово.") mid = new Map(stopped.f.data); return push(m); };
+  await stopped.f.bridge.flush(); assert.equal(stopped.answers(), 1); assert.deepEqual(await stopped.told(Date.now() + 3600_000), []);
+  assert.ok(mid && at); stopped.f.data.clear(); for (const [k, v] of mid) stopped.f.data.set(k, v);
+  await stopped.again(); await stopped.again(); assert.equal(stopped.answers(), 1);
+  assert.equal((await stopped.told()).length, 1);
+  // Refused even as plain words: not repeated for ever, and said.
+  const refused = await ready(new TelegramFailure("telegram_400")); refused.f.failNextDelivery(new TelegramFailure("telegram_400"), 2);
+  await refused.f.bridge.flush(); await refused.again(); assert.equal(refused.answers(), 0);
+  assert.match((await refused.told())[0].text, /^Не смог отправить ответ: сообщение не принято/);
+  for (const x of [later, broke, stopped, refused]) x.f.cleanup();
+});
+
+test("one line for an answer of several parts; files that did not leave go again; the agent is not told «cancelled»", async () => {
+  const f = fixture(); const dir = mkdtempSync(join(tmpdir(), "bb-lost-"));
+  const lines = async () => { const out: any[] = []; await tellUnsure(f.store, 1, OWNER_ID, () => async (_: string, p: any) => { out.push(p); if (p.message_thread_id) throw new TelegramFailure("topic_missing"); return {message_id: 1} as any; }); return out; };
+  const noNetwork = () => new TelegramFailure("telegram_network", 1, true, undefined, true);
+  try {
+    f.store.put("bot:id", 1);
+    await f.bridge.handle(f.input("Как дела?")); await f.bridge.flush(); f.sent.length = 0;
+    const topicId = f.store.list<any>("chat:binding:")[0].value.topicId;
+    const put = (id: string, text: string) => f.store.put("chat:out:explicit:" + id, {topicId, text, at: 1, retryAt: 0});
+    const again = async (id: string) => { const k = "chat:out:explicit:" + id; f.store.put(k, {...f.store.get<any>(k), retryAt: 0}); await f.bridge.flush(); };
+    // Part one: not known. Part two: no network twice, then it goes. The owner hears once, in the chat itself when the topic is gone.
+    put("two-parts", "а".repeat(3000) + "\n\n" + "б".repeat(3000));
+    f.failNextDelivery(new TelegramFailure("telegram_network", 1, true), 1); await f.bridge.flush();
+    const sentNow = f.sent.length;
+    f.store.del("chat:receipt:chat:out:explicit:two-parts:1");
+    const told = await lines(); assert.deepEqual(told.map(l => l.message_thread_id), [topicId, undefined]); assert.match(told[1].text, /^Не знаю, дошёл ли/);
+    for (let i = 0; i < 2; i++) { f.store.put("chat:out:explicit:two-parts", {topicId, text: "а".repeat(3000) + "\n\n" + "б".repeat(3000), at: 1, retryAt: 0}); f.failNextDelivery(noNetwork(), 1); await f.bridge.flush(); assert.deepEqual(await lines(), []); }
+    await again("two-parts"); assert.deepEqual(await lines(), []); assert.equal(f.sent.length, sentNow + 1);
+    assert.equal(f.sent.some(m => m.text?.startsWith("а")), false);
+    assert.equal(f.bridge.explicitDeliveryStatus("two-parts").state, "uncertain");
+    // A file without a connection is sent again, not named as not delivered.
+    f.sent.length = 0; const file = join(dir, "отчёт.csv"); writeFileSync(file, "a;b");
+    put("with-file", `Готово: [отчёт](${file})`); f.failNextDelivery(noNetwork(), 1); await f.bridge.flush();
+    assert.equal(f.bridge.explicitDeliveryStatus("with-file").state, "retrying"); assert.equal(f.sent.length, 0);
+    await again("with-file"); assert.equal(f.sent.filter(m => m.method === "sendDocument").length, 1); assert.deepEqual(await lines(), []);
+    // Refused, with the subthreads' results it covered: its own words are not lost silently.
+    f.store.put("chat:out:event:x", {topicId, text: "Итог.", at: 1, retryAt: 0, coversChildResults: true});
+    f.failNextDelivery(new TelegramFailure("telegram_400"), 2); await f.bridge.flush();
+    assert.match((await lines()).at(-1).text, /^Не смог отправить ответ/);
+    put("refused", "Нет."); f.failNextDelivery(new TelegramFailure("telegram_400"), 2); await f.bridge.flush();
+    assert.equal(f.bridge.explicitDeliveryStatus("refused").state, "rejected");
+  } finally { f.cleanup(); rmSync(dir, {recursive: true, force: true}); }
 });

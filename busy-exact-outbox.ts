@@ -47,7 +47,8 @@ export function claimBusyExact(store:Store, row:BusyExactDelivery, producer:"obs
   return {key,result};
 }
 
-export function startBusyExact(store:Store, key:string, allowed:(row:BusyExactDelivery)=>boolean) {
+export function startBusyExact(store:Store, key:string, allowed:(row:BusyExactDelivery)=>boolean,
+  /** Written together with the start: a stop right after it leaves a trace. */ begins?:(row:BusyExactDelivery)=>void) {
   let selected:BusyExactDelivery|undefined;
   (store.atomicBusyExact ?? store.atomic)(() => {
     const row=store.get<BusyExactDelivery>(key);
@@ -59,8 +60,16 @@ export function startBusyExact(store:Store, key:string, allowed:(row:BusyExactDe
     selected=row;
     // In-flight is terminal for recovery purposes until a receipt arrives.
     store.put(key,{...row,busyExact:"sending",text:"",sentId:-1});
+    begins?.(row);
   });
   return selected;
+}
+
+/** It certainly did not leave: it goes again later. */
+export function retryBusyExact(store:Store, key:string, row:BusyExactDelivery, retryAt:number) {
+  (store.atomicBusyExact ?? store.atomic)(() => {
+    if (store.get<BusyExactDelivery>(key)?.busyExact==="sending") store.put(key,{...row,retryAt});
+  });
 }
 
 export function finishBusyExact(store:Store, key:string, sentId?:number) {
