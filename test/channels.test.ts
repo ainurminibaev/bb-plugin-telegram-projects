@@ -38,6 +38,8 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   let seq = 0, made = 0;
   /** What the agent asks by BB's own means in its next turn, and what BB was told: the turn waits for it. */
   const native = {ask: undefined as any, rows: [] as any[], told: [] as any[]};
+  /** A thread's turn that goes on until the test ends it; what is sent meanwhile joins it. */
+  const running = new Map<string, string>();
   const told = async (a: any) => {
     const row = native.rows.find(i => i.id === a.interactionId); if (row?.status !== "pending") throw Error("not pending");
     row.status = "resolved"; native.told.push(a);
@@ -60,8 +62,12 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
         const text = (v: string) => q.input.filter((b: any) => b.type === "text" && (b.visibility === "agent-only" ? "agent" : "all") === v).map((b: any) => b.text).join("\n");
         const turn: Turn = {thread: q.threadId, words: text("all"), hidden: text("agent"), files: q.input.filter((b: any) => b.type !== "text").map((b: any) => JSON.stringify(b))};
         turns.push(turn);
-        const n = ++seq;
+        const n = ++seq, into = running.get(q.threadId);
         event(q.threadId, "client/turn/requested", {requestId: "req" + n, originPluginId: "telegram-projects", initiator: "agent", input: q.input}, "turn" + n);
+        if (into !== undefined) {
+          if (!into) { running.set(q.threadId, "turn" + n); active.add(q.threadId); event(q.threadId, "turn/started", {}, "turn" + n); }
+          event(q.threadId, "turn/input/accepted", {clientRequestId: "req" + n}, into || "turn" + n); return {};
+        }
         if (native.ask) event(q.threadId, "turn/started", {}, "turn" + n);
         event(q.threadId, "turn/input/accepted", {clientRequestId: "req" + n}, "turn" + n);
         if (native.ask) { native.rows.push({id: "ask-" + n, threadId: q.threadId, turnId: "turn" + n, status: "pending", createdAt: Date.now(), payload: native.ask}); native.ask = undefined; return {}; }
@@ -99,7 +105,7 @@ async function bridge(channels: TrainingChannel[], setting: object[], agent: (t:
   trouble = () => JSON.stringify([Object.entries(harness.inspection).filter(([k]) => /log/i.test(k)), Object.keys(rows()).filter(k => k.startsWith("channel:")), turns, spawned.length], null, 1).slice(0, 3000);
   const as = (c: TrainingChannel) => ({experimental_caller: {kind: "plugin" as const, pluginId: "plugin-" + c.name}});
   let service = harness.behavior.runService("channels"), watch = harness.behavior.runService("channel-guard");
-  return {lost, active, stopped, folderOf, guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
+  return {running, event, events, lost, active, stopped, folderOf, guard, native, slow, turns, spawned, telegram, projects, unspawned, rows, put, get harness() { return harness; }, hook: async (ctx: unknown) => (harness.inspection as any).registrations.hooks["message.dispatch"](ctx), dir, parents, broken, asked,
     async reload() { service.controller.abort(); watch.controller.abort(); await service.done; await watch.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); watch = harness.behavior.runService("channel-guard"); },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
@@ -847,4 +853,42 @@ test("in an open chat the working tools serve the linked with access, and nobody
     assert.match((await check()).stderr, /^tools_asked_by_outsider/, "taken away while the turn runs");
     access(b, 101);
   } finally { await b.close(); }
+});
+
+test("a repeat BB sends in a channel's conversation: its people are read and kept in the channel's own part", async () => {
+  for (const joined of [false, true]) {
+    const c = new TrainingChannel(), b = await bridge([c], [linked(c, [{account: "17", person: 101}, {account: "23", person: 102}], ["42"])]);
+    try {
+      access(b, 101, 102); await b.connect(c);
+      // The conversation is made first; the turns of the test begin after it.
+      await b.give(c, said("17", "42", "@агент привет", mention(c))); await until(() => c.sent.length, "первый ответ");
+      const thread = b.turns[0].thread, part = `channel:${c.name}:`, kept = () => Object.keys(b.rows()).filter(k => k.includes("group:repeat-people:"));
+      b.running.set(thread, ""); await b.give(c, said("17", "42", "@агент посмотри", mention(c))); await until(() => b.running.get(thread), "ход в чате");
+      if (joined) { const n = b.turns.length; await b.give(c, said("23", "42", "@агент и мне", mention(c))); await until(() => b.turns.length > n, "второй вошёл"); }
+      access(b, 101);   // the second one has no access any more
+      const first = b.events.get(thread)!.findLast(e => e.type === "turn/started").seq, original = b.events.get(thread)!.find(e => e.type === "turn/input/accepted" && e.seq > first).data.clientRequestId;
+      const again = async (id: string, of: string, turn: string, parentThreadId: string | null = null) => {
+        const row = {id: "q" + turn, content: [], payload: {kind: "retry", retryOfTurnRequestId: of}};
+        assert.equal((await b.hook({...makeMessageDispatchHookContext({thread: {id, parentThreadId, environmentId: "env"} as any}), queuedMessages: [row]})).action, "proceed");
+        b.event(id, "client/turn/requested", {requestId: "req-" + turn, originPluginId: "telegram-projects", initiator: "agent", input: [], retryOfRequestId: of}, turn);
+        b.event(id, "turn/started", {}, turn); b.event(id, "turn/input/accepted", {clientRequestId: "req-" + turn}, turn);
+      };
+      b.event(thread, "turn/completed", {status: "failed"}, b.running.get(thread)!); b.active.delete(thread);
+      await again(thread, original, "again");
+      assert.equal(kept().length, 1); assert.ok(kept()[0].startsWith(part), kept()[0]);
+      assert.deepEqual([b.rows()[kept()[0]].people.length, b.rows()[kept()[0]].unknown], [joined ? 2 : 1, undefined]);
+      const check = async (id: string) => { const r = await b.cli(id, "check-data-access"); return r.exitCode ? /^tools_[a-z_]+/.exec(r.stderr!)?.[0] : "open"; };
+      assert.equal(await check(thread), joined ? "tools_asked_by_outsider" : "open");
+      // Its subthread, whose own first turn failed too.
+      b.parents.set("thr_sub", thread);
+      b.event("thr_sub", "client/turn/requested", {requestId: "req-sub", initiator: "agent", senderThreadId: thread, input: [{type: "text", text: "посчитай"}]}, "sub");
+      b.event("thr_sub", "turn/started", {}, "sub"); b.event("thr_sub", "turn/input/accepted", {clientRequestId: "req-sub"}, "sub"); b.event("thr_sub", "turn/completed", {status: "failed"}, "sub");
+      await again("thr_sub", "req-sub", "sub-again", thread);
+      assert.equal(kept().length, 2); assert.ok(kept().every(k => k.startsWith(part)));
+      assert.equal(await check("thr_sub"), joined ? "tools_asked_by_outsider" : "open");
+      // A thread that is nobody's conversation writes nothing.
+      b.event("thr_mine", "client/turn/requested", {requestId: "req-mine", initiator: "user", input: []}, "mine"); await again("thr_mine", "req-mine", "mine-again");
+      assert.equal(kept().length, 2);
+    } finally { await b.close(); }
+  }
 });

@@ -276,7 +276,7 @@ export function senderRole(store: Store, bot: number, owner: number | undefined,
   if (hasAccess(store, bot, owner, sender) || agentBots(store).includes(sender)) return "access";
   if (chat > 0 || openGroupLock(store, provider)) return "none";
   const s = activeGroupSettings(store, bot, chat) ?? defaultGroupSettings();
-  // «Свои в этом чате»: named by the owner for this chat, also where only people with access may call.
+  // «Свои в этом чате»: named for this chat by the owner or by who set the agent up here (access-ask.ts), also where only people with access may call.
   if (s.toolsFor?.some((p) => p.id === sender)) return "access";
   if (s.who !== "all") return "none";
   if (installKind(store) === "employee") return "access";

@@ -195,6 +195,21 @@ export type Ingress =
 // The plugin is the bot's only getUpdates receiver. The owner gate precedes everything:
 // groups and other users are ignored. Before pairing, only "/start <code>" in a
 // private chat is accepted, and only with the code shown on the plugin page.
+/** The message is meant for the agent itself: its name in front, a reply to it, a mention or a command of its. */
+export function addressesAgent(m: any, group: GroupTopicPolicy): boolean {
+  const text = String(m.text ?? m.caption ?? ""), topicId = messageTopic(m);
+  const username = "@" + group.botUsername.toLowerCase();
+  return (originalPerson(m) && directNameAddress(text, group.addressName)) ||
+    (m.reply_to_message?.from?.id === group.botId &&
+      (group.ownerSharedProject ? sameTopicReply(m, group) : (!topicId || m.reply_to_message.message_id !== topicId))) ||
+    (m.entities ?? m.caption_entities ?? []).some((e: any) => {
+      const value = text.slice(e.offset, e.offset + e.length).toLowerCase();
+      return (e.type === "mention" && value === username) ||
+        (e.type === "text_mention" && e.user?.id === group.botId) ||
+        (e.type === "bot_command" && value.split("@")[1] === username.slice(1));
+    });
+}
+
 export function routeUpdate(
   u: any,
   owner: number | undefined,
@@ -220,14 +235,7 @@ export function routeUpdate(
     if (typeof text !== "string" || (!text.trim() && !voice && !groupExample(m))) return {kind: "ignore"};
     const entities = m.entities ?? m.caption_entities ?? [];
     const username = "@" + group.botUsername.toLowerCase();
-    const addressed = (originalPerson(m) && directNameAddress(text,group.addressName)) ||
-      (m.reply_to_message?.from?.id === group.botId &&
-      (group.ownerSharedProject ? sameTopicReply(m,group) : (!topicId || m.reply_to_message.message_id!==topicId))) || entities.some((e: any) => {
-      const value = text.slice(e.offset, e.offset + e.length).toLowerCase();
-      return (e.type === "mention" && value === username) ||
-        (e.type === "text_mention" && e.user?.id === group.botId) ||
-        (e.type === "bot_command" && value.split("@")[1] === username.slice(1));
-    });
+    const addressed = addressesAgent(m, group);
     const replyAuthor=m.reply_to_message?.from;
     // 0.9.78: in a forum every message of a topic formally answers its «topic created» root; when a bot created the topic
     // that root is the bot's — it is no reply to that bot. Nor is a reply to one's own earlier message: the author goes on

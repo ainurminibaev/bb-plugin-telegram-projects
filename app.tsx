@@ -6,6 +6,7 @@ import {
   useRpc,
   type ExperimentalProviderModelPickerValue as PickerValue,
 } from "@get-bb/plugin-sdk/app";
+import { OwnerWindow } from "./window-banner";
 import type { rpcContract } from "./server";
 import type { z } from "zod";
 import type { preferencesSchema, Diagnosis } from "./settings";
@@ -1392,5 +1393,10 @@ export default definePluginApp((app) => {
     icon: "MessageSquare",
     path: "telegram-projects",
     component: Panel,
+  });
+  app.composer.customize({
+    id: "owner-window",
+    scopes: ["thread"],
+    banners: [{ id: "owner-window", chrome: "bare", component: OwnerWindow }],
   });
 });

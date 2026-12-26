@@ -3,11 +3,16 @@ import {z} from "zod";
 import type {Store} from "./model";
 import {conversationOfThread} from "./archive-access";
 import {channelThreadKey} from "./channels/scope";
+import {threadMissing} from "./archived-thread";
+import {answerOfRequest} from "./owner-ask";
 import {peopleOfRequest,turnMixedKey,turnParticipantsKey,type TurnRequest} from "./delete-command";
 import {agentBots, groupSettings, hasAccess, hasToolsIn} from "./rights";
+import {ReplyRoutes} from "./reply-routing";
 import {automationIdPattern,automationOfRequest} from "./schedule-requester";
 import {scheduleRequesterForEdit,scheduleRequesterKey} from "./send-command";
 import {personName,scheduleAddress} from "./schedule-delivery";
+import {typedByOwner,waitedByOwner} from "./owner-window";
+import {recordRepeat,type RepeatPeople} from "./repeat-people";
 
 /**
  * С152 (owner, 24.12): the agent's working tools serve the people who have access to it, wherever they ask. Who asked
@@ -32,6 +37,37 @@ export type Askers = {
 };
 
 const MAX_TURNS = 24, PAGE = "100";
+
+type Input = readonly {type?: string; text?: string}[];
+type Waited = {sender: string; at: number; text: string; left?: number};
+const waitedKey = (thread: string, row = "") => `queue:sent:${JSON.stringify([thread]).slice(0, -1)}:${row}`;
+const textOf = (input?: Input) => (input ?? []).map(one => one.text ?? "").join("\n").trim();
+const KEPT_MS = 7 * 86_400_000;
+
+/** BB's word about a message one thread left waiting for another: since when it waits, when it went out, or that it is taken back. */
+export function messageWaits(store: Store, row: {id: string; threadId: string; senderThreadId: string | null; createdAt: number; content: Input},
+  state: "waits" | "left" | "gone", now = Date.now()) {
+  if (!row.senderThreadId) return;
+  for (const {key, value} of store.list<Waited>(waitedKey(row.threadId))) if (value.left !== undefined && now - value.left > KEPT_MS) store.del(key);
+  const key = waitedKey(row.threadId, row.id);
+  if (state === "gone") return void store.del(key);
+  store.put(key, {sender: row.senderThreadId, at: row.createdAt, text: textOf(row.content), ...(state === "left" && {left: now})} satisfies Waited);
+}
+
+/** Since when a message that has come from another thread had been waiting; undefined: it was sent at once. */
+async function waitedSince(store: Store, thread: string, sender: string, at: number, data: {input?: Input; inputGroups?: Input[]}) {
+  const said = (data.inputGroups ?? [data.input]).map(textOf);
+  const same = ({text}: Waited) => !!text && said.some(one => one.endsWith(text));
+  for (;;) {
+    const rows = store.list<Waited>(waitedKey(thread)).map(({value}) => value).filter(one => one.sender === sender);
+    // BB tells that a message is out a moment after the message itself.
+    const out = rows.filter(one => one.left !== undefined && (Math.abs(one.left - at) < 5000 || same(one) && Math.abs(one.left - at) < 300_000));
+    if (out.length) return Math.min(...out.map(one => one.at));
+    const waiting = rows.filter(one => one.left === undefined && one.at <= at);
+    if (Date.now() - at > (waiting.length ? 3000 : 1500)) return waiting.find(same)?.at;
+    await new Promise(done => setTimeout(done, 250));
+  }
+}
 
 /** The turn running in a thread at this moment, or the last one before it. */
 async function turnAt({threads, signal}: AskersDeps, threadId: string, at = Infinity): Promise<Turn | undefined> {
@@ -90,6 +126,52 @@ async function requestsById({threads, signal}: Pick<AskersDeps, "threads" | "sig
   return [...found.values()];
 }
 
+/**
+ * What a repeat BB sends by itself answers, as seen before `before`: the turns that took the request it repeats or an earlier
+ * repeat of it, and every turn cut off in a row up to the last one that ended well (one a person stopped is cut off too).
+ * `request`: the repeated request itself, when no turn has taken it. Undefined: BB's history does not tell all of them.
+ */
+async function repeatedTurns({threads, signal}: AskersDeps, threadId: string, original: string, before?: number):
+  Promise<{turns: Turn[]; request?: {seq: number; at: number; data: Request}} | undefined> {
+  const rows: Row[] = [];
+  for (let page = 0; page < 10; page++) {
+    const part: Row[] = await threads.events.list({threadId, order: "desc", limit: PAGE, signal,
+      types: ["turn/started", "turn/completed", "turn/input/accepted", "client/turn/requested"], ...(before !== undefined && {beforeSeq: String(before)})});
+    rows.push(...part);
+    const whole = part.length < Number(PAGE), found = readRepeated(rows, original, whole);
+    if (found || whole) return found;
+    before = part.at(-1)!.seq;
+  }
+  return undefined;
+}
+
+function readRepeated(rows: Row[], original: string, whole: boolean) {
+  const same = new Set([original]), took = new Set<string>(), edges: Row[] = [], turns: Turn[] = [];
+  let request: {seq: number; at: number; data: Request} | undefined;
+  for (const row of rows) if (row.type === "client/turn/requested") {
+    const data = row.data as unknown as Request;
+    if (data.requestId === original) request = {seq: row.seq, at: row.createdAt, data};
+    else if (data.retryOfRequestId === original) same.add(data.requestId);
+  } else if (row.type === "turn/started" || row.type === "turn/completed") edges.push(row);
+  if (!request) return undefined;
+  let taken = false;
+  for (const row of rows) if (row.type === "turn/input/accepted" && row.scope.kind === "turn" && same.has(row.data.clientRequestId)) {
+    took.add(row.scope.turnId);
+    taken ||= row.data.clientRequestId === original;
+  }
+  let cutOff = true;
+  for (const [i, row] of edges.entries()) {
+    if (row.type !== "turn/started" || row.scope.kind !== "turn") continue;
+    const id = row.scope.turnId, newer = edges[i - 1], older = edges[i + 1];
+    if (newer?.type === "turn/completed" && newer.data.status === "completed") cutOff = false;
+    // The turn still running is not cut off: a repeat that joins it is judged with it anyway.
+    if (!took.delete(id) && !(cutOff && newer)) continue;
+    if (!older && !whole) return undefined;
+    turns.push({id, at: row.createdAt, ...(older && {afterSeq: older.seq}), ...(newer && {beforeSeq: newer.seq, endedAt: newer.createdAt})});
+  }
+  return took.size || cutOff && !whole ? undefined : {turns, ...(!taken && {request})};
+}
+
 const childrenOf = ({systemMessageSubject: said}: Request) => said?.outcomes?.map(one => one.threadId) ?? (said?.threadId ? [said.threadId] : []);
 const tellsOfChild = (data: Request) => data.initiator === "system" && !!data.systemMessageKind?.startsWith("child-");
 
@@ -112,50 +194,124 @@ export const scheduleSetBy = (store: Store, bot: number, automation: string) =>
   scheduleRequesterForEdit(store, bot, automation) ?? scheduleAddress(store, bot, automation)?.by;
 
 /** Whoever asked for the work of this thread's current turn. */
-export async function turnAskers(deps: AskersDeps, threadId: string): Promise<Askers> {
-  const {store, bot, owner, threads, signal} = deps;
+export const turnAskers = async (deps: AskersDeps, threadId: string) => (await askersOf(deps, threadId)).asked;
+
+/**
+ * Before BB repeats a request in a guest conversation (or in its subthread): whose words the repeat carries, read anew each
+ * time — somebody may have joined the previous attempt. Not told in full or not in time — nobody's.
+ */
+export async function noteRepeat(deps: AskersDeps, threadId: string, original: string) {
+  const {store, bot, owner} = deps;
+  let words: Words | undefined;
+  try { words = (await askersOf(deps, threadId, original)).words; } catch { words = {people: new Set(), unknown: true}; }
+  if (words) recordRepeat(store, threadId, original, {people: [...words.people], bot, owner,
+    ...(words.unknown && {unknown: true}), ...(words.forwarded && {forwarded: true})} satisfies RepeatPeople);
+}
+
+/** Those who wrote in the thread itself, without anyone its work came from. */
+type Words = {people: Set<number>; unknown?: true; forwarded?: true};
+
+async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): Promise<{asked: Askers; words?: Words}> {
+  const {store, bot, owner, threads, signal} = deps, words: Words = {people: new Set()};
   const out: Askers = {people: new Set(), schedules: new Map(), unknown: []}, seen = new Set<string>();
   const threadOf = async (id: string) => await threads.get({threadId: id, signal}) as {parentThreadId?: string | null; createdAt?: number};
   const parentOf = async (id: string) => (await threadOf(id)).parentThreadId ?? undefined;
 
   /** A conversation with one person speaks for them; a thread outside every guest conversation is the owner's own work. */
-  async function ofThread(id: string, at?: number, sent = false): Promise<void> {
+  async function ofThread(id: string, at?: number, sent?: {waitedSince?: number}): Promise<void> {
     for (let current: string | undefined = id, depth = 0; current; depth++) {
       if (depth > 50) return void out.unknown.push("thread_origin");
       const place = conversationOfThread(store, current);
       if (place?.kind === "group") break;
-      if (place) return void out.people.add(place.kind === "owner" ? owner : place.subject);
+      if (place?.kind === "owner") return ofOwnerWork(id, at, sent?.waitedSince);
+      if (place) return void out.people.add(place.subject);
       // A chat's former thread, or another channel's conversation: whose words those are is not known here.
       if (store.get("group:thread:" + current)) return void out.unknown.push("former_conversation");
       if (store.get(channelThreadKey(current))) return void out.unknown.push("other_channel");
       current = await parentOf(current);
       // A channel sees only its own conversations: what it does not know there may be a guest of another one.
-      if (!current) return void (store.channel ? out.unknown.push("other_channel") : out.people.add(owner));
+      if (!current) return store.channel ? void out.unknown.push("other_channel") : ofOwnerWork(id, at, sent?.waitedSince);
     }
     const turn = await turnAt(deps, id, at);
     // A message that arrives when its sender's turn is over was left waiting: in which turn is not known.
     if (sent && turn?.endedAt !== undefined && turn.endedAt < at!) return void out.unknown.push("turn");
-    return turn ? ofTurn(id, turn) : void out.unknown.push("turn");
+    // It waited, and its sender works on something else by now, maybe for somebody else.
+    if (sent?.waitedSince !== undefined && (await turnAt(deps, id, sent.waitedSince))?.id !== turn?.id) return void out.unknown.push("turn");
+    if (turn) await ofTurn(id, turn); else out.unknown.push("turn");
   }
 
-  async function ofTurn(id: string, turn: Turn): Promise<void> {
+  /**
+   * Work in the owner's own threads is his. But a turn there may have begun with another person's answer to a question:
+   * what it passes on is that person's word too, and does not become the owner's alone by one step.
+   */
+  async function ofOwnerWork(id: string, ...moments: (number | undefined)[]): Promise<void> {
+    out.people.add(owner);
+    const looked = new Set<string>();
+    const look = async (thread: string, turn: Turn | undefined, repeated = false): Promise<void> => {
+      if (!turn || looked.has(thread + ":" + turn.id)) return;
+      if (looked.size >= MAX_TURNS) return repeated ? void out.unknown.push("too_many_turns") : undefined;
+      looked.add(thread + ":" + turn.id);
+      const requests = await requestsOf(deps, thread, turn);
+      // It went on by itself, after its own background command: still the previous turn's work.
+      if (requests && !requests.length) return look(thread, await turnAt(deps, thread, turn.at - 1));
+      for (const {seq, at, data: given} of requests ?? []) {
+        // A repeat goes on with what the turns before it were asked.
+        const chain = given.retryOfRequestId ? await repeatedTurns(deps, thread, given.retryOfRequestId, seq) : undefined;
+        if (given.retryOfRequestId && !chain) out.unknown.push("repeat");
+        for (const one of chain?.turns ?? []) await look(thread, one, true);
+        const data = chain?.request?.data ?? given, answer = answerOfRequest(store, thread, data);
+        if (answer) out.people.add(answer.by);
+        // The same work handed on inside the owner's threads. A guest conversation is not followed: its message here is the owner's to judge.
+        if (tellsOfChild(data)) for (const child of childrenOf(data)) await follow(child, at);
+        const from = data.senderThreadId ?? (!data.originPluginId && data.source === "spawn" ? await parentOf(thread) : undefined);
+        if (from) await follow(from, data.senderThreadId ? at : (await threadOf(thread)).createdAt ?? at);
+      }
+    };
+    /** A thread deleted since has nothing to tell: the work stays the owner's. Any other failure is not an answer. */
+    const follow = async (thread: string, at: number) => {
+      try { if (!await ofGuests(thread)) await look(thread, await turnAt(deps, thread, at)); }
+      catch (error) { if (!threadMissing(error)) throw error; }
+    };
+    for (const at of new Set(moments.filter((one, i) => i === 0 || one !== undefined))) await look(id, await turnAt(deps, id, at));
+  }
+
+  /** `repeated`: a turn a repeat goes on with; the repeat as a whole has to name somebody, not each of them. True: it did. */
+  async function ofTurn(id: string, turn: Turn, repeated = false): Promise<boolean> {
     const key = id + ":" + turn.id;
-    if (seen.has(key)) return;
-    if (seen.size >= MAX_TURNS) return void out.unknown.push("too_many_turns");
+    if (seen.has(key)) return false;
+    const blind = (why: string) => { out.unknown.push(why); if (id === threadId) words.unknown = true; return true; };
+    if (seen.size >= MAX_TURNS) return blind("too_many_turns");
     seen.add(key);
-    for (const joined of store.get<number[]>(turnParticipantsKey(id, turn.id)) ?? []) out.people.add(joined);
     const mixed = store.get<number>(turnMixedKey(id, turn.id));
-    if (mixed !== undefined) out.people.add(mixed);
+    for (const joined of [...store.get<number[]>(turnParticipantsKey(id, turn.id)) ?? [], ...(mixed === undefined ? [] : [mixed])]) {
+      out.people.add(joined);
+      if (id === threadId) words.people.add(joined);
+    }
+    if (id === threadId && new ReplyRoutes(store).hasForwardedInput(id, turn.id)) words.forwarded = true;
     const requests = await requestsOf(deps, id, turn);
-    if (!requests) return void out.unknown.push("requests");
+    if (!requests) return blind("requests");
     if (!requests.length) {
       // The agent went on by itself, after its own background command: the work is still the previous turn's.
       const earlier = await turnAt(deps, id, turn.at - 1);
-      return earlier ? ofTurn(id, earlier) : void out.unknown.push("turn");
+      return earlier ? ofTurn(id, earlier, repeated) : blind("turn");
     }
     let named = false;
     for (const request of requests) named = await ofRequest(id, request) || named;
-    if (!named) out.unknown.push("nobody");
+    if (!named && !repeated) out.unknown.push("nobody");
+    return named;
+  }
+
+  /** A repeat speaks for everyone whose words it carries once more, each read as in an ordinary turn. */
+  async function ofRepeat(id: string, original: string, before?: number): Promise<boolean> {
+    const chain = await repeatedTurns(deps, id, original, before);
+    if (!chain) {
+      if (id === threadId) words.unknown = true;
+      return !!out.unknown.push("repeat");
+    }
+    let named = false;
+    for (const turn of chain.turns) named = await ofTurn(id, turn, true) || named;
+    if (chain.request) named = await ofRequest(id, chain.request) || named;
+    return named;
   }
 
   /** Is the thread a guest conversation or a part of one? */
@@ -171,13 +327,11 @@ export async function turnAskers(deps: AskersDeps, threadId: string): Promise<As
 
   /** False: a service note, nobody's words. */
   async function ofRequest(id: string, {seq, at, data}: {seq: number; at: number; data: Request}): Promise<boolean> {
+    if (data.retryOfRequestId) return ofRepeat(id, data.retryOfRequestId, seq);
     const from = peopleOfRequest(store, id, data, conversationOfThread(store, id)?.kind === "owner" ? owner : undefined);
+    if (id === threadId) if (typeof from === "number") words.people.add(from); else if (from === "unknown") words.unknown = true;
     if (typeof from === "number") return !!out.people.add(from);
     if (from === "bridge" && data.input?.[0]?.text?.startsWith("[Мост ")) return false;
-    if (from === "unknown" && data.retryOfRequestId && !data.originPluginId?.startsWith("telegram-")) {
-      const [first] = await requestsById(deps, id, new Set([data.retryOfRequestId]), seq);
-      if (first && !first.data.retryOfRequestId) return ofRequest(id, first);
-    }
     if (from !== undefined) return !!out.unknown.push(from);
     if (data.originPluginId === "automations") {
       const automation = automationOfRequest({...data, input: [...data.input ?? []]});
@@ -195,7 +349,10 @@ export async function turnAskers(deps: AskersDeps, threadId: string): Promise<As
       if (waited.length) return !!(waited.every(Boolean) || out.unknown.push("subscription"));
     }
     if (data.originPluginId === "personal-assistant" || data.originPluginId === "telegram-projects") return false;
-    if (data.senderThreadId) { await ofThread(data.senderThreadId, at, data.initiator !== "system"); return true; }
+    if (data.senderThreadId) {
+      await ofThread(data.senderThreadId, at, data.initiator === "system" ? undefined : {waitedSince: await waitedSince(store, id, data.senderThreadId, at, data)});
+      return true;
+    }
     // BB itself tells that a subthread is done: the work goes on for whoever that subthread worked for.
     if (tellsOfChild(data)) {
       const children = childrenOf(data);
@@ -213,7 +370,16 @@ export async function turnAskers(deps: AskersDeps, threadId: string): Promise<As
     }
     // Written in BB itself: only the owner works there. BB signs so too what a conversation sends to itself, at anyone's
     // request: in a guest conversation the signature alone names nobody.
-    if (!data.originPluginId && data.initiator === "user" && data.senderUserId && !await ofGuests(id)) return !!out.people.add(owner);
+    if (!data.originPluginId && data.initiator === "user" && data.senderUserId) {
+      if (!await ofGuests(id)) return !!out.people.add(owner);
+      // Typed in a window the owner confirmed: its signature comes right after the words themselves.
+      for (;;) {
+        const typed = typedByOwner(store, id, data.requestId) ?? waitedByOwner(store, bot, id, {...data, at});
+        if (typed !== undefined) return !!out.people.add(typed);
+        if (Date.now() - at > 1500) break;
+        await new Promise(done => setTimeout(done, 250));
+      }
+    }
     return !!out.unknown.push(data.originPluginId ?? "bb");
   }
 
@@ -230,10 +396,17 @@ export async function turnAskers(deps: AskersDeps, threadId: string): Promise<As
     }
   }
 
+  if (repeats !== undefined) {
+    if (!await ofGuests(threadId)) return {asked: out};
+    if (!await ofRepeat(threadId, repeats)) out.unknown.push("nobody");
+    // Nobody wrote and nobody is named: not the same as a run whose author is known.
+    if (!words.people.size && !out.people.size) words.unknown = true;
+    return {asked: out, words};
+  }
   const turn = await turnAt(deps, threadId);
   // Between turns nobody asks for anything.
   if (!turn || turn.beforeSeq !== undefined) out.unknown.push("no_turn"); else await ofTurn(threadId, turn);
-  return out;
+  return {asked: out};
 }
 
 /** С112: what is set up in a turn someone without access joined is that person's, not the one's who began it. */
@@ -256,6 +429,34 @@ export async function toolsRefusal(deps: AskersDeps, threadId: string, chat: num
   const others = strangers.some(id => ![...asked.schedules.values()].includes(id)) || asked.unknown.some(why => why !== "schedule");
   return {code: schedules.length && !others ? "schedule" : strangers.length ? "person" : "unknown", schedules};
 }
+
+/**
+ * The owner asks for something to be sent, and a colleague agent's lines join the turn: in a «Только свои» group with working
+ * tools a colleague works like the people there, so beside the owner's own word it does not take his authority to send away.
+ * Everything in the turn must be told apart and be only theirs; a schedule or anyone else in it — as before.
+ */
+export async function ownerAmongColleagues(deps: AskersDeps, threadId: string, chat: number, requests: readonly TurnRequest[] | undefined) {
+  const {store, bot, owner} = deps, rights = groupSettings(store, bot, chat);
+  if (rights?.data !== "internal" || !rights.workingTools) return false;
+  const routes = new ReplyRoutes(store), colleagues = agentBots(store);
+  // His own message in this very turn: not a pressed button, an answer the bridge passed on, his schedule or his other thread.
+  const said = requests?.some(request => {
+    const route = routes.requestedRoute(threadId, request);
+    if (route?.kind !== "telegram" || !(Number(route.updateId) > 0)) return false;
+    // The message's own record goes when it is answered, maybe in the middle of the turn; its receipt stays.
+    type Kept = {senderId?: number; messageId?: number; click?: true};
+    const key = `${bot}:${route.updateId}`, receipt = store.get<Kept & {state?: string}>(`group:receipt:${key}`);
+    const own = store.get<{route?: Kept}>(`group:in:${key}`)?.route ?? (receipt?.state === "done" ? receipt : undefined);
+    return own?.senderId === owner && Number(own.messageId) > 0 && !own.click;
+  });
+  if (!said) return false;
+  const asked = await turnAskers(deps, threadId);
+  return !asked.unknown.length && !asked.schedules.size && asked.people.has(owner) &&
+    [...asked.people].every(id => id === owner || colleagues.includes(id));
+}
+/** Where such a turn may write: people the bot may write to, and «Только свои» groups; an external chat takes the owner's turn alone. */
+export const colleagueTurnReaches = (store: Store, bot: number, chat: number) =>
+  chat > 0 || groupSettings(store, bot, chat)?.data === "internal";
 
 const SILENT_MS = 86400_000;
 const refusalOf = {

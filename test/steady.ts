@@ -6,6 +6,7 @@ export function steady(value: {log: unknown[]; state: unknown[]}, dir: string) {
   const id = (raw: string) => { if (!names.has(raw)) { names.set(raw, `<id${names.size / 2 + 1}>`); names.set(raw.slice(0, 8), names.get(raw)! + "/8"); } return names.get(raw)!; };
   const text = (t: string) => t.replaceAll(dir, "<dir>")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, id)
+    .replace(/(?<=aa:[cen]:)[0-9a-f]{24}(?![0-9a-z])/g, long => { if (!names.has(long)) names.set(long, `<hex${names.size}>`); return names.get(long)!; })
     .replace(/(?<=bb:)[0-9a-f]{20}(?![0-9a-z])/g, long => { if (!names.has(long)) names.set(long, `<hex${names.size}>`); return names.get(long)!; })
     .replace(/(?<![0-9a-z])(?!(.)\1{7})[0-9a-f]{8}(?![0-9a-z])/g, short => { if (!names.has(short)) names.set(short, `<hex${names.size}>`); return names.get(short)!; })
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<iso>").replace(/(?<!\d)(1[6-9]|2[01])\d{11}(?!\d)/g, "<ms>").replace(/(?<!\d)(1[6-9]|2[01])\d{8}(?!\d)/g, "<s>");

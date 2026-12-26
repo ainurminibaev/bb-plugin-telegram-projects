@@ -1,4 +1,6 @@
 import {PROMISE_NOTE_MARKER} from "./promise-labels";
+import {joinRepeat} from "./repeat-people";
+import {turnAuthorKey} from "./delete-command";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./model";
@@ -442,7 +444,10 @@ export class ReplyRoutes {
     initiator?: string; systemMessageKind?: string; senderThreadId?: string | null;
     input?: readonly {type: string; text?: string; visibility?: string}[];
   }) {
-    if (data.retryOfRequestId) return this.retry(threadId, data.requestId, data.retryOfRequestId);
+    if (data.retryOfRequestId) {
+      this.store.put(this.repeatKey(threadId, data.requestId), data.retryOfRequestId);
+      return this.retry(threadId, data.requestId, data.retryOfRequestId);
+    }
     // Codex delivers the owner's answer to its question as a new turn: that turn continues the asking task.
     const asked = this.store.get<{turnId: string; answered?: true}>(this.questionKey(threadId));
     if (asked?.answered && data.originPluginId === "provider-codex" && data.initiator === "user") {
@@ -494,6 +499,9 @@ export class ReplyRoutes {
       throw Error("reply_route_conflict");
     this.store.put(key, route);
   }
+  private repeatKey(threadId: string, requestId: string) {
+    return "reply:repeat-of:" + JSON.stringify([threadId, requestId]);
+  }
   retry(threadId: string, requestId: string, originalRequestId: string) {
     const original = this.store.get<ReplyRoute>(this.requestKey(threadId, originalRequestId));
     if (!original) return false;
@@ -517,6 +525,10 @@ export class ReplyRoutes {
     if (!turn.requestIds.includes(requestId)) turn.requestIds.push(requestId);
     const accepted=this.routeOf(threadId,requestId);
     if (accepted?.kind==="telegram" && accepted.forwardedOnly) this.markForwardedTurn(threadId,turnId);
+    // Before the turn is known by its request: whoever finds the turn finds everyone in it.
+    const original=this.store.get<string>(this.repeatKey(threadId,requestId));
+    if (original && joinRepeat(this.store,threadId,turnId,original,accepted?.kind==="telegram" && "updateId" in accepted ?
+      this.store.get<number>(turnAuthorKey(threadId,Number(accepted.updateId))) : undefined)?.forwarded) this.markForwardedTurn(threadId,turnId);
     const owners = this.owningRequests(threadId, turn);
     const routes = owners.map(id => this.store.get<ReplyRoute>(this.requestKey(threadId, id)));
     // Child notifications can continue the exact same task. Different updates

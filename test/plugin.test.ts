@@ -472,6 +472,8 @@ test("С141: a scheduled group run without permission may only report to the own
 });
 
 test("a question asked by a scheduled run of the owner's chat: the answer starts one turn of that thread, nothing goes to the owner's chat", async () => {
+  const everyMinute:(()=>Promise<void>)[]=[], realInterval=globalThis.setInterval;
+  globalThis.setInterval=((run:any,ms:number,...rest:any[])=>{ if (ms===60_000) everyMinute.push(run); return realInterval(run,ms,...rest); }) as any;
   const ownerThread="thr_owner_demo", personThread="thr_person_demo", projectId="proj_demo", bot=201, owner=101, person=102;
   const turnEvents=(turnId:string,plugin?:string)=>[
     {seq:5,type:"client/turn/requested",data:{requestId:"req_"+turnId,...(plugin && {originPluginId:plugin}),
@@ -502,11 +504,12 @@ test("a question asked by a scheduled run of the owner's chat: the answer starts
     put(`reply:turn:${JSON.stringify([personThread,"turn_person"])}`,{requestIds:["request_person"]});
     put(`reply:request:${JSON.stringify([personThread,"request_person"])}`,{kind:"telegram",chatId:person,topicId:0,updateId:1});
     put(`group:turn-author:${personThread}:1`,person);
-    const sent:[number,string][]=[];
+    const sent:[number,string][]=[]; let numbered=0;
     globalThis.fetch=async (url,init)=>{
       const body=JSON.parse(String(init?.body));
       if (String(url).endsWith("/sendMessage")) sent.push([body.chat_id,body.text]);
-      return Response.json({ok:true,result:{chat:{id:body.chat_id},message_id:4+sent.length,text:body.text}});
+      return Response.json({ok:true,result:{chat:{id:body.chat_id,type:"private",first_name:"Анна"},from:{id:bot,is_bot:true,first_name:"Бот"},
+        date:Math.floor(Date.now()/1000),message_id:4+(++numbered),text:body.text}});
     };
     const send=(threadId:string,...args:string[])=>harness.behavior.runCli(["send",...args],{threadId,projectId} as any);
     const asks=()=>(db.prepare("SELECT value FROM state WHERE key LIKE 'send:ask:201:%'").all() as {value:string}[]).map(r=>JSON.parse(r.value));
@@ -541,18 +544,61 @@ test("a question asked by a scheduled run of the owner's chat: the answer starts
     assert.deepEqual(turns.map(t=>t.threadId),[ownerThread,"thr_owner_next"],"the asking thread is gone: the thread that leads the owner's chat now");
     assert.deepEqual(sent.map(([chat])=>chat),[person,person],"and still nothing in the owner's chat");
     gone=false; put("chat:binding:0",{topicId:0,threadId:ownerThread,projectId,revision:"r2"}); sent.pop(); turns.pop();
-    // The same question from an ordinary turn of the owner's chat works as before: the answer is posted there.
+    // The same question from an ordinary turn of the owner's chat: one turn there too, and it is told to say what was answered.
     events[ownerThread]=turnEvents("turn_owner");
     put(`reply:turn:${JSON.stringify([ownerThread,"turn_owner"])}`,{requestIds:["request_owner"]});
     put(`reply:request:${JSON.stringify([ownerThread,"request_owner"])}`,{kind:"telegram",chatId:owner,topicId:0,updateId:2});
     const plain=await send(ownerThread,"--person",String(person),"--ask","--text","А смета?");
     assert.equal(plain.exitCode,0,plain.stderr);
-    assert.equal(asks()[0].originThread,undefined);
+    assert.equal(asks()[0].originThread,ownerThread);
+    const number=JSON.parse(plain.stdout!).messageId, week=asks()[0].until;
+    assert.ok(week>Date.now()+6*86400_000);
+    // Where the question is, by the record of the sending; the text is not given, and a conversation of a person learns nothing.
+    const place=(threadId:string,message:number)=>harness.behavior.callRpc("sentByBot",{threadId,chat:person,message}) as Promise<any>;
+    assert.deepEqual(await place(ownerThread,number),{sent:true,until:week});
+    assert.deepEqual(await place(ownerThread,2_900_000),{sent:false});
+    // Asked by another conversation: the answer goes there, and this one is not promised it.
+    const record=asks()[0], recordKey=`send:ask:${bot}:${record.id}`;
+    put(recordKey,{...record,originThread:"thr_another_run"});
+    assert.deepEqual(await place(ownerThread,number),{sent:true,elsewhere:true});
+    put(recordKey,record);
+    await assert.rejects(place(personThread,number),/not_available_in_this_conversation/);
     const back=await send(personThread,"--answer",asks()[0].id,"--text","В среду");
     assert.equal(back.exitCode,0,back.stderr);
-    assert.deepEqual(sent.map(([chat])=>chat),[person,person,owner]);
-    assert.equal(turns.length,1);
-  } finally {globalThis.fetch=prior;await harness.lifecycle.dispose();}
+    assert.deepEqual(sent.map(([chat])=>chat),[person,person],"the bridge posts no copy of the answer in the owner's chat");
+    assert.equal(turns.length,2);
+    assert.equal(turns[1].threadId,ownerThread);
+    assert.match(turns[1].input[0].text,/В среду/);
+    assert.match(turns[1].input[0].text,/одним сообщением, что ответил человек и что ты делаешь дальше/);
+    assert.notEqual((await send(personThread,"--answer",JSON.parse(plain.stdout!).ask,"--text","В среду")).exitCode,0,"answered once");
+    assert.deepEqual(await place(ownerThread,number),{sent:true},"answered: nothing more comes back by itself");
+
+    // A question without --ask is sent, with a hint; a plain message and the person's own chat have none.
+    const bare=await send(ownerThread,"--person",String(person),"--text","Уточни, пожалуйста, на какой день");
+    assert.equal(bare.exitCode,0,bare.stderr);
+    assert.match(JSON.parse(bare.stdout!).hint,/--ask/);
+    assert.deepEqual(await place(ownerThread,JSON.parse(bare.stdout!).messageId),{sent:true});
+    assert.equal(JSON.parse((await send(ownerThread,"--person",String(person),"--text","Отчёт готов: https://example.org/?a=1")).stdout!).hint,undefined);
+
+    // No answer by the term: told once, and a later answer still comes.
+    for (const wrong of ["8d","вчера","2020-01-01T00:00Z"])
+      assert.equal((await send(ownerThread,"--person",String(person),"--ask","--until",wrong,"--text","Когда?")).exitCode,2,wrong);
+    const timed=await send(ownerThread,"--person",String(person),"--ask","--until","90m","--text","Кто принимает?");
+    assert.equal(timed.exitCode,0,timed.stderr);
+    const id=JSON.parse(timed.stdout!).ask, pass=async()=>{ for (const run of everyMinute) await run(); };
+    turns.length=0; await pass();
+    assert.equal(turns.length,0,"the term has not come");
+    put(`send:ask:${bot}:${id}`,{...asks().find(a=>a.id===id),until:Date.now()-1});
+    await pass(); await pass();
+    assert.deepEqual(turns.map(t=>t.threadId),[ownerThread]);
+    assert.match(turns[0].input[0].text,/Ответа пока нет.*Анна.*Кто принимает\?/s);
+    assert.match(turns[0].input[0].text,/в ближайшие 3 дня/);
+    assert.deepEqual(await place(ownerThread,JSON.parse(timed.stdout!).messageId),{sent:true,late:true},"the term has passed, the answer still comes here");
+    assert.equal((await send(personThread,"--answer",id,"--text","Я")).exitCode,0);
+    assert.equal(turns.length,2);
+    await pass();
+    assert.equal(turns.length,2);
+  } finally {globalThis.setInterval=realInterval;globalThis.fetch=prior;await harness.lifecycle.dispose();}
 });
 
 test("integration attachment reads outputs of the calling thread, not its shared checkout", async () => {

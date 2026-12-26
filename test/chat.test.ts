@@ -4214,3 +4214,18 @@ test("one line for an answer of several parts; files that did not leave go again
     assert.equal(f.bridge.explicitDeliveryStatus("refused").state, "rejected");
   } finally { f.cleanup(); rmSync(dir, {recursive: true, force: true}); }
 });
+
+test("the owner's words under a question he has already answered: one ordinary turn, told that the earlier answer went",async()=>{
+  const f=fixture();
+  try {
+    const owner=OWNER_ID;
+    f.store.put("chat:binding:100",{topicId:100,projectId:"proj_one",threadId:"thr_one",revision:"current",ready:true,cursor:99});
+    f.store.put(`ask:owner-card:5:${owner}:0:77`,{owner,ask:"aabbccdd",message:77,at:Date.now()});
+    f.store.put("ask:card:5:aabbccdd",{ask:"aabbccdd",chat:owner,message:77,answer:"да",thread:"thr_person",at:Date.now()});
+    await f.bridge.handle({...f.input("узнай, на какой день"),replyTo:77});
+    const turns=f.calls.filter(([name])=>name==="send").map(([,a])=>JSON.stringify(a));
+    assert.equal(turns.length,1);
+    assert.match(turns[0],/узнай, на какой день/);
+    assert.match(turns[0],/уже ответил: «да».*не повторяй.*thr_person/s);
+  } finally {f.cleanup();}
+});

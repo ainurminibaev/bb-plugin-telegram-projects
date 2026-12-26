@@ -85,7 +85,7 @@ const send: Record<string, Scene> = {
   "send: из группы вопрос владельцу, «нет»": async b => { const said = await command(MIRA, GROUP, "thr_group", "send", "--person", "owner", "--ask", "--text", "Разрешите отправить смету?")(b);
     b.agent = () => [{after: 1000, say: "Понял."}]; b.press(OWNER, "Нет"); await b.pass(25_000); return said; },
   "send: человек из группы — в другую группу": command(MIRA, GROUP, "thr_group", "send", "--chat", "Отчёты", "--text", "Передаю от Миры"),
-  "помощник: постороннего в группе не слышит": command(GUEST, GROUP, "thr_group", "send", "--chat", "Отчёты", "--text", "Передай"),
+  "помощник: посторонний обратился в группе — ответ, у кого доступ, и просьба владельцу": command(GUEST, GROUP, "thr_group", "send", "--chat", "Отчёты", "--text", "Передай"),
   "send: неизвестный человек": command(OWNER, OWNER, "thr_owner", "send", "--person", "Пётр", "--text", "Привет"),
   "send: файл": async b => { writeFileSync(join(b.dir, "outputs", "a.csv"), "a"); return command(OWNER, OWNER, "thr_owner", "send", "--chat", "Отчёты", "--text", "Файл", "--file", "<dir>/outputs/a.csv")(b); },
   "send: два файла альбомом": async b => { for (const n of ["a.csv", "b.csv"]) writeFileSync(join(b.dir, "outputs", n), n);

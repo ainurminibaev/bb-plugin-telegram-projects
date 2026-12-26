@@ -1,8 +1,10 @@
+import {typedByOwner} from "./owner-window";
 import type {Store} from "./model";
 import type {Conversation} from "./archive-access";
 import {ReplyRoutes} from "./reply-routing";
 import {answerOfRequest,answerOfUpdate} from "./owner-ask";
 import {PROMISE_NOTE_MARKER} from "./promise-labels";
+import {peopleOfRepeat,turnUnknown} from "./repeat-people";
 
 /**
  * С80: deleting a message in the conversation's own chat. The bot's own message — always (within Telegram's term);
@@ -35,7 +37,7 @@ export function deleteLog(store:Store,bot:number,entry:{thread:string;chat:numbe
 export function starterOfTurn(store:Store,threadId:string,turnId:string|undefined,ownerChatOwner?:number) {
   const routes=new ReplyRoutes(store);
   const route=turnId ? routes.destination(threadId,turnId) : undefined;
-  if (route?.kind!=="telegram" || routes.hasForwardedInput(threadId,turnId)) return undefined;
+  if (route?.kind!=="telegram" || turnUnknown(store,threadId,turnId) || routes.hasForwardedInput(threadId,turnId)) return undefined;
   const updateId=(route as {updateId?:number}).updateId;
   return (updateId!==undefined ? store.get<number>(turnAuthorKey(threadId,updateId)) : undefined) ?? ownerChatOwner;
 }
@@ -49,7 +51,7 @@ export function authorOfTurn(store:Store,threadId:string,turnId:string|undefined
 }
 export const turnParticipantsKey=(thread:string,turn:string)=>`group:turn-participants:${thread}:${turn}`;
 export function sendParticipants(store:Store,thread:string,turn:string|undefined,ownerChatOwner?:number) {
-  if (!turn) return [];
+  if (!turn || turnUnknown(store,thread,turn)) return [];
   const route=new ReplyRoutes(store).destination(thread,turn);
   if (route?.kind!=="telegram" || !("updateId" in route) || typeof route.updateId!=="number") return [];
   // The owner's private bridge route does not record a group author; the addressed private chat identifies them.
@@ -89,8 +91,11 @@ export type TurnRequest={requestId:string;originPluginId?:string;retryOfRequestI
 /**
  * Whose words one request brought from Telegram: the author of its message, or whoever answered a question. "unknown" —
  * somebody's, but whose is not recorded; "bridge" — written by the bridge itself; undefined — not from Telegram.
+ * The owner's words typed in BB itself are theirs too, when the window they were typed in has signed them.
  */
 export function peopleOfRequest(store:Store,thread:string,request:TurnRequest,ownerChatOwner?:number):number|"unknown"|"bridge"|undefined {
+  const typed=typedByOwner(store,thread,request.requestId);
+  if (typed!==undefined) return typed;
   const routes=new ReplyRoutes(store),known=routes.requestedRoute(thread,request);
   const route=known ?? (request.retryOfRequestId ? routes.routeOf(thread,request.retryOfRequestId) : undefined);
   if (route?.kind==="telegram") {
@@ -113,12 +118,15 @@ export function peopleOfRequest(store:Store,thread:string,request:TurnRequest,ow
  * Empty — no person's words reached it from Telegram; undefined — some may have, but whose is not recorded.
  */
 export function turnPeople(store:Store,thread:string,turn:string,requests:readonly TurnRequest[]|undefined,ownerChatOwner?:number) {
-  if (!requests) return undefined;
+  if (!requests || turnUnknown(store,thread,turn)) return undefined;
   const people=new Set<number>();
   for (const request of requests) {
     const from=peopleOfRequest(store,thread,request,ownerChatOwner);
     if (typeof from==="string") return undefined;
     if (from!==undefined) people.add(from);
+    const repeated=request.retryOfRequestId ? peopleOfRepeat(store,thread,request.retryOfRequestId) : undefined;
+    if (repeated==="unknown") return undefined;
+    for (const id of repeated?.people ?? []) people.add(id);
   }
   const mixed=store.get<number>(turnMixedKey(thread,turn));
   for (const id of store.get<number[]>(turnParticipantsKey(thread,turn)) ?? []) people.add(id);

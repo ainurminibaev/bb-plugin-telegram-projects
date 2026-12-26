@@ -125,6 +125,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 102,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 103
@@ -486,6 +487,7 @@
      "chatId": -1001,
      "topicId": 3,
      "messageId": 101,
+     "senderId": 7,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 104
@@ -750,6 +752,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -978,6 +981,7 @@
      "chatId": 9,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -1364,6 +1368,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 104
@@ -1619,6 +1624,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -1859,6 +1865,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1"
     }
@@ -2093,6 +2100,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1"
     }
@@ -2355,6 +2363,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 104,
@@ -2599,6 +2608,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -2823,6 +2833,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1"
     }
@@ -3077,6 +3088,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -3337,6 +3349,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 103
@@ -3590,6 +3603,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1"
     }
@@ -3854,6 +3868,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 103
@@ -4435,6 +4450,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 103
@@ -4447,6 +4463,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 102,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn5",
      "sentId": 104
@@ -4769,6 +4786,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 103
@@ -4781,6 +4799,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 9,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -5319,6 +5338,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 7,
      "threadId": "thr_group",
      "turnId": "turn5",
      "sentId": 103
@@ -5331,6 +5351,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 101,
+     "senderId": 7,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -5594,6 +5615,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 0,
+     "senderId": 7,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 101
@@ -6003,7 +6025,8 @@
      "ask": "bbbbbbbb",
      "message": 70,
      "at": "<ms>",
-     "acceptedUpdate": 950
+     "acceptedUpdate": 950,
+     "said": "лучше завтра"
     }
    ],
    [
@@ -6076,6 +6099,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 50,
+     "senderId": 7,
      "threadId": "thr_group",
      "turnId": "turn1",
      "sentId": 102
@@ -6088,6 +6112,7 @@
      "chatId": -1001,
      "topicId": 0,
      "messageId": 50,
+     "senderId": 7,
      "threadId": "thr_group",
      "turnId": "turn5",
      "sentId": 104

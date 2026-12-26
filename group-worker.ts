@@ -1,3 +1,4 @@
+import {failedTurnLine} from "./limit-notice";
 import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
@@ -519,7 +520,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         const wrote=store.get<{chat:number;topic:number;sent?:{at:number}[]}>(sentInTurnKey(w.threadId));
         const sentHere=!!wrote && wrote.chat===w.route.chatId && wrote.topic===(w.route.topicId ?? 0) &&
           (wrote.sent ?? []).some(x=>x.at>=(w.labelAt ?? w.at) && (e.createdAt===undefined || x.at<=e.createdAt));
-        store.waiting?.completed(w.threadId,w.turn,ownsFinal && sentHere && e.data.status==="completed");
+        // Of several watches of this turn the one that has its final decides; none — the last of them.
+        if (ownsFinal || !store.list<TurnWatch>(`group:turn-watch:${botId}:${w.threadId}:${w.turn}`).some(o=>o.key!==key && o.value.turn===w.turn))
+          store.waiting?.completed(w.threadId,w.turn,ownsFinal && sentHere && e.data.status==="completed");
         if (ownsFinal && !sentHere && e.data.status==="completed" && said && said!==NO_REPLY) {
           if (await pluginJoined(w.threadId,w.turn,e.seq)) {
             const retryKey=`group:in:${botId}:${w.route.updateId}`;
@@ -609,7 +612,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         const receiptKey=`group:receipt:${botId}:${r.updateId}`;
         // An interrupted Telegram send requires the original payload for reconciliation.
         store.put(receiptKey,state==="sending"?job:{state,...(sourceDenied && {reason:"source_unavailable"}),...(closed && {reason:closed}),chatId:r.chatId,topicId:r.topicId,
-          messageId:r.messageId,threadId:r.threadId,turnId:job.turnId,sentId,...(job.albumSent && {albumMessageIds:job.albumSent})});
+          messageId:r.messageId,senderId:r.senderId,...(r.click && {click:true}),threadId:r.threadId,turnId:job.turnId,sentId,...(job.albumSent && {albumMessageIds:job.albumSent})});
         const unsure=`group:unsure:${botId}:${r.updateId}`;
         if (job.filesRefused && state==="done" && !store.get(unsure))
           store.put(unsure,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),refused:"files"} satisfies Unsure);
@@ -1141,7 +1144,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // The turn goes on after this answer: if a subthread's completion joins it, its final is that result.
               // The watch follows the rest of the turn: further answers with this label always; the unlabelled final
               // only when the turn is this message's (checked again when the turn ends).
-              store.put(`group:turn-watch:${botId}:${r.threadId}:${turn}`,{threadId:r.threadId,turn,afterSeq:e.seq,
+              // Every message has a watch of its own: the answer to the next one does not end the waiting for this one's result.
+              store.put(`group:turn-watch:${botId}:${r.threadId}:${turn}:${label}`,{threadId:r.threadId,turn,afterSeq:e.seq,
                 route:r,ownerId:job.ownerId,revision:job.revision,at:Date.now(),labelAt:e.createdAt,taskId:job.taskId,replyTo:job.replyTo,
                 label,labelled:enclosed,...(stripTelegramMarkers(outside).trim() && {final:outside})} satisfies TurnWatch);
             }
@@ -1189,7 +1193,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               const repeated=(here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final))) ||
                 (!!final && !localArtifacts(job.answer ?? "",{relative:true}).length && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},job.submittedAt).includes(final) ||
                   sameWords(promisedWords(store,r.threadId,r,job.submittedAt) ?? "")===final));
-              if (e.data.status!=="completed") {job.answer="Не получилось сделать — повторите или уточните, пожалуйста."; job.stage="failed";}
+              if (e.data.status!=="completed") {job.answer=await failedTurnLine({store,sdk,bot:botId,owner,transport,signal},r.threadId,turn); job.stage="failed";}
               else if (repeated) job.answer=NO_REPLY;
               // С79: no service line; the reaction stays. Silence only when the agent gave this message nothing: its
               // text outside other messages' answer blocks is taken above, so a mixed message never ends here.

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {CODEX_LOCK,groupScreen,handleSetupUpdate,notifyGroupsAdded,welcomeScreen,connectedLine} from "../setup-screens";
 import {accessList,defaultGroupSettings,groupSettings,setAccess} from "../rights";
 
-const OWNER=7, BOT=5, CHAT=-1004297046755, LENA=11, STRANGER=99;
+const OWNER=7, BOT=5, CHAT=-1001000000101, LENA=11, STRANGER=99;
 function harness(provider="claude-code",admins=[OWNER],members=2){
   const rows=new Map<string,any>();
   const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},

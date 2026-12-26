@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askedFor, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+import {askedFor, closedCardNote, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
   acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
@@ -105,9 +105,9 @@ test("a reply to the relayed answer or its approval card and a button start one 
         assert.equal(await press(), true);
       } else {
         assert.equal(await press(), true);
-        assert.equal(await reply(), true);
+        assert.equal(await reply(), false, "further words after the button are a new message of the owner's chat");
       }
-      assert.equal(await reply(), true, "replaying the update cannot enter ordinary chat ingress");
+      if (first === "text") assert.equal(await reply(), true, "replaying the update cannot enter ordinary chat ingress");
       const jobs = s.list<any>(`group:in:${BOT}:`).map(({value}) => value);
       assert.equal(jobs.length, 1);
       assert.equal(jobs[0].route.threadId, guestThread);
@@ -162,7 +162,9 @@ test("a text reply in an owner's forum goes straight to the exact asking thread"
   await press(topic);
   assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(chat, topic, 44, "да")), true);
   assert.deepEqual(started.at(-1), {thread: askingThread, text: "да"});
-  assert.equal(started.length, 2, "text after the button is consumed without starting the topic");
+  assert.equal(started.length, 2, "the same word after the button starts nothing");
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(chat, topic, 44, "нет, подожди")), false, "other words go to the topic's own turn");
+  assert.equal(started.length, 2);
 });
 
 test("an owner relay is only linked by an unambiguous answer from the same guest turn", () => {
@@ -434,4 +436,81 @@ test("the words of an outcome are not guessed at, and it goes under a question w
   assert.equal(openCardOfThread(s as never, BOT, "t", undefined, "done")?.ask, "yes");
   assert.equal(openCardOfThread(s as never, BOT, "t", undefined, "next")?.ask, "no");
   assert.match(answerOutcomeLine("да", "button", "a1"), /--done "что сделано" --ask a1/);
+});
+
+test("a reply under an already answered question is a new message of the chat, once, and says the earlier answer went", async () => {
+  for (const first of ["button", "text"] as const) {
+    const s = memory(); const store = s as never;
+    const ask = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Заказать пропуск?", {originThread: "person-thread"});
+    rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 42}, ask.id);
+    const said: string[] = [], delivered: string[] = [];
+    const tg = (async (method: string, body: any) => { if (method === "sendMessage") said.push(body.text); return {}; }) as any;
+    const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
+      deliver: async (a: typeof ask, answer: string) => { delivered.push(answer); closeAsk(store, BOT, a.id); return true; }};
+    const answer = ownerCardUpdate(OWNER, 0, 42, "да, закажи");
+    if (first === "button") {
+      await acceptOwnerAskCallback(deps, {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 42, chat: {id: OWNER}}}});
+    } else {
+      assert.equal(await acceptOwnerAskReply(deps, answer), true);
+      assert.equal(await acceptOwnerAskReply(deps, answer), true, "the same update again is still the accepted answer");
+      assert.equal(await acceptOwnerAskReply(deps, {...answer, update_id: answer.update_id + 5}), true, "the same words once more start nothing");
+    }
+    said.length = 0;
+    const later = ownerCardUpdate(OWNER, 0, 42, "узнай, на какой день");
+    later.update_id = answer.update_id + 1;
+    assert.equal(await acceptOwnerAskReply(deps, later), false, `after a ${first}: the text goes on to the chat's own turn`);
+    assert.deepEqual(said, [], "no refusal");
+    assert.equal(delivered.length, 1, "the earlier answer is not delivered again");
+    const note = closedCardNote(store, OWNER, 42);
+    assert.match(note, /уже ответил/);
+    assert.match(note, /не повторяй/);
+    if (first === "button") assert.match(note, /«да».*person-thread/s);
+    assert.equal(closedCardNote(store, OWNER, 41), "", "a reply to another message has no such note");
+    assert.equal(closedCardNote(store, OWNER, undefined), "");
+  }
+  const s = memory(); const store = s as never;
+  const open = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Открытый вопрос?");
+  rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 50}, open.id);
+  assert.equal(closedCardNote(store, OWNER, 50), "", "an open question is answered as before");
+});
+
+test("an answer cut off after its delivery is not taken for a new message when Telegram repeats it", async () => {
+  const s = memory(); const store = s as never;
+  const ask = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Заказать пропуск?");
+  rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 42}, ask.id);
+  const tg = (async () => ({})) as any;
+  let delivered = 0;
+  const deps = {store, bot: BOT, owner: OWNER, tgFor: () => tg,
+    deliver: async (a: typeof ask) => { delivered++; closeAsk(store, BOT, a.id); throw Error("stopped here"); }};
+  const update = ownerCardUpdate(OWNER, 0, 42, "да");
+  await acceptOwnerAskReply(deps, update);
+  assert.equal(await acceptOwnerAskReply(deps, update), true);
+  assert.equal(delivered, 1);
+});
+
+test("«Нет» and then «всё-таки да» is a new assignment; so are words under a question closed by somebody else's answer", async () => {
+  const s = memory(); const store = s as never;
+  const tg = (async () => ({})) as any;
+  const delivered: string[] = [];
+  const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
+    deliver: async (a: any, answer: string) => { delivered.push(answer); closeAsk(store, BOT, a.id); return true; }};
+  const ask = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Заказать пропуск?", {originThread: "person-thread"});
+  rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 42}, ask.id);
+  await acceptOwnerAskCallback(deps, {callback_query: {id: "c", from: {id: OWNER}, data: `oa:n:${ask.id}`, message: {message_id: 42, chat: {id: OWNER}}}});
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(OWNER, 0, 42, "Нет.")), true, "the same word starts nothing");
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(OWNER, 0, 42, "всё-таки да, но на два дня")), false);
+  assert.equal(await acceptOwnerAskReply(deps, ownerCardUpdate(OWNER, 0, 42, "да")), false, "the opposite word is new too");
+  assert.deepEqual(delivered, ["нет"]);
+  assert.match(closedCardNote(store, OWNER, 42), /уже ответил: «нет».*действует новое слово.*person-thread/s);
+
+  const other = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Открыть ворота?");
+  rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 60}, other.id);
+  closeAsk(store, BOT, other.id);
+  const mine = ownerCardUpdate(OWNER, 0, 60, "да, но после обеда");
+  assert.equal(await acceptOwnerAskReply(deps, mine), false);
+  assert.equal(delivered.length, 1);
+  const note = closedCardNote(store, OWNER, 60);
+  assert.match(note, /закрыт без его ответа/);
+  assert.doesNotMatch(note, /он уже ответил/);
+  assert.equal(await acceptOwnerAskReply(deps, {...mine, message: {...mine.message, from: {id: MEMBER}}}), false, "another person's reply is never the owner's answer");
 });

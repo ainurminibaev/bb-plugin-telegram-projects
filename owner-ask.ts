@@ -1,6 +1,6 @@
 import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
-import {ownerForumPolicy, type Ask} from "./send-command";
+import {LATE_ANSWER_DAYS, ownerForumPolicy, type Ask} from "./send-command";
 import {authorStatus} from "./rights";
 
 /**
@@ -74,7 +74,7 @@ export function askOfMessage(store: Store, bot: number, messageId: number | unde
 }
 
 type OwnerRelay = {turn: string; message?: number};
-type OwnerCard = {owner: number; ask: string; message: number; at: number; acceptedUpdate?: number};
+type OwnerCard = {owner: number; ask: string; message: number; at: number; acceptedUpdate?: number; tryingUpdate?: number; said?: string};
 const OWNER_CARD_MS = 7 * 86400_000;
 const ownerRelayKey = (bot: number, thread: string) => `ask:owner-relay:${bot}:${thread}`;
 const ownerCardKey = (bot: number, chat: number, topic: number, message: number) => `ask:owner-card:${bot}:${chat}:${topic}:${message}`;
@@ -112,6 +112,8 @@ export function rememberOwnerCard(store: Store, bot: number, owner: number, card
   });
 }
 
+const plainWord = (text: string) => text.trim().toLowerCase().replace(/[.!\s]+$/, "");
+
 /** Consume an owner's literal reply before the receiving chat can queue an ordinary turn. */
 export async function acceptOwnerAskReply(d: {store: Store; bot: number; owner: number; tgFor: (chat: number) => Telegram;
   deliver: DeliverAnswer}, update: any, now = Date.now()) {
@@ -126,22 +128,29 @@ export async function acceptOwnerAskReply(d: {store: Store; bot: number; owner: 
   const stored = d.store.get<OwnerCard>(key);
   const card = stored?.owner === d.owner && now - stored.at < OWNER_CARD_MS ? stored : undefined;
   if (card?.acceptedUpdate !== undefined && card.acceptedUpdate === update.update_id) return true;
+  if (card?.tryingUpdate !== undefined && card.tryingUpdate === update.update_id && !d.store.get<Ask>(`send:ask:${d.bot}:${card.ask}`)) return true;
   // Cards sent to the owner's DM before this index existed can still be answered by their original message.
   const legacy = !stored && chat === d.owner && topic === 0 ? askOfMessage(d.store, d.bot, parent.message_id) : undefined;
   const id = card?.ask ?? legacy;
   if (!id) return false;
   const ask = d.store.get<Ask>(`send:ask:${d.bot}:${id}`);
   if (!card && (!ask || now - ask.at >= OWNER_CARD_MS)) return false;
+  // Already answered (by the button or by an earlier reply): the owner's further words are a message of this chat, and
+  // go to its conversation as an ordinary turn (closedCardNote tells it that the earlier answer went).
+  // Only the same word again («да» after the button «Да») is nothing new: it starts no second turn.
   const tg = d.tgFor(chat);
   if (!ask || ask.target !== d.owner || now - ask.at >= OWNER_CARD_MS) {
-    await replyUnder(tg, {chat, topic, message: m.message_id},
-      "Ответ на этот вопрос уже принят или срок вопроса истёк. Новое поручение можно написать отдельным сообщением.").catch(() => {});
+    const answered = d.store.get<AnswerCard>(cardKey(d.bot, id))?.answer ?? card?.said;
+    if (!answered || plainWord(text) !== answered) return false;
+    await replyUnder(tg, {chat, topic, message: m.message_id}, `Ответ «${answered}» уже принят.`).catch(() => {});
     return true;
   }
+  // Marked before the delivery: the same update repeated after a stop in between is this answer, not a new message.
+  d.store.put(key, {owner:d.owner, ask:id, message:parent.message_id, at:now, ...card, tryingUpdate:update.update_id} satisfies OwnerCard);
   const ok = await d.deliver(ask, text, "text").catch(() => false);
   if (ok) {
     d.store.put(key, {owner:d.owner, ask:id, message:parent.message_id, at:now, ...card,
-      acceptedUpdate:update.update_id} satisfies OwnerCard);
+      acceptedUpdate:update.update_id, said:plainWord(text).slice(0, 300)} satisfies OwnerCard);
     if (chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил: «${text.slice(0, 300)}»`);
     await tg("editMessageReplyMarkup", {chat_id: chat, message_id: card?.message ?? parent.message_id,
       reply_markup: {inline_keyboard: []}}).catch(() => {});
@@ -149,6 +158,22 @@ export async function acceptOwnerAskReply(d: {store: Store; bot: number; owner: 
     await replyUnder(tg, {chat, topic, message: m.message_id}, "Ответ сохранён в чате. Передать его в исходный разговор пока не удалось. Попробуйте ещё раз.").catch(() => {});
   }
   return true;
+}
+
+/** The owner's own turn: the message is a reply under another conversation's question that is already answered. */
+export function closedCardNote(store: Store, owner: number, replyTo: number | undefined) {
+  if (replyTo === undefined) return "";
+  const row = store.list<OwnerCard>("ask:owner-card:").find(r => r.key.endsWith(`:${owner}:0:${replyTo}`) && r.value.owner === owner);
+  if (!row) return "";
+  const bot = Number(row.key.split(":")[2]);
+  if (store.get<Ask>(`send:ask:${bot}:${row.value.ask}`)) return "";
+  const answered = store.get<AnswerCard>(cardKey(bot, row.value.ask));
+  // Closed without his answer under it: another conversation gave it (`send --answer`). His words are not an answer given twice.
+  const own = answered || row.value.acceptedUpdate !== undefined;
+  return (own ? `Владелец пишет под вопросом другого разговора, на который он уже ответил${answered ? `: «${answered.answer}»` : ""}. Тот ответ уже передан`
+    : "Владелец пишет под вопросом другого разговора, который уже закрыт без его ответа здесь. То решение уже передано") +
+    ": прежнее действие не повторяй. Это новое сообщение — выполни его один раз; если он меняет решение, действует новое слово" +
+    (answered?.thread ? `. Если оно о той же работе, сразу передай слова владельца дословно в её разговор ${answered.thread}.` : ".");
 }
 
 /** The person's own message goes to the owner as it is; if Telegram does not forward it, a marked quote. */
@@ -237,10 +262,20 @@ export function threadAnswerText(ask: Ask, answer: string, via: "button" | "text
   return [
     ...answerIntro(ask, answer, via, who ?? (byOwner ? "Владелец" : "Собеседник")),
     byOwner ? "Это ответ самого владельца. Продолжи дело по нему."
+      : ask.tellOwner ? "Это слова этого человека, а не владельца: разрешением владельца они не считаются, и в группы по ним писать нельзя — для этого нужно слово владельца. " +
+        "Владелец этого ответа ещё не видел: напиши ему одним сообщением, что ответил человек и что ты делаешь дальше, и продолжи дело. Отдельно ответ не пересылай."
       : "Это слова этого человека, а не владельца: разрешением владельца они не считаются, и в группы по ним писать нельзя — для этого нужно слово владельца. Продолжи дело по ним. Сам ответ в личке владельца не показан; "+
         "пиши туда, только если владельцу нужно что-то решить или узнать, иначе заверши ход ровно NO_REPLY.",
     where, answerOutcomeLine(answer, via, ask.id),
   ].filter(Boolean).join("\n");
+}
+
+/** No answer by the term: said once to the conversation that asked. The bridge's words, not the person's. */
+export function lateAskText(ask: Ask, who: string, toOwner: boolean) {
+  return `[мост] Ответа пока нет. Спрашивали: ${who}. Вопрос: «${ask.question.slice(0, 600)}». Срок, до которого ждали, прошёл; об этом сообщается один раз.\n` +
+    `Реши по делу, что дальше: подождать, один раз напомнить или обойтись без ответа. Ответит в ближайшие ${LATE_ANSWER_DAYS} дня — его слова всё равно придут сюда, второй раз не спрашивай с тем же текстом. ` +
+    (toOwner ? "Владельцу — одна строка, если для него это что-то меняет; иначе заверши ход ровно NO_REPLY."
+      : "Напиши тому, кто просил, одной строкой явной отправкой (bb telegram-projects send …), если для него это что-то меняет; иначе NO_REPLY.");
 }
 
 /** The answer as a turn of the asking conversation: it continues the work and reports where the request was made. */

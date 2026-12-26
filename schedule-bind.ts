@@ -39,7 +39,9 @@ export type BindSchedule={id:string;createdByThreadId:string|null;createdAt:numb
 export type BindContext={
   store:Store; bot:number; owner:number; thread:string; caller:Conversation|undefined;
   /** The current turn, when a person's own message or answer began it; requester — the only verified person of that turn. */
-  turn?:{id:string;at:number;requester?:number};
+  turn?:{id:string;at:number;requester?:number;
+    /** Not the requester's turn alone: only a schedule created in it, never an earlier one. */
+    newOnly?:true};
   /** The schedule, if it is aimed at this conversation's thread (or, when asked, at its subthread). */
   schedule:(automation:string,subthreads:boolean)=>Promise<BindSchedule|undefined>;
   /** The current turn is (or was joined by) a run of this schedule. */
@@ -84,7 +86,7 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   const created=!!schedule && schedule.createdByThreadId===thread && schedule.createdAt>=turn.at;
   // Its place may be changed later by the one who asked for it, or by the owner — in this conversation, by their own message.
   const recorded=schedule && requesters(store,bot,automation);
-  if (!schedule || !(created || (named && (by===owner || (!!recorded?.length && recorded.every(v=>v===by))))))
+  if (!schedule || !(created || (!turn.newOnly && named && (by===owner || (!!recorded?.length && recorded.every(v=>v===by))))))
     return refusal("schedule_must_be_created_in_this_turn_and_target_this_thread");
   if (named && by!==owner && placedByOthers(store,bot,automation,by)) return refusal(ownerPlaceRefusal(personName(store,bot,owner)));
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");

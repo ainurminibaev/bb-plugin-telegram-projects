@@ -207,6 +207,16 @@ export class Bridge {
   }
   /** A turn somebody else began: a schedule, another thread, the person in BB. */
   begin(id: string, input: any[], from: Record<string, unknown>) { return this.turn(this.threads.get(id)!, input, from); }
+  /** BB sends a failed request once more by itself: the plugin is asked first, as for any dispatch. */
+  async repeat(id: string, original: string) {
+    const t = this.threads.get(id)!, first = t.events.find(e => e.data.requestId === original)?.data, input = first?.input ?? [];
+    const {requestId: _, target: __, input: ___, ...from} = first ?? {}, row = {id: "again-" + ++this.n, content: input, payload: {kind: "retry", retryOfTurnRequestId: original}};
+    const said = await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id, projectId: t.projectId}, attempt: t.turn ? "join-turn" : "new-turn",
+      input: {blocks: input}, initiator: from.initiator, originPluginId: from.originPluginId, senderThreadId: null, queuedMessages: [row]});
+    if (said.action !== "proceed") return said;
+    await this.turn(t, input, {...from, retryOfRequestId: original});
+    return said;
+  }
   private async turn(t: Thread, input: any[], from: Record<string, unknown>) {
     const turn = `turn-${++this.n}`, request = `request-${this.n}`;
     t.turn = turn; t.status = "active";

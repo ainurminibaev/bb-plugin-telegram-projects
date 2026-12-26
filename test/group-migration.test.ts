@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {basicGroupChats,groupMigration,migrateGroupChat} from "../group-migration";
 import {acceptGroupUpdate} from "../ingress";
 
-const OWNER=7, BOT=5, OLD=-5486241476, NEW=-1004499219562;
+const OWNER=7, BOT=5, OLD=-1000000102, NEW=-1001000000103;
 function memoryStore(){
   const rows=new Map<string,any>();
   return {rows,get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},

@@ -26,7 +26,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
-import { takeChatLines } from "./owner-ask";
+import { closedCardNote, takeChatLines } from "./owner-ask";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
@@ -2270,7 +2270,7 @@ export class ChatBridge {
     const ownRoute={kind:"telegram" as const,chatId:input.chatId,topicId:input.topicId,updateId:input.updateId,
       messageId:input.messageId,...(forwardedOnly && {forwardedOnly:true as const})};
     // Questions to the owner from other conversations (С43): the owner's turn knows them and returns the answer.
-    const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo)].filter(Boolean).join("\n") : "";
+    const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo),closedCardNote(this.s,input.chatId,input.replyTo)].filter(Boolean).join("\n") : "";
     if (ownerAsks) text=text+"\n\n"+ownerAsks;
     // The rules in force (0.9.59): in full once per edit, otherwise one line; the session keeps what it started with.
     // Asked early, alongside the thread checks, so the turn's timing does not change.

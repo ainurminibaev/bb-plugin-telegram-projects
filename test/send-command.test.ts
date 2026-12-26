@@ -1,7 +1,7 @@
 import {rememberGroupTitle} from "../thread-titles";
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askNotes,ownerAskNotes,findGroup,findPerson,findTopic,openAsks,ownerReport,curatorTarget,conversationMayAttach,childMadeFile,rememberAsk,sendRefusal,sendTargets} from "../send-command";
+import {askNotes,ownerAskNotes,findGroup,findPerson,findTopic,openAsks,ownerReport,curatorTarget,conversationMayAttach,childMadeFile,rememberAsk,sendRefusal,sendTargets,askTerm,lateAsks,lateRefused,markLate,sentQuestion} from "../send-command";
 import {setAccess} from "../rights";
 import {learnTopicName} from "../forum-defaults";
 import {migrateGroupChat} from "../group-migration";
@@ -302,4 +302,22 @@ test("a connection that was never made is certainly not sent; an answer that did
   for (const cause of [at("ETIMEDOUT","read"),at("ETIMEDOUT"),at("ECONNRESET","read"),at("UND_ERR_SOCKET"),all(at("ETIMEDOUT","connect"),at("ECONNRESET","read")),all(),undefined])
     assert.equal(await outcome(failed(cause)),"unknown",String((cause as any)?.code));
   assert.equal(await outcome(new DOMException("timed out","TimeoutError")),"unknown");
+});
+
+test("a question takes an answer after its longest term too; a refused notice is tried a few times",()=>{
+  const s=memoryStore(), DAY=86400_000, MIN=60_000, at=Date.now(), key=`send:ask:${BOT}:q1`;
+  const ask={id:"q1",target:ALICE,origin:{chat:OWNER,topic:0},question:"Когда?",at,until:at+7*DAY,message:41,originThread:"thr_asker"};
+  s.put(key,ask);
+  assert.equal(openAsks(s,BOT,ALICE,at+9*DAY).length,1,"the asking conversation was promised a later answer");
+  assert.equal(sentQuestion(s,BOT,ALICE,41,at+9*DAY)?.id,"q1");
+  assert.equal(openAsks(s,BOT,ALICE,at+10*DAY).length,0);
+  assert.equal(lateAsks(s,BOT,OWNER,at+7*DAY-1).length,0);
+  let now=at+7*DAY, told=0;
+  for (let minute=0;minute<3*24*60;minute++,now+=MIN) for (const one of lateAsks(s,BOT,OWNER,now)) {
+    assert.ok(markLate(s,BOT,one,now)); assert.ok(!markLate(s,BOT,one,now),"taken once"); told++; lateRefused(s,BOT,one,now);
+  }
+  assert.equal(told,5,"a conversation that never takes it is left alone");
+  assert.equal(openAsks(s,BOT,ALICE,at+9*DAY).length,1,"the question itself stays open");
+  s.put(key,ask); s.del(key);
+  assert.equal(markLate(s,BOT,ask as any,at+8*DAY),false,"answered meanwhile");
 });

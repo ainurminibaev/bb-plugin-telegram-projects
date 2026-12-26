@@ -26,12 +26,26 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   /** Exact asking thread when the owner receives the question in another Telegram conversation. */
   originThread?:string;
   postedChat?:number;
-  postedTopic?:number};
-const ASK_DAYS=7;
+  postedTopic?:number;
+  /** The question's own message in the target chat: the record of where it was asked. */
+  message?:number;
+  /** Asked in an ordinary turn of the owner's chat: the answer's turn tells him what was answered and what comes next. */
+  tellOwner?:true;
+  /** When the asking conversation hears that there is no answer yet, once (`late` — it has heard). */
+  until?:number;
+  late?:true;
+  /** Telling it did not work: how many times, and when to try again. */
+  lateTries?:number;
+  lateNext?:number};
+export const ASK_DAYS=7;
+/** After its term a question still takes an answer for this long: the asking conversation was told that a later one comes back too. */
+export const LATE_ANSWER_DAYS=3;
+/** Until when a question takes an answer. */
+const openUntil=(a:Ask)=>Math.max(a.at+ASK_DAYS*86400_000,a.until===undefined ? 0 : a.until+LATE_ANSWER_DAYS*86400_000);
 const askPrefix=(bot:number)=>`send:ask:${bot}:`;
 
 export function openAsks(store:Store,bot:number,target:number,now=Date.now()) {
-  return store.list<Ask>(askPrefix(bot)).map(r=>r.value).filter(a=>a.target===target && now-a.at<ASK_DAYS*86400_000);
+  return store.list<Ask>(askPrefix(bot)).map(r=>r.value).filter(a=>a.target===target && now<openUntil(a));
 }
 
 /** A person, by Telegram ID or part of a name, among people with access. */
@@ -214,16 +228,18 @@ export async function sendRefusal(store:Store,bot:number,owner:number,caller:Con
 }
 
 /** Where this conversation may send, for the agent to pick names from. */
-export async function sendTargets(store:Store,bot:number,owner:number,caller:Conversation|undefined,groupsOf:(person:number)=>number[],author?:number,ownMessage=true,lookup?:MembershipLookup,participants?:number[]) {
+export async function sendTargets(store:Store,bot:number,owner:number,caller:Conversation|undefined,groupsOf:(person:number)=>number[],author?:number|((chat:number)=>number|undefined),ownMessage=true,lookup?:MembershipLookup,participants?:number[]) {
+  // Whose turn it is may depend on the target: beside a colleague agent the owner's word does not reach external chats.
+  const authorFor=(chat:number)=>typeof author==="function" ? author(chat) : author;
   const groups=[];
   for (const {value:g} of store.list<{chat:number;title?:string}>(`visibility:${bot}:group:`)) {
-    if (!await sendRefusal(store,bot,owner,caller,{chat:g.chat,topic:0},groupsOf,undefined,author,false,ownMessage,lookup,participants))
+    if (!await sendRefusal(store,bot,owner,caller,{chat:g.chat,topic:0},groupsOf,undefined,authorFor(g.chat),false,ownMessage,lookup,participants))
       groups.push({chat:g.chat,title:g.title ?? String(g.chat),topics:groupTopics(store,bot,g.chat)});
   }
   const people=[];
   for (const p of accessList(store,bot)) {
     const open=reachable(store,bot,owner,p.id);
-    if (!open || !await sendRefusal(store,bot,owner,caller,{chat:p.id,topic:0},groupsOf,undefined,author))
+    if (!open || !await sendRefusal(store,bot,owner,caller,{chat:p.id,topic:0},groupsOf,undefined,authorFor(p.id)))
       people.push({id:p.id,name:p.name,...(!open && {note:"has not started the bot: mention them in a group"})});
   }
   return {groups,people};
@@ -238,6 +254,44 @@ export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarg
   const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};
   store.put(askPrefix(bot)+ask.id,ask);
   return ask;
+}
+
+/** The open question that message N of a person's private chat is, by the bridge's own record of the sending. */
+export const sentQuestion=(store:Store,bot:number,chat:number,message:number,now=Date.now())=>
+  openAsks(store,bot,chat,now).find(a=>a.message===message);
+
+/** Questions to people whose term came without an answer. Each is told once; the answer still comes back if it comes later. */
+export function lateAsks(store:Store,bot:number,owner:number,now=Date.now()) {
+  return store.list<Ask>(askPrefix(bot)).map(r=>r.value)
+    .filter(a=>a.target!==owner && a.target>0 && a.until!==undefined && !a.late && now>=(a.lateNext ?? a.until) && now<openUntil(a));
+}
+/** False: there is nothing to tell any more — answered, asked again or told already. */
+export function markLate(store:Store,bot:number,ask:Ask,now=Date.now()) {
+  const kept=store.get<Ask>(askPrefix(bot)+ask.id);
+  if (!kept || kept.late || kept.until===undefined || kept.until>now) return false;
+  store.put(askPrefix(bot)+ask.id,{...kept,late:true});
+  return true;
+}
+/** The telling was refused: again after a while, a few times; a conversation that never takes it is left alone. */
+const LATE_RETRY_MINUTES=[1,10,60,360];
+export function lateRefused(store:Store,bot:number,ask:Ask,now=Date.now()) {
+  const kept=store.get<Ask>(askPrefix(bot)+ask.id), tries=kept?.lateTries ?? 0;
+  if (kept?.late && tries<LATE_RETRY_MINUTES.length)
+    store.put(askPrefix(bot)+ask.id,{...kept,late:undefined,lateTries:tries+1,lateNext:now+LATE_RETRY_MINUTES[tries]*60_000});
+}
+
+/** «24h», «90m», «3d» or a moment in UTC: when to say that there is no answer. Null — not understood, past, or beyond ASK_DAYS. */
+export function askTerm(value:string,now=Date.now()):number|null {
+  const m=/^(\d{1,4})(m|h|d)$/.exec(value.trim());
+  const at=m ? now+Number(m[1])*{m:60_000,h:3600_000,d:86400_000}[m[2] as "m"|"h"|"d"]
+    : /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(Z|[+-]\d\d:\d\d)$/.test(value.trim()) ? Date.parse(value.trim()) : NaN;
+  return Number.isFinite(at) && at>now && at<=now+ASK_DAYS*86400_000 ? at : null;
+}
+
+/** Words that wait for an answer: a question mark outside links, or a request to tell, choose or clarify. */
+export function looksLikeQuestion(text:string) {
+  const words=text.replace(/https?:\/\/\S+/g," ");
+  return /\?/.test(words) || /(?<!\p{L})(уточни|подскажи|ответь|сообщи|напиши|скажи|подтверди|пришли|выбери|дай знать)(те)?(?!\p{L})/iu.test(words);
 }
 
 export function closeAsk(store:Store,bot:number,id:string) { store.del(askPrefix(bot)+id); }

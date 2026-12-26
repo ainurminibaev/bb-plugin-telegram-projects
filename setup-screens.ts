@@ -423,7 +423,7 @@ export async function askMissingDataAccess(ctx: SetupContext) {
   }
 }
 
-async function personOf(ctx: SetupContext, chat: number, id: number) {
+export async function personOf(ctx: SetupContext, chat: number, id: number) {
   const known = accessList(ctx.store, ctx.bot).find((p) => p.id === id)?.name;
   if (known) return known;
   const m = await ctx.tg(chat)<{ user?: { first_name?: string; last_name?: string } }>("getChatMember", { chat_id: chat, user_id: id }).catch(() => undefined);
@@ -523,7 +523,7 @@ async function providerOf(ctx: SetupContext, chat: number) {
   } catch { return undefined; }
 }
 
-async function canManageGroup(ctx: SetupContext, user: number, chat: number) {
+export async function canManageGroup(ctx: SetupContext, user: number, chat: number) {
   if (user === ctx.owner) return true;
   if (!hasAccess(ctx.store, ctx.bot, ctx.owner, user)) return false;
   try {

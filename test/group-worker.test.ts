@@ -1333,6 +1333,37 @@ test("0.9.79: two answers with the same label in one turn — «прочитаю
  assert.equal(sent[0].reply_parameters?.message_id,10,"as a reply to the same message");
 });
 
+test("each message that joined a turn gets its own result: the answer to a later one does not end the waiting for it",async()=>{
+ const rows=new Map<string,any>();
+ const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
+   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
+ store.put("group:project:p",true); store.put("group:thread:t","group:policy:-1001:3");
+ store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
+ const events:any[]=[], labels:string[]=[]; let status="idle",n=0;
+ const ev=(type:string,data:any,turnId?:string)=>events.push({type,data,seq:events.length+1,createdAt:Date.now(),scope:turnId ? {kind:"turn",turnId} : {kind:"thread"}});
+ const say=(i:number,text:string)=>ev("item/completed",{item:{type:"agentMessage",text:`[telegram-answer:${labels[i]}]\n${text}\n[/telegram-answer]`}},"T");
+ const sdk={threads:{get:async()=>({id:"t",projectId:"p",visibility:"visible",status}),
+   events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) && (!q.types || q.types.includes(e.type)))
+     .sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq).slice(0,Number(q.limit??100))},
+   send:async(q:any)=>{const id="r"+ ++n; ev("client/turn/requested",{requestId:id,originPluginId:"telegram-projects",input:q.input});
+     if (n===1) {ev("turn/started",{},"T"); status="active";}
+     ev("turn/input/accepted",{clientRequestId:id},"T");
+     const label=/\[telegram-answer:([a-f0-9-]+)\]/.exec(q.input.map((b:any)=>b.text ?? "").join("\n"))?.[1]; if (label) labels.push(label);}}};
+ const sent:[number|undefined,string][]=[];
+ const tick=async()=>{for (let i=0;i<4;i++) await processGroupInputs(store as any,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{
+   if (m==="sendMessage") sent.push([p.reply_parameters?.message_id,String(p.text).trim()]); return {message_id:900+sent.length} as T},new AbortController().signal);};
+ const ask=async(id:number)=>{assert.ok(acceptGroupUpdate(store as any,{update_id:id,message:{message_id:id,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"просьба "+id}} as any,7,5)); await tick();};
+ await ask(10); await ask(11); await ask(12);
+ assert.equal(labels.length,2);
+ say(0,"Проверю и пришлю ссылку."); await tick();
+ say(1,"Второе принял."); await tick();
+ say(0,"Ссылка: заявка 5."); await tick();
+ say(1,"Второе готово."); say(0,"Ссылка: заявка 5."); await tick();
+ ev("item/completed",{item:{type:"agentMessage",text:"NO_REPLY"}},"T"); ev("turn/completed",{status:"completed"},"T"); status="idle"; await tick();
+ assert.deepEqual(sent,[[11,"Проверю и пришлю ссылку."],[12,"Второе принял."],[11,"Ссылка: заявка 5."],[12,"Второе готово."]]);
+ assert.deepEqual([...rows.keys()].filter(k=>k.startsWith("group:turn-watch:")),[],"nothing is left watching");
+});
+
 test("0.9.80: verifyOwnerForumState retries on transient Telegram API failures and revokes only on definitive refusal", async () => {
   const { verifyOwnerForumState } = await import("../group-binding");
   const { TelegramFailure } = await import("../model");

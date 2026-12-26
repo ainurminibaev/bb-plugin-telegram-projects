@@ -123,13 +123,15 @@ export function messageExcerpt(text:string,limit:number,chat:number,message:numb
 }
 
 /** A single-message lookup returns complete fields. Search lists use labelled excerpts. */
-function toResult(r:any,full:boolean) {
+function toResult(r:any,full:boolean,edit?:{at:number;text:string}) {
   const field=(value:string)=>full ? value : messageExcerpt(value,2000,r.chat,r.message);
   return {chat:r.chat,chatTitle:r.chat_title,topic:r.topic,message:r.message,
         date:new Date(r.date*1000).toISOString(),author:r.sender_name,authorId:r.sender,replyTo:r.reply_to??undefined,
         album:r.album??undefined,file:r.file_id ? {kind:r.file_kind,name:r.file_name??undefined,size:r.file_size??undefined} :
           r.file_removed ? {kind:r.file_kind,name:r.file_name??undefined,removed:FILE_REMOVED} : undefined,
         text:field(String(r.text)),
+        // С154: edited since the bridge began to keep earlier texts: when last, and what it said just before that.
+        ...(edit && {edited:new Date(edit.at*1000).toISOString(),before:field(edit.text)}),
         // The form with links and formatting, only where it differs from the text; the same length limit.
         markdown:r.markdown && r.markdown!==r.text ? field(String(r.markdown)) : undefined,transcript:r.transcript ? field(String(r.transcript)) : undefined,
         link:String(r.chat).startsWith("-100") && r.message>0 ? `https://t.me/c/${String(r.chat).slice(4)}/${r.topic ? r.topic+"/" : ""}${r.message}` : undefined};
@@ -176,6 +178,8 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       INSERT INTO archive_edits VALUES(OLD.bot,OLD.chat,OLD.message,CAST(strftime('%s','now') AS INTEGER),OLD.text); END;
     CREATE TRIGGER IF NOT EXISTS archive_edits_ad AFTER DELETE ON archive BEGIN
       DELETE FROM archive_edits WHERE bot=OLD.bot AND chat=OLD.chat AND message=OLD.message; END;`);
+  const editOf=db.prepare("SELECT at,text FROM archive_edits WHERE bot=? AND chat=? AND message=? ORDER BY rowid DESC LIMIT 1");
+  const lastEdit=(r:any)=>editOf.get(r.bot,r.chat,r.message) as {at:number;text:string}|undefined;
   const moveEdits=db.prepare(`UPDATE archive_edits SET chat=? WHERE bot=? AND chat=? AND NOT EXISTS(
     SELECT 1 FROM archive a WHERE a.bot=archive_edits.bot AND a.chat=archive_edits.chat AND a.message=archive_edits.message)`);
   const setReaction=db.prepare(`INSERT INTO reactions(bot,chat,message,user,user_name,reactions,date) VALUES(?,?,?,?,?,?,?)
@@ -281,7 +285,7 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
         return [w,cyrToLat(w),latToCyr(w)].some(v=>{const t=trigrams(v);return t.length && t.filter(g=>r.search.includes(g)).length>=Math.ceil(t.length*0.6);});
       });
       const found=(words.length ? rows.filter(matches) : rows).slice(0,q.last ?? 30);
-      return found.reverse().map(r=>toResult(r,false));
+      return found.reverse().map(r=>toResult(r,false,lastEdit(r)));
     },
     /** Mycelium step 1: the chats of this bot with messages in the period of a query — for the coverage of a search
      * (where it looked and where it could not). Numbers and titles only, never text. */
@@ -296,7 +300,15 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
     /** С81: one message by its number, as a search result; the agent reads the text of a message it was answered to. */
     message(bot:number,chat:number,message:number) {
       const r=db.prepare("SELECT * FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as any;
-      return r ? toResult(r,true) : undefined;
+      return r ? toResult(r,true,lastEdit(r)) : undefined;
+    },
+    /** The messages around one, in its chat and topic, in order and in full. Undefined: the message is not kept here. */
+    around(bot:number,chat:number,message:number,near:number) {
+      const at=db.prepare("SELECT * FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as any;
+      if (!at) return undefined;
+      const side=(sign:"<"|">",order:"DESC"|"ASC")=>db.prepare(`SELECT * FROM archive WHERE bot=? AND chat=? AND topic=? AND message${sign}? ORDER BY message ${order} LIMIT ?`)
+        .all(bot,chat,at.topic,message,near) as any[];
+      return [...side("<","DESC").reverse(),at,...side(">","ASC")].map(r=>toResult(r,true,lastEdit(r)));
     },
     recentTopicText(bot:number,chat:number,topic:number,before:number,limit=3) {
       const n=Math.max(1,Math.min(20,Math.floor(limit)));
