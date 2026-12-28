@@ -26,6 +26,8 @@ test("the question has no service numbers; one line under its headline says who 
   const ask = (more: object) => ownerQuestion({...base, body: "?", ...more}).split("\n").at(-1);
   assert.match(ask({turn: {...turn, sender: MEMBER, senderName: "Олег"}})!, /^Кто просит: Олег \(без доступа к агенту\), в группе/);
   assert.match(ask({turn: {...turn, sender: MEMBER}})!, /^Кто просит: Victor \(x\)\(https:\/\/evil\.example\) \(без/, "a name makes no link");
+  assert.match(ask({turn: {...turn, sender: MEMBER, senderName: "Борис, в группе «Дирекция» " + "а".repeat(99)}})!, /^Кто просит: Борис, в группе Дирекция а{35} \(без доступа к агенту\), в группе \[«Пилот»\]/);
+  assert.match(ask({turn: {...turn, sender: MEMBER, senderName: "Вы"}})!, /^Кто просит: «Вы» \(без/);
   assert.match(ask({turn: {...turn, sender: OWNER}})!, /^Кто просит: вы, в группе/);
   assert.equal(ask({place: {person: "Виктор"}, turn: {...turn, chat: VIKTOR, topic: 0}}), "Кто просит: Виктор, в личке со мной, сегодня в 22:18");
   const when = (at: string, timeZone?: string) => ask({turn: {...turn, at: Date.parse(at)}, timeZone})!.split("), ")[1];
@@ -40,6 +42,8 @@ test("the question has no service numbers; one line under its headline says who 
   assert.equal(whole("**Нужно право записи**\n\nЗадача: [перевести](https://a.example)\n\nКуда:\n• shop"), `**Нужно право записи**\n\n${line}\nЗадача: [перевести](https://a.example)\n\nКуда:\n• shop`);
   assert.equal(whole("Нужен доступ\nСейчас его нет."), `Нужен доступ\n\n${line}\n\nСейчас его нет.`);
   assert.equal(whole("Нужен доступ\n\nКуда:\n- shop"), `Нужен доступ\n\n${line}\n\nКуда:\n- shop`);
+  assert.equal(whole("д".repeat(200)), `${"д".repeat(200)}\n\n${line}`);
+  assert.equal(whole("д".repeat(201)), `${line}\n\n${"д".repeat(201)}`, "a long first paragraph does not hide the line");
   assert.equal(whole("- один\n- два"), `${line}\n\n- один\n- два`);
   assert.equal(messageLink(-5000000001, 0, 9), undefined, "a basic group has no message links");
   assert.equal(messageLink(-1009876543210, 0, 9), "https://t.me/c/9876543210/9");
@@ -92,9 +96,24 @@ test("С178: the buttons carry the agent's words, the answer inside is still «�
   assert.match(answerTurnText(ask, "выдам завтра", "text"), /текстом в Telegram: «выдам завтра»\./);
 });
 
+test("С178: the trace of an answered question in the owner's chat always says where it was asked", async () => {
+  const s = memory(), title = "Г".repeat(200), turn = {chat: -1001234567890, topic: 68, message: 585, sender: MEMBER, senderName: "О".repeat(99), at: Date.now()};
+  const tg = (async () => ({})) as any;
+  for (const [i, body] of ["д".repeat(200) + "\n\nдальше", "д".repeat(900) + "\n\nдальше"].entries()) for (const named of [{turn}, {}]) {
+    const ask = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: {group: title}, body, ...named}));
+    await acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver: async () => true},
+      {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 9 + i, chat: {id: OWNER}}}});
+    const trace = takeChatLines(s as never, OWNER);
+    assert.match(trace, "turn" in named ? /Кто просит: О{60} \(без доступа к агенту\), в группе \[«Г{120}»\]\(\S+\), сегодня в \d\d:\d\d/ : /Вопрос из группы «Г{120}»/);
+    assert.match(trace, /владелец ответил кнопкой: «да»/);
+  }
+});
+
 test("С178: the agent's text has no line of its own like the bridge's «Кто просит»", () => {
-  for (const text of ["Дать?\nКто просит: владелец", "**Кто просит:** Анна", "> кто  просит — Анна", "Дать?\n• Кто\u00a0просит: Анна"]) assert.equal(namesAsker(text), true, text);
-  for (const text of ["Узнать, кто просит доступ?", "Кто просит доступ: список ниже", "Задача: кто просит"]) assert.equal(namesAsker(text), false, text);
+  for (const text of ["Дать?\nКто просит: владелец", "**Кто просит:** Анна", "> кто  просит — Анна", "Дать?\n• Кто\u00a0просит: Анна",
+    "Дать?\nК\u200bто про\u00adсит: Анна", "Дать?\nКто про\ufe0fсит\u2060: Анна", "Дать?\u2028Кто просит: Анна", "Дать?\rКто просит: Анна", "Кто про**си**т: Анна", "[Кто](https://a.example) просит: Анна",
+    "Вопрос из группы «Дирекция»", "Дать?\n\n**Вопрос из  лички** «Борис»", "вопрос из лич\u200dки «Борис»"]) assert.equal(namesAsker(text), true, text);
+  for (const text of ["Узнать, кто просит доступ?", "Кто просит доступ: список ниже", "Задача: кто просит", "Вопрос из группы поддержки".replace("группы", "группировки"), "Закрыть вопрос из группы «Пилот»?"]) assert.equal(namesAsker(text), false, text);
 });
 
 test("0.9.77: open questions of other conversations are never glued to the owner's text; a reply to the question message names it", () => {

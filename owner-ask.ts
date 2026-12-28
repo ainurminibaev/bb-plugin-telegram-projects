@@ -2,6 +2,7 @@ import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
 import {closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask, type AskLabels} from "./send-command";
 import {accessList, authorStatus} from "./rights";
+import {cleanAssistantText, renderTelegramParts} from "./telegram-ux";
 import {saidAt} from "./today";
 
 /**
@@ -70,6 +71,8 @@ export function askedFor(named: {request?: string; askedBy?: string}, bot: numbe
 export type AskPlace = {person: string} | {group: string};
 /** A name or a title inside the bridge's line: one line, and nothing in it becomes a link or formatting. */
 const plainName = (text: string) => text.replace(/[\s\p{C}]+/gu, " ").replace(/\[/g, "(").replace(/\]/g, ")").replace(/[*`]/g, "").replace(/_{2,}/g, "_").trim().slice(0, 120);
+/** People outside choose their names themselves: no quotes to play a place with, and no «вы», which is the owner. */
+const personsName = (text: string) => plainName(text).replace(/[«»„“”"]/g, "").trim().slice(0, 60).trim().replace(/^вы$/iu, "«$&»");
 
 /**
  * С178: the bridge's one line about the request: «Кто просит: Анна, в группе «Пилот», сегодня в 22:18». The person, the
@@ -80,22 +83,30 @@ export function askerLine(args: {store: Store; bot: number; owner: number; place
   const from = "group" in place ? `Вопрос из группы «${plainName(place.group)}»` : `Вопрос из лички «${plainName(place.person)}»`;
   if (!turn) return args.by ? `Кто просит: ${plainName(args.by)}. ${from}` : from;
   const status = authorStatus(args.store, args.bot, args.owner, turn.sender);
-  const name = status === "owner" ? "вы" : plainName(accessList(args.store, args.bot).find(p => p.id === turn.sender)?.name ?? turn.senderName ?? "") || "участник чата";
+  const name = status === "owner" ? "вы" : personsName(accessList(args.store, args.bot).find(p => p.id === turn.sender)?.name ?? turn.senderName ?? "") || "участник чата";
   const link = turn.chat < 0 ? messageLink(turn.chat, turn.topic, turn.message) : undefined;
   const title = "group" in place ? `«${plainName(place.group)}»` : "";
   return `Кто просит: ${name}${status === "member" ? " (без доступа к агенту)" : status === "agent" ? " (агент)" : ""}, ` +
     (title ? `в группе ${link ? `[${title}](${link})` : title}` : "в личке со мной") +
     (turn.at ? `, ${saidAt(turn.at, args.now ?? Date.now(), args.timeZone)}` : "");
 }
-/** The line about the asker is the bridge's: a like one in the agent's text could not be told from it. */
-export const namesAsker = (body: string) => /^[^\p{L}\p{N}\n]*кто[^\p{L}\p{N}\n]+просит[^\p{L}\p{N}\n]*[:—–-]/imu.test(body);
+/** The line about the request is the bridge's: a like one in the agent's text, as the owner would see it, could not be told from it. */
+export function namesAsker(body: string) {
+  const seen = renderTelegramParts(cleanAssistantText(body)).join("\n").replace(/<[^>]+>/g, "").replace(/&(?:lt|gt|amp|quot);/g, " ")
+    .replace(/[\r\v\f\u0085\u2028\u2029]/g, "\n").replace(/(?!\n)[\p{C}\p{M}\p{DI}]/gu, "");
+  return /^[^\p{L}\p{N}\n]*(?:кто[^\p{L}\p{N}\n]+просит[^\p{L}\p{N}\n]*[:—–-]|вопрос[^\p{L}\p{N}\n]+из[^\p{L}\p{N}\n]+(?:группы|лички)(?!\p{L}))/imu.test(seen);
+}
+/** A longer first line is no headline: the bridge's line goes before it, so it is always in sight. */
+const HEADLINE = 200;
+/** How much of a question its trace in the owner's chat keeps: the headline and the bridge's whole line are always in it. */
+const TRACE = 600;
 
 /** The question text the owner gets: the agent's headline, the line about the request, then the rest of the agent's text. */
 export function ownerQuestion(args: Parameters<typeof askerLine>[0] & {body: string}) {
   const line = askerLine(args), body = cleanQuestion(args.body), end = body.indexOf("\n");
   const first = end < 0 ? body : body.slice(0, end), rest = end < 0 ? "" : body.slice(end).replace(/^\s*\n/, "");
   // A text that begins with a list, a table, a quotation or code has no headline to stand under.
-  if (!first || /^\s*(?:```|~~~|[|>]|[-*+•]\s|\d+[.)]\s)/.test(first)) return [line, body].filter(Boolean).join("\n\n");
+  if (!first || first.length > HEADLINE || /^\s*(?:```|~~~|[|>]|[-*+•]\s|\d+[.)]\s)/.test(first)) return [line, body].filter(Boolean).join("\n\n");
   // «Задача: …» goes on with the same block; anything else is a paragraph of its own.
   const same = /^[*_]{0,2}\p{L}[\p{L} ]{1,30}:[*_]{0,2}[ \t]+\S/u.test(rest);
   return `${first.trimEnd()}\n\n${line}${rest && (same ? "\n" : "\n\n")}${rest}`;
@@ -197,7 +208,7 @@ export async function acceptOwnerAskReply(d: {store: Store; bot: number; owner: 
   if (ok) {
     d.store.put(key, {owner:d.owner, ask:id, message:parent.message_id, at:now, ...card,
       acceptedUpdate:update.update_id, said:plainWord(text).slice(0, 300)} satisfies OwnerCard);
-    if (chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил: «${text.slice(0, 300)}»`);
+    if (chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, TRACE)} — владелец ответил: «${text.slice(0, 300)}»`);
     await tg("editMessageReplyMarkup", {chat_id: chat, message_id: card?.message ?? parent.message_id,
       reply_markup: {inline_keyboard: []}}).catch(() => {});
   } else {
@@ -292,7 +303,7 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
   if (ok) await acknowledgeAnswer(d.store, d.bot, ask, answer, cq.message, tgHere);
   // Case 35 (0.9.77): the card and its button answer stay in this chat's own conversation as ordinary lines — the next
   // turn of the owner's chat sees «there was a question …; the owner answered …», nothing is wiped or substituted.
-  if (ok && chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил кнопкой: «${pressed(ask, answer)}»`);
+  if (ok && chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, TRACE)} — владелец ответил кнопкой: «${pressed(ask, answer)}»`);
   await d.tg("answerCallbackQuery", {callback_query_id: cq.id, text: ok ? `Передал: ${pressed(ask, answer)}` : "Не удалось передать ответ, попробуйте ещё раз."}).catch(() => {});
   if (ok) await tgHere("editMessageReplyMarkup", {chat_id: chat, message_id: cq.message.message_id,
     reply_markup: {inline_keyboard: [[{text: `Ответ: ${pressed(ask, answer)}`, callback_data: "oa:done"}]]}}).catch(() => {});

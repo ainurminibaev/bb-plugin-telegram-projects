@@ -4146,7 +4146,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             const place=caller.kind==="person" ? {person:accessList(store,bot).find(p=>p.id===caller.subject)?.name ?? named.turn?.senderName ?? "без имени"}
               : {group:store.get<{title?:string}>(`visibility:${bot}:group:${caller.chat}`)?.title ?? "без названия"};
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
-            if (namesAsker(body)) return {exitCode:2,stderr:"asker_line_is_the_bridges: строку «Кто просит» ставит мост — убери её из текста; чья просьба, назови через --request <номер сообщения этого чата> или --asked-by \"<от кого>\""};
+            if (namesAsker(body)) return {exitCode:2,stderr:"asker_line_is_the_bridges: строку о просьбе («Кто просит: …», «Вопрос из группы …», «Вопрос из лички …») ставит мост — убери её из текста; чья просьба, назови через --request <номер сообщения этого чата> или --asked-by \"<от кого>\""};
             const turn=named.turn;
             opt.text=ownerQuestion({store,bot,owner,place,...named,body,timeZone});
             delete opt["text-file"];
