@@ -2878,13 +2878,13 @@
        [
         {
          "text": "Везде",
-         "callback_data": "aa:e:<hex0>"
+         "callback_data": "aa:e:<hex0>:p103"
         }
        ],
        [
         {
          "text": "Не открывать",
-         "callback_data": "aa:n:<hex0>"
+         "callback_data": "aa:n:<hex0>:p103"
         }
        ]
       ]
@@ -2895,7 +2895,7 @@
     {
      "method": "sendMessage",
      "id": 1003,
-     "text": "Пока не могу взять: поручать мне здесь могут не все. Доступ открывает Хозяин. Просьба уже отправлена.",
+     "text": "Здравствуйте! У вас пока нет доступа ко мне. Запрос администратору отправлен, отвечу здесь, как только доступ откроют.",
      "reply_parameters": {
       "message_id": 1001,
       "allow_sending_without_reply": true
