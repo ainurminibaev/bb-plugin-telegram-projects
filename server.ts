@@ -33,7 +33,7 @@ import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
-import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
+import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
@@ -289,6 +289,13 @@ export const rpcContract = defineRpcContract({
   conversationOf:{
     input:z.object({threadId:z.string().min(1).max(160)}).strict(),
     output:z.object({kind:z.enum(["owner","group","person"]),chatId:z.number(),topicId:z.number()}).nullable(),
+  },
+  // С173: whom the answer of this thread's current turn is for, by their accounts in another messenger; for the tool catalog, which
+  // shows a meeting only to those who are in it. accounts null — not everybody is known there.
+  channelReaders:{
+    input:z.object({threadId:z.string().min(1).max(160),channel:z.string().regex(/^[a-z][a-z0-9]{1,15}$/)}).strict(),
+    output:z.object({place:z.enum(["owner","person","group","unknown"]),/** The owner's own conversation, and only his words in the turn. */ owner:z.boolean(),
+      accounts:z.array(z.string()).nullable(),/** The chat, when the conversation is in that messenger. */ chat:z.string().nullable()}),
   },
   // С128: trusted caller identity & DM link delivery for platform integrations.
   // Plugin-to-plugin; not registered as an agent tool. Resolve the file under a trusted conversation source.
@@ -3057,6 +3064,15 @@ export default async function plugin(rawBb: BbPluginApi) {
       const owner=ownerId();
       if (!owner) throw Error("owner_not_known");
       return {kind:"owner" as const,chatId:owner,topicId:0};
+    },
+    channelReaders: async ({threadId,channel})=>{
+      const owner=ownerId(),bot=botId(),here=store.channel?.name;
+      if (!owner || !bot) throw Error("owner_not_known");
+      const turn=await turnReaders({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(8_000)])},threadId);
+      const people=turn.people, port=here===channel ? channels?.port(channel) : undefined;
+      return {place:turn.place,owner:turn.place==="owner" && !!people?.length && people.every(id=>id===owner),
+        accounts:people && (!here || port) && channels?.accounts(channel,people,!!here) || null,
+        chat:port && turn.chat!==undefined ? port.placeOf(turn.chat).chat : null};
     },
     readIntegrationAttachment: async (args) => {
       const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(30_000)]);

@@ -122,7 +122,7 @@ export class ChannelPort implements ChannelScope {
   linked() { return (this.o.people?.() ?? []).filter(p => p.id !== this.o.self.id); }
   /** Colleagues with access. An account the channel calls a guest of another organization is an outsider, whoever wrote it down. */
   people() { return this.linked().filter(p => !this.guest(p.id)); }
-  private guest(id: string) { return !!this.o.base.get(partOf(this.name) + "guest:" + id); }
+  guest(id: string) { return !!this.o.base.get(partOf(this.name) + "guest:" + id); }
   /** Is this chat out of the settings now? One the channel never named is closed too. */
   closed(chat: number) { try { return !this.o.open(this.placeOf(chat)); } catch { return true; } }
   /** Whether the conversation this thread leads is served. */

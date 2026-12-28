@@ -131,6 +131,23 @@ export class ChannelHost {
   }
   /** The channel's port for what its conversations ask: none while the channel stands still. */
   serving(name: string) { const l = this.live.get(name); return typeof l?.unguarded === "string" ? undefined : l?.port; }
+  /**
+   * The accounts these people have in the channel. `here` — they are counted by the channel itself, otherwise by Telegram. Nothing —
+   * somebody has no account there, is a guest of another organization or the agent itself, or the channel is not connected.
+   */
+  accounts(name: string, people: number[], here: boolean): string[] | undefined {
+    const l = this.live.get(name), base = this.d.base, found = new Set<string>();
+    if (!l) return undefined;
+    const {links} = linkedPeople(l.setting, l.channel.capabilities.numericIds, base.get<number>("owner:id"));
+    for (const person of people) {
+      let account: string | undefined;
+      if (here) { try { account = person === l.port.bot ? undefined : l.port.account(person); } catch { /* never named there */ } }
+      else account = person === base.get<number>("owner:id") ? l.setting.owner : [...links].find(([, one]) => one === person)?.[0];
+      if (!account || account === l.self.id || l.port.guest(account)) return undefined;
+      found.add(account);
+    }
+    return found.size ? [...found] : undefined;
+  }
   ports() { return [...this.live.values()].map(l => l.port); }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {

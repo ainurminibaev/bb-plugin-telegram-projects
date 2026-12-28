@@ -1,7 +1,7 @@
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
 import type {Store} from "./model";
-import {conversationOfThread, type Conversation} from "./archive-access";
+import {conversationOf, conversationOfThread, movedConversationOf, type Conversation} from "./archive-access";
 import {channelThreadKey} from "./channels/scope";
 import {threadMissing} from "./archived-thread";
 import {answerOfRequest} from "./owner-ask";
@@ -468,6 +468,22 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string): 
   // Between turns nobody asks for anything.
   if (!turn || turn.beforeSeq !== undefined) out.unknown.push("no_turn"); else await ofTurn(threadId, turn);
   return {asked: out};
+}
+
+/**
+ * С173: where this turn's answer is read, and everyone it is for — those who asked, and in a private chat its person too. For a check
+ * that needs the people themselves, not only their access. No `people`: somebody is not known, and nobody may be shown anything as theirs.
+ */
+export async function turnReaders(deps: AskersDeps, threadId: string): Promise<{place: "owner" | "person" | "group" | "unknown"; chat?: number; people?: number[]}> {
+  const {store, threads, signal} = deps, found = await conversationOf(store, threads, threadId, signal) as (Conversation & {deleted?: true}) | undefined;
+  if (found?.deleted) return {place: "unknown"};
+  // An ordinary thread of BB is the owner's; in a channel, or where a conversation has moved away, it is nobody's known.
+  const own = !found && !store.channel && !await movedConversationOf(store, threads, threadId) && (await ownerOrGuest(deps, threadId))?.place.kind === "owner";
+  const place = found?.kind ?? (own ? "owner" : "unknown");
+  if (place === "unknown") return {place};
+  const asked = await turnAskers(deps, threadId), people = new Set(asked.people);
+  if (found?.kind === "person") people.add(found.subject);
+  return {place, ...(found?.kind === "group" && {chat: found.chat}), ...(asked.people.size && !asked.unknown.length && {people: [...people]})};
 }
 
 /** С112: what is set up in a turn someone without access joined is that person's, not the one's who began it. */
