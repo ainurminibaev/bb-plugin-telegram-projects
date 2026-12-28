@@ -6,7 +6,8 @@ import type {Channel, ChannelEvent, Person, Place} from "./channel";
 import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
 import {ChannelPort} from "./port";
 import {channelThreadKey} from "./scope";
-import {answerStranger, tidyStrangers} from "../strangers";
+import {answerStranger, refusalLine, tidyStrangers} from "../strangers";
+import {refusedCall} from "../access-ask";
 import {type Guard, UNSURE} from "./guard";
 import {accessList, installKind} from "../rights";
 
@@ -20,6 +21,13 @@ const channelSetting = z.object({
   /** Whose account of the channel is whose Telegram account in the list of access. Never guessed: no entry — an outsider. */
   /** Read row by row in linkedPeople: a slip in one closes neither the channel nor the others. */
   people: z.unknown().optional(),
+  /**
+   * «mention» — besides the named chats, one where the agent is a member is opened by its mention from a person with access;
+   * who else is in the chat then decides which data the agent brings there, in the named ones too.
+   */
+  open: z.enum(["named", "mention"]).default("named"),
+  /** With «mention», a chat with people of other organizations, or one whose people could not be learnt: only this chat, or for people with access everything. */
+  outsiders: z.enum(["chat", "insiders"]).default("chat"),
   /** Whether a person who is not served gets one polite line a day in the private chat (strangers.ts). */
   strangers: z.boolean().default(false),
   /** The folder where this channel's conversations get theirs, if the installation has none for conversations. */
@@ -87,7 +95,9 @@ export type HostDeps = {
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
 };
-type Live = {/** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
+/** What a group's people were found to be for one message; nothing yet — the messenger is still asked. waited — the message waits for it. */
+type Look = {there?: boolean; error?: unknown; waited?: boolean};
+type Live = {looks: Map<string, Look>; /** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
   /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number;
   /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined; looking?: Promise<void>};
 /** What has not gone in yet and when it is tried again. */
@@ -148,7 +158,8 @@ export class ChannelHost {
     // Private chats of people are an employee's; an assistant works in private for the owner alone, as in Telegram.
     const privately = () => installKind(base) === "employee";
     const port: ChannelPort = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log, folders: setting.folders, erase: this.d.erase,
-      open: (place: Place) => place.direct ? place.chat === setting.owner || privately() && port.people().some(p => p.id === place.chat) : chats.has(place.chat),
+      open: (place: Place) => place.direct ? place.chat === setting.owner || privately() && port.people().some(p => p.id === place.chat) : chats.has(place.chat) || setting.open === "mention" && port.opened(place.chat),
+      ...(setting.open === "mention" && {outsiders: setting.outsiders, opens: (person: string) => person === setting.owner || privately() && port.people().some(p => p.id === person)}),
       // Looked up at every step: access taken away in Telegram is gone here too, and nothing of it is kept in the channel.
       people: () => {
         const bot = base.get<number>("bot:id"), access = bot === undefined ? [] : accessList(base, bot);
@@ -160,7 +171,7 @@ export class ChannelHost {
       return [linked.wrong.length && `связь людей не действует: ${linked.wrong.join("; ").slice(0, 300)}`,
         guests.length && `связаны, но канал считает их гостями: ${guests.join(", ").slice(0, 100)}`].filter(Boolean).join(" | ") || undefined;
     };
-    const live: Live = {note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    const live: Live = {looks: new Map(), note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
     live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));
@@ -193,16 +204,53 @@ export class ChannelHost {
     const strangers = events.filter(e => e.type === "stranger");
     l.port.run(() => l.port.receive(events.filter(e => e.type !== "stranger")));
     l.wake();
-    if (l.setting.strangers) for (const e of strangers) void this.stranger(l, e);
+    for (const e of strangers) if (e.place.direct ? l.setting.strangers : l.setting.open === "mention") void this.stranger(l, e);
   }
   /** Past the port on purpose: this place is closed for everything else. Nobody waits for it: a failure is only told. */
   private async stranger(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>) {
-    if (!e.place.direct || e.place.chat !== e.from.id || e.from.id === l.setting.owner || e.from.id === l.self.id) return;
+    if (e.place.direct && e.place.chat !== e.from.id || e.from.id === l.setting.owner || e.from.id === l.self.id) return;
+    // Has access, yet did not open the chat: the adapter's list was old, or this is an assistant, whose groups the owner opens.
+    if (!e.place.direct && l.port.people().some(p => p.id === e.from.id)) return;
     try {
-      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, bot: e.from.bot, at: e.at, now: Date.now()},
-        text => l.channel.send({place: e.place, body: {text}})));
+      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, bot: e.from.bot, at: e.at, now: Date.now(), ...(!e.place.direct && {line: () => this.refusal(l, e.place)})},
+        text => l.channel.send({place: e.place, body: {text}, ...(!e.place.direct && {replyTo: e.id})})));
     } catch (error) { this.tell(`${l.port.name}: line to a stranger: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
   }
+  /** The words to one who may not call the agent in this group: a name only among colleagues, and only of someone there. None — the agent is not there itself. */
+  private async refusal(l: Live, place: Place) {
+    const found = await l.port.peopleOf(place);
+    if (found && "gone" in found) return undefined;
+    return refusalLine(!found || found.people.some(p => p.external) ? undefined : found.people.find(p => p.id === l.setting.owner)?.name);
+  }
+  /** С136 in a channel: who may not call the agent in a chat it serves is told so once a day, and nothing of the message is passed on. */
+  private refuse(l: Live, update: Record<string, any>) {
+    const {port} = l, owner = port.ownerId(), call = owner && refusedCall(port.store, port.bot, owner, update, Date.now());
+    if (!call) return;
+    const at = Number(update.message.date) * 1000;
+    void port.run(() => answerStranger(port.store, {person: port.account(call.person), at, now: Date.now(), line: () => this.refusal(l, port.placeOf(call.chat))},
+      text => port.transport(call.chat)("sendMessage", {chat_id: call.chat, text, reply_parameters: {message_id: call.message}}).then(() => ({ok: true}), () => ({ok: false, unknown: true}))))
+      .catch(error => this.tell(`${port.name}: line about access: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
+  }
+  /**
+   * Who is in the group, asked for one message; undefined — no answer yet, the loop is woken when it comes. An answer serves
+   * only the connection that asked, and only once; one that could not be written is a failure, and the message is tried again.
+   */
+  private async whoIsThere(l: Live, key: string, chat: number): Promise<boolean | undefined> {
+    let look = l.looks.get(key);
+    if (!look) {
+      const mine: Look = look = {};
+      l.looks.set(key, mine);
+      const asked = l.port.run(() => l.port.lookAtPeople(chat, () => this.live.get(l.port.name) === l))
+        .then(there => { mine.there = there; }, error => { mine.error = error ?? Error("people_not_kept"); }).then(() => { if (mine.waited) l.wake(); });
+      await Promise.race([asked, new Promise(resolve => setTimeout(resolve, 200).unref?.())]);
+    }
+    if (look.error === undefined && look.there === undefined) { look.waited = true; return undefined; }
+    l.looks.delete(key);
+    if (look.error !== undefined) throw look.error;
+    return look.there;
+  }
+  /** When the people of a group were last looked at; a message that calls the agent always looks anew. */
+  private lookedAt = new Map<string, number>();
   /** Once for a thread: the owner learns that its schedules do not run any more. */
   scheduleRefused(name: string, thread: string, title: string) {
     const port = this.port(name), owner = port?.ownerId(), key = "conversation:schedule-refused:" + thread;
@@ -300,6 +348,19 @@ export class ChannelHost {
   private async take(port: ChannelPort, key: string, update: Record<string, any>, signal: AbortSignal, trouble?: string) {
     const m = update.message, chat = (m ?? update.edited_message ?? update.callback_query?.message)?.chat.id;
     if (port.closed(chat)) return true;   // closed since it came
+    const l = this.live.get(port.name), mentions = !!port.o.opens && chat < 0;
+    if (mentions && m) {
+      if (!l || l.port !== port) return "setting" as const;   // switched off or replaced meanwhile: the message is the next one's
+      if (trouble && !port.bound(update) && calls(m, port.bot)) return "setting" as const;
+      const at = `${port.name}:${chat}`, one = `${at}:${update.update_id}`;
+      if (calls(m, port.bot) || Date.now() - (this.lookedAt.get(at) ?? 0) > 60_000 || l.looks.has(one)) {
+        const there = await this.whoIsThere(l, one, chat);
+        if (there === undefined || this.live.get(port.name) !== l) return "setting" as const;   // this chat alone waits, the others go on
+        if (this.lookedAt.size > 5000) this.lookedAt.clear();
+        this.lookedAt.set(at, Date.now());
+        if (!there) return true;
+      }
+    }
     if (update.message || update.edited_message) this.d.record(port, update);
     if (await this.d.answers(port, update, signal)) return true;
     if (update.callback_query) return true;
@@ -312,6 +373,7 @@ export class ChannelHost {
         title: `${port.title}: ${direct ? "личка " + m.from.first_name : m.chat.title ?? "чат"}`}, signal);
       if (!made) return false;
     }
+    if (l && mentions && m) this.refuse(l, update);
     if (port.store.get(key)) port.accept(update);   // deleted by its author meanwhile — nothing to give
     return true;
   }

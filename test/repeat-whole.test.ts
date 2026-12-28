@@ -13,8 +13,10 @@ for (const joined of [false, true]) test(joined ? "somebody without access joine
   if (joined) { b.say(GUEST, "@bot привет", {}, GROUP); await b.pass(8000); }
   await b.pass(16_000);
   const first = b.threads.get("thr_group")!.events.find(e => e.type === "client/turn/requested")!.data.requestId;
+  // The message that joined has a turn of its own first: the failed one said nothing for it.
+  if (joined) { await b.pass(40_000); assert.deepEqual(codes, Array(2).fill("tools_asked_by_outsider")); }
   for (let i = 0; i < 2; i++) { assert.equal((await b.repeat("thr_group", first)).action, "proceed"); await b.pass(26_000); }
-  assert.deepEqual(codes, Array(3).fill(joined ? "tools_asked_by_outsider" : "open"));
+  assert.deepEqual(codes, Array(joined ? 4 : 3).fill(joined ? "tools_asked_by_outsider" : "open"));
   // The same people for the bridge's checks that do not read BB's history.
   assert.deepEqual(b.rows("group:repeat-people:").map(r => r.value.people.sort()), [joined ? [MIRA, GUEST] : [MIRA]]);
 }));

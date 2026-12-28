@@ -13,6 +13,9 @@ const replies: Record<(typeof channelCalls)[number], z.ZodType> = (() => {
     z.object({ok: z.literal(false), unknown: z.literal(false).optional(), reason: z.string(), retryAfter: z.number().optional(),
       code: z.enum(["rights", "forbidden", "format", "rate", "missing", "unsupported", "too_large", "failed", "unavailable"])})]);
   return {self: person, send: receipt, edit: receipt, remove: receipt, react: receipt, working: z.unknown(), member: z.boolean(),
+    people: z.union([z.object({people: z.array(person).max(20_000)}), z.object({gone: z.literal(true)})]),
+    history: z.union([z.object({messages: z.array(z.object({id, at: z.number(), from: person, text: z.string().max(100_000), files: z.array(z.string().max(255)).max(50).optional()})).max(200)}),
+      z.object({refused: z.enum(["missing", "unsupported"])})]),
     fetch: z.union([z.object({path: z.string(), size: z.number()}), z.object({refused: z.enum(["too_large", "missing"])})])};
 })();
 const sending = new Set(["send", "edit", "remove", "react"]);

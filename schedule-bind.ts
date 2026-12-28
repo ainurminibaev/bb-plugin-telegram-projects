@@ -1,6 +1,8 @@
 import type {Conversation} from "./archive-access";
 import {currentGroup} from "./group-migration";
 import type {Store} from "./model";
+import {agentBots,hasAccess} from "./rights";
+import {exactTime,saveMoveLimit,wrongTime,type OneOff} from "./schedule-moves";
 import {scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {ownerPlaceRefusal,personName,placedByOthers,recordAddress,recordRefusedPlace,scheduleAddress,type Place,type Right,type ScheduleDelivery} from "./schedule-delivery";
 import {automationIdPattern} from "./schedule-requester";
@@ -9,11 +11,11 @@ import {findGroup,findPerson,findTopic,recordScheduleRequester,scheduleRequester
 // С147: `bind-schedule` records who asked for a schedule (Д4) and, with a place, where the bridge delivers its result.
 
 export const bindUsage="usage: bind-schedule --automation <id> [(--here | --topic <id|name> | --chat <id|name> [--topic <id|name>] | "+
-  "--person <name|owner>) [--reply-to <message>] [--add] | --show [--run <run>]]";
-type BindArgs={automation:string;place:boolean;here?:true;topic?:string;chat?:string;person?:string;replyTo?:number;add?:true;show?:true;run?:string};
+  "--person <name|owner>) [--reply-to <message>] [--add] | --show [--run <run>]] [--moves-until <time with offset|none>]";
+type BindArgs={automation:string;place:boolean;here?:true;topic?:string;chat?:string;person?:string;replyTo?:number;add?:true;show?:true;run?:string;movesUntil?:string};
 
 export function parseBindArgs(argv:string[]):BindArgs|undefined {
-  const flags=new Set(["here","add","show"]), values=new Set(["automation","topic","chat","person","reply-to","run"]);
+  const flags=new Set(["here","add","show"]), values=new Set(["automation","topic","chat","person","reply-to","run","moves-until"]);
   const got:Record<string,string|true>={};
   for (let i=1;i<argv.length;i++) {
     const match=/^--([a-z-]+)(?:=([\s\S]*))?$/.exec(argv[i]); if (!match) return;
@@ -23,19 +25,19 @@ export function parseBindArgs(argv:string[]):BindArgs|undefined {
     else if (values.has(name)) { const value=inline ?? argv[++i]; if (!value?.trim()) return; got[name]=value; }
     else return;
   }
-  const {automation,topic,chat,person,run}=got as Record<string,string|undefined>, reply=got["reply-to"];
+  const {automation,topic,chat,person,run}=got as Record<string,string|undefined>, reply=got["reply-to"], movesUntil=got["moves-until"] as string|undefined;
   if (!automation || !automationIdPattern.test(automation)) return;
   const place=!!(got.here || topic || chat || person);
   if ([got.here,person,chat ?? topic].filter(Boolean).length>1) return;
   if (!place && (reply!==undefined || got.add)) return;
   if (reply!==undefined && !/^[1-9]\d{0,14}$/.test(String(reply))) return;
-  if (got.show && place) return;
+  if (got.show && (place || movesUntil)) return;
   if (run && !got.show) return;
-  return {automation,place,topic,chat,person,run,...(got.here && {here:true}),...(got.add && {add:true}),...(got.show && {show:true}),
+  return {automation,place,topic,chat,person,run,...(got.here && {here:true}),...(got.add && {add:true}),...(got.show && {show:true}),...(movesUntil && {movesUntil}),
     ...(reply!==undefined && {replyTo:Number(reply)})};
 }
 
-export type BindSchedule={id:string;createdByThreadId:string|null;createdAt:number;execution:{targetThreadId:string}};
+export type BindSchedule={id:string;createdByThreadId:string|null;createdAt:number;execution:{targetThreadId:string}}&OneOff;
 export type BindContext={
   store:Store; bot:number; owner:number; thread:string; caller:Conversation|undefined;
   /** The current turn, when a person's own message or answer began it; requester — the only verified person of that turn. */
@@ -81,21 +83,34 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   // Someone else's message joined the turn: no single verified requester to bind.
   const by=turn.requester;
   if (!by) return refusal(scheduleRequesterRefusal);
-  const named=args.place;
+  const named=args.place, limit=args.movesUntil;
+  // С143: up to when its runs may put it off is said by whoever may change it.
+  if (limit && (agentBots(store).includes(by) || (by!==owner && !hasAccess(store,bot,owner,by)))) return refusal(scheduleRequesterRefusal);
+  const until=limit && limit!=="none" ? exactTime(limit) : undefined;
+  if (limit && limit!=="none" && (until===undefined || until<=Date.now())) return refusal(`moves_until_wrong: ${until===undefined ? wrongTime : "это время уже прошло"}`);
   const schedule=await c.schedule(automation,true);
   const created=!!schedule && schedule.createdByThreadId===thread && schedule.createdAt>=turn.at;
   // Its place may be changed later by the one who asked for it, or by the owner — in this conversation, by their own message.
   const recorded=schedule && requesters(store,bot,automation);
-  if (!schedule || !(created || (!turn.newOnly && named && (by===owner || (!!recorded?.length && recorded.every(v=>v===by))))))
+  if (!schedule || !(created || (!turn.newOnly && (named || limit) && (by===owner || (!!recorded?.length && recorded.every(v=>v===by))))))
     return refusal("schedule_must_be_created_in_this_turn_and_target_this_thread");
-  if (named && by!==owner && placedByOthers(store,bot,automation,by)) return refusal(ownerPlaceRefusal(personName(store,bot,owner)));
+  if ((named || limit) && by!==owner && placedByOthers(store,bot,automation,by)) return refusal(ownerPlaceRefusal(personName(store,bot,owner)));
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");
+  if (until!==undefined && schedule.trigger?.triggerType!=="once") return refusal("moves_only_one_off: переносить свой запуск может только разовое расписание (--at или --in)");
   const target=schedule.execution.targetThreadId;
   const bound=store.get<number>(scheduleRequesterKey(bot,target,automation));
-  if (!(bound!==undefined && !created && named) && !recordScheduleRequester(store,bot,owner,target,by,automation)) return refusal(scheduleRequesterRefusal);
+  if (limit && !created && !recorded?.length) return refusal("schedule_author_unknown: не записано, кто поставил это расписание");
+  if (!(!created && (named ? bound!==undefined : limit)) && !recordScheduleRequester(store,bot,owner,target,by,automation)) return refusal(scheduleRequesterRefusal);
   // Nobody reads the last message of such a run, so its result has nowhere to go by itself.
   const unread=(target!==thread || caller.kind==="owner") && !scheduleAddress(store,bot,automation)?.places.length;
-  if (!named) return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,
+  // Said while it can still be done: in the run itself there is no person's word to record.
+  const mayLimit=created && schedule.trigger?.triggerType==="once" && !agentBots(store).includes(by) && (by===owner || hasAccess(store,bot,owner,by));
+  const allowMoves=()=>{
+    if (limit) { saveMoveLimit(store,bot,automation,by,until); return {movesUntil:until===undefined ? null : new Date(until).toISOString()}; }
+    return mayLimit ? {hint:"Человек назвал срок («до 17:20», «не позже…») — запиши его сейчас, в этом же ходе: bb telegram-projects bind-schedule --automation "+automation+
+      " --moves-until <время со сдвигом>. Тогда запуск сможет сам перенести себя до этого срока; из запуска записать его уже нельзя. Срока не называл — ничего не нужно."} : {};
+  };
+  if (!named) return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,...allowMoves(),
     ...(unread && {note:"Последнее сообщение этого расписания само в чат не уходит: назови место (--here, --chat, --topic, --person) или отправляй командой"})})};
   const from={by,home:caller,thread:target};
   const refused=(reason:string)=>{
@@ -111,7 +126,7 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   if (right.reason || right.retry) return refused(right.reason ?? "не удалось проверить права, повтори команду");
   if (!await c.sameTurn()) return refusal("schedule_requires_current_telegram_request");
   const row=recordAddress(store,bot,automation,{...from,place,add:args.add});
-  return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,places:c.delivery.view(row.places)})};
+  return {exitCode:0,stdout:JSON.stringify({bound:true,automationId:automation,...allowMoves(),places:c.delivery.view(row.places)})};
 }
 
 /** The owner's private chat may have topics, each led by its own thread. */

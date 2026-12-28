@@ -4,6 +4,8 @@ import {noteRepeat, toolsRefusal, turnAskers} from "../turn-askers";
 import {authorOfTurn, sendParticipants, starterOfTurn, turnAuthorKey, turnMixedKey, turnParticipantsKey, turnPeople} from "../delete-command";
 import {scheduleRequesterKey} from "../send-command";
 import {ReplyRoutes} from "../reply-routing";
+import {holdRepeat} from "../repeat-people";
+import {eventTurn} from "../stalled-schedule";
 import {answerMarkerText, recordAnswer} from "../owner-ask";
 import type {Store} from "../model";
 
@@ -22,7 +24,7 @@ function world() {
   store.put(`rights:${BOT}:access`, [{id: FRIEND, name: "Свой"}, {id: SECOND, name: "Второй"}]);
   store.put("rights:agent-bots", [COLLEAGUE]);
   const routes = new ReplyRoutes(store);
-  let seq = 0, at = 1000, n = 0, update = 7000, broken = false;
+  let seq = 0, at = 1000, n = 0, update = 7000, broken = false, reads = 0;
   const turnOf = new Map<string, string>(), asked = new Map<string, any[]>();
   const add = (thread: string, type: string, turnId: string | undefined, data: object = {}) =>
     log.push({threadId: thread, seq: ++seq, type, createdAt: ++at, data, scope: turnId ? {kind: "turn", turnId} : {kind: "thread"}});
@@ -44,6 +46,7 @@ function world() {
   const deps = {store, bot: BOT, owner: OWNER, threads: {
     get: async ({threadId}: any) => ({id: threadId, parentThreadId: parents.get(threadId) ?? null, createdAt: 1}),
     events: {list: async ({threadId, order = "asc", limit = "100", types, afterSeq, beforeSeq}: any) => {
+      reads++;
       if (broken) throw Error("bb_unavailable");
       const found = log.filter(e => e.threadId === threadId && (!types || types.includes(e.type)) && (afterSeq === undefined || e.seq > Number(afterSeq)) &&
         (beforeSeq === undefined || e.seq < Number(beforeSeq)));
@@ -70,10 +73,13 @@ function world() {
       const first = log.find(e => e.data.requestId === original)?.data;
       return accept(thread, request(thread, {originPluginId: first?.originPluginId, input: first?.input, retryOfRequestId: original}));
     },
+    reads: () => reads,
+    /** The agent goes on by itself, after its own background command. */
+    goOn(thread = T) { const turn = "turn_" + ++n; turnOf.set(thread, turn); add(thread, "turn/started", turn); },
     fail(on: boolean) { broken = on; },
     async rights(thread = T) {
       const turn = turnOf.get(thread)!, sorted = (ids?: Iterable<number>) => ids && [...new Set(ids)].sort((a, b) => a - b);
-      return {tools: (await toolsRefusal(deps, thread, CHAT))?.code, author: authorOfTurn(store, thread, turn),
+      return {tools: (await toolsRefusal(deps, thread, CHAT))?.code, author: authorOfTurn(store, thread, turn, deps),
         send: sorted(sendParticipants(store, thread, turn)), people: sorted(turnPeople(store, thread, turn, asked.get(turn)))};
     }};
   return w;
@@ -178,8 +184,6 @@ test("the repeat of a schedule keeps the rights of the one who set it, and a str
 
 test("what cannot be told in full is nobody's word", async () => {
   const nobody = {tools: "unknown", author: undefined, send: [], people: undefined};
-  const many = world(); for (let i = 0; i < 30; i++) { many.say(FRIEND); many.end(); }
-  const last = many.say(FRIEND); many.end(); await many.repeat(last); has(await many.rights(), nobody);
   const gone = world(); await gone.repeat("req_gone"); has(await gone.rights(), nobody);
   // BB did not answer before the repeat went out: the bridge's own checks stay closed for this turn.
   const w = world(), first = w.say(FRIEND); w.end(); w.fail(true); await w.repeat(first); w.fail(false);
@@ -204,11 +208,60 @@ test("a forwarded text in the failed turn stays a forwarded text in the repeat",
   await w.repeat(first); assert.equal(starterOfTurn(w.store, T, w.log.at(-1).scope.turnId), undefined);
 });
 
+test("the owner's private conversation: a forwarded text of the failed turn stays one in its repeat", async () => {
+  const last = (w: ReturnType<typeof world>) => starterOfTurn(w.store, "thr_owner", w.log.at(-1).scope.turnId, OWNER);
+  const w = world(), first = w.say(OWNER, "thr_owner"); w.routes.markForwardedTurn("thr_owner", w.log.at(-1).scope.turnId); w.end("failed", "thr_owner");
+  await w.repeat(first, "thr_owner"); assert.equal(last(w), undefined);
+  // Not read before the repeat went out: his word is not taken for granted; the next repeat is read and is his.
+  const v = world(), one = v.say(OWNER, "thr_owner"); v.end("failed", "thr_owner"); v.fail(true); await v.repeat(one, "thr_owner"); v.fail(false);
+  assert.equal(last(v), undefined);
+  const u = world(), two = u.say(OWNER, "thr_owner"); u.end("failed", "thr_owner"); u.fail(true); assert.equal(await u.note(two, "thr_owner"), false); u.fail(false);
+  await u.repeat(two, "thr_owner"); assert.equal(last(u), OWNER);
+});
+
+test("a person with access who joins a stranger's turn adds no rights to it, nor to its repeat", async () => {
+  for (const by of [FRIEND, OWNER]) {
+    // A message that joins with its own answer label: the turn keeps its one task and its author.
+    const one = world(); one.say(STRANGER); one.store.put(turnMixedKey(T, one.log.at(-1).scope.turnId), by); has(await one.rights(), closed);
+    const w = world(), first = w.say(STRANGER); w.join(by); w.end();
+    await w.repeat(first); has(await w.rights(), closed);
+  }
+});
+
+test("hours of failed attempts leave the repeat its people, and they are read once", async () => {
+  const w = world(), first = w.say(FRIEND); w.end();
+  for (let i = 0; i < 60; i++) { await w.repeat(first); w.end(); }
+  const before = w.reads(); await w.note(first); const hook = w.reads() - before;
+  await w.repeat(first); const rights = w.reads();
+  has(await w.rights(), {tools: undefined, author: FRIEND, send: [FRIEND]});
+  assert.ok(hook <= 5 && w.reads() - rights <= 9, `${hook} reads in the hook, ${w.reads() - rights} in the check`);
+  const many = world(); many.say(STRANGER); many.end(); for (let i = 0; i < 40; i++) { many.say(FRIEND); many.end(); }
+  const last = many.say(FRIEND); many.end(); await many.repeat(last); has(await many.rights(), closed);
+});
+
+test("long work that goes on by itself keeps the people who asked for it", async () => {
+  const w = world(); w.say(FRIEND); for (let i = 0; i < 60; i++) { w.end("completed"); w.goOn(); }
+  const before = w.reads(); assert.deepEqual([...(await turnAskers(w.deps, T)).people], [FRIEND]);
+  assert.ok(w.reads() - before <= 9, String(w.reads() - before));
+  const turn = await eventTurn(w.deps, T); assert.equal(turn?.people, true);
+  const v = world(); v.accept(T, v.request(T, {originPluginId: "personal-assistant", input: [{type: "text", text: "[сбой расписания auto_a] Программа не сработала."}]}));
+  for (let i = 0; i < 40; i++) { v.end("completed"); v.goOn(); }
+  assert.deepEqual([...(await eventTurn(v.deps, T))!.marks], ["auto_a"]);
+});
+
+test("BB does not answer: the repeat waits a minute, five times at most", () => {
+  const {store} = world(), hold = (read: boolean, minute: number) => holdRepeat(store, T, "r", read, minute * 60_000);
+  assert.deepEqual([1, 1.5, 2, 3, 4, 5].map(m => hold(false, m)), [true, true, true, true, true, true]);
+  assert.equal(hold(false, 6), false);
+  assert.equal(hold(false, 7), true); assert.equal(hold(true, 8), false);
+  assert.equal(store.list("group:repeat-held:").length, 0);
+});
+
 test("a subthread's repeat asks for whoever its parent worked for; the owner's private conversation is as before", async () => {
   const w = world(); w.parents.set("sub", T); w.say(STRANGER);
   const task = w.accept("sub", w.request("sub", {initiator: "agent", senderThreadId: T})); w.end("failed", "sub"); await w.repeat(task, "sub");
   assert.deepEqual([...(await turnAskers(w.deps, "sub")).people], [STRANGER]);
-  const own = world(), first = own.say(OWNER, "thr_owner"); own.end("failed", "thr_owner"); own.fail(true); await own.repeat(first, "thr_owner"); own.fail(false);
+  const own = world(), first = own.say(OWNER, "thr_owner"); own.end("failed", "thr_owner"); await own.repeat(first, "thr_owner");
   assert.equal(starterOfTurn(own.store, "thr_owner", own.log.at(-1).scope.turnId, OWNER), OWNER);
   assert.deepEqual([...(await turnAskers(own.deps, "thr_owner")).people], [OWNER]);
 });

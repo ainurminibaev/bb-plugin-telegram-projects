@@ -87,7 +87,7 @@ export function neverConnected(cause:any):boolean {
 }
 
 /** Sent bot messages, for the conversation archive. Set once by the bridge. */
-export const sentMessages: { observe?: (message: any) => void } = {};
+export const sentMessages: { observe?: (message: any) => void; /** Telegram knows no such topic. */ noTopic?: (chat: number, topic: number) => void } = {};
 
 /** BB gives a stopping plugin five seconds. A send that has started is let finish in them: cut off, nobody would know
  * whether it arrived (22.12: an answer lost at an update of the bridge). One that has not started never leaves. */
@@ -163,6 +163,8 @@ export function telegram(
         d.includes("message is not modified")
       )
         return true as T;
+      if (typeof payload.message_thread_id === "number" && /TOPIC_ID_INVALID|TOPIC_DELETED|message thread not found/.test(d))
+        try { sentMessages.noTopic?.(Number(payload.chat_id), payload.message_thread_id); } catch { /* only a note */ }
       const code =
         d.includes("TOPIC_ID_INVALID") || d.includes("message thread not found")
           ? "topic_missing"

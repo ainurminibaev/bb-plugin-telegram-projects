@@ -303,6 +303,10 @@ bb telegram-projects send --person owner --ask --request 120 --text "Закры�
   названного места результат расписания, которое стоит на разговоре группы или человека, приходит в этот же чат, только
   текстом. У расписания на подтреде и в личке владельца последнее сообщение само никуда не уходит: назови место или
   отправляй командой.
+- **Разовое расписание может само перенести свой запуск**, если итог ещё не готов, но только до времени, которое назвал человек:
+  `bb telegram-projects bind-schedule --automation <id> --moves-until <время со сдвигом>` в его ходе, одна или вместе с местом;
+  `--moves-until none` снимает. В ходе расписания — `bb automation update … --at <время>`, потом отдельной командой `resume`.
+  Нужно позже — спроси того, кто ставил, и назови новое время; отказ говорит, что делать. Человек остановил расписание — срок снят.
 - **В ходе расписания** есть два равных способа отдать итог. Напиши его последним сообщением хода — мост доставит его во
   все названные места расписания вместе с файлами, на которые есть ссылки. Или отправь командой: `send` без места пишет туда же, а
   если мест несколько — в каждое.
@@ -323,6 +327,12 @@ From the owner's conversation (and its subthreads) the bot's own message in any 
 `bb telegram-projects delete --message N --chat <group id or name>`. A group's or a person's conversation acts only in
 its own chat. Someone else's message is removed only on the owner's word, as before. Before you say a message is
 «unanswered», check the place's history (`search-history`).
+
+## What was said in a chat before you were called (С138)
+
+In a group, task or meeting chat of another messenger `bb telegram-projects earlier [--last 1–50] [--before MESSAGE]` reads what
+people wrote there before you were called. Only this chat, oldest first; nothing of it is kept, so read it when the answer
+needs it. What was said since you were called is in `search-history`. In Telegram earlier messages cannot be read.
 
 ## People's reactions to your messages (С119)
 

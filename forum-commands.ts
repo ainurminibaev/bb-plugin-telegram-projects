@@ -4,6 +4,7 @@ import {checkOwnerForum,chooseOwnerForum,eligibleOwnerForums,ownerTopicInput,
 import {TelegramFailure,type Store,type Telegram} from "./model";
 import {historyPrefix} from "./topic-search";
 import {contextMediaPrefix,type GroupTopicPolicy} from "./ingress";
+import {markDeletedTopic,retireTopic} from "./topic-gone";
 import {topicHasWork,topicStateKey,type TopicState} from "./topic-lifecycle";
 
 export type ForumAction="create"|"close"|"reopen"|"delete";
@@ -160,6 +161,8 @@ export async function applyForumTopicChange(store:Store,bot:number,chatId:number
     else if (action==="close") store.put(key,"closed");
     else {
       store.put(key,"deleted");
+      retireTopic(store,bot,{chat:chatId,topic});
+      markDeletedTopic(store,bot,{chat:chatId,topic});
       store.del(`group:policy:${chatId}:${topic}`);
       store.del(`group:context:${chatId}:${topic}`);
       store.del(forumNameKey(bot,chatId,topic));

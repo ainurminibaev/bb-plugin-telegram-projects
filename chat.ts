@@ -1,4 +1,7 @@
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
+import {hitLimit} from "./limit-notice";
+import {DECIDE_MS,cutOffNote} from "./limit-wait";
+import {blockSeenKey,carryOwed,forgetOwed,heldKey,oweJoined,owedFor,settleOwed,silentKey,stoppedByPerson,turnOver,type OwedDeps} from "./limit-owed";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
@@ -44,6 +47,7 @@ import {
 import { join, basename, extname, sep, resolve } from "node:path";
 import {
   type Store,
+  projectTopics,
   type Topic,
   type Telegram,
   TelegramFailure,
@@ -457,8 +461,8 @@ export class ChatBridge {
     if (!managed) {
       // С48: a group or person's thread busy with a Telegram task — the agent's message joins it; tell the sender.
       if (ctx.attempt === "join-turn" && ctx.initiator === "agent" &&
-          this.s.list<{state?: string; route?: {threadId?: string}}>("group:in:").some(({value: j}) =>
-            j.route?.threadId === ctx.thread.id && j.state === "submitted")) this.acknowledgeSender(ctx);
+          this.s.list<{state?: string; broken?: unknown; route?: {threadId?: string}}>("group:in:").some(({value: j}) =>
+            j.route?.threadId === ctx.thread.id && j.state === "submitted" && !j.broken)) this.acknowledgeSender(ctx);
       return {action: "proceed"};
     }
     // Use BB's durable queue. Never inject a new human task into an existing
@@ -826,8 +830,7 @@ export class ChatBridge {
     // An employee's private chat and groups share one project; a personal assistant keeps them apart.
     const employee = this.s.get("rights:install-kind") === "employee";
     if (old) return this.s.get("group:project:"+old.projectId) && !employee ? undefined : old;
-    const topic = this.s
-      .list<Topic>("topic:")
+    const topic = projectTopics(this.s)
       .find(
         (x) =>
           x.value.threadId === topicId &&
@@ -2066,8 +2069,7 @@ export class ChatBridge {
           this.enqueue(input.topicId,this.tr("Этот проект используется в группе. Выбери другой проект."));
           return;
         }
-        const fixed = this.s
-          .list<Topic>("topic:")
+        const fixed = projectTopics(this.s)
           .find((x) => x.value.threadId === input.topicId)?.value;
         if (fixed && fixed.key !== a.arg) {
           const t = this.s.get<Topic>("topic:" + a.arg);
@@ -2317,9 +2319,14 @@ export class ChatBridge {
         followUp = undefined;
         metadata = [this.routes.ingress(b.threadId, ownRoute)];
       }
+      // С158: BB repeats only the latest of the turns the limit broke, so the message that takes its place answers for them all.
+      // Another turn may have come in between: then what is owed says so.
+      const owed = busy || followUp ? undefined : owedFor(this.s, b.threadId);
+      const cutOff = owed ?? (thread.status === "error" && !busy && !followUp && await this.cutOffByLimit(b.threadId).catch(() => false) ? {limit: true} : undefined);
       const body = followUp ? followUp.prefix + text : await this.withCatchUp(b.threadId, text);
       // The token of this submission: if the call fails, the bridge checks later whether BB took the message after all.
       const dispatchToken = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(String((metadata[0] as {text?: string} | undefined)?.text ?? ""))?.[1];
+      if (dispatchToken && owed) carryOwed(this.s, b.threadId, dispatchToken);
       if (dispatchToken) this.s.put(dispatchKey(input.updateId), {token: dispatchToken, threadId: b.threadId, at: Date.now()});
       const busyLabel = busy ? /\[telegram-answer:([a-f0-9-]+)\]/.exec(String((metadata[1] as {text?: string} | undefined)?.text ?? ""))?.[1] : undefined;
       if (input.updateId > 0 && input.messageId && this.d.owner()) {
@@ -2337,6 +2344,7 @@ export class ChatBridge {
           ...(rulesInput ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInput,mentions:[]}] : []),
           ...(() => { try { const day = this.d.todayOf?.(input.chatId, input.topicId);
             return day ? [{type:"text" as const,visibility:"agent-only" as const,text:day,mentions:[]}] : []; } catch { return []; } })(),
+          ...(cutOff ? [{type:"text" as const,visibility:"agent-only" as const,text:cutOffNote(cutOff.limit),mentions:[]}] : []),
           ...(albumImages??[]),...metadata],
       });
       // С79: a queued message is shown by the «seen» reaction alone; no service line reaches the person.
@@ -2968,6 +2976,34 @@ export class ChatBridge {
     } satisfies QuestionDelivery);
     this.enqueue(b.topicId, text, keys, id, false, undefined, asyncDelivery?.route);
   }
+  /** The thread's last turn ended because the model's limit is used up. */
+  private async cutOffByLimit(threadId: string) {
+    const [end] = await this.d.sdk.threads.events.list({threadId, order: "desc", limit: "1", types: ["turn/completed"], signal: this.d.signal});
+    return end?.type === "turn/completed" && end.scope.kind === "turn" && end.data.status === "failed" && await hitLimit(this.d.sdk, threadId, end.scope.turnId, this.d.signal);
+  }
+  private owedDeps(b: Binding): OwedDeps {
+    return {store: this.s, sdk: this.d.sdk, routes: this.routes, signal: this.d.signal, log: line => this.d.log?.(line),
+      ours: (route): route is Extract<ReplyRoute, {kind: "telegram"}> => route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId,
+      coming: () => this.lanes.has(b.topicId) || this.s.list<Inbox>("chat:in:").some(({value: r}) => r.input.topicId === b.topicId && r.state !== "done"),
+      written: route => ["chat:out:event:" + b.revision + ":", "chat:out:busy-exact:"].some(prefix => this.s.list<Outbox>(prefix).some(({value: o}) =>
+        o.taskRoute?.kind === "telegram" && o.taskRoute.chatId === route.chatId && o.taskRoute.messageId === route.messageId)),
+      lost: route => this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined,
+        "owed:" + b.revision + ":" + route.updateId, false, undefined, route)};
+  }
+  /** The owner's messages that joined this finished turn and for which nothing was written: the agent is asked about them. */
+  private oweJoined(b: Binding, turnId: string, event: {seq: number; createdAt: number}, delivers?: string) {
+    const thread = b.threadId!, deps = this.owedDeps(b), own = this.routes.destination(thread, turnId);
+    // Words passed on from somebody else mark the whole turn, whichever message brought them.
+    const forwarded = this.routes.hasForwardedInput(thread, turnId) && {forwardedOnly: true as const};
+    const joined = this.routes.requestIds(thread, turnId).flatMap(request => {
+      const label = this.routes.busyLabel(thread, request), route = this.routes.routeOf(thread, request);
+      if (!label || !deps.ours(route) || !route.messageId || this.routes.cancelled(route) || own && this.routes.sameTask(own, route)) return [];
+      const seen = blockSeenKey(thread, label), wrote = this.s.get<boolean>(seen);
+      if (wrote) this.s.del(seen);
+      return wrote || deps.written(route) || promisedWords(this.s, thread, route, b.turnStartedAt) ? [] : [{label, request, route: {...route, ...forwarded}}];
+    });
+    oweJoined(this.s, thread, turnId, {seq: event.seq, at: b.turnStartedAt ?? event.createdAt}, joined, delivers);
+  }
   private async observeFailures(b: Binding, parent: any): Promise<void> {
     const children = await this.children(b.threadId!);
     const failed = [parent, ...children.filter(c => c.parentThreadId === b.threadId && c.visibility === "visible" && !c.archivedAt && !c.deletedAt)].filter(t => t.status === "error");
@@ -2975,14 +3011,19 @@ export class ChatBridge {
       const events = await this.d.sdk.threads.events.list({threadId: t.id, order: "desc", limit: "30", types: ["provider/error", "turn/completed", "turn/started"], signal: this.d.signal});
       const sorted = [...events].sort((a,c) => c.seq-a.seq);
       const end = sorted.find(e => e.type === "turn/completed");
-      if (end?.type !== "turn/completed" || end.data.status !== "failed" ||
-          end.scope.kind !== "turn" || !this.canDeliver(b, end.scope.turnId, t.id)) continue;
+      if (end?.type !== "turn/completed" || end.data.status !== "failed" || end.scope.kind !== "turn") continue;
+      const own = this.canDeliver(b, end.scope.turnId, t.id);
+      if (!own && t.id !== b.threadId) continue;
       const start = sorted.find(e => e.type === "turn/started");
       const error = sorted.find(e => e.type === "provider/error" && (!start || e.seq > start.seq));
       const category = error?.type === "provider/error" ? error.data.errorInfo?.category : undefined;
+      if (!own) {
+        if (category === "rate-limit") await this.reportWaiting(b, end.scope.turnId, end.seq, end.createdAt);
+        continue;
+      }
       if (category === "rate-limit") {
         // Пара тредов: лимит действующего — переключение без «⚠️».
-        if (t.id === b.threadId && await this.pairs.onLimit(b, t.id, end.scope.turnId, end.createdAt)) continue;
+        if (t.id === b.threadId && await this.pairs.onLimit(b, t.id, end.scope.turnId, end.createdAt)) { forgetOwed(this.s, t.id); continue; }
         // Подтред: срочный продолжается на другом провайдере, остальные ждут штатного повтора.
         if (t.id !== b.threadId) {
           if (await this.pairs.continueUrgent(t.id).catch(() => undefined)) continue;
@@ -2991,6 +3032,28 @@ export class ChatBridge {
       }
       await this.reportFailure(b,t.id,t.title,end.scope.turnId,end.seq,category);
     }
+  }
+  /** Automatic repeat, as the owner reads it. */
+  private retryWords(retry: {sendAt: number | null}) {
+    return retry.sendAt ? "Автоматическая повторная попытка: примерно " + new Date(retry.sendAt).toLocaleString("ru-RU", {timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) + " МСК, возможно раньше." : "Автоматическая повторная попытка стоит в очереди.";
+  }
+  /**
+   * The limit cut off a turn that is not the owner's — a new conversation's opening words, a schedule's run — while his own
+   * message had joined it or waits behind it in BB's queue. It will be answered with the repeat; he is told once why not now.
+   */
+  private async reportWaiting(b: Binding, turnId: string, seq: number, endedAt: number) {
+    if (Date.now() - endedAt > 86400_000) return;   // an old story, met after an update or a long stop
+    const queue = await this.d.sdk.threads.queue.list({threadId: b.threadId!, signal: this.d.signal}).catch(() => undefined);
+    if (!queue) return;   // not known now: the next look tells
+    const retry = queue.find(r => r.payload.kind === "retry" && r.state !== "failed_exhausted");
+    if (!retry && Date.now() - endedAt < DECIDE_MS) return;
+    const joined = this.routes.requestIds(b.threadId!, turnId).some(id => {
+      const route = this.routes.routeOf(b.threadId!, id);
+      return route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId;
+    });
+    if (!joined && !queue.some(r => r.payload.kind !== "retry" && JSON.stringify(r).includes("[bb-telegram-reply-route:"))) return;
+    this.enqueue(b.topicId, "⚠️ Помощник: достигнут лимит модели, поэтому ответа на ваше сообщение пока нет.\n" +
+      (retry ? this.retryWords(retry) : "Автоповтор сейчас не запланирован: повторите сообщение, когда лимит откроется."), undefined, `failure:${b.revision}:${b.threadId}:${seq}:waiting`);
   }
   private async reportFailure(b:Binding,threadId:string,threadTitle:string|null,turnId:string,seq:number,category?:string) {
     const reason = category === "rate-limit" ? "достигнут лимит модели" :
@@ -3005,7 +3068,7 @@ export class ChatBridge {
         this.routes.retryBelongsToTurn(threadId, turnId, r.payload.retryOfTurnRequestId))
         .sort((a,c) => (a.sendAt || 0)-(c.sendAt || 0))[0];
     } catch { queueKnown = false; }
-    const retryLabel = retry ? retry.sendAt ? "Автоматическая повторная попытка: " + new Date(retry.sendAt).toLocaleString("ru-RU", {timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) + " МСК." : "Автоматическая повторная попытка стоит в очереди." :
+    const retryLabel = retry ? this.retryWords(retry) :
       queueKnown ? "Автоповтор сейчас не запланирован. Перед повтором действия проверьте, успело ли оно выполниться." : "Пока не удалось проверить, запланирован ли автоповтор.";
     const route = this.routes.destination(threadId,turnId);
     if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
@@ -3179,13 +3242,11 @@ export class ChatBridge {
       if (source.closed || source.revision !== b.revision || source.acceptedSeq >= completedSeq) continue;
       if (!source.legacy) {
         const saved = source.saved && source.saved.itemSeq < completedSeq ? source.saved : undefined;
-        if (saved || !source.silent) {
-          const text = saved?.text ?? renderTelegramParts(this.tr("Не уверен, что ответ дошёл, — проверьте, пожалуйста."))[0];
-          this.queueNativeBusy(b,turnId,source,text,"recovery",{
-            requestId:source.requestId,acceptedSeq:source.acceptedSeq,itemSeq:saved?.itemSeq,completedSeq,
-            disposition:saved?"saved-result":"status-only",
-          });
-        }
+        if (saved) this.queueNativeBusy(b,turnId,source,saved.text,"recovery",{
+          requestId:source.requestId,acceptedSeq:source.acceptedSeq,itemSeq:saved.itemSeq,completedSeq,disposition:"saved-result",
+        });
+        // Its block could not be used: the agent is asked, not the owner (oweJoined).
+        else if (!source.silent) this.s.del(blockSeenKey(b.threadId!,source.label));
       }
       this.s.put(key,{...source,saved:undefined,closed:true});
     }
@@ -3335,6 +3396,9 @@ export class ChatBridge {
           let ownText: string | undefined;
           if (event.scope.kind === "turn" && event.type === "item/completed" &&
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
+            // NO_REPLY as the turn's last word: the agent has nothing to add (limit-owed.ts).
+            if (!splitBusyAnswers(event.data.item.text).answers.length && stripTelegramMarkers(event.data.item.text).trim() === "NO_REPLY") this.s.put(silentKey(b.threadId), event.scope.turnId);
+            else this.s.del(silentKey(b.threadId));
             const interimKey = "chat:candidate-interim:" + b.revision + ":" + event.scope.turnId;
             if (this.s.get(interimKey)) {
               // The agent worked on after it: a word between steps, not the answer. If something joined in between, it may have
@@ -3354,6 +3418,7 @@ export class ChatBridge {
               const prefix = "event:" + b.revision + ":";
               for (const reply of answers) {
                 const route = this.routes.busyAnswer(b.threadId, turnId, reply.label);
+                if (route) this.s.put(blockSeenKey(b.threadId, reply.label), true);
                 const promiseEntry = !route && this.d.owner()
                   ? resolvePromiseLabel(this.s, b.threadId, reply.label, {
                       chatId: this.d.owner()!, topicId: b.topicId, botId: 0,
@@ -3361,6 +3426,7 @@ export class ChatBridge {
                     })
                   : undefined;
                 if (promiseEntry) {
+                  if (stripTelegramMarkers(reply.body).trim() === "NO_REPLY") this.s.put(heldKey(b.threadId, reply.label), true);
                   if (event.seq > (promiseEntry.afterSeq ?? 0) && hasAssistantReply(reply.body) &&
                       normalizePromiseWords(reply.body) !== promiseEntry.lastDeliveredWords) {
                     const pRoute = {kind:"telegram" as const, chatId:promiseEntry.chatId, topicId:promiseEntry.topicId,
@@ -3392,10 +3458,13 @@ export class ChatBridge {
               ownText = rest;
             }
           }
+          if (event.type === "turn/completed" && event.scope.kind === "turn")
+            await turnOver(this.owedDeps(b), b.threadId, event.scope.turnId, {seq: event.seq, createdAt: event.createdAt, status: event.data.status},
+              [this.s.get<string>("chat:candidate:" + b.revision + ":" + event.scope.turnId) ?? ""].find(text => hasAssistantReply(text) && this.canDeliver(b, event.scope.kind === "turn" ? event.scope.turnId : undefined)));
           if (event.scope.kind !== "turn" || !this.canDeliver(b, event.scope.turnId)) {
             if (event.scope.kind === "turn") this.lostAnswer(b, event.scope.turnId, event, ownText);
             if (event.type === "turn/completed" && event.scope.kind === "turn" && event.data.status === "completed")
-              this.recoverNativeBusy(b,event.scope.turnId,event.seq);
+              {this.recoverNativeBusy(b,event.scope.turnId,event.seq); this.oweJoined(b,event.scope.turnId,event);}
             // The stop button cancels the request's route, so the run is no longer «ours» to answer;
             // the owner who pressed it still hears that it stopped (С79).
             if (event.type === "turn/completed" && event.scope.kind === "turn" && event.data.status === "interrupted") {
@@ -3413,8 +3482,8 @@ export class ChatBridge {
             if (event.data.status==="failed") {
               const category = this.s.get<string>(errorKey);
               // Пара тредов: лимит действующего — переключение без «⚠️».
-              if (!(category === "rate-limit" && await this.pairs.onLimit(b, b.threadId, event.scope.turnId, event.createdAt).catch(() => false)))
-                await this.reportFailure(b,b.threadId,t.title,event.scope.turnId,event.seq,category);
+              if (category === "rate-limit" && await this.pairs.onLimit(b, b.threadId, event.scope.turnId, event.createdAt).catch(() => false)) forgetOwed(this.s, b.threadId);
+              else await this.reportFailure(b,b.threadId,t.title,event.scope.turnId,event.seq,category);
             }
             this.s.del(errorKey);
           }
@@ -3472,6 +3541,7 @@ export class ChatBridge {
             const text = this.s.get<string>(k);
             const writtenAt = this.s.get<number>(timeKey);
             const route = this.routes.destination(b.threadId,event.scope.turnId);
+            const told = text && hasAssistantReply(text) ? cleanAssistantText(text) : undefined;
             const legacyKey = "chat:out:event:" + b.revision + ":" + event.seq;
             const completedTurn = event.scope.turnId;
             const addressedBusy = route?.kind === "telegram" &&
@@ -3507,7 +3577,12 @@ export class ChatBridge {
             }
             for (const name of CANDIDATE_MARKS) this.s.del("chat:candidate" + name + ":" + candidate);
             this.recoverNativeBusy(b,event.scope.turnId,event.seq);
+            this.oweJoined(b,event.scope.turnId,event,told);
           }
+          // Nobody stopped it (BB was restarted): what joined it goes back to the agent like after a finished turn.
+          if (event.type === "turn/completed" && event.data.status === "interrupted" && event.scope.kind === "turn" &&
+              !await stoppedByPerson(args => this.d.sdk.threads.events.list({...args, signal: this.d.signal}), b.threadId, event.seq))
+            this.oweJoined(b, event.scope.turnId, event);
           // A stopped run: a short line in a person's words (С79), under the request when it is known.
           if (event.type === "turn/completed" && event.data.status === "interrupted" && event.scope.kind === "turn") {
             const asked = this.routes.destination(b.threadId, event.scope.turnId);
@@ -3531,6 +3606,8 @@ export class ChatBridge {
         });
         if (events.length < 100) await this.observeQuestions(b, pending, true);
         try { await this.observeFailures(b, t); } catch { /* Keep delivery alive when status is unavailable. */ }
+        if (bound && events.length < 100 && ["idle", "error"].includes(t.status) && !this.s.get("reply:separate-queue:" + b.threadId))
+          try { if (await settleOwed(this.owedDeps(b), b.threadId)) this.busyThreads.add(b.threadId); } catch { /* the next look tells */ }
         let delegated: string[] = [];
         const activeTurn = this.s.get<string>("reply:active-turn:" + b.threadId);
         const deliverActive = this.canDeliver(b, activeTurn);

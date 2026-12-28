@@ -226,6 +226,21 @@ export type Telegram = <T = any>(
   method: string,
   body: Record<string, unknown>,
 ) => Promise<T>;
+/**
+ * The topics of projects. Who leads a chat's topic is kept under the same beginning, and stays there: 0.9.117 reads it so.
+ */
+export const projectTopics = (store: Store) => store.list<Topic>("topic:").filter(({key, value}) => !!value?.key && key === "topic:" + value.key);
+/** Records an earlier version kept under the beginning of another list, which took them for its own. Moved at the start, once. */
+export function moveRecords(store: Store) {
+  store.atomic(() => {
+    for (const [from, to] of [["topic:retire:", "retired:topic:"], ["topic:retire-told:", "retired:told:"], ["queue:sent:", "waited:"]])
+      for (const {key, value} of store.list(from)) {
+        const next = to + key.slice(from.length);
+        if (store.get(next) === undefined) store.put(next, value);
+        store.del(key);
+      }
+  });
+}
 export async function ensureTopic(
   store: Store,
   tg: Telegram,

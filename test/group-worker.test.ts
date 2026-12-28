@@ -789,7 +789,7 @@ test("С137: the owner's answer to a question without a named request keeps the 
  const tick=()=>processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{sent.push([m,p]);return {message_id:20} as T},new AbortController().signal);
  await tick(); await tick(); await tick();
  assert.equal(turns,1,"one turn");
- assert.equal(authorOfTurn(store as never,"t","g"),answer ? by : undefined,who);
+ assert.equal(authorOfTurn(store as never,"t","g",{bot:5,owner:7}),answer ? by : undefined,who);
  const posts=sent.filter(([m])=>m==="sendMessage");
  assert.equal(posts.length,1); assert.match(posts[0][1].text,/Удалил/);
  assert.equal(posts[0][1].reply_parameters,undefined,"not tied to a message");
@@ -1166,7 +1166,7 @@ test("С112: a forward gives no cross-group or deletion authority; a typed comme
      assert.equal(turnStartedByMessage(store,"t","next-turn"),true);
    }
    const own=turnStartedByMessage(store,"t","turn");
-   const author=authorOfTurn(store,"t","turn",7);
+   const author=authorOfTurn(store,"t","turn",{bot:5,owner:7},7);
    assert.equal(own,comment);
    assert.equal(author,comment ? sender : undefined);
    const caller={kind:"group" as const,chat:-1001};

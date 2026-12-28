@@ -20,11 +20,11 @@ export function wire(z: typeof Zod) {
   const person = z.object({id, name: z.string().max(200).optional(), bot: z.literal(true).optional(), external: z.literal(true).optional()}).strict();
   /** What comes from another plugin is checked before anything is stored. */
   const channelEvent: Zod.ZodType<ChannelEvent> = z.discriminatedUnion("type", [
-    z.object({type: z.literal("message"), place, title: z.string().max(255).optional(), id, at: moment, from: person, text,
+    z.object({type: z.literal("message"), place, title: z.string().max(255).optional(), about: z.object({type: id, id, kind: z.string().max(40).optional()}).strict().optional(), id, at: moment, from: person, text,
       attachments: z.array(z.object({kind: z.enum(["file", "image", "voice", "video"]), ref: id, name: z.string().max(255).optional(),
         size: z.number().int().min(0).optional(), mime: z.string().max(200).optional(), seconds: z.number().min(0).optional()}).strict()).max(20).optional(),
       replyTo: z.object({id, from: id.optional(), text: text.optional()}).strict().optional(), forwardedFrom: z.string().max(200).optional(),
-      mentions: z.array(id).max(200).optional()}).strict(),
+      mentions: z.array(id).max(200).optional(), onlyQuoted: z.literal(true).optional()}).strict(),
     z.object({type: z.literal("edit"), place, id, at: moment, from: person, text}).strict(),
     z.object({type: z.literal("delete"), place, id}).strict(),
     z.object({type: z.literal("button"), place, id, messageId: id, from: person, data: z.string().max(200)}).strict(),

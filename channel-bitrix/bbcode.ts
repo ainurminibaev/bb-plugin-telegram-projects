@@ -24,6 +24,24 @@ export function toBb(html: string): string {
 }
 const entities = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&");
 
+/** The portal cuts a longer message without a word: what was quoted may have lost its end. */
+export const MESSAGE_MAX = 20_000;
+/**
+ * Without what the author only quotes or shows as code: a mention there calls nobody. All from where the first quote begins
+ * to where the last one ends is not counted, own words between two quotes neither: what is quoted is another's text and may
+ * hold any marks, so their pairs cannot be trusted. A line of dashes begins and ends a quote wherever it stands.
+ */
+export function ownWords(source: string) {
+  const text = source.replace(/\[BR\]|#BR#/gi, "\n"), cut = source.length >= MESSAGE_MAX;
+  const without = (from: number | undefined, to: number | undefined) => from === undefined ? [] : cut ? [[from, text.length]] : to !== undefined && to > from ? [[from, to]] : [];
+  const closing = [...text.matchAll(/\[\/(?:CODE|QUOTE)\]/gi)].at(-1), rules = [...text.matchAll(/-{50,}/g)], last = rules.at(-1);
+  const gone = [...without(text.match(/\[(?:CODE|QUOTE)[\]=\s]/i)?.index, closing && closing.index + closing[0].length),
+    ...without(rules[0]?.index, rules.length > 1 && last ? last.index + last[0].length : undefined),
+    ...[...text.matchAll(/^[ \t]*>>.*$/gm)].map(line => [line.index, line.index + line[0].length])].sort((a, b) => a[0] - b[0]);
+  let out = "", at = 0;
+  for (const [from, to] of gone) { if (from > at) out += text.slice(at, from) + " "; at = Math.max(at, to); }
+  return out + text.slice(at);
+}
 /** A message of the portal as words, with the accounts it mentions. «Everybody» is not a mention of the agent. */
 export function fromBb(text: string): {text: string; mentions: string[]} {
   const mentions: string[] = [];

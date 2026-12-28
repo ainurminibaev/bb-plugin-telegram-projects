@@ -1,7 +1,7 @@
 import {randomUUID} from "node:crypto";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {conversationOf,conversationOfThread,type Conversation} from "./archive-access";
-import {authorOfTurn,turnStartedByMessage} from "./delete-command";
+import {starterOfTurn,turnMixedKey,turnStartedByMessage} from "./delete-command";
 import {forumDefaults,forumName,forumOptOutKey,inheritedForumPolicy,rememberForumName} from "./forum-defaults";
 import {bindGroupTopic,validateGroupTopicBinding} from "./group-worker";
 import type {GroupTopicPolicy} from "./ingress";
@@ -46,7 +46,8 @@ export async function topicOwnerWord(store:Store,events:Events,threadId:string,o
     const {initiator,originPluginId,senderThreadId}=request.data;
     if (originPluginId==="telegram-projects") {
       const privateOwner=conversationOfThread(store,thread)?.kind==="owner" ? owner : undefined;
-      return turnStartedByMessage(store,thread,turn) && authorOfTurn(store,thread,turn,privateOwner)===owner;
+      const joined=store.get<number>(turnMixedKey(thread,turn));
+      return turnStartedByMessage(store,thread,turn) && starterOfTurn(store,thread,turn,privateOwner)===owner && (joined===undefined || joined===owner);
     }
     // A native bridge note injected into a BB turn is not an input from another person. Anything else with an
     // uncertain author (including a genuine Telegram message joining that turn) cannot borrow the initial authority.

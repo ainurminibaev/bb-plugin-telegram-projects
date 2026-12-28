@@ -20,8 +20,6 @@ export const english: Record<string, string> = {
   "Думаю над ответом…": "Thinking about the answer…",
   "Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз.":
     "The answer to this message was not sent because of a failure. Please write again.",
-  "Не уверен, что ответ дошёл, — проверьте, пожалуйста.":
-    "I am not sure the answer went through — please check.",
   "❓ Агентство: нужен ответ": "❓ Agency: answer needed",
   "Агентство · уведомление": "Agency · notice",
   "Уведомления Tasks будут приходить в тему своего проекта. Это проверка доставки, не настоящая задача.": "Tasks notifications will arrive in their project topic. This is a delivery check, not a real task.",

@@ -5,6 +5,7 @@ import {ReplyRoutes} from "./reply-routing";
 import {answerOfRequest,answerOfUpdate} from "./owner-ask";
 import {PROMISE_NOTE_MARKER} from "./promise-labels";
 import {peopleOfRepeat,turnUnknown} from "./repeat-people";
+import {hasAccess} from "./rights";
 
 /**
  * С80: deleting a message in the conversation's own chat. The bot's own message — always (within Telegram's term);
@@ -42,12 +43,15 @@ export function starterOfTurn(store:Store,threadId:string,turnId:string|undefine
   return (updateId!==undefined ? store.get<number>(turnAuthorKey(threadId,updateId)) : undefined) ?? ownerChatOwner;
 }
 
-export function authorOfTurn(store:Store,threadId:string,turnId:string|undefined,ownerChatOwner?:number) {
+export function authorOfTurn(store:Store,threadId:string,turnId:string|undefined,{bot,owner}:{bot:number;owner:number},ownerChatOwner?:number) {
   const author=starterOfTurn(store,threadId,turnId,ownerChatOwner);
   if (author===undefined || !turnId) return undefined;
   // Someone else's message joined this turn: the turn's rights are the least trusted of those in it (С112).
   const joined=store.get<number>(turnMixedKey(threadId,turnId));
-  return joined!==undefined && joined!==author ? joined : author;
+  if (joined===undefined) return author;
+  // Whoever joins never adds rights to a turn somebody without them began.
+  const trust=(id:number)=>id===owner ? 2 : hasAccess(store,bot,owner,id) ? 1 : 0;
+  return trust(joined)<=trust(author) ? joined : author;
 }
 export const turnParticipantsKey=(thread:string,turn:string)=>`group:turn-participants:${thread}:${turn}`;
 export function sendParticipants(store:Store,thread:string,turn:string|undefined,ownerChatOwner?:number) {

@@ -88,7 +88,8 @@ export async function automationStartingTurn(events: EventApi, threadId: string,
 
 export const agentScheduleRecord = z.object({
   id:z.string(), projectId:z.string(), createdByThreadId:z.string().nullable(), createdAt:z.number(),
-  execution:z.object({mode:z.literal("agent"), targetThreadId:z.string()}),
+  execution:z.object({mode:z.literal("agent"), targetThreadId:z.string()}), enabled:z.boolean().optional(),
+  trigger:z.object({triggerType:z.string(), runAt:z.number().optional().catch(undefined)}).optional().catch(undefined),
 });
 
 /**

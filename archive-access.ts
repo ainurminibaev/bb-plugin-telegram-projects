@@ -3,6 +3,7 @@ import type {Store} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import type {Archive,ArchiveQuery} from "./archive";
 import {normalize} from "./archive";
+import {currentGroup} from "./group-migration";
 import {isTopicPaused} from "./topic-lifecycle";
 import {accessList,groupOnModeration,groupSettings,hasAccess,installKind,ownerMemoryChoiceKey,saveGroupSettings,setAccess} from "./rights";
 
@@ -15,7 +16,7 @@ import {accessList,groupOnModeration,groupSettings,hasAccess,installKind,ownerMe
 // - A group with shared memory has only the owner in it: it reads like the owner's private chat.
 // - A person's private chat reads itself, the shared groups and the groups that person writes in.
 
-export type Conversation={kind:"owner"}|{kind:"group";chat:number;topic?:number}|{kind:"person";subject:number};
+export type Conversation={kind:"owner"}|{kind:"group";chat:number;topic?:number;/** С163: that topic has been deleted. */deleted?:true}|{kind:"person";subject:number};
 /** Employee guest DMs default to their own chat. The owner's cross-chat search is unchanged. */
 export function archiveSearchScope(query:ArchiveQuery, conversation:Conversation) {
   const named=query.chat?.trim();
@@ -147,13 +148,19 @@ export function conversationOfThread(store:Store,threadId:string):Conversation|u
   return policy.privateChat ? {kind:"person",subject:policy.chatId} : {kind:"group",chat:policy.chatId,topic:policy.topicId};
 }
 
+/** A thread of a deleted topic, and its subthreads, keep that topic's rights: never those of a thread above it. */
+function deletedTopicOf(store:Store,threadId:string):Conversation|undefined {
+  const m=/^group:deleted:(-\d+):(\d+)$/.exec(String(store.get("group:thread:"+threadId) ?? ""));
+  return m ? {kind:"group",chat:currentGroup(store,Number(m[1])),topic:Number(m[2]),deleted:true} : undefined;
+}
+
 export async function conversationOf(store:Store,threads:Pick<BbPluginApi["sdk"]["threads"],"get">,threadId:string,signal?:AbortSignal) {
   let current:string|undefined=threadId;
   // A subthread is never taken for an ordinary thread (which may write to the owner) just for being deep.
   for (const passed=new Set<string>();current;) {
     if (passed.has(current) || passed.size>=200) throw Error("thread_origin_unknown");
     passed.add(current);
-    const found=conversationOfThread(store,current);
+    const found=conversationOfThread(store,current) ?? deletedTopicOf(store,current);
     if (found) return found;
     const thread=await threads.get({threadId:current,signal}) as {parentThreadId?:string|null};
     current=thread.parentThreadId ?? undefined;

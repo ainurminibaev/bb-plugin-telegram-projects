@@ -11,6 +11,8 @@ export {NO_TOPIC} from "../place";
 export type Place = {chat: string; topic: string; direct?: true};
 /** An account of the channel. external — a guest from another organization; bot — a program, not a person. */
 export type Person = {id: string; name?: string; bot?: true; external?: true};
+/** What a chat was made for, when the channel says: type and id — its own words for it, kind — for people, «задача». */
+export type About = {type: string; id: string; kind?: string};
 export type Attachment = {kind: "file" | "image" | "voice" | "video"; ref: string; name?: string; size?: number; mime?: string; seconds?: number};
 
 /**
@@ -18,20 +20,28 @@ export type Attachment = {kind: "file" | "image" | "voice" | "video"; ref: strin
  * mentioned in the text (the agent's own id when it was called); a mention of everybody is not a mention of the agent.
  */
 export type ChannelEvent =
-  | {type: "message"; place: Place; title?: string; id: string; at: number; from: Person; text: string; attachments?: Attachment[];
-      replyTo?: {id: string; from?: string; text?: string}; forwardedFrom?: string; mentions?: string[]}
+  | {type: "message"; place: Place; title?: string; about?: About; id: string; at: number; from: Person; text: string; attachments?: Attachment[];
+      replyTo?: {id: string; from?: string; text?: string}; forwardedFrom?: string; mentions?: string[];
+      /** The agent is mentioned, but not in the author's own words: such a mention opens no chat. */ onlyQuoted?: true}
   | {type: "edit"; place: Place; id: string; at: number; from: Person; text: string}
   | {type: "delete"; place: Place; id: string}
   | {type: "button"; place: Place; id: string; messageId: string; from: Person; data: string}
   /** Someone — the agent itself too — was added to the chat or left it. by — who did it, when the channel tells. */
   | {type: "member"; place: Place; title?: string; id: string; at: number; person: Person; joined: boolean; by?: Person}
-  /** Someone who is not served wrote to the agent's private chat; given only while `strangers` is on, and never with the words. */
+  /**
+   * Someone who is not served wrote to the agent's private chat (only while `strangers` is on) or mentioned the agent in a
+   * chat that is not open (only while `mention` is on). Never with the words.
+   */
   | {type: "stranger"; place: Place; id: string; at: number; from: Person};
 
 /**
  * How an adapter keeps in touch. Times are milliseconds. It calls the bridge's channelConnect at its start and every
  * minute: the answer is what is open now — events of other places are dropped by the adapter unread — and a bridge that
- * was restarted knows the channel again. An event is confirmed to the messenger only after channelEvents took it;
+ * was restarted knows the channel again. With `mention` in the answer a chat that is not open is opened by a mention of the
+ * agent from the owner or one of `people`: the adapter gives that message whole and whatever comes there after it; whether
+ * the chat is open the bridge decides. `opened` are the chats opened so far; the
+ * adapter serves those of them it has seen opened by the same account of the same portal. Everything else is still dropped
+ * unread. An event is confirmed to the messenger only after channelEvents took it;
  * «channel_not_connected» means: connect and give the same events again. A repeated event does no harm.
  */
 
@@ -83,5 +93,10 @@ export interface Channel {
   fetch(o: {ref: string; name: string; dir: string; maxBytes: number}): Promise<{path: string; size: number} | {refused: "too_large" | "missing"}>;
   /** Whether this account is in the chat now. */
   member(o: {place: Place; person: string}): Promise<boolean>;
+  /** Everybody in the chat, whole or not at all: throws when it could not be learnt. gone — the agent is not in it any more. */
+  people(o: {place: Place}): Promise<{people: Person[]} | {gone: true}>;
+  /** What was said in the chat before, oldest first: the last `limit` messages, or those before the one named. */
+  history(o: {place: Place; before?: string; limit: number}): Promise<{messages: Said[]} | {refused: "missing" | "unsupported"}>;
 }
-export const channelCalls = ["self", "send", "edit", "remove", "react", "working", "fetch", "member"] as const;
+export type Said = {id: string; at: number; from: Person; text: string; files?: string[]};
+export const channelCalls = ["self", "send", "edit", "remove", "react", "working", "fetch", "member", "people", "history"] as const;

@@ -2,7 +2,7 @@
 import {writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {serveChannel} from "../channels/remote";
-import {NO_TOPIC, type Capabilities, type Channel, type ChannelEvent, type Person, type Place, type Receipt} from "../channels/channel";
+import {NO_TOPIC, type Capabilities, type Channel, type ChannelEvent, type Person, type Place, type Receipt, type Said} from "../channels/channel";
 
 export const PLAIN: Capabilities = {buttons: false, edit: true, remove: true, reactions: false, cleanRemove: false,
   numericIds: true, maxTextLength: 2000, maxFileBytes: 1000};
@@ -34,6 +34,10 @@ export class TrainingChannel implements Channel {
     const path = join(o.dir, "file"); writeFileSync(path, text);
     return {path, size: text.length};
   };
+  /** Who is in a chat besides the agent; not named — the messenger does not answer. */
+  crowd = new Map<string, Person[] | "gone">(); past = new Map<string, Said[]>();
+  people: Channel["people"] = async o => { const all = this.crowd.get(o.place.chat); if (!all) throw Error("no answer"); return all === "gone" ? {gone: true} : {people: [this.me, ...all]}; };
+  history: Channel["history"] = async o => ({messages: (this.past.get(o.place.chat) ?? []).filter(m => !o.before || Number(m.id) < Number(o.before)).slice(-o.limit)});
   member: Channel["member"] = async o => (this.members.get(o.place.chat) ?? []).includes(o.person);
   /** What the adapter's plugin registers as `channelCall`. JSON both ways, as between two plugins. */
   serve = async (request: unknown) => JSON.parse(JSON.stringify(await serveChannel(this)(JSON.parse(JSON.stringify(request)))));

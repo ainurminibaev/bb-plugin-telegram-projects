@@ -219,7 +219,10 @@ export class ReplyRoutes {
     const requestId = this.store.get<string>("reply:busy-answer:" + label);
     if (!requestId) return;
     const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId));
-    if (!turn?.requestIds.includes(requestId)) return;
+    const carriedBy = this.store.get<string>(this.carriedKey(threadId, requestId));
+    if (!turn?.requestIds.some(id => id === requestId || (carriedBy && this.repeatOf(threadId, id) === carriedBy) ||
+      // Its turn broke, and this one is the repeat: the label the agent was given stays good.
+      (!!this.repeatOf(threadId, id) && this.workOf(threadId, id) === this.workOf(threadId, requestId)))) return;
     const route = this.routeOf(threadId, requestId);
     return route?.kind === "telegram" && !this.cancelled(route) ? route : undefined;
   }
@@ -376,6 +379,7 @@ export class ReplyRoutes {
       });
   }
   retryBelongsToTurn(threadId: string, turnId: string, originalRequestId: string) {
+    if (this.requestIds(threadId, turnId).includes(originalRequestId)) return true;
     return this.sameTask(this.destination(threadId, turnId),
       this.store.get<ReplyRoute>(this.requestKey(threadId, originalRequestId)));
   }
@@ -502,11 +506,39 @@ export class ReplyRoutes {
   private repeatKey(threadId: string, requestId: string) {
     return "reply:repeat-of:" + JSON.stringify([threadId, requestId]);
   }
+  /** The first request of the chain BB repeats with this one; undefined — it repeats nothing. */
+  repeatOf(threadId: string, requestId: string) { return this.store.get<string>(this.repeatKey(threadId, requestId)); }
+  private joinedKey(threadId: string, requestId: string) {
+    return "reply:joined-to:" + JSON.stringify([threadId, requestId]);
+  }
+  private takenKey(threadId: string, requestId: string) {
+    return "reply:taken-into:" + JSON.stringify([threadId, requestId]);
+  }
+  /** This request joined the turn that one began. */
+  joined(threadId: string, requestId: string, start: string) { this.store.put(this.joinedKey(threadId, requestId), start); }
+  /** The request that began the turn this one joined; itself when it began its own. */
+  startOf(threadId: string, requestId: string) { return this.store.get<string>(this.joinedKey(threadId, requestId)) ?? requestId; }
+  /** The request that began the work this one belongs to, through every turn that broke and was repeated. */
+  private workOf(threadId: string, requestId: string) {
+    let id = this.startOf(threadId, requestId);
+    for (let i = 0, of; i < 50 && (of = this.repeatOf(threadId, id)); i++) id = this.startOf(threadId, of);
+    return id;
+  }
+  private carriedKey(threadId: string, requestId: string) {
+    return "reply:carried-by:" + JSON.stringify([threadId, requestId]);
+  }
+  /** This message had joined a turn that failed: the turns that repeat it carry the message, its answer label too. */
+  carry(threadId: string, requestId: string, original: string) { this.store.put(this.carriedKey(threadId, requestId), original); }
+  /** The request BB made of this submission; undefined — BB has not begun it. */
+  requestOf(token: string) { return this.store.get<{requestId?: string}>("reply:ingress:" + token)?.requestId; }
   retry(threadId: string, requestId: string, originalRequestId: string) {
-    const original = this.store.get<ReplyRoute>(this.requestKey(threadId, originalRequestId));
+    // BB names the last request asked of the thread, also one that only joined the broken turn: the repeat goes on with
+    // that turn, and its answer goes where the turn's own would have gone.
+    const start = this.startOf(threadId, originalRequestId), from = this.routeOf(threadId, start) ? start : originalRequestId;
+    const original = this.store.get<ReplyRoute>(this.requestKey(threadId, from));
     if (!original) return false;
     this.record(threadId, requestId, original);
-    const parent = this.store.get<string>("reply:request-parent:" + this.requestKey(threadId,originalRequestId));
+    const parent = this.store.get<string>("reply:request-parent:" + this.requestKey(threadId,from));
     if (parent) this.store.put("reply:request-parent:" + this.requestKey(threadId,requestId),parent);
     return true;
   }
@@ -523,10 +555,17 @@ export class ReplyRoutes {
     const key = this.turnKey(threadId, turnId);
     const turn = this.store.get<TurnRoutes>(key) ?? {requestIds: [], ambiguous: false};
     if (!turn.requestIds.includes(requestId)) turn.requestIds.push(requestId);
+    if (turn.requestIds[0] !== requestId) this.joined(threadId, requestId, turn.requestIds[0]);
     const accepted=this.routeOf(threadId,requestId);
     if (accepted?.kind==="telegram" && accepted.forwardedOnly) this.markForwardedTurn(threadId,turnId);
     // Before the turn is known by its request: whoever finds the turn finds everyone in it.
     const original=this.store.get<string>(this.repeatKey(threadId,requestId));
+    // The repeat carries the whole broken turn, and with it the mark of forwarded words, whichever request BB named: its
+    // address is the first one's, and a notice that joined last has none.
+    const broken=original ? this.store.get<string>(this.takenKey(threadId,original)) : undefined;
+    if (broken && this.hasForwardedInput(threadId,broken)) this.markForwardedTurn(threadId,turnId);
+    // The only request of a turn that repeats nothing says it with its own address.
+    if (original || turn.requestIds[0] !== requestId) this.store.put(this.takenKey(threadId,requestId),turnId);
     if (original && joinRepeat(this.store,threadId,turnId,original,accepted?.kind==="telegram" && "updateId" in accepted ?
       this.store.get<number>(turnAuthorKey(threadId,Number(accepted.updateId))) : undefined)?.forwarded) this.markForwardedTurn(threadId,turnId);
     const owners = this.owningRequests(threadId, turn);

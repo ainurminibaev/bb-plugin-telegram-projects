@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {acceptGroupUpdate} from "../ingress";
-import {processGroupInputs,RESEND_LOST_NOTE} from "../group-worker";
+import {processGroupInputs,UNANSWERED_NOTE} from "../group-worker";
 import {busyAnswerText,splitBusyAnswers} from "../reply-routing";
 import {extractPromiseAnswer,extractPromiseAnswers,promiseLabelKey,promiseWatchKey,recordPromiseLabel} from "../promise-labels";
 import {deliverScheduledResults} from "../group-schedule";
@@ -112,8 +112,8 @@ test("5.1.4 group: a block and NO_REPLY — only B's answer goes, A stays silent
 test("5.1.5 group: an unclosed block — the whole text without markers goes once to A, nothing is lost",async()=>{
   const {sent,submissions}=await groupTurn(([L])=>`[telegram-answer:${L}]\nответ B\n\nответ A`);
   assert.deepEqual(sent,[[10,"ответ B\n\nответ A"]]);
-  assert.equal(resent(submissions).length,1,"B, whose block was not found, goes again — with the lost-answer note");
-  assert.ok(resent(submissions)[0].input.some((b:any)=>b.text===RESEND_LOST_NOTE));
+  assert.equal(resent(submissions).length,1,"B, whose block was not found, goes again: only the agent knows whether the text above answers it");
+  assert.ok(resent(submissions)[0].input.some((b:any)=>b.text===UNANSWERED_NOTE));
 });
 
 test("5.1.6 group regression: a message of the block only, and a turn without any text for A, stay as in 0.9.92",async()=>{
@@ -124,14 +124,14 @@ test("5.1.6 group regression: a message of the block only, and a turn without an
   assert.deepEqual(nothing.sent,[],"the agent wrote nothing: NO_REPLY");
 });
 
-test("5.1.7 group: a message sent again because its labelled answer was not found says the earlier answer did not arrive",async()=>{
+test("5.1.7 group: a message sent again because its labelled answer was not found says what did not arrive",async()=>{
   const {sent,submissions}=await groupTurn(()=>"ответ A");
   assert.deepEqual(sent,[[10,"ответ A"]]);
   const again=resent(submissions);
   assert.equal(again.length,1);
   assert.match(again[0].input[0].text,/Что спросить, если непонятно\?/);
-  assert.ok(again[0].input.some((b:any)=>b.visibility==="agent-only" && b.text===RESEND_LOST_NOTE));
-  assert.ok(!submissions[0].input.some((b:any)=>b.text===RESEND_LOST_NOTE),"a first submission has no such note");
+  assert.ok(again[0].input.some((b:any)=>b.visibility==="agent-only" && b.text===UNANSWERED_NOTE));
+  assert.ok(!submissions[0].input.some((b:any)=>b.text===UNANSWERED_NOTE),"a first submission has no such note");
 });
 
 // A scheduled run answers a promised message in a block and posts its own result in the same message.

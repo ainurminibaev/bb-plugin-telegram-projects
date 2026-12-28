@@ -12,6 +12,8 @@ import {plainFromHtml} from "../outbound-message";
 import {sentMessages} from "../adapters";
 import {splitHtml} from "./html";
 import {channelThreadKey, inChannel, type ChannelScope} from "./scope";
+import {dataAccessSettings, groupSettings, ownerMemoryChoiceKey, saveGroupSettings, type DataAccess} from "../rights";
+import {aboutKey, BY_PEOPLE, byPeopleKey, dataByPeople, plainTitle, sinceKey, sinceOf, type ChatAbout, type Since} from "./about";
 import {NO_TOPIC, type Button, type Channel, type ChannelEvent, type OutgoingFile, type OutgoingText, type Person, type Place, type Receipt, type Refusal} from "./channel";
 
 /**
@@ -77,6 +79,12 @@ export type PortOptions = {
   channel: Channel; base: Store; self: Person; owner?: string;
   /** Which places are served at all. Asked before anything of an event is stored. */
   open: (place: Place, from?: Person) => boolean;
+  /** Chats are opened by a mention of the agent; whether this person's does. */
+  opens?: (person: string) => boolean;
+  /** How long the messenger may take to say who is in a chat. */
+  peopleMs?: number;
+  /** Which data the agent brings into a group with people of other organizations; for `opens` only. */
+  outsiders?: DataAccess;
   /** The channel's accounts of people who have access to the agent at this moment. */
   people?: () => {id: string; name: string}[];
   /** A directory only this process writes to: files on their way to the channel and from it. */
@@ -162,12 +170,16 @@ export class ChannelPort implements ChannelScope {
     const from = "from" in event ? event.from : undefined;
     // An author without a card comes without a name: whose guest that is, is not known.
     if (from?.name && this.guest(from.id) !== !!from.external) from.external ? this.store.put("guest:" + from.id, true) : this.store.del("guest:" + from.id);
-    if (!this.o.open(event.place, from) || from?.id === this.o.self.id) return undefined;
+    if (from?.id === this.o.self.id) return undefined;
+    if (!this.o.open(event.place, from) && !this.openedBy(event)) return undefined;
+    if (this.o.opens && !event.place.direct && !this.sinceNow(event)) return undefined;
     const {chat, topic} = this.address(event.place);
-    const where = {id: chat, type: event.place.direct ? "private" : "supergroup", ...("title" in event && event.title && {title: event.title})};
+    const said = "title" in event ? event.title : undefined, title = said && this.o.opens ? plainTitle(said) : said;
+    const where = {id: chat, type: event.place.direct ? "private" : "supergroup", ...(title && {title})};
     const thread = topic ? {is_topic_message: true, message_thread_id: topic} : {};
     const who = (p: Person) => ({id: this.number("person", p.id), is_bot: p.bot === true, first_name: p.name ?? "участник"});
     const next = () => { const n = (this.store.get<number>("update-last") ?? 0) + 1; this.store.put("update-last", n); return n; };
+    if (this.o.opens && !event.place.direct && (event.type === "member" ? event.joined && event.person.external : from?.external)) this.seenOutsider(chat);
     if (event.type === "member" || event.type === "stranger") return undefined;   // the common intake has nothing of them
     if (event.type === "delete") { this.once(`message:${chat}:${this.number("message", event.id)}`); this.forget(chat, topic, this.number("message", event.id)); return undefined; }
     if (event.type === "button") return this.once(`button:${event.id}`) ? this.press(next(), event.id, who(event.from), where, thread, this.number("message", event.messageId), event.data) : undefined;
@@ -187,6 +199,86 @@ export class ChannelPort implements ChannelScope {
       ...(reply && {reply_to_message: reply}),
       ...(event.forwardedFrom !== undefined && {forward_origin: {type: "hidden_user", sender_user_name: event.forwardedFrom || "неизвестный", date: message.date}})}};
   }
+  /** The mark of this account's coming into a chat; another account's says nothing of ours. */
+  private since(chat: string) { const since = this.store.get<Since>(sinceKey(chat)); return since?.self === this.o.self.id ? since : undefined; }
+  /** Whether a mention has opened this chat: while the setting lets mentions do it, and the one who did it may do it now. */
+  opened(chat: string) { const by = this.since(chat)?.by; return by !== undefined && !!this.o.opens?.(by); }
+  /** All of them, for the adapter; undefined — mentions open nothing here. */
+  openedChats() {
+    return this.o.opens && this.store.list<Since>(sinceKey("")).map(r => r.key.slice(sinceKey("").length)).filter(chat => this.opened(chat));
+  }
+  /** A mention of the agent in the person's own words, from an account the channel is sure of. */
+  private openedBy(event: ChannelEvent) {
+    if (!this.o.opens || event.type !== "message" || event.place.direct || event.forwardedFrom !== undefined || event.onlyQuoted) return false;
+    const {from} = event;
+    if (!event.mentions?.includes(this.o.self.id) || !from.name || from.external || from.bot || !this.o.opens(from.id)) return false;
+    this.store.put(sinceKey(event.place.chat), {at: event.at, id: event.id, self: this.o.self.id, by: from.id} satisfies Since);
+    return true;
+  }
+  /** Notes what the chat is about and from where on it is served; false — the event is of what was said before that. */
+  private sinceNow(event: ChannelEvent) {
+    const {chat} = event.place, since = this.since(chat);
+    if (since && "at" in event && event.at < since.at) return false;
+    if (event.type !== "message") return true;
+    if (!since) this.store.put(sinceKey(chat), {at: event.at, id: event.id, self: this.o.self.id} satisfies Since);
+    const number = this.address(event.place).chat, key = aboutKey(number);
+    if (!this.store.get(sinceOf(number))) this.store.put(sinceOf(number), true);
+    const now: ChatAbout | undefined = event.about && {...event.about, ...(event.title && {title: event.title})};
+    if (now && JSON.stringify(this.store.get(key)) !== JSON.stringify(now)) this.store.put(key, now);
+    return true;
+  }
+  /** How often an outsider was seen in a group while the bridge runs: a list of its people asked for before that is old. */
+  private outsidersSeen = new Map<number, number>();
+  private seenOutsider(chat: number) {
+    this.outsidersSeen.set(chat, (this.outsidersSeen.get(chat) ?? 0) + 1);
+    this.byPeople(chat, this.o.outsiders ?? "chat");
+  }
+  /** Who is in the group; undefined — the messenger has not said it in time. */
+  async peopleOf(place: Place) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([this.o.channel.people({place}), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), this.o.peopleMs ?? 30_000); })]); }
+    catch { return undefined; } finally { clearTimeout(timer); }
+  }
+  /**
+   * Looks who is in the group now and sets by it which data the agent brings there. Not learnt — as with outsiders.
+   * False: the agent is not there any more. still — whether this port serves the channel yet: a replaced one writes nothing
+   * and answers nothing.
+   */
+  async lookAtPeople(chat: number, still: () => boolean = () => true): Promise<boolean | undefined> {
+    const before = this.outsidersSeen.get(chat), outsiders = this.o.outsiders ?? "chat";
+    const found = await this.peopleOf(this.placeOf(chat));
+    if (!still()) return undefined;
+    if (found && "gone" in found) {
+      if (this.opened(this.placeOf(chat).chat)) this.leave(chat);
+      this.byPeople(chat, outsiders);
+      return !this.closed(chat);
+    }
+    this.byPeople(chat, !found || found.people.some(p => p.external) || this.outsidersSeen.get(chat) !== before ? outsiders : "internal");
+    return true;
+  }
+  /** The agent is not in this chat any more: only a new mention opens it again. */
+  leave(chat: number) { this.store.del(sinceKey(this.placeOf(chat).chat)); }
+  /**
+   * Which data the agent brings into this group, by who is in it; what a person has chosen stays. The memory is the chat's
+   * own unless the owner has said otherwise: here nobody has decided that the owner's conversations may be read in it.
+   */
+  byPeople(chat: number, data: DataAccess) {
+    const now = groupSettings(this.store, this.bot, chat);
+    if (now?.dataAsBefore || now?.data && !dataByPeople(this.store, this.bot, chat) || now?.data === data) return;
+    this.store.atomic(() => {
+      this.store.put(byPeopleKey(chat), data);
+      saveGroupSettings(this.store, this.bot, chat, {...dataAccessSettings(data), memory: data === "internal" && this.store.get(ownerMemoryChoiceKey(this.bot, chat)) === "shared" ? "shared" : "separate"}, BY_PEOPLE);
+    });
+  }
+  /** What was said in a group before the agent was called there, or before the message named. Read from the channel, never kept. */
+  async earlier(chat: number, o: {before?: string; limit: number}) {
+    if (this.closed(chat)) throw Error("channel_chat_closed: этот чат закрыт в настройках моста");
+    const place = this.placeOf(chat), before = o.before ?? this.since(place.chat)?.id;
+    if (!before) throw Error("earlier_from_unknown: назови, до какого сообщения читать: --before НОМЕР");
+    return await this.o.channel.history({place, before, limit: o.limit});
+  }
+  /** The channel's own account of a person the common part knows by a number. */
+  account(person: number) { return this.id("person", person); }
   private once(key: string) {
     if (this.store.get("seen:" + key)) return false;
     this.store.put("seen:" + key, Date.now());

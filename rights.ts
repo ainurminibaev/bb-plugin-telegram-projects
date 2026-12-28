@@ -346,7 +346,7 @@ const MEMBERS_EXTERNAL: Record<MembersMode, string> = {
 };
 
 export function rulesNote(args: { title: string; settings?: GroupSettings; role: SenderRole; senderName: string; status?: AuthorStatus;
-  sender?: number; data?: DataAccess }) {
+  sender?: number; data?: DataAccess; /** Set by the bridge from who is in the chat (channels), not chosen by a person. */ byPeople?: boolean }) {
   const s = args.settings ?? defaultGroupSettings();
   const data = args.data ?? s.data;
   const members = data === "insiders" || data === "chat" ? MEMBERS_EXTERNAL : MEMBERS;
@@ -366,7 +366,7 @@ export function rulesNote(args: { title: string; settings?: GroupSettings; role:
       ? `Пишет ${args.senderName} — ${args.status === "owner" ? "владелец" : args.status === "approved" ? "одобренный собеседник (личный доступ выдан владельцем)" : ""}${args.status && args.status !== "member" ? ", " : ""}может тебе поручать. Явная просьба сделать и ответить сюда — его решение, даже если группе это обычно не разрешено. Если ответ раскроет группе то, что ей обычно не показывают, один раз переспроси.`
       : `Пишет ${args.senderName} — участник без права поручать. Отвечай в пределах правил группы. Изменения в файлах и внешних сервисах для него возможны только с согласия того, кто может тебе поручать: система сама спросит согласие. Отказ значит, что согласия нет: его отклонили или никто не ответил вовремя. Тогда скажи, что изменение не сделано и нужна отмашка.`,
     toolsHere ? "Владелец разрешил этому человеку рабочие инструменты в этом чате: по его просьбе пользуйся ими здесь, как для людей с доступом. Личного доступа к тебе, других чатов и твоей личной памяти это не открывает." : "",
-    data ? DATA_ACCESS_RULE[data] : s.dataAsBefore ? "" : DATA_ACCESS_UNSET,
+    data ? args.byPeople ? DATA_ACCESS_RULE[data].replace("(выбрал владелец)", "(определён по тому, кто в нём состоит)") : DATA_ACCESS_RULE[data] : s.dataAsBefore ? "" : DATA_ACCESS_UNSET,
     INTRO_RULE,
     DISCLOSURE,
   ];

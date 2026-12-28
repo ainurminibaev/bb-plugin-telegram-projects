@@ -1,7 +1,7 @@
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
 import type {Store} from "./model";
-import {conversationOfThread} from "./archive-access";
+import {conversationOfThread, type Conversation} from "./archive-access";
 import {channelThreadKey} from "./channels/scope";
 import {threadMissing} from "./archived-thread";
 import {answerOfRequest} from "./owner-ask";
@@ -22,12 +22,17 @@ import {recordRepeat,type RepeatPeople} from "./repeat-people";
 type Threads = Pick<BbPluginApi["sdk"]["threads"], "events" | "get">;
 type Events = Threads["events"];
 type Row = Awaited<ReturnType<Events["list"]>>[number];
-type Turn = {id: string; at: number; afterSeq?: number; /** Set once the turn is over. */ beforeSeq?: number; endedAt?: number};
-type Request = TurnRequest & {senderThreadId?: string | null; senderUserId?: string | null; initiator?: string; source?: string;
+type Asked = {seq: number; at: number; data: Request};
+type Turn = {id: string; at: number; afterSeq?: number; /** Set once the turn is over. */ beforeSeq?: number; endedAt?: number;
+  /** What it was asked, when BB's history has already been read that far. */ requests?: Asked[]};
+/** What has been read of a thread's history, newest first. */
+type History = {rows: Row[]; whole: boolean; before?: number};
+export type Request = TurnRequest & {senderThreadId?: string | null; senderUserId?: string | null; initiator?: string; source?: string;
   systemMessageKind?: string | null; systemMessageSubject?: {threadId?: string; outcomes?: {threadId: string}[]} | null;
   automationId?: unknown; metadata?: {automationId?: unknown}};
 
-export type AskersDeps = {store: Store; bot: number; owner: number; threads: Threads; signal?: AbortSignal};
+export type AskersDeps = {store: Store; bot: number; owner: number; threads: Threads; signal?: AbortSignal;
+  /** One check reads the turns a repeat goes on with once. */ history?: Map<string, History>};
 export type Askers = {
   people: Set<number>;
   /** Schedules whose rights the turn uses: who set each one, or undefined when that is not recorded. */
@@ -40,7 +45,7 @@ const MAX_TURNS = 24, PAGE = "100";
 
 type Input = readonly {type?: string; text?: string}[];
 type Waited = {sender: string; at: number; text: string; left?: number};
-const waitedKey = (thread: string, row = "") => `queue:sent:${JSON.stringify([thread]).slice(0, -1)}:${row}`;
+const waitedKey = (thread: string, row = "") => `waited:${JSON.stringify([thread]).slice(0, -1)}:${row}`;
 const textOf = (input?: Input) => (input ?? []).map(one => one.text ?? "").join("\n").trim();
 const KEPT_MS = 7 * 86_400_000;
 
@@ -70,7 +75,7 @@ async function waitedSince(store: Store, thread: string, sender: string, at: num
 }
 
 /** The turn running in a thread at this moment, or the last one before it. */
-async function turnAt({threads, signal}: AskersDeps, threadId: string, at = Infinity): Promise<Turn | undefined> {
+export async function turnAt({threads, signal}: AskersDeps, threadId: string, at = Infinity): Promise<Turn | undefined> {
   let before: number | undefined, newer: Row | undefined, found: Turn | undefined;
   for (let page = 0; page < 10; page++) {
     const rows: Row[] = await threads.events.list({threadId, order: "desc", limit: PAGE, types: ["turn/started", "turn/completed"], signal,
@@ -88,7 +93,8 @@ async function turnAt({threads, signal}: AskersDeps, threadId: string, at = Infi
 }
 
 /** The requests accepted into a turn, with their time. Empty: it went on by itself. Undefined: BB cannot tell all of them. */
-async function requestsOf({threads, signal}: AskersDeps, threadId: string, turn: Turn) {
+export async function requestsOf({threads, signal}: AskersDeps, threadId: string, turn: Turn): Promise<Asked[] | undefined> {
+  if (turn.requests) return turn.requests;
   const ids = new Set<string>();
   let after = turn.afterSeq, last = 0;
   for (let page = 0; ; page++) {
@@ -115,7 +121,7 @@ async function requestsOf({threads, signal}: AskersDeps, threadId: string, turn:
 }
 
 async function requestsById({threads, signal}: Pick<AskersDeps, "threads" | "signal">, threadId: string, ids: Set<string>, before: number) {
-  const found = new Map<string, {seq: number; at: number; data: Request}>();
+  const found = new Map<string, Asked>();
   for (let page = 0; page < 6 && found.size < ids.size; page++) {
     const rows = await threads.events.list({threadId, order: "desc", limit: PAGE, beforeSeq: String(before), types: ["client/turn/requested"], signal});
     for (const row of rows) if (row.type === "client/turn/requested" && ids.has(row.data.requestId))
@@ -131,45 +137,68 @@ async function requestsById({threads, signal}: Pick<AskersDeps, "threads" | "sig
  * repeat of it, and every turn cut off in a row up to the last one that ended well (one a person stopped is cut off too).
  * `request`: the repeated request itself, when no turn has taken it. Undefined: BB's history does not tell all of them.
  */
-async function repeatedTurns({threads, signal}: AskersDeps, threadId: string, original: string, before?: number):
-  Promise<{turns: Turn[]; request?: {seq: number; at: number; data: Request}} | undefined> {
-  const rows: Row[] = [];
-  for (let page = 0; page < 10; page++) {
-    const part: Row[] = await threads.events.list({threadId, order: "desc", limit: PAGE, signal,
-      types: ["turn/started", "turn/completed", "turn/input/accepted", "client/turn/requested"], ...(before !== undefined && {beforeSeq: String(before)})});
-    rows.push(...part);
-    const whole = part.length < Number(PAGE), found = readRepeated(rows, original, whole);
-    if (found || whole) return found;
-    before = part.at(-1)!.seq;
-  }
-  return undefined;
+export const repeatedTurns = (deps: AskersDeps, threadId: string, original: string, before?: number) =>
+  inHistory(deps, threadId, before, (rows, whole) => readRepeated(rows, original, whole));
+
+/** The turn before this one: the work goes on from it when the agent went on by itself, after its own background command. */
+export async function turnBefore(deps: AskersDeps, threadId: string, turn: Turn): Promise<Turn | undefined> {
+  if (turn.afterSeq === undefined) return undefined;
+  const found = await inHistory(deps, threadId, turn.afterSeq + 1, (rows, whole) => turnsIn(rows, whole)[0]);
+  return found?.beforeSeq === undefined ? turnAt(deps, threadId, turn.at - 1) : found;
 }
 
-function readRepeated(rows: Row[], original: string, whole: boolean) {
-  const same = new Set([original]), took = new Set<string>(), edges: Row[] = [], turns: Turn[] = [];
-  let request: {seq: number; at: number; data: Request} | undefined;
+/** Looks through a thread's history, newest first, reading on until `pick` finds its answer. One check reads each page once. */
+async function inHistory<T>({threads, signal, history}: AskersDeps, threadId: string, before: number | undefined,
+  pick: (rows: Row[], whole: boolean) => T | undefined): Promise<T | undefined> {
+  const known = history?.get(threadId);
+  const read: History = known && (known.before === undefined || before !== undefined && before <= known.before) ? known : {rows: [], whole: false, before};
+  history?.set(threadId, read);
+  for (;;) {
+    const found = pick(before === undefined ? read.rows : read.rows.filter(row => row.seq < before), read.whole);
+    if (found || read.whole || read.rows.length >= 10 * Number(PAGE)) return found;
+    const from = read.rows.at(-1)?.seq ?? read.before;
+    const part: Row[] = await threads.events.list({threadId, order: "desc", limit: PAGE, signal,
+      types: ["turn/started", "turn/completed", "turn/input/accepted", "client/turn/requested"], ...(from !== undefined && {beforeSeq: String(from)})});
+    read.rows.push(...part);
+    read.whole = part.length < Number(PAGE);
+  }
+}
+
+/** The turns these rows show from beginning to end, newest first; what each was asked — when that is among the rows too. */
+function turnsIn(rows: Row[], whole: boolean): (Turn & {cutOff: boolean})[] {
+  const asked = new Map<string, Asked>(), inputs = new Map<string, Set<string | null | undefined>>(), edges: Row[] = [];
+  for (const row of rows) if (row.type === "client/turn/requested") asked.set(row.data.requestId, {seq: row.seq, at: row.createdAt, data: row.data as unknown as Request});
+    else if (row.type === "turn/started" || row.type === "turn/completed") edges.push(row);
+    else if (row.type === "turn/input/accepted" && row.scope.kind === "turn")
+      inputs.set(row.scope.turnId, (inputs.get(row.scope.turnId) ?? new Set()).add(row.data.clientRequestId));
+  return edges.flatMap((row, i) => {
+    const newer = edges[i - 1], older = edges[i + 1];
+    if (row.type !== "turn/started" || row.scope.kind !== "turn" || !older && !whole) return [];
+    const id = row.scope.turnId, requests = newer && [...inputs.get(id) ?? []].map(one => asked.get(one!));
+    return [{id, at: row.createdAt, ...(requests?.every(one => one !== undefined) && {requests: requests as Asked[]}), ...(older && {afterSeq: older.seq}),
+      ...(newer && {beforeSeq: newer.seq, endedAt: newer.createdAt}), cutOff: !!newer && !(newer.type === "turn/completed" && newer.data.status === "completed")}];
+  });
+}
+
+function readRepeated(rows: Row[], original: string, whole: boolean): {turns: Turn[]; request?: Asked} | undefined {
+  const same = new Set([original]), took = new Set<string>(), turns: Turn[] = [];
+  let request: Asked | undefined, taken = false, inRow = true;
   for (const row of rows) if (row.type === "client/turn/requested") {
     const data = row.data as unknown as Request;
     if (data.requestId === original) request = {seq: row.seq, at: row.createdAt, data};
     else if (data.retryOfRequestId === original) same.add(data.requestId);
-  } else if (row.type === "turn/started" || row.type === "turn/completed") edges.push(row);
+  }
   if (!request) return undefined;
-  let taken = false;
   for (const row of rows) if (row.type === "turn/input/accepted" && row.scope.kind === "turn" && same.has(row.data.clientRequestId)) {
     took.add(row.scope.turnId);
     taken ||= row.data.clientRequestId === original;
   }
-  let cutOff = true;
-  for (const [i, row] of edges.entries()) {
-    if (row.type !== "turn/started" || row.scope.kind !== "turn") continue;
-    const id = row.scope.turnId, newer = edges[i - 1], older = edges[i + 1];
-    if (newer?.type === "turn/completed" && newer.data.status === "completed") cutOff = false;
+  for (const {cutOff, ...turn} of turnsIn(rows, whole)) {
     // The turn still running is not cut off: a repeat that joins it is judged with it anyway.
-    if (!took.delete(id) && !(cutOff && newer)) continue;
-    if (!older && !whole) return undefined;
-    turns.push({id, at: row.createdAt, ...(older && {afterSeq: older.seq}), ...(newer && {beforeSeq: newer.seq, endedAt: newer.createdAt})});
+    if (turn.beforeSeq !== undefined && !cutOff) inRow = false;
+    if (took.delete(turn.id) || inRow && cutOff) turns.push(turn);
   }
-  return took.size || cutOff && !whole ? undefined : {turns, ...(!taken && {request})};
+  return took.size || inRow && !whole ? undefined : {turns, ...(!taken && {request})};
 }
 
 const childrenOf = ({systemMessageSubject: said}: Request) => said?.outcomes?.map(one => one.threadId) ?? (said?.threadId ? [said.threadId] : []);
@@ -193,27 +222,42 @@ async function noticeBefore({threads, signal}: AskersDeps, threadId: string, chi
 export const scheduleSetBy = (store: Store, bot: number, automation: string) =>
   scheduleRequesterForEdit(store, bot, automation) ?? scheduleAddress(store, bot, automation)?.by;
 
+/**
+ * С162: the schedules whose failure the platform tells of in this message; undefined for a mark without a readable number.
+ * Only the platform's own message counts, and only its beginning: what the program printed comes after the mark.
+ */
+export const stalledMarks = (data: Request): (string | undefined)[] => data.originPluginId !== "personal-assistant" ? [] :
+  (data.input ?? []).filter(one => one.text?.startsWith("[сбой расписания")).map(one => {
+    const id = /^\[сбой расписания (auto_[a-zA-Z0-9_-]{1,120})\] /.exec(one.text!)?.[1];
+    return id && automationIdPattern.test(id) ? id : undefined;
+  });
+
 /** Whoever asked for the work of this thread's current turn. */
 export const turnAskers = async (deps: AskersDeps, threadId: string) => (await askersOf(deps, threadId)).asked;
 
 /**
  * Before BB repeats a request in a guest conversation (or in its subthread): whose words the repeat carries, read anew each
- * time — somebody may have joined the previous attempt. Not told in full or not in time — nobody's.
+ * time — somebody may have joined the previous attempt. Not told in full or not in time — nobody's. In the owner's own
+ * conversation only this is kept: whether what it repeats holds forwarded words. False: BB did not answer.
  */
-export async function noteRepeat(deps: AskersDeps, threadId: string, original: string) {
+export async function noteRepeat(deps: AskersDeps, threadId: string, original: string): Promise<boolean> {
   const {store, bot, owner} = deps;
-  let words: Words | undefined;
-  try { words = (await askersOf(deps, threadId, original)).words; } catch { words = {people: new Set(), unknown: true}; }
+  let words: Words | undefined, read = true;
+  try { words = (await askersOf(deps, threadId, original)).words; } catch { words = {people: new Set(), unknown: true}; read = false; }
   if (words) recordRepeat(store, threadId, original, {people: [...words.people], bot, owner,
     ...(words.unknown && {unknown: true}), ...(words.forwarded && {forwarded: true})} satisfies RepeatPeople);
+  return read;
 }
 
 /** Those who wrote in the thread itself, without anyone its work came from. */
 type Words = {people: Set<number>; unknown?: true; forwarded?: true};
 
-async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): Promise<{asked: Askers; words?: Words}> {
+async function askersOf(given: AskersDeps, threadId: string, repeats?: string): Promise<{asked: Askers; words?: Words}> {
+  const deps: AskersDeps = {...given, history: new Map()};
   const {store, bot, owner, threads, signal} = deps, words: Words = {people: new Set()};
   const out: Askers = {people: new Set(), schedules: new Map(), unknown: []}, seen = new Set<string>();
+  // Turns already read together with the thread's history cost nothing: hours of failed attempts leave the repeat its people.
+  let followed = 0;
   const threadOf = async (id: string) => await threads.get({threadId: id, signal}) as {parentThreadId?: string | null; createdAt?: number};
   const parentOf = async (id: string) => (await threadOf(id)).parentThreadId ?? undefined;
 
@@ -247,13 +291,14 @@ async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): P
   async function ofOwnerWork(id: string, ...moments: (number | undefined)[]): Promise<void> {
     out.people.add(owner);
     const looked = new Set<string>();
+    let searched = 0;
     const look = async (thread: string, turn: Turn | undefined, repeated = false): Promise<void> => {
       if (!turn || looked.has(thread + ":" + turn.id)) return;
-      if (looked.size >= MAX_TURNS) return repeated ? void out.unknown.push("too_many_turns") : undefined;
+      if (!turn.requests && ++searched > MAX_TURNS) return repeated ? void out.unknown.push("too_many_turns") : undefined;
       looked.add(thread + ":" + turn.id);
       const requests = await requestsOf(deps, thread, turn);
       // It went on by itself, after its own background command: still the previous turn's work.
-      if (requests && !requests.length) return look(thread, await turnAt(deps, thread, turn.at - 1));
+      if (requests && !requests.length) return look(thread, await turnBefore(deps, thread, turn));
       for (const {seq, at, data: given} of requests ?? []) {
         // A repeat goes on with what the turns before it were asked.
         const chain = given.retryOfRequestId ? await repeatedTurns(deps, thread, given.retryOfRequestId, seq) : undefined;
@@ -280,7 +325,7 @@ async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): P
     const key = id + ":" + turn.id;
     if (seen.has(key)) return false;
     const blind = (why: string) => { out.unknown.push(why); if (id === threadId) words.unknown = true; return true; };
-    if (seen.size >= MAX_TURNS) return blind("too_many_turns");
+    if (!turn.requests && ++followed > MAX_TURNS) return blind("too_many_turns");
     seen.add(key);
     const mixed = store.get<number>(turnMixedKey(id, turn.id));
     for (const joined of [...store.get<number[]>(turnParticipantsKey(id, turn.id)) ?? [], ...(mixed === undefined ? [] : [mixed])]) {
@@ -292,7 +337,7 @@ async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): P
     if (!requests) return blind("requests");
     if (!requests.length) {
       // The agent went on by itself, after its own background command: the work is still the previous turn's.
-      const earlier = await turnAt(deps, id, turn.at - 1);
+      const earlier = await turnBefore(deps, id, turn);
       return earlier ? ofTurn(id, earlier, repeated) : blind("turn");
     }
     let named = false;
@@ -346,7 +391,15 @@ async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): P
       const waited = (data.input ?? []).filter(one => /^\[подписка w-/.test(one.text ?? ""))
         .map(one => /^\[подписка w-[\w-]+ · по просьбе (\d+(?:, \d+)*)\] /.exec(one.text!)?.[1].split(", "));
       for (const by of waited.flatMap(one => one ?? [])) out.people.add(Number(by));
-      if (waited.length) return !!(waited.every(Boolean) || out.unknown.push("subscription"));
+      if (waited.length && !waited.every(Boolean)) out.unknown.push("subscription");
+      // A failure of a schedule: the work is that of whoever set it, as in its run.
+      const marks = stalledMarks(data);
+      for (const automation of marks) {
+        const by = automation && scheduleSetBy(store, bot, automation);
+        if (automation) out.schedules.set(automation, by || undefined);
+        if (by) out.people.add(by); else out.unknown.push("schedule");
+      }
+      if (waited.length || marks.length) return true;
     }
     if (data.originPluginId === "personal-assistant" || data.originPluginId === "telegram-projects") return false;
     if (data.senderThreadId) {
@@ -397,6 +450,11 @@ async function askersOf(deps: AskersDeps, threadId: string, repeats?: string): P
   }
 
   if (repeats !== undefined) {
+    if (conversationOfThread(store, threadId)?.kind === "owner") {
+      const chain = await repeatedTurns(deps, threadId, repeats), routes = new ReplyRoutes(store);
+      if (!chain || chain.turns.some(turn => routes.hasForwardedInput(threadId, turn.id))) words.forwarded = true;
+      return {asked: out, words};
+    }
     if (!await ofGuests(threadId)) return {asked: out};
     if (!await ofRepeat(threadId, repeats)) out.unknown.push("nobody");
     // Nobody wrote and nobody is named: not the same as a run whose author is known.
@@ -469,18 +527,22 @@ type CheckDeps = AskersDeps & {
   scheduleName: (automation: string, thread: string) => Promise<string | undefined>;
   chatTitle: (chat: number) => string | undefined;
   tellOwner: (text: string) => Promise<unknown>;
+  /** С162: the schedules whose failure alone began this turn; undefined — not such a turn. An error — it cannot be told. */
+  stalled?: (place: Conversation | undefined) => Promise<string[] | undefined>;
 };
 
 /** `check-data-access`: exit code 0 — the working tools serve this turn. A schedule left without them is not silent (once a day). */
 export async function checkTools(deps: CheckDeps, threadId: string): Promise<{exitCode: number; stdout?: string; stderr?: string}> {
   const {store, bot} = deps, place = await deps.conversation();
-  const named = (people: Iterable<number>) => JSON.stringify({people: [...people].map(id =>
+  const stalled = await deps.stalled?.(place as Conversation | undefined);
+  const also = stalled && {stdout: JSON.stringify({stalled})};
+  const named = (people: Iterable<number>) => JSON.stringify({...(stalled && {stalled}), people: [...people].map(id =>
     ({id, name: id === deps.owner ? "владелец" : personName(store, bot, id), ...(agentBots(store).includes(id) && {agent: true})}))});
   // A private chat speaks for its one person.
   if (place?.kind === "person" && place.subject !== undefined)
     return place.subject === deps.owner || hasAccess(store, bot, deps.owner, place.subject)
-      ? {exitCode: 0, stdout: named([place.subject])} : {exitCode: 1, stderr: refusalOf.person};
-  if (place?.kind !== "group" || place.chat === undefined) return {exitCode: 1, stderr: refusalOf.unknown};
+      ? {exitCode: 0, stdout: named([place.subject])} : {exitCode: 1, stderr: refusalOf.person, ...also};
+  if (place?.kind !== "group" || place.chat === undefined) return {exitCode: 1, stderr: refusalOf.unknown, ...also};
   const asked = await turnAskers(deps, threadId), refusal = await toolsRefusal(deps, threadId, place.chat, asked);
   // Whose word it is: a change of the rules every conversation works by is written down with the name.
   if (!refusal) return {exitCode: 0, stdout: named(asked.people)};
@@ -493,10 +555,12 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
     await deps.tellOwner(`Расписание ${name ? `«${name}»` : id}${title ? ` в «${title}»` : ""} сработало без рабочих инструментов: ${why}. `+
       `Чтобы оно шло с вашими правами, напишите мне: «разреши расписание ${name ? `«${name}» (${id})` : id}».`).catch(() => store.del(key));
   }
-  return {exitCode: 1, stderr: refusalOf[refusal.code]};
+  return {exitCode: 1, stderr: refusalOf[refusal.code], ...also};
 }
 
 export const allowScheduleUsage = "bb telegram-projects allow-schedule --automation <id> --project <project> [--by <Telegram id of a person with access>]";
+/** Stands for the thread in the record of who set a program: a program is aimed at none. */
+export const PROGRAM = "script";
 const namedSchedule = z.object({id: z.string(), projectId: z.string(), name: z.string().optional(),
   execution: z.object({mode: z.string(), targetThreadId: z.string().nullish()}).passthrough()}).passthrough();
 
@@ -526,7 +590,7 @@ export async function allowSchedule(argv: string[], deps: AskersDeps & {sdk: Pic
   if (known !== undefined && known !== owner && known !== by && hasAccess(store, bot, owner, known)) return refuse("schedule_has_its_requester: у расписания уже записан тот, кто его поставил, и доступ у него есть");
   store.atomic(() => {
     for (const {key} of store.list(`schedule:req:${bot}:`)) if (key.endsWith(":" + id)) store.del(key);
-    store.put(scheduleRequesterKey(bot, found.execution.targetThreadId ?? "script", id), by);
+    store.put(scheduleRequesterKey(bot, found.execution.targetThreadId ?? PROGRAM, id), by);
     store.del(`schedule:no-rights:${bot}:${id}`);
   });
   return {exitCode: 0, stdout: JSON.stringify({allowed: true, automationId: id, name: found.name, by: by === owner ? "владелец" : personName(store, bot, by)})};

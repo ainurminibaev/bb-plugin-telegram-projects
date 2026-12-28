@@ -5,23 +5,25 @@ import type {Attachment, Button, Capabilities, Channel, ChannelEvent, Person, Pl
 import {NO_TOPIC} from "../channels/channel";
 import {z} from "zod";
 import {wire} from "../channels/wire";
-import {fromBb, plain, toBb} from "./bbcode";
+import {fromBb, MESSAGE_MAX, ownWords, plain, toBb} from "./bbcode";
 import {Portal, PortalError} from "./portal";
 
 const {channelEvent} = wire(z);
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};
-/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote. */
-export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean};
+/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote; mention — whether a mention opens one more chat. */
+export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean; mention?: true};
 type Pressable = {chat: string; message?: string; options: Record<string, string>; at: number};
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
   CHAT_NOT_FOUND: "missing", CHAT_ID: "missing", CHAT_ID_EMPTY: "missing", USER_NOT_FOUND: "missing", CANCELED: "rights", message_too_long: "format", buttons_with_file: "unsupported", no_local_file: "missing", MESSAGE_EMPTY: "format", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
   FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", webhook_changed: "unavailable", settings_failed: "unavailable", storage_failed: "unavailable", stopped: "unavailable", network: "unavailable", timeout: "unavailable"};
+/** What the portal makes chats for, in people's words; of any other kind the agent hears the portal's own name. */
+const KINDS: Record<string, string> = {TASKS_TASK: "задача", TASKS: "задача", SONET_GROUP: "проект", CALENDAR: "встреча", CRM: "карточка CRM", MAIL: "письмо"};
+/** Accounts that are not of the portal's people, whatever their kind says. */
+const NOT_OURS = new Set(["email", "im_guest", "imconnector", "replica", "call"]);
 const BUTTONS_MS = 7 * 86400_000, LIKES = new Set(["👍", "❤", "❤️"]);
-/** The portal cuts a longer message without a word. */
-const MESSAGE_MAX = 20_000;
 const TRANSIENT = new Set(["network", "timeout", "QUERY_LIMIT_EXCEEDED", "OPERATION_TIME_LIMIT", "webhook_not_set", "webhook_changed", "settings_failed", "stopped"]);
 /** It may go otherwise in a while; a failure of the portal itself has various names, but always comes with a 5xx. */
 const passing = (error: PortalError) => error.left || TRANSIENT.has(error.code) || /^http_5/.test(error.code);
@@ -31,7 +33,7 @@ const FILE_WAITS = 3;
 /**
  * Bitrix24, where the agent is an ordinary user of the portal. The portal collects the user's events itself; the adapter
  * takes them, gives the bridge those of open places and only then confirms. Events of all other chats of this user are
- * dropped here: not given, not kept and not written to the log.
+ * dropped here: not given, not kept and not written to the log; only a mention of the agent there may open the chat.
  */
 export class BitrixChannel implements Channel {
   readonly name = "bitrix"; readonly title = "Битрикс24";
@@ -74,7 +76,12 @@ export class BitrixChannel implements Channel {
   /** Safe to repeat: what was collected stays. */
   subscribe = () => this.portal.call("im.v2.Event.subscribe", {}, "write");
   /** Another account or portal: nothing known of the former one is true for it. A foreign number would delete its events unread. */
-  async forget() { this.me = undefined; for (const key of ["offset", ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
+  async forget() { this.me = undefined; for (const key of ["offset", ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
+  /** Of the chats the bridge calls opened by a mention — those opened under this account: on another portal the same number is another chat. */
+  async stillOpen(chats: string[]) {
+    const mine = new Set((await this.kept.list("opened:")).map(key => key.slice("opened:".length)));
+    return chats.filter(chat => mine.has(chat));
+  }
   /** Stops the collecting; what was collected is deleted by the portal. */
   async unsubscribe() { await this.portal.call("im.v2.Event.unsubscribe", {}, "write"); await this.kept.delete("offset"); }
 
@@ -83,7 +90,14 @@ export class BitrixChannel implements Channel {
     if (!chat?.id) return undefined;
     const direct = chat.type === "private", id = direct ? String(chat.dialogId) : "chat" + chat.id;
     if (direct && id !== open.owner && !open.people?.includes(id)) return open.strangers ? this.stranger(raw, id) : undefined;
-    if (!direct && !open.chats.includes(id)) return undefined;
+    if (!direct && !open.chats.includes(id)) {
+      const by = open.mention && raw.type === "ONIMV2MESSAGEADD" ? await this.calledBy(data) : undefined;
+      if (!by) return undefined;
+      if (by.external || by.id !== open.owner && !open.people?.includes(by.id))
+        return {type: "stranger", place: {chat: id, topic: NO_TOPIC}, id: String(message.id), at: Date.parse(message.date ?? raw.date) || Date.now(), from: {id: by.id}};
+      await this.kept.set("opened:" + id, true);
+      open.chats = [...open.chats, id];   // until the bridge is asked again: what comes after the mention is of an open chat already
+    }
     const place: Place = {chat: id, topic: NO_TOPIC, ...(direct && {direct: true as const})}, title = direct || !chat.name ? {} : {title: String(chat.name).slice(0, 255)};
     const at = Date.parse(message?.date ?? raw.date) || Date.now(), me = (await this.self()).id;
     if (raw.type === "ONIMV2MESSAGEDELETE") {
@@ -102,11 +116,19 @@ export class BitrixChannel implements Channel {
     const replied = message.params?.REPLY_ID && String(message.params.REPLY_ID);
     const original = replied && (data.additionalMessages ?? []).find((m: any) => String(m.id) === replied);
     const files = [message.params?.FILE_ID ?? []].flat().map(String);
-    return {type: "message", place, ...title, id: String(message.id), at, from, text: said.text,
+    const type = String(chat.entityType ?? "").slice(0, 200), of = String(chat.entityId ?? "").slice(0, 200);
+    return {type: "message", place, ...title, ...(open.mention && !direct && type && of && {about: {type, id: of, ...(KINDS[type] && {kind: KINDS[type]})}}), id: String(message.id), at, from, text: said.text,
       ...(files.length && {attachments: await this.files(id, String(message.id), files)}),
       ...(replied && {replyTo: {id: replied, ...(original?.authorId && {from: String(original.authorId)}), ...(original?.text && {text: fromBb(String(original.text)).text})}}),
       ...(message.forward && {forwardedFrom: ""}),
-      ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)})};
+      ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)}),
+      ...(open.mention && !direct && said.mentions.includes(me) && !callsMe(message, me) && {onlyQuoted: true as const})};
+  }
+  /** Who mentions the agent in this message in words of their own; nobody when it is a program or the portal gives no card of the author. */
+  private async calledBy({message, user}: any): Promise<Person | undefined> {
+    if (!message?.authorId || message.isSystem || message.forward || String(user?.id) !== String(message.authorId) || user.connector) return undefined;
+    const me = (await this.self()).id, by = person(user);
+    return by.bot || by.id === me || !by.name || !callsMe(message, me) ? undefined : by;
   }
   /** That somebody else wrote, never what. Only a person the portal is sure of: a program or an open line would answer back. */
   private stranger(raw: any, id: string): ChannelEvent | undefined {
@@ -292,16 +314,53 @@ export class BitrixChannel implements Channel {
   };
   member: Channel["member"] = async o => {
     if (o.place.direct) return o.place.chat === o.person;
+    for await (const users of this.users(o.place.chat)) if (users.some(u => String(u.id) === o.person)) return true;
+    return false;
+  };
+  private async *users(chat: string): AsyncGenerator<any[], boolean> {
     for (let last = 0, page = 0; page < 100; page++) {
-      const users = await this.portal.call<{id: number}[]>("im.dialog.users.list", {DIALOG_ID: o.place.chat, LIMIT: 200, LAST_ID: last});
-      if (users.some(u => String(u.id) === o.person)) return true;
+      const users = await this.portal.call<{id: number}[]>("im.dialog.users.list", {DIALOG_ID: chat, LIMIT: 200, LAST_ID: last});
+      yield users;
       const next = Math.max(last, ...users.map(u => Number(u.id)));
-      if (next === last) return false;   // to the empty page: how many the portal gives at once is its own business
+      if (next === last) return true;   // to the empty page: how many the portal gives at once is its own business
       last = next;
     }
     return false;
+  }
+  people: Channel["people"] = async o => {
+    if (o.place.direct) throw new PortalError("not_a_group", false);
+    const people: Person[] = [], pages = this.users(o.place.chat);
+    try {
+      for (let page = await pages.next(); ; page = await pages.next()) {
+        if (page.done) { if (!page.value) throw new PortalError("too_many_people", false); break; }
+        people.push(...page.value.map(person));
+      }
+    } catch (error) {
+      if (error instanceof PortalError && ["ACCESS_ERROR", "CHAT_NOT_FOUND", "DIALOG_NOT_FOUND"].includes(error.code)) return {gone: true};
+      throw error;
+    }
+    // The chat of a task can be read by one who is not in it.
+    const me = (await this.self()).id;
+    return people.some(p => p.id === me) ? {people} : {gone: true};
+  };
+  /** Always before a message named: without it the portal begins with what this account has not read, however old. */
+  history: Channel["history"] = async o => {
+    if (!o.before) return {refused: "unsupported"};
+    try {
+      const got = await this.portal.call<{messages?: any[]; users?: any[]; files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: o.place.chat, LAST_ID: Number(o.before), LIMIT: Math.min(o.limit, 50)});
+      const users = new Map((got.users ?? []).map(u => [String(u.id), person(u)])), names = new Map((got.files ?? []).map(f => [String(f.id), String(f.name ?? "файл").slice(0, 255)]));
+      return {messages: (got.messages ?? []).filter(m => Number(m.author_id) > 0 && m.params?.IS_DELETED !== "Y" && Number(m.id) < Number(o.before)).sort((a, b) => b.id - a.id).slice(0, o.limit).reverse().map(m => {
+        const files = [m.params?.FILE_ID ?? []].flat().map(id => names.get(String(id)) ?? "файл").slice(0, 50);
+        return {id: String(m.id), at: Date.parse(m.date) || 0, from: users.get(String(m.author_id)) ?? {id: String(m.author_id), external: true as const}, text: fromBb(String(m.text ?? "")).text.slice(0, 100_000), ...(files.length && {files})};
+      })};
+    } catch (error) {
+      if (error instanceof PortalError && !passing(error)) { this.log("earlier messages were not given: " + error.code); return {refused: "missing"}; }
+      throw error;
+    }
   };
 }
+/** Whether the author mentions the agent in words of their own. */
+const callsMe = (message: any, me: string) => fromBb(ownWords(String(message.text ?? ""))).mentions.includes(me);
 /** Whoever is not plainly a colleague is marked as external: a guest must never pass for one, an unknown kind neither. Without a name — the portal gave no card. */
 const person = (u: any): Person => ({id: String(u.id), ...((u.name || u.type) && {name: String(u.name || "без имени").slice(0, 200)}), ...((u.bot || u.type === "bot") && {bot: true as const}),
-  ...((u.extranet || u.connector || !["user", "bot"].includes(u.type)) && {external: true as const})});
+  ...((u.extranet || u.connector || !["user", "bot"].includes(u.type) || u.type === "user" && !u.bot && (u.internal_account === false || NOT_OURS.has(u.externalAuthId ?? u.external_auth_id))) && {external: true as const})});

@@ -9,6 +9,7 @@ import { PROMISE_NOTE_MARKER } from "../promise-labels";
 import { missingRightRefusal } from "../forum-commands";
 
 const OWNER = 1001, BOT = 2002, TEAM = -100700, OTHER = -100800, PERSON = 3003;
+const RIGHTS = {bot: BOT, owner: OWNER};
 const group = { kind: "group" as const, chat: TEAM };
 
 test("С80: the bot's own message in its own chat is deleted without asking", () => {
@@ -53,9 +54,9 @@ test("С80: the owner's word lives only in a turn his Telegram message started",
   routes.record("t", "task", { kind: "bb" });
   routes.accept("t", "turn2", "task");
   store.put(turnAuthorKey("t", 1), OWNER);
-  assert.equal(authorOfTurn(store, "t", "turn1"), OWNER);
-  assert.equal(authorOfTurn(store, "t", "turn2"), undefined, "a task from BB after the owner's message does not inherit his word");
-  assert.equal(authorOfTurn(store, "t", undefined), undefined);
+  assert.equal(authorOfTurn(store, "t", "turn1", RIGHTS), OWNER);
+  assert.equal(authorOfTurn(store, "t", "turn2", RIGHTS), undefined, "a task from BB after the owner's message does not inherit his word");
+  assert.equal(authorOfTurn(store, "t", undefined, RIGHTS), undefined);
   // 0.9.77 review: a guest's turn runs, the owner writes in the same chat and his message joins it — the turn stays the guest's.
   routes.record("t", "guest", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 2, messageId: 12 } as any);
   routes.accept("t", "turn3", "guest");
@@ -63,11 +64,11 @@ test("С80: the owner's word lives only in a turn his Telegram message started",
   routes.record("t", "owner-busy", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: 3, messageId: 13 } as any);
   store.put(turnAuthorKey("t", 3), OWNER);
   routes.accept("t", "turn3", "owner-busy");
-  assert.notEqual(authorOfTurn(store, "t", "turn3"), OWNER, "the owner's message joining a guest's turn lends it no word");
+  assert.notEqual(authorOfTurn(store, "t", "turn3", RIGHTS), OWNER, "the owner's message joining a guest's turn lends it no word");
   // The mirror case: the owner's turn, a guest's message joins it — the turn is the guest's in rights.
-  assert.equal(authorOfTurn(store, "t", "turn1"), OWNER);
+  assert.equal(authorOfTurn(store, "t", "turn1", RIGHTS), OWNER);
   store.put(turnMixedKey("t", "turn1"), 555);
-  assert.equal(authorOfTurn(store, "t", "turn1"), 555, "a guest's message joining the owner's turn takes the owner's word away");
+  assert.equal(authorOfTurn(store, "t", "turn1", RIGHTS), 555, "a guest's message joining the owner's turn takes the owner's word away");
   // The owner's answer to a group's question is a turn the bridge gives (negative update): not his own message.
   routes.record("t", "answer", { kind: "telegram", chatId: TEAM, topicId: 0, updateId: -4, messageId: 10 } as any);
   routes.accept("t", "turn4", "answer");

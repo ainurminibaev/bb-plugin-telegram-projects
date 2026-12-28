@@ -3257,22 +3257,23 @@ for (const outcome of ["saved", "wrong-selector", "conflicting", "unknown-receip
       await f.restart().flush();
       const sends=f.sent.filter(m => m.method==="sendMessage");
       const uncertain=outcome==="unknown-receipt", rebound=outcome==="rebound";
+      // Nothing usable was written for the second message: the agent is asked about it, and the owner hears no service line.
       const status=outcome==="wrong-selector" || outcome==="conflicting";
       assert.deepEqual(sends.map(m=>[m.reply_parameters?.message_id,m.text]),[
         [inputs[0].messageId,"Сборка готова."],
-        ...(uncertain || rebound ? [] : [[inputs[1].messageId,status ?
-          "Не уверен, что ответ дошёл, — проверьте, пожалуйста." : "Отчёт готов."]]),
+        ...(uncertain || rebound || status ? [] : [[inputs[1].messageId,"Отчёт готов."]]),
       ]);
       const rows=f.store.list<{taskRoute:{messageId:number};busyExact:string;evidence:{completedSeq?:number;itemSeq?:number}}>("chat:out:busy-exact:");
-      assert.equal(rows.length,rebound?1:2);
+      assert.equal(rows.length,rebound || status?1:2);
       const recovered=rows.find(row=>row.value.taskRoute.messageId===inputs[1].messageId)?.value;
-      if (!rebound) {
+      if (!rebound && !status) {
         assert.equal(recovered?.busyExact,uncertain?"unknown":"sent");
         assert.equal(f.store.list("group:unsure:").length,uncertain?1:0);   // not known: the owner is told
         assert.equal(recovered?.evidence.completedSeq,8);
-        assert.equal(recovered?.evidence.itemSeq,status?undefined:6);
+        assert.equal(recovered?.evidence.itemSeq,6);
       }
       assert.equal(f.calls.filter(call=>call[0]==="send").length,2);
+      assert.deepEqual(f.store.list<{joined:{route:{messageId:number}}[]}>("limit:owed:").map(row=>row.value.joined.map(j=>j.route.messageId)),status ? [[inputs[1].messageId]] : []);
     } finally {f.cleanup();}
   });
 }

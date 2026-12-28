@@ -4134,6 +4134,7 @@
      "state": "sending",
      "acked": true,
      "startedAt": "<ms>",
+     "seenAt": "<ms>",
      "taskId": "<id2>",
      "guest": false,
      "token": "<id1>",

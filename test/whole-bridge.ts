@@ -36,7 +36,7 @@ for (const name of ["spawnSync", "execFileSync", "execSync"] as const) {
 syncBuiltinESMExports();
 
 export type Step = {after?: number; say?: string; tool?: Record<string, unknown>; ask?: any; end?: "completed" | "failed" | "interrupted"; run?: () => unknown};
-type Thread = {id: string; projectId: string; title: string; status: string; events: any[]; seq: number; queue: any[]; turn?: string; parentThreadId?: string};
+type Thread = {id: string; projectId: string; title: string; status: string; events: any[]; seq: number; queue: any[]; turn?: string; parentThreadId?: string; repeats?: any[]; decided?: any; starting?: Promise<unknown>};
 type Failure = {code: number; description?: string; retry?: number} | "network";
 
 export class Bridge {
@@ -48,14 +48,29 @@ export class Bridge {
   /** What the agent does with a turn, by the words it was given. */
   agent: (words: string, thread: string) => Step[] = () => [{after: 3000, say: "Готово."}];
   fail: (method: string, body: any) => Failure | undefined = () => undefined;
+  /** Telegram would take a message of any length. */
+  takesLong = false;
   /** BB does not take a message with these words now. */
   refuse: ((words: string) => boolean) | undefined;
   /** BB does not answer when asked about a thread. */
   silent = false;
   /** BB does not take an answer to a question. */
   deaf: (how: unknown) => boolean = () => false;
+  /** The machine takes a repeat this much later than BB asks for it. */
+  slowStart = 0;
+  /** Schedules BB keeps; it may not answer when asked to pause one. */
+  schedules: {id: string; name: string; thread: string; enabled: boolean; updatedAt?: number; runs?: any[]}[] = [];
+  deafSchedules = false;
   /** BB does not tell who is under a thread. */
   blind = false;
+  /** The model's limit is used up until this time: every turn fails, and BB keeps a repeat of the last one of a thread. */
+  limited: number | undefined;
+  /** BB repeats nothing after a failure (its own waiting is shorter than the limit). */
+  noRepeats = false;
+  /** Why BB repeats: its own word. */
+  reason = "Rate limited";
+  /** Used-up numbers of the provider differ from what the turns meet. */
+  numbers: (() => any) | undefined;
   /** How many are in a group. */
   people = 4;
   /** Rights of people in chats, as Telegram tells them. */
@@ -106,10 +121,10 @@ export class Bridge {
 
   start() { for (const s of ["telegram-ingress", "telegram-chat", "rights-consent"]) this.services.push(this.host.harness.behavior.runService(s)); }
   /** Lets time go by. The clock stands while a file is read or a program answers: how fast this machine is must not show. */
-  async pass(ms: number) {
+  async pass(ms: number, step = 100) {
     const busy = () => (process as any).getActiveResourcesInfo().some((r: string) => /^(FSReq|FileHandle|ProcessWrap|Process$|WorkReq|ZLIB)/i.test(r));
-    for (let t = 0; t < ms; t += 100) {
-      mock.timers.tick(100);
+    for (let t = 0; t < ms; t += step) {
+      mock.timers.tick(Math.min(step, ms - t));
       const end = performance.now() + 10_000;
       for (let quiet = 0; quiet < 6 && performance.now() < end; quiet++) { await new Promise(r => setImmediate(r)); if (busy()) quiet = -1; }
       // A command reads and sends files in ways that cannot be seen from here; it gets a moment, and more clock only if it asks for it.
@@ -179,12 +194,14 @@ export class Bridge {
     if (method === "getFile") return ok({file_id: body.file_id, file_size: this.files.get(body.file_id)?.length, file_path: "files/" + body.file_id});
     // Marks are put in the background and may come before or after a neighbouring message: they have an order of their own.
     const {chat_id, ...rest} = body, who = (method === "setMessageReaction" ? "знаки в чате " : "чат ") + chat_id;
+    // For a deleted topic too Telegram says «ok».
     if (method === "sendChatAction") { if (!(this.seen[who] ??= []).includes("печатает…")) this.note(who, "печатает…"); return ok(true); }
     const failure = this.fail(method, body);
     if (failure && failure !== "network") {
       this.note(who, {[method]: rest, отказ: failure.code});
       return Response.json({ok: false, error_code: failure.code, description: failure.description ?? "", ...(failure.retry && {parameters: {retry_after: failure.retry}})}, {status: failure.code});
     }
+    if (method === "sendMessage" && String(body.text ?? "").length > 4096 && !this.takesLong) return Response.json({ok: false, error_code: 400, description: "Bad Request: message is too long"}, {status: 400});
     const sends = /^(send|copy|forward)/.test(method), id = sends ? ++this.message : undefined;
     if (!READS.has(method)) this.note(who, {method, ...(id && {id}), ...rest, ...(failure && {обрыв: true})});
     if (failure) throw new TypeError("fetch failed");
@@ -205,6 +222,14 @@ export class Bridge {
     t.events.push({id: `${t.id}-${t.seq + 1}`, threadId: t.id, type, data, seq: ++t.seq, createdAt: Date.now(), scope: turn ? {kind: "turn", turnId: turn} : {kind: "thread"}});
     for (const f of this.changed) f({id: t.id});
   }
+  /** The time of a schedule has come: BB asks the plugin first, as for any dispatch. */
+  async due(id: string, automation: string) {
+    const t = this.threads.get(id)!, input = [{type: "text", text: `[bb automation due:${automation}]\nпора`}];
+    const said = await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id, projectId: t.projectId, title: t.title, parentThreadId: t.parentThreadId ?? null},
+      attempt: "new-turn", input: {blocks: input}, initiator: "user", originPluginId: "automations", senderThreadId: null, queuedMessages: []});
+    if (said.action === "proceed") await this.begin(id, input, {originPluginId: "automations", initiator: "user"});
+    return said.action as string;
+  }
   /** A turn somebody else began: a schedule, another thread, the person in BB. */
   begin(id: string, input: any[], from: Record<string, unknown>) { return this.turn(this.threads.get(id)!, input, from); }
   /** BB sends a failed request once more by itself: the plugin is asked first, as for any dispatch. */
@@ -220,8 +245,11 @@ export class Bridge {
   private async turn(t: Thread, input: any[], from: Record<string, unknown>) {
     const turn = `turn-${++this.n}`, request = `request-${this.n}`;
     t.turn = turn; t.status = "active";
+    this.overtake(t, from.retryOfRequestId);
     this.event(t, "client/turn/requested", {requestId: request, target: {kind: "new-turn"}, input, ...from});
+    if (this.slowStart && from.retryOfRequestId) { await (t.starting = new Promise(r => setTimeout(r, this.slowStart))); t.starting = undefined; }
     this.event(t, "turn/started", {}, turn); this.event(t, "turn/input/accepted", {clientRequestId: request}, turn);
+    if (this.limited !== undefined && Date.now() < this.limited) { void this.play(t, turn, [{after: 500, end: "failed"}]); return request; }
     void this.play(t, turn, this.agent(input.map((b: any) => b.text ?? "").join("\n"), t.id));
     return request;
   }
@@ -246,9 +274,57 @@ export class Bridge {
     }
     if (!ended) this.end(t, turn, "completed");
   }
+  /** As BB 0.52: anything newer asked of the thread takes the place of its waiting repeat; words the agent never got stay, never sent. */
+  private overtake(t: Thread, repeats?: unknown) {
+    t.repeats = (t.repeats ?? []).filter(r => r.payload.retryOfTurnRequestId === repeats || !r.accepted);
+    for (const r of t.repeats) if (r.payload.retryOfTurnRequestId !== repeats) { r.waitingOn = {kind: "superseded"}; r.sendAt = null; }
+  }
+  /** The platform lets the thread's waiting repeat go: the begun turn is told to go on. */
+  async release(id: string) {
+    const t = this.threads.get(id)!, row = (t.repeats ?? []).find(r => !r.waitingOn);
+    if (!row) throw Error("nothing waits in " + id);
+    t.repeats = t.repeats!.filter(r => r !== row);
+    const original = row.payload.retryOfTurnRequestId, first = t.events.find(e => e.data.requestId === original)?.data;
+    const {requestId: _, target: __, input: ___, ...from} = first, input = [{type: "text", text: "Please continue."}];
+    const said = await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id, projectId: t.projectId}, attempt: "new-turn",
+      input: {blocks: input}, initiator: from.initiator, originPluginId: from.originPluginId, senderThreadId: null, queuedMessages: [row]});
+    if (said.action !== "proceed") throw Error("the repeat is held: " + JSON.stringify(said));
+    await this.turn(t, input, {...from, retryOfRequestId: original});
+  }
+  /** Something else joins the running turn: a subthread's result, a service note, another thread's message. */
+  join(id: string, input: any[], from: Record<string, unknown>) {
+    const t = this.threads.get(id)!, request = `request-${++this.n}`;
+    this.overtake(t);
+    this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input, ...from}, t.turn);
+    this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+  }
+  waiting(id: string) { return (this.threads.get(id)!.repeats ?? []).length; }
+  /** The running turn meets the used-up limit. */
+  cut(id: string) { const t = this.threads.get(id)!; if (t.turn) this.end(t, t.turn, "failed"); }
+  /** The running turn is ended from outside: by a person, or by BB's own restart. BB writes the two in this order. */
+  halt(id: string, reason: "manual-stop" | "host-daemon-restarted") {
+    const t = this.threads.get(id)!, turn = t.turn!, note = () => this.event(t, "system/thread/interrupted", {reason});
+    if (reason === "manual-stop") note();
+    this.end(t, turn, "interrupted");
+    if (reason !== "manual-stop") note();
+  }
   private end(t: Thread, turn: string, status: string) {
     t.status = "idle"; t.turn = undefined;
+    if (status === "failed" && this.limited !== undefined) {
+      t.status = "error";
+      this.event(t, "provider/error", {errorInfo: {category: this.reason === "Rate limited" ? "rate-limit" : "overloaded"}}, turn);
+      // As BB 0.52: the failed request is the last one asked of the thread, also when it joined the running turn.
+      const asked = t.events.findLast(e => e.type === "client/turn/requested")!.data, id = asked.requestId;
+      const original = asked.retryOfRequestId ?? id, until = this.limited;
+      // BB decides a moment after the failure.
+      setTimeout(() => {
+        t.decided = {requestId: id, decision: this.noRepeats ? {kind: "decline", reason: "beyond-maximum-wait"} : {kind: "retry", reason: this.reason, sendAt: until}};
+        if (!this.noRepeats) (t.repeats ??= []).push({id: "wait-" + ++this.n, state: "waiting", createdAt: Date.now(), sendAt: until, accepted: true, payload: {kind: "retry", retryOfTurnRequestId: original, attempt: 1, reason: this.reason}});
+      }, 700);
+    }
     this.event(t, "turn/completed", {status}, turn);
+    // As BB 0.52: what waits in the queue stays behind the repeat of the turn the limit cut off.
+    if (status === "failed" && this.limited !== undefined && !this.noRepeats) return;
     const next = t.queue.shift();
     if (next) void this.turn(t, next.input, next.from);
   }
@@ -265,10 +341,16 @@ export class Bridge {
       environments: {get: async () => ({id: "env", path: this.dir, hostId: "host"}), list: async () => []},
       hosts: {list: async () => [{id: "host", name: "Tru", status: "connected"}], get: async () => ({id: "host", name: "Tru", status: "connected"})},
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
-      system: {usageLimits: async () => ({providers: []}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
-      plugins: {list: async () => ({plugins: []}), callRpc: async ({method}: any) => { if (method === "automations_list") return []; throw Error("no such plugin"); }},
+      system: {usageLimits: async () => this.numbers?.() ?? (this.limited === undefined ? {providers: []} : {"claude-code": {windows: [{usedPercent: Date.now() < this.limited ? 100 : 3, resetsAt: new Date(Date.now() < this.limited ? this.limited : this.limited + 5 * 3600_000).toISOString()}]}}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
+      plugins: {list: async () => ({plugins: []}), callRpc: async ({method, input}: any) => { if (method === "automations_list") return this.schedules.filter(s => s.thread === input.targetThreadId).map(({thread, ...s}) => ({...s, projectId: "proj"}));
+        if (method === "automations_get" || method === "automations_runs") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
+          return method === "automations_runs" ? {runs: s.runs ?? [], nextCursor: null} : {...s, projectId: "proj", updatedAt: s.updatedAt ?? 1}; }
+        if (method === "automations_pause") { if (this.deafSchedules) throw Error("BB is not answering"); const s = this.schedules.find(s => s.id === input.automationId); if (!s || input.projectId !== "proj") throw Error("no such schedule"); s.enabled = false; return {}; } if (method === "decision.get" && this.limited !== undefined) return this.threads.get(input.threadId)?.decided ?? null; throw Error("no such plugin"); }},
       threads: {
         get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); return shown(find(threadId)); },
+        experimental_listAncestors: async ({threadIds}: any) => ({threads: threadIds.map((id: string) => {
+          const above: string[] = []; for (let t = this.threads.get(id); t?.parentThreadId; t = this.threads.get(t.parentThreadId)) above.push(t.parentThreadId);
+          return {threadId: id, ancestorIds: above}; })}),
         experimental_listDescendants: async ({threadIds}: any) => { if (this.blind) throw Error("no tree"); if (threadIds.length > 200) throw Error("too many"); return ({threads: threadIds.map((id: string) => {
           const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
           return {threadId: id, descendantIds: below(id)}; })}); },
@@ -276,19 +358,22 @@ export class Bridge {
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)});
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
-        stop: async ({threadId}: any) => { const t = find(threadId); this.note("BB", {стоп: threadId}); if (t.turn) this.end(t, t.turn, "interrupted"); },
+        stop: async ({threadId}: any) => { const t = find(threadId); this.note("BB", {стоп: threadId}); if (t.turn) this.halt(threadId, "manual-stop"); },
         send: async (a: any) => {
           const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"};
           this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
           if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
           if (!t.turn) return void await this.turn(t, a.input, from);
-          if (!a.mode.startsWith("steer")) { t.queue.push({input: a.input, from}); return; }
+          if (!a.mode.startsWith("steer")) { t.queue.push({id: "queued-" + ++this.n, input: a.input, from}); return; }
           const request = `request-${++this.n}`;
+          this.overtake(t);
           this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input: a.input, ...from}, t.turn);
-          this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+          const takes = () => this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+          if (t.starting) void t.starting.then(() => setTimeout(takes, 0)); else takes();
         },
-        queue: {list: async () => []},
-        queuedMessages: {list: async ({threadId}: any) => find(threadId).queue.map((q, i) => ({id: "q" + i, input: q.input, content: q.input})), setGroupBoundary: async () => {}},
+        queue: {list: async ({threadId}: any) => { const t = find(threadId); return structuredClone([...t.queue.map(q => ({id: q.id, state: "waiting", content: q.input, payload: {kind: "inline"}})), ...(t.repeats ?? [])]); }},
+        queuedMessages: {list: async ({threadId}: any) => [...find(threadId).queue.map(q => ({id: q.id, input: q.input, content: q.input, payload: {kind: "input"}})), ...structuredClone(find(threadId).repeats ?? [])],
+          delete: async ({threadId, queuedMessageId}: any) => { const t = find(threadId), had = t.repeats?.length ?? 0, at = t.queue.findIndex(q => q.id === queuedMessageId); if (at >= 0) return void t.queue.splice(at, 1); t.repeats = (t.repeats ?? []).filter(r => r.id !== queuedMessageId); if (t.repeats.length === had) throw Error("queued message not found"); }, setGroupBoundary: async () => {}},
         events: {list: async (q: any) => {
           let rows = find(q.threadId).events.filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
           if (q.order === "desc") rows = [...rows].reverse();

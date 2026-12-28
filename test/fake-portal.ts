@@ -58,8 +58,11 @@ export class FakePortal {
       case "im.message.update": { const m = this.messages.find(x => x.id === p.MESSAGE_ID); if (!m || m.author !== 50) throw "CANT_EDIT_MESSAGE"; if (p.MESSAGE === "") { this.messages.splice(this.messages.indexOf(m), 1); return true; } if (p.MESSAGE) m.text = p.MESSAGE; if (p.KEYBOARD) m.params.KEYBOARD = p.KEYBOARD === "N" ? undefined : p.KEYBOARD; return true; }
       case "im.message.delete": { const i = this.messages.findIndex(x => x.id === p.MESSAGE_ID); if (i < 0) throw "MESSAGE_NOT_FOUND"; this.messages.splice(i, 1); return true; }
       case "im.message.like": case "im.dialog.writing": return true;
-      case "im.dialog.users.list": return this.dialog(p.DIALOG_ID).users.filter(id => id > (p.LAST_ID ?? 0)).sort((a, b) => a - b).slice(0, Math.min(p.LIMIT || 50, this.pageMax)).map(id => ({id}));
-      case "im.dialog.messages.get": { const m = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id > p.FIRST_ID).slice(0, p.LIMIT); return {messages: m, files: m.flatMap(x => x.files ?? [])}; }
+      case "im.dialog.users.list": return this.dialog(p.DIALOG_ID).users.filter(id => id > (p.LAST_ID ?? 0)).sort((a, b) => a - b).slice(0, Math.min(p.LIMIT || 50, this.pageMax)).map(id => ({internal_account: true, ...this.users[id], id}));
+      case "im.dialog.messages.get": if (p.LAST_ID) {
+        const older = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id < p.LAST_ID).slice(-p.LIMIT).reverse();
+        return {messages: older.map(x => ({id: x.id, author_id: x.author, date: new Date().toISOString(), text: x.text, params: x.params})), users: [...new Set(older.map(x => x.author))].filter(Boolean).map(id => this.users[id]), files: older.flatMap(x => x.files ?? [])};
+      } else { const m = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id > p.FIRST_ID).slice(0, p.LIMIT); return {messages: m, files: m.flatMap(x => x.files ?? [])}; }
       case "im.v2.File.upload": { const id = String(900 + Object.keys(this.files).length); this.files[id] = {name: p.fields.name, body: Buffer.from(p.fields.content, "base64").toString()}; return {file: {id: Number(id)}, messageId: this.say(this.dialog(p.dialogId).id, 50, p.fields.message ?? "", {FILE_ID: [id]})}; }
       case "im.v2.File.download": if (!this.files[p.fileId]) throw "FILE_NOT_FOUND"; return {downloadUrl: this.link ?? WEBHOOK + "download/?token=" + p.fileId};
       default: throw "ERROR_METHOD_NOT_FOUND";

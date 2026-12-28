@@ -10,7 +10,7 @@ import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./sch
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
 // outcome wakes it the same way. The result goes back to the same topic or private chat. NO_REPLY stays silent.
 
-type Run={turnId?:string;text?:string;automation?:string};
+type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;text?:string;automation?:string};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
@@ -85,6 +85,8 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
         const turnId=e.scope.turnId;
         if (e.type==="turn/input/accepted" && runs[e.data.clientRequestId]) {
           const run=runs[e.data.clientRequestId];
+          const [before]=await sdk.threads.events.list({threadId,order:"desc",limit:"1",beforeSeq:String(e.seq),types:["turn/input/accepted"],signal});
+          if (!(before?.scope.kind==="turn" && before.scope.turnId===turnId)) run.began=true;
           if (delivery && run.automation && delivery.addressed(run.automation)) {
             if (await delivery.took(threadId,e,turnId,run.automation)) run.turnId=turnId;
             else delete runs[e.data.clientRequestId];
@@ -113,10 +115,11 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           if (!policy) continue;
           const text=stripTelegramMarkers(run[1].text ?? "").trim();
           // A notice that joined a turn of a Telegram task (a subthread finished while the task ran): that task's own
-          // delivery sends the answer; sending it here too gave the topic two identical messages.
-          const telegramTask=!trying && (new ReplyRoutes(store).destination(threadId,turnId)?.kind==="telegram" ||
-            store.list<{state?:string;route?:{threadId?:string}}>("group:in:").some(({value:j})=>
-              j.route?.threadId===threadId && (j.state==="submitted" || j.state==="ready" || j.state==="sending")));
+          // delivery sends the answer; sending it here too gave the topic two identical messages. A turn the
+          // run itself began is the run's: a person's message that joined it is answered in a block of its own.
+          const telegramTask=!trying && !run[1].began && (new ReplyRoutes(store).destination(threadId,turnId)?.kind==="telegram" ||
+            store.list<{state?:string;broken?:unknown;route?:{threadId?:string}}>("group:in:").some(({value:j})=>
+              j.route?.threadId===threadId && !j.broken && (j.state==="submitted" || j.state==="ready" || j.state==="sending")));
           if (!telegramTask) store.waiting?.completed(threadId,turnId,e.data.status==="completed" && (!text || text===NO_REPLY));
           const place={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
           if (automation && (telegramTask || !text || text===NO_REPLY || e.data.status!=="completed"))

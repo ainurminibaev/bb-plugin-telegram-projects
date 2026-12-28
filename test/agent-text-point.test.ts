@@ -14,6 +14,8 @@ const ALLOWED: Record<string, string> = {
   "group-worker.ts": "group answers: parts of renderTelegramParts, captions through formattedCaption, plainFromHtml fallback",
   "access-ask.ts": "С136: whom to ask for access, the card with buttons, its outcome — the bridge's own words",
   "limit-notice.ts": "one line to the owner about a used-up model limit — the bridge's own words",
+  "stalled-schedule.ts": "С162: one line that a schedule does not run while the model's limit is used up — the bridge's own words, sent without markup",
+  "topic-gone.ts": "a probe of dots, too long to be accepted, that asks whether a topic exists; no agent text in it",
   "unsure.ts": "the bridge's own line about an answer that may not have arrived; no agent text in it",
   "group-result.ts": "subthread and task results: renderTelegramParts, plainFromHtml fallback",
   "media-album.ts": "albums: captions are file labels",

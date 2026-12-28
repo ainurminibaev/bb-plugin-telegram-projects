@@ -1,3 +1,4 @@
+import {startOfRequest} from "./repeat-start";
 import {conversationOfThread,type Conversation} from "./archive-access";
 import {sameWords} from "./own-send";
 import {loadAddress,loadRun,storeAddress,storeRun,type StoredAddress,type StoredRun} from "./schedule-records";
@@ -333,7 +334,7 @@ export class ScheduleDelivery {
     const key=requestKey(thread,data.requestId);
     const known=this.s.get<{automation:string}>(key)?.automation;
     if (known) return known;
-    const automation=data.retryOfRequestId ? this.s.get<{automation:string}>(requestKey(thread,data.retryOfRequestId))?.automation
+    const automation=data.retryOfRequestId ? this.s.get<{automation:string}>(requestKey(thread,await startOfRequest(args=>this.d.events(args),thread,data.retryOfRequestId)))?.automation
       : automationOfRequest(data as never) ??
         (data.initiator==="system" && data.systemMessageKind?.startsWith("child-") ? await this.handedOver(thread,data.systemMessageSubject,data.requestId) : undefined);
     if (automation) this.s.put(key,{automation,at:this.now()});
