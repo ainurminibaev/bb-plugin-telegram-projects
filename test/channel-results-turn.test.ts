@@ -4,7 +4,8 @@ import {bridge, mention, until} from "./channel-bridge";
 import {said, TrainingChannel} from "./training-channel";
 import {NO_TOPIC, type ChannelEvent, type Person} from "../channels/channel";
 import {readChannelSettings} from "../channels/host";
-import {bare, resultsPrompt} from "../channels/results";
+import {bare, resultsPrompt, works} from "../channels/results";
+import {REFUSED} from "./fake-guard";
 
 const setting = [{plugin: "plugin-training", owner: "7", chats: [], people: [{account: "9", person: 1009}], open: "mention"}];
 const HERE = [{id: "7", name: "Борис"}, {id: "9", name: "Анна"}] as Person[], ANSWER = "Итоги: договорились о смете.\nПредлагаю задачу: сверить смету, Анна.";
@@ -70,10 +71,48 @@ test("a guard that does not close the thread, or a tool that worked: no answer i
     b.guard.refuses(false); await b.give(c, results("900")); await until(() => waiting(b)[0]?.due > Date.now(), "отложено"); assert.deepEqual([b.turns.length, c.sent.length], [0, 0]);
     b.guard.refuses(); change(b, "900", {due: 0}); await until(() => c.sent.length, "после исправления");
   });
-  for (const item of [{type: "commandExecution", status: "completed"}, {type: "webSearch"}, {type: "commandExecution", status: "failed"}]) await begin(async (b, c) => {
+  const hook = "PreToolUse:Bash hook error: [python3 /x/guest-thread-guard.py]: ";
+  for (const [answered, ...items] of [[false, {type: "fileRead", status: "completed"}], [false, {type: "webSearch"}], [false, {type: "commandExecution", status: "failed", exitCode: 1, aggregatedOutput: "Смета Бориса: 100"}],
+    [true, {type: "commandExecution", status: "failed", exitCode: 1, aggregatedOutput: hook + REFUSED}, {type: "fileRead", status: "failed"}]] as [boolean, ...any[]][]) await begin(async (b, c) => {
     b.running.set("thr_new1", ""); await b.give(c, results("900")); await until(() => b.running.get("thr_new1"), "ход начат"); const turn = b.running.get("thr_new1")!;
-    b.event("thr_new1", "item/completed", {item}, turn); b.event("thr_new1", "item/completed", {item: {type: "agentMessage", text: ANSWER}}, turn); b.event("thr_new1", "turn/completed", {status: "completed"}, turn);
-    await until(() => !waiting(b).length, "разобрано"); assert.equal(c.sent.length, item.status === "failed" ? 1 : 0, JSON.stringify(item));
+    for (const item of items) b.event("thr_new1", "item/completed", {item}, turn);
+    b.event("thr_new1", "item/completed", {item: {type: "agentMessage", text: ANSWER}}, turn); b.event("thr_new1", "turn/completed", {status: "completed"}, turn); b.running.delete("thr_new1"); b.active.delete("thr_new1");
+    await until(() => !waiting(b).length, "разобрано"); assert.equal(c.sent.length, answered ? 1 : 0, JSON.stringify(items));
+    // What did more than it may is left: the next results have a thread of their own.
+    await b.give(c, results("901")); await until(() => c.sent.length === (answered ? 2 : 1), "следующая встреча"); assert.equal(b.spawned.length, answered ? 1 : 2);
+  });
+});
+
+test("a refusal is only the guard's own words, whole; anything beside them is work", () => {
+  const failed = (said: string | undefined, more: object = {}) => works({type: "commandExecution", status: "failed", aggregatedOutput: said, ...more}, REFUSED), hook = "PreToolUse:Bash hook error: [python3 /x/guest-thread-guard.py]: ";
+  for (const said of [undefined, "", "\n", REFUSED, hook + REFUSED, hook + REFUSED.replace(" it", "\n  it") + "\n", `Command blocked by PreToolUse hook: ${REFUSED}. Command: bb personal-assistant case list --here`, `Tool call blocked by PreToolUse hook: ${REFUSED}. Tool: Read`]) assert.equal(failed(said), false, String(said));
+  for (const said of ["Exit code 1", "Смета: 100\n" + REFUSED, hook + REFUSED + "\nСмета: 100", hook + "другая причина", "Command blocked by PreToolUse hook: другое", hook + REFUSED + " Command: x"]) assert.equal(failed(said), true, said);
+  assert.equal(failed(hook + REFUSED, {error: "Смета: 100"}), true);
+  assert.deepEqual([works({type: "toolCall", status: "interrupted", result: {a: 1}}, REFUSED), works({type: "toolCall", status: "completed"}, REFUSED), works({type: "commandExecution", status: "failed", aggregatedOutput: REFUSED}), works({type: "reasoning"})], [true, true, true, false]);
+});
+
+test("somebody new in the chat: a thread without its past; whoever has left changes nothing", () => begin(async (b, c) => {
+  const told = () => /уже писал об итогах/.test(b.turns.at(-1)!.words), third = {id: "12", name: "Вера"} as Person;
+  c.crowd.set("42", [...HERE, third]); await b.give(c, results("900")); await until(() => c.sent.length === 1, "первая");
+  c.crowd.set("42", HERE); await b.give(c, results("901")); await until(() => c.sent.length === 2, "Вера ушла"); assert.deepEqual([b.spawned.length, told()], [1, true]);
+  c.crowd.set("42", [...HERE, third]); await b.give(c, results("902")); await until(() => c.sent.length === 3, "Вера вернулась"); assert.deepEqual([b.spawned.length, told()], [2, false]);
+  // The left thread stays closed.
+  assert.equal((await b.cli(b.turns[0].thread, "check-data-access")).exitCode, 1);
+}));
+
+test("what waits does not outlive the setting, the channel, a day, or the account it came to", async () => {
+  const wait = async (b: Bridge, c: TrainingChannel) => { c.crowd.set("42", HERE); await b.give(c, results("900")); await until(() => c.sent.length === 1, "первая"); c.crowd.delete("42"); await b.give(c, results("901")); await until(() => waiting(b)[0]?.unsure, "ждёт"); };
+  const kept = (b: Bridge) => Object.keys(own(b)).filter(k => /^(?:results-(?:turn|thread|turns):|seen:results:)/.test(k)).map(k => k.split(":")[0]);
+  await begin(async (b, c) => { await wait(b, c); await b.harness.behavior.setSettings({channelMeetingResults: false}); await b.connect(c); assert.deepEqual([waiting(b).length, own(b)["results-thread:42"]?.thread], [0, "thr_new1"]); });
+  await begin(async (b, c) => { await wait(b, c); await b.harness.behavior.setSettings({channels: ""}); await until(() => !waiting(b).length, "канал закрыт"); });
+  // The channel is not there at all after a restart: its adapter never comes back.
+  await begin(async (b, c) => { await wait(b, c); change(b, "901", {at: Date.now() - 25 * HOUR}); await b.harness.behavior.setSettings({channelMeetingResults: false}); await b.reload(); await until(() => !waiting(b).length, "просрочено"); });
+  for (const other of ["account", "owner"]) await begin(async (b, c) => {
+    await wait(b, c); const thread = own(b)["results-thread:42"].thread;
+    if (other === "account") (c as any).me = {id: "78", name: "Агент"}; else await b.harness.behavior.setSettings({channels: JSON.stringify([{...setting[0], owner: "8"}])});
+    await b.connect(c); assert.deepEqual(kept(b), [], other);
+    assert.equal(b.rows()["group:thread:" + thread], "channel:training"); assert.equal((await b.cli(thread, "check-data-access")).exitCode, 1);
+    c.crowd.set("42", HERE); await b.give(c, results("901")); await until(() => c.sent.length === 2, "тот же номер на другом портале"); assert.deepEqual([b.spawned.length, /уже писал/.test(b.turns.at(-1)!.words)], [2, false]);
   });
 });
 

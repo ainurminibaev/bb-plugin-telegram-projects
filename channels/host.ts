@@ -10,7 +10,7 @@ import {channelThreadKey} from "./scope";
 import {answerStranger, tidyStrangers, type AccessOutcome} from "../strangers";
 import {refusedCall} from "../access-ask";
 import {type Guard, UNSURE} from "./guard";
-import {MeetingResults, type ResultsDeps} from "./results";
+import {forgetResults, MeetingResults, resultsOf, tidyResults, type ResultsDeps} from "./results";
 import {accessList, installKind} from "../rights";
 
 /** The bridge's setting «channels»: which plugins may be channels and what of each is open. Empty — no other channel. */
@@ -219,6 +219,8 @@ export class ChannelHost {
         asks() && accounts.trouble, guests.length && `связаны, но канал считает их гостями: ${guests.join(", ").slice(0, 100)}`].filter(Boolean).join(" | ") || undefined;
     };
     const live: Live = {looks: new Map(), ...(asks() && {access: accounts}), ...(setting.results && this.d.results && {results: new MeetingResults(port, channel, {...this.d.results, still: () => this.live.get(channel.name) === live, log: said => this.tell(`${channel.name}: ${said}`)})}), listed, note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    resultsOf(port.store, `${self.id}:${setting.owner}`);
+    if (!live.results) forgetResults(port.store);
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
     live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));
@@ -235,10 +237,12 @@ export class ChannelHost {
         catch (error) { this.tell(`${name}: ${(error as Error).message}`); }
       }
       else if (settings.broken.some(p => p === "*" || p === l.setting.plugin)) l.wrong = settings.error;
-      else this.close(name, l);
+      else { this.close(name, l); forgetResults(l.port.store); }
     }
     if (settings.error) this.tell(settings.error);
+    if (Date.now() - this.tidied > 600_000) tidyResults(this.d.base, this.tidied = Date.now());
   }
+  private tidied = 0;
   private close(name: string, l: Live) {
     l.stop.abort(); this.live.delete(name);
     const done = l.done.finally(() => { if (this.ending.get(name) === done) this.ending.delete(name); });

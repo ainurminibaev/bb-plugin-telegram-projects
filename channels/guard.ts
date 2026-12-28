@@ -185,16 +185,17 @@ export function guardWatch(places: GuardPlaces = {}) {
   }
   /**
    * Whether the guard of both agents, asked as they ask it, refuses this very thread a tool that is nothing to it: only a
-   * thread whose tools are closed gets that answer. An older guard lets it through.
+   * thread whose tools are closed gets that answer. An older guard lets it through. The words of the refusal, the same from both.
    */
-  async function closes(thread: string) {
+  async function closes(thread: string): Promise<string | undefined> {
     const scripts = scriptsOf([await registered(codexFile), await registered(claudeFile)]);
-    if (!scripts.length || scripts.some(s => !s)) return false;
-    return (await Promise.all(scripts.map(script => new Promise<boolean>(resolve => {
-      const child = execFile("python3", [script!], {timeout: places.answerMs ?? 10_000, env: {...process.env, BB_THREAD_ID: thread}}, error => resolve(!!error && !error.killed && error.code === 2));
+    if (!scripts.length || scripts.some(s => !s)) return undefined;
+    const said = await Promise.all(scripts.map(script => new Promise<string>(resolve => {
+      const child = execFile("python3", [script!], {timeout: places.answerMs ?? 10_000, env: {...process.env, BB_THREAD_ID: thread}}, (error, _, words) => resolve(error && !error.killed && error.code === 2 ? String(words).trim() : ""));
       child.stdin?.on("error", () => {});
       child.stdin?.end(JSON.stringify({hook_event_name: "PreToolUse", tool_name: "closed_thread_check", tool_input: {}, cwd: home}));
-    })))).every(Boolean);
+    })));
+    return said.every(one => one && one === said[0]) ? said[0] : undefined;
   }
   /** Why conversations must not be made in this folder. */
   const folders = async (root: string) => await inClosed(root) ? INSIDE : undefined;

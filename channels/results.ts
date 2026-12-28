@@ -4,6 +4,7 @@ import {readerKey} from "../reader";
 import {stripTelegramMarkers} from "../reply-routing";
 import type {Channel, ChannelEvent, Place} from "./channel";
 import type {ChannelPort} from "./port";
+import type {Store} from "../model";
 
 /**
  * С173: the results of a meeting its messenger has written into the meeting's chat. Nobody asked the agent for anything,
@@ -16,15 +17,16 @@ type Results = Extract<ChannelEvent, {type: "results"}>;
 type Row = {place: Place; id: string; title?: string; /** Until the turn is given. */ text?: string; at: number; due: number;
   /** Since when it is not known who is in the chat. */ unsure?: number;
   /** waits — for the turn; giving — the turn is being given; given — its answer is awaited; sending — the answer is going out. */
-  state: "waits" | "giving" | "given" | "sending"; thread?: string; seq?: number; gave?: number};
+  state: "waits" | "giving" | "given" | "sending"; thread?: string; seq?: number; gave?: number;
+  /** How the guard says no to that thread. */ refusal?: string};
 type Turn = {at: number; thread: string};
 type Threads = Pick<BbPluginApi["sdk"]["threads"], "get" | "send" | "events">;
 export type ResultsDeps = {
   threads: Threads;
   /** Makes a hidden thread in a folder that is nobody's conversation, told only to wait; nothing — it cannot be made now. */
   open: (port: ChannelPort, title: string) => Promise<string | undefined>;
-  /** The guard of both agents refuses this very thread a tool. */
-  closes: (thread: string) => Promise<boolean>;
+  /** The words the guard of both agents refuses this very thread a tool with; nothing — it does not refuse. */
+  closes: (thread: string) => Promise<string | undefined>;
   agent: () => Promise<{name: string; role: string}>;
 };
 
@@ -33,9 +35,25 @@ const threadKey = (chat: string) => "results-thread:" + chat;
 const turnsKey = (chat: string) => "results-turns:" + chat;
 /** The scope of a thread that leads no conversation: there is no policy behind it. */
 const NOWHERE = "results:closed";
+/** The chat's thread; people — who was in the chat at its last turn. */
+type Known = {thread?: string; at: number; people?: string[]};
 const DAY = 86400_000, HOUR = 3600_000, LATER_MS = 5 * 60_000, LOST_MS = 10 * 60_000, LOOK_MS = 3000;
 export const TURNS_A_DAY = 3;
 const ANSWER_MAX = 4000;
+
+/** Waiting results go with the setting or the channel that was switched off; a turn already given is not answered then either. */
+export function forgetResults(store: Store) { for (const {key} of store.list("results-turn:")) store.del(key); }
+/** Under another account or owner the numbers of chats are of other chats. The threads' own records stay: they keep them closed. */
+export function resultsOf(store: Store, of: string) {
+  store.atomic(() => {
+    if ((store.get<string>("results:of") ?? of) !== of) for (const p of ["results-turn:", "results-thread:", "results-turns:", "seen:results:"]) for (const {key} of store.list(p)) store.del(key);
+    if (store.get("results:of") !== of) store.put("results:of", of);
+  });
+}
+/** What nobody may give any more, whether the channel is connected and the setting is on or not. `base` — the installation's own store. */
+export function tidyResults(base: Store, now: number) {
+  for (const name of base.get<string[]>("channel:registry") ?? []) for (const {key, value} of base.list<Row>(`channel:${name}:results-turn:`)) if (now - value.at > DAY) base.del(key);
+}
 
 export class MeetingResults {
   private running = false;
@@ -95,35 +113,44 @@ export class MeetingResults {
     // Past the port on purpose: the chat stays closed for everything else, the agent has not been called there.
     const went = await this.channel.send({place: row.place, body: {text}, replyTo: row.id}).catch(error => ({ok: false as const, unknown: true as const, reason: String(error)}));
     if (went.ok) { this.port.wrote(row.place, went.id, text, row.id); return this.drop(key); }
-    if (!went.unknown && ["rate", "unavailable"].includes(went.code)) return void this.store.put(key, {...row, due: this.now() + (went.retryAfter ?? 60) * 1000} satisfies Row);
+    if (!went.unknown && ["rate", "unavailable"].includes(went.code)) return void (this.store.get(key) && this.store.put(key, {...row, due: this.now() + (went.retryAfter ?? 60) * 1000} satisfies Row));
     this.drop(key, went.unknown ? "unconfirmed" : went.code);
   }
 
   /** Who is in the chat, asked right before the turn and right before the answer: with people from outside there is none at all. */
-  private async ours(key: string, row: Row): Promise<boolean> {
+  private async ours(key: string, row: Row): Promise<string[] | undefined> {
     const found = await this.port.peopleOf(row.place), now = this.now();
-    if (found && "gone" in found) return this.drop(key, "not_in_chat"), false;
-    if (found?.people.some(p => p.external || this.port.guest(p.id))) return this.drop(key, "outsiders"), false;
-    if (found) return true;
+    if (found && "gone" in found) return this.drop(key, "not_in_chat"), undefined;
+    if (found?.people.some(p => p.external || this.port.guest(p.id))) return this.drop(key, "outsiders"), undefined;
+    if (found) return found.people.map(p => p.id);
     const unsure = row.unsure ?? now;
-    if (now - unsure >= HOUR) this.drop(key, "people_unknown"); else this.store.put(key, {...row, unsure, due: now + LATER_MS} satisfies Row);
-    return false;
+    if (now - unsure >= HOUR) this.drop(key, "people_unknown"); else if (this.store.get(key)) this.store.put(key, {...row, unsure, due: now + LATER_MS} satisfies Row);
+    return undefined;
   }
 
   private async give(key: string, row: Row) {
     const {chat} = row.place, {threads} = this.d;
     const turns = () => (this.store.get<Turn[]>(turnsKey(chat)) ?? []).filter(t => this.now() - t.at < 30 * DAY);
     if (turns().filter(t => this.now() - t.at < DAY).length >= TURNS_A_DAY) return this.drop(key, "too_many");
-    const later = (ms: number) => this.store.put(key, {...row, due: this.now() + ms} satisfies Row);
+    const later = (ms: number) => { if (this.store.get(key)) this.store.put(key, {...row, due: this.now() + ms} satisfies Row); };
+    const people = await this.ours(key, row);
+    if (!people) return;
+    // The messenger may not have opened the chat's past to someone new: the thread that remembers it is left.
+    const news = (now: string[]) => { const seen = this.store.get<Known>(threadKey(chat))?.people; return !!seen && now.some(id => !seen.includes(id)); };
+    if (news(people)) this.leave(chat);
     const thread = await this.thread(row);
     if (!thread) return later(LATER_MS);
     if ((await threads.get({threadId: thread}) as {status?: string}).status !== "idle") return later(LOOK_MS);
-    if (!await this.d.closes(thread).catch(() => false)) { this.d.log("results of a meeting wait: the guard does not close their thread"); return later(LATER_MS); }
+    const refusal = await this.d.closes(thread).catch(() => undefined);
+    if (!refusal) { this.d.log("results of a meeting wait: the guard does not close their thread"); return later(LATER_MS); }
     const last = await threads.events.list({threadId: thread, order: "desc", limit: "1"}), agent = await this.d.agent();
-    if (!await this.ours(key, row) || !this.d.still() || !this.store.get(key)) return;
+    const there = await this.ours(key, row);
+    if (!there || !this.d.still() || !this.store.get(key)) return;
+    if (news(there)) return later(0);   // came in meanwhile
     const known = turns(), before = known.filter(t => t.thread === thread).at(-1), now = this.now();
     this.store.atomic(() => {
-      this.store.put(key, {...row, state: "giving", thread, seq: last[0]?.seq ?? 0, gave: now} satisfies Row);
+      this.store.put(key, {...row, state: "giving", thread, seq: last[0]?.seq ?? 0, gave: now, refusal} satisfies Row);
+      this.store.put(threadKey(chat), {...this.store.get<Known>(threadKey(chat)) ?? {at: now}, thread, people: there} satisfies Known);
       this.store.put(turnsKey(chat), [...known, {at: now, thread}] satisfies Turn[]);
     });
     await threads.send({threadId: thread, mode: "queue-if-active", permissionMode: "accept-edits",
@@ -133,7 +160,7 @@ export class MeetingResults {
   }
   /** The chat's thread for results: hidden, closed before a word of theirs comes into it. */
   private async thread(row: Row): Promise<string | undefined> {
-    const {chat} = row.place, key = threadKey(chat), known = this.store.get<{thread?: string; at: number}>(key);
+    const {chat} = row.place, key = threadKey(chat), known = this.store.get<Known>(key);
     if (known?.thread) {
       const found = await this.d.threads.get({threadId: known.thread}).catch(error => { if ((error as {code?: string})?.code === "thread_not_found") return undefined; throw error; }) as {deletedAt?: unknown; archivedAt?: unknown} | undefined;
       if (found && !found.deletedAt && !found.archivedAt) return known.thread;
@@ -166,9 +193,12 @@ export class MeetingResults {
       else if (e.type === "turn/input/accepted" && own.has(e.data.clientRequestId) && e.scope.turnId) turns.add(e.scope.turnId);
     if (!own.size) return row.state === "giving" && this.now() - (row.gave ?? 0) > LOST_MS ? "lost" : undefined;
     // No tool may have worked, in a repeat or by itself (a search of the web asks no guard): what it wrote then is not only this chat's.
-    if (rows.some(e => (e.type === "item/started" || e.type === "item/completed") && works(e.data.item, e.type === "item/completed"))) return {used: true};
+    if (rows.some(e => e.type === "item/completed" && works(e.data.item, row.refusal))) return {used: true};
     const end = rows.filter(e => e.type === "turn/completed" && e.data.status === "completed" && turns.has(e.scope.turnId!)).at(-1);
     if (!end) return undefined;
+    // One that has begun and told nothing of its end is not known to be refused.
+    const over = new Set(rows.flatMap(e => e.type === "item/completed" && e.data.item.id ? [e.data.item.id] : []));
+    if (rows.some(e => e.type === "item/started" && !THOUGHTS.has(e.data.item.type) && !over.has(e.data.item.id))) return {used: true};
     return {text: rows.filter(e => e.type === "item/completed" && e.scope.turnId === end.scope.turnId && e.data.item.type === "agentMessage" && !e.data.item.parentToolCallId).at(-1)?.data.item.text ?? ""};
   }
   tidy() {
@@ -178,8 +208,27 @@ export class MeetingResults {
 }
 const without = ({text: _, ...row}: Row): Row => row;
 const THOUGHTS = new Set(["agentMessage", "reasoning", "userMessage", "plan", "planSteps", "contextCompaction"]);
-/** A tool that did its work; one the guard refused ends as failed. */
-const works = (item: {type: string; status?: string}, over: boolean) => !THOUGHTS.has(item.type) && (item.status === "completed" || over && item.status === undefined);
+type Item = {type: string; status?: string; aggregatedOutput?: unknown; result?: unknown; resultText?: unknown; output?: unknown; error?: unknown};
+/**
+ * Whether a tool has worked. «Failed» alone does not say no: a command that printed something and then broke off is failed
+ * too. One that did nothing says nothing at all, or only the guard's own refusal, whole and with no other words.
+ */
+export function works(item: Item, refusal?: string): boolean {
+  if (THOUGHTS.has(item.type)) return false;
+  if (item.status !== "failed" && item.status !== "interrupted") return true;
+  return [item.aggregatedOutput, item.result, item.resultText, item.output, item.error].some(said => said !== undefined && said !== null && !refused(typeof said === "string" ? said : JSON.stringify(said), refusal));
+}
+const line = (text: string) => text.replace(/\s+/g, " ").trim();
+/** Claude Code names the hook before the refusal, Codex the command after it. */
+function refused(said: string, refusal?: string) {
+  const text = line(said), no = refusal && line(refusal);
+  if (!text) return true;
+  const at = no ? text.indexOf(no) : -1;
+  if (at < 0) return false;
+  const before = text.slice(0, at).trim(), after = text.slice(at + no!.length).trim();
+  return /^(?:Error: )?(?:PreToolUse:\S+ hook error: ?(?:\[python3 [^\]\s]*guest-thread-guard\.py\]:)?)?$/.test(before) && !after ||
+    /^(?:Command|Tool call) blocked by PreToolUse hook:$/.test(before) && /^\.?(?: ?(?:Command|Tool): .*)?$/.test(after);
+}
 
 /** The words alone: no calls to people, no links, no marks — those of the meeting's text may have come through. */
 export function bare(said: string, max: number): string {

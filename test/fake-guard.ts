@@ -1,6 +1,7 @@
 import {chmodSync, mkdirSync, symlinkSync, writeFileSync} from "node:fs";
 import {delimiter, join} from "node:path";
 
+export const REFUSED = "This is a reading turn: it only looks.";
 /** An account with the platform's guard, and a Codex that says of its hooks what the test wants; Codex is found by PATH. */
 export function fakeGuard(dir: string) {
   const script = join(dir, "guest-thread-guard.py"), home = join(dir, "home"), bin = join(dir, "bin"), said = join(dir, "codex-says.json");
@@ -15,7 +16,8 @@ export function fakeGuard(dir: string) {
     /** Knows other channels, or is from before them: then it says nothing to the question. */
     knows: (yes: boolean) => writeFileSync(script, yes ? "print('guest')\n" : ""),
     /** Refuses every tool of these threads, as the platform's one does while the bridge keeps them as reading turns. */
-    refuses: (yes = true) => writeFileSync(script, `import json, os, sys\nif sys.argv[1:] == ["--channels"]: print("guest")\nelif ${yes ? "True" : "False"} and json.load(sys.stdin)["tool_name"] and os.environ["BB_THREAD_ID"]: sys.exit(2)\n`),
+    refuses: (yes = true) => writeFileSync(script, ["import json, os, sys", 'if sys.argv[1:] == ["--channels"]: print("guest")',
+      `elif ${yes ? "True" : "False"} and json.load(sys.stdin)["tool_name"] and os.environ["BB_THREAD_ID"]:`, `    print(${JSON.stringify(REFUSED)}, file=sys.stderr)`, "    sys.exit(2)", ""].join("\n")),
     /** Answers right, but late. */
     slow: (seconds: number) => writeFileSync(script, `import time\ntime.sleep(${seconds})\nprint('guest')\n`),
     codexFile: (value: object = hooks()) => writeFileSync(join(codexHome, "hooks.json"), JSON.stringify(value)),
