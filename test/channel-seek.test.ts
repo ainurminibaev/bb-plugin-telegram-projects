@@ -86,11 +86,47 @@ test("the first answer whose outcome or number is unknown is never «not done»;
 
 test("people of such a task are not learnt when its project is open to outsiders, is unknown, or somebody of the task is not in its chat", async () => {
   const s = setup(); const t = s.portal.task(601, 71, [7, 9]); await s.begin(); s.clock.at += MIN; s.portal.say(71, 9, ME + "срок?"); await s.pass(4);
-  const people = () => s.channel.people({place: place(71)});
+  const people = () => { s.clock.at += 6 * MIN; return s.channel.people({place: place(71)}); };
   t.group = 5; await assert.rejects(people(), /task_people_unknown/); s.portal.groups[5] = {IS_EXTRANET: "Y"}; await assert.rejects(people(), /task_people_unknown/);
   s.portal.groups[5] = {IS_EXTRANET: "N"}; assert("people" in await people());
   t.auditors = [12]; await assert.rejects(people(), /task_people_unknown/);
   assert.deepEqual(await s.channel.people({place: place(44)}), {gone: true}, "чат, куда не звали, по-прежнему закрыт");
+});
+
+test("the project of a task counts after the agent has entered it too, and in a task it was always in", async () => {
+  const s = setup(); s.portal.task(601, 71, [7, 9], 5); s.portal.groups[5] = {IS_EXTRANET: "Y"}; await s.begin(); s.clock.at += MIN; s.portal.say(71, 9, ME + "срок?"); await s.pass(4);
+  await assert.rejects(s.channel.people({place: place(71)}), /task_people_unknown/);
+  assert((await s.channel.send({place: place(71), body: {text: "завтра"}})).ok);
+  await assert.rejects(s.channel.people({place: place(71)}), /task_people_unknown/, "второй ход видит то же, что первый");
+  s.portal.task(602, 72, [7, 9, 50], 5); await assert.rejects(s.channel.people({place: place(72)}), /task_people_unknown/);
+  s.portal.task(603, 73, [7, 9, 50]); const got = await s.channel.people({place: place(73)}); assert("people" in got && got.people.length === 3);
+});
+
+test("called by somebody without access, the agent writes nothing in the task; after access is given, the kept request opens it and is answered there", async () => {
+  const s = setup(); s.portal.users[10] = {id: 10, name: "Коллега", type: "user"}; s.portal.task(601, 71, [7, 10]); await s.begin(); s.clock.at += MIN; const id = String(s.portal.say(71, 10, ME + "срок?")); await s.pass(4);
+  assert.deepEqual(s.got.map((e: any) => [e.type, e.outside]), [["stranger", true]]);
+  for (const body of [{text: "нет доступа"}, {text: "ещё"}]) assert.equal((await s.channel.send({place: place(71), body}) as any).code, "rights");
+  assert.deepEqual([s.portal.messages.some(m => m.author === 50), s.portal.tasks[601].auditors], [false, []]);
+  s.open.people!.push("10"); const kept = await s.channel.message({place: place(71), id}); assert("event" in kept); assert.deepEqual(kept.event.about, {type: "TASKS_TASK", id: "601", kind: "задача"});
+  assert((await s.channel.send({place: place(71), body: {text: "завтра"}})).ok); assert.deepEqual(s.portal.tasks[601].auditors, [50]);
+});
+
+test("taken out of the task after its first answer, the agent is gone and does not come back by itself; a new call brings it", async () => {
+  const s = setup(); s.portal.task(601, 71, [7, 9]); await s.begin(); s.clock.at += MIN; s.portal.say(71, 9, ME + "срок?"); await s.pass(4);
+  assert((await s.channel.send({place: place(71), body: {text: "завтра"}})).ok);
+  s.portal.chats[71].users = [7, 9]; s.portal.tasks[601].auditors = [];
+  assert.deepEqual(await s.channel.people({place: place(71)}), {gone: true}); assert.equal((await s.channel.send({place: place(71), body: {text: "ещё"}}) as any).code, "rights"); assert.deepEqual(s.portal.tasks[601].auditors, []);
+  s.clock.at += MIN; s.portal.say(71, 9, ME + "вернись"); await s.pass(4); assert.equal(s.got.length, 2); assert((await s.channel.send({place: place(71), body: {text: "тут"}})).ok);
+});
+
+test("another account in the middle of a look: nothing of the former one stays, whatever was being written", async () => {
+  for (const at of ["seek:wait:", "seek:since", "seek:given", "away:", "opened:"]) {
+    const rows = new Map<string, unknown>(), s = setup(rows); s.portal.task(601, 71, [7, 9]); await s.begin(); s.clock.at += MIN; s.portal.say(71, 9, ME + "срок?"); s.clock.at += 4 * MIN;
+    const set = rows.set.bind(rows); let changed: Promise<void> | undefined;
+    rows.set = (k, v) => { if (!changed && k.startsWith(at)) changed = s.channel.forget().then(() => {}); return set(k, v); };
+    await assert.rejects(s.step(), /webhook_changed/, at); await changed;
+    assert.deepEqual([...rows.keys()], [], at);
+  }
 });
 
 test("5000 tasks changed at once: three mentions among them are found once each, over a restart and a refusal by the limit, within the portal's limits", async () => {
@@ -166,5 +202,9 @@ test("the bridge asks for the search when it is set, shows how it goes, and answ
     c.crowd.set("42", [{id: "7", name: "Коллега"}, {id: "9", name: "Коллега"}] as Person[]);
     await b.give(c, said("9", "42", "какой срок?", {...mention(c), about: {type: "TASKS_TASK", id: "501", kind: "задача"}}));
     await until(() => c.sent.length, "ответ");
+    const before = c.sent.length; c.crowd.set("43", [{id: "7", name: "Коллега"}, {id: "30", name: "Коллега"}] as Person[]);
+    await b.give(c, {type: "stranger", place: {chat: "43", topic: NO_TOPIC}, id: "m900", at: Date.now(), from: {id: "30"}, outside: true});
+    await until(() => c.sent.length > before, "ответ в личке");
+    assert.deepEqual([c.sent.at(-1)!.chat, "replyTo" in c.sent.at(-1)!, c.sent.some(m => m.chat === "43")], ["30", false, false]);
   } finally { await b.close(); }
 });

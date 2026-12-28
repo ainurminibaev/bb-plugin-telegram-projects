@@ -32,7 +32,8 @@ export type ChannelEvent =
    * Someone who is not served wrote to the agent's private chat (only while `strangers` is on) or mentioned the agent in a
    * chat that is not open (only while `mention` is on). Never with the words.
    */
-  | {type: "stranger"; place: Place; id: string; at: number; from: Person};
+  | {type: "stranger"; place: Place; id: string; at: number; from: Person;
+      /** The agent is not in this chat: nothing is written there, the person is answered in private. */ outside?: true};
 
 /**
  * How an adapter keeps in touch. Times are milliseconds. It calls the bridge's channelConnect at its start and every

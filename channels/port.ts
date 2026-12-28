@@ -381,6 +381,7 @@ export class ChannelPort implements ChannelScope {
         rmSync(join(this.o.spool, dir), {recursive: true, force: true});
     } catch { /* no spool yet */ }
     for (const prefix of ["seen:", "gone:"]) for (const {key, value} of this.store.list<number>(prefix)) if (now - value > SEEN_MS) this.store.del(key);
+    for (const {key, value} of this.store.list<number>("outside:")) if (now - value > 31 * 86400_000) this.store.del(key);
     for (const {key, value} of this.store.list<number>("keyed:")) if (now - value > CHOICE_MS) this.store.del(key);
     for (const {key, value} of this.store.list<Choices>("choices:")) if (now - value.at > CHOICE_MS) this.store.del(key);
     for (const prefix of ["group:recent-files:", "group:context-media:"])

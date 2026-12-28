@@ -34,7 +34,7 @@ function setup(staff: Colleague[] = []) {
   const said: {chat: string; text: string; replyTo?: string}[] = [], given: Message[] = [], busy = new Set<number>();
   const access = new ChannelAccess({base, channel, self: "77", owner: "7", telegram: () => ({owner: OWNER, tg}), now: () => clock.now, wake: () => {}, log: () => {},
     give: event => { given.push(event); busy.add(given.length); return given.length; }, busy: n => busy.has(n),
-    say: async (place, text, replyTo) => { said.push({chat: place.chat, text, ...(replyTo && {replyTo})}); },
+    say: async (_, place, text, replyTo) => { said.push({chat: place.chat, text, ...(replyTo && {replyTo})}); },
     line: (account, w, at, outcome) => void answerStranger(base, {person: account, place: w.place.chat, at, now: clock.now, outcome}, async text => { said.push({chat: w.place.chat, text, ...(!w.place.direct && {replyTo: w.id})}); return {ok: true}; })});
   let last = 100;
   const ctx = {store: base, bot: 5, owner: OWNER, botUsername: "acme_bot", tg: () => tg, zones: [], role: ""} as any;

@@ -114,7 +114,7 @@ export type AccessDeps = {
   /** Whether the agent is still busy with the message of this number. */
   busy: (update: number) => boolean;
   /** A line in the channel under the message named. */
-  say: (place: Place, text: string, replyTo?: string) => Promise<unknown>;
+  say: (account: string, place: Place, text: string, replyTo?: string) => Promise<unknown>;
   /** Tells the person in one line what came of their request; how often is decided there. */
   line: (account: string, written: Written, at: number, outcome: AccessOutcome) => void;
   wake: () => void; log: (line: string) => void; now?: () => number;
@@ -271,7 +271,7 @@ export class ChannelAccess {
         if (allowed === undefined) throw Error("not known");
         event = await this.request(w);
       } catch {
-        if (now - w.at > DAY) { this.part.del(key); await this.d.say(w.place, EXPIRED_LINE, w.place.direct ? undefined : w.ids.at(-1)).catch(() => {}); } else this.part.put(key, {...w, next: now + RETRY} satisfies Waiting);
+        if (now - w.at > DAY) { this.part.del(key); await this.d.say(w.account, w.place, EXPIRED_LINE, w.place.direct ? undefined : w.ids.at(-1)).catch(() => {}); } else this.part.put(key, {...w, next: now + RETRY} satisfies Waiting);
         continue;
       }
       // Taken away while it was being read.
@@ -279,7 +279,7 @@ export class ChannelAccess {
       const update = event && this.d.give(event);
       if (update !== undefined) { this.part.put(key, {...w, update, given: this.now()} satisfies Waiting); this.d.wake(); continue; }
       this.part.del(key);
-      if (!event) await this.d.say(w.place, LOST_LINE).catch(() => {});
+      if (!event) await this.d.say(w.account, w.place, LOST_LINE).catch(() => {});
     }
   }
   /** Several messages of one person in one place are one request: the words together, under the last of them. */

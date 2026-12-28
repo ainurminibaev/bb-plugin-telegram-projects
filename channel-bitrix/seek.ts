@@ -18,6 +18,8 @@ const NEVER = new Set(["ACCESS_ERROR", "ACCESS_DENIED", "CHAT_NOT_FOUND", "CHAT_
 /** A changed task whose chat is still to be searched, from this time on. n — how many times it did not succeed. */
 type Waiting = {chat: string; from: number; n?: number};
 export type Found = {task: string; chat: string; id: string};
+/** Keeps a row, unless the account was changed meanwhile: then nothing of the former one stays. */
+export type Write = (key: string, value: unknown) => Promise<void>;
 const stamp = (at: number) => new Date(at).toISOString().replace(/\.\d+Z$/, "+00:00");
 const list = (v: unknown) => [v ?? []].flat().map(String);
 
@@ -34,7 +36,7 @@ export class Seeker {
   private rest = 0; private searched = 0; private turn = 0;
   constructor(private portal: Portal, private kept: Kept, private d: {me: () => Promise<string>; log: (line: string) => void; now?: () => number;
     /** The message for the bridge, or nothing: whose words these are is decided there, not by the search. */
-    called: (found: Found) => Promise<ChannelEvent | undefined>}) {}
+    called: (found: Found, write: Write) => Promise<ChannelEvent | undefined>}) {}
   private now = () => (this.d.now ?? Date.now)();
   state = () => ({waiting: this.queue?.size ?? 0, resting: this.now() < this.rest});
 
@@ -48,14 +50,15 @@ export class Seeker {
 
   async step(give: (events: ChannelEvent[]) => Promise<void>) {
     const now = this.now(), turn = this.turn, mine = () => { if (turn !== this.turn) throw new PortalError("webhook_changed", false); };
+    const write: Write = async (key, value) => { mine(); await this.kept.set(key, value); if (turn !== this.turn) { await this.kept.delete(key); mine(); } };
     if (now < this.rest) return;
     try {
       this.queue ??= new Map((await this.kept.list("seek:wait:")).map(key => [key.slice(key.lastIndexOf(":") + 1), key]));
       const since = await this.kept.get<number>("seek:since");
-      if (since === undefined) { mine(); await this.kept.set("seek:since", now); }
-      else if (now - since >= SWEEP_MS) await this.sweep(since, now, mine);
+      if (since === undefined) await write("seek:since", now);
+      else if (now - since >= SWEEP_MS) await this.sweep(since, now, mine, write);
       this.spent = this.spent.filter(x => now - x.at < WINDOW_MS);
-      if (now - this.searched >= BATCH_MS && this.spent.reduce((sum, x) => sum + x.s, 0) < BUDGET_S) await this.search(now, give, mine);
+      if (now - this.searched >= BATCH_MS && this.spent.reduce((sum, x) => sum + x.s, 0) < BUDGET_S) await this.search(now, give, mine, write);
     } catch (error) {
       const code = error instanceof PortalError ? error.code : "";
       this.rest = this.now() + (LIMITS.has(code) ? ((error as PortalError).retryAfter ?? 300) * 1000 : FAILED_MS);
@@ -63,7 +66,7 @@ export class Seeker {
     }
   }
   /** In the order of the tasks' numbers: a task changed while the list is read moves nothing in it and is seen the next time. */
-  private async sweep(since: number, now: number, mine: () => void) {
+  private async sweep(since: number, now: number, mine: () => void, write: Write) {
     const from = Math.max(since, now - OLDEST_MS) - LAP_MS, me = await this.d.me();
     for (let last = 0; ;) {
       const {tasks = []} = await this.portal.call<{tasks?: any[]}>("tasks.task.list", {order: {ID: "asc"}, filter: {">ACTIVITY_DATE": stamp(from), ">ID": last},
@@ -75,21 +78,21 @@ export class Seeker {
         // The events of the tasks the agent is in come by themselves; the filter is the portal's business and is checked.
         if (!/^[1-9]\d{0,14}$/.test(task) || !/^[1-9]\d{0,14}$/.test(chat) || at < from || [t.createdBy, t.responsibleId, ...list(t.accomplices), ...list(t.auditors)].map(String).includes(me)) continue;
         // One that waits already keeps its earlier time.
-        if (!this.queue!.has(task)) await this.put(task, {chat, from}, Number.isFinite(at) ? Math.min(at, now) : now);
+        if (!this.queue!.has(task)) await this.put(write, task, {chat, from}, Number.isFinite(at) ? Math.min(at, now) : now);
       }
       if (tasks.length < PAGE || next === last) break;
       last = next;
     }
-    await this.kept.set("seek:since", now);
+    await write("seek:since", now);
   }
-  private async put(task: string, w: Waiting, due: number) {
+  private async put(write: Write, task: string, w: Waiting, due: number) {
     const key = `seek:wait:${String(due).padStart(14, "0")}:${task}`, before = this.queue!.get(task);
-    await this.kept.set(key, w); this.queue!.set(task, key);
+    await write(key, w); this.queue!.set(task, key);
     if (before && before !== key) await this.kept.delete(before);
   }
   private async done(task: string) { const key = this.queue!.get(task); this.queue!.delete(task); if (key) await this.kept.delete(key); }
 
-  private async search(now: number, give: (events: ChannelEvent[]) => Promise<void>, mine: () => void) {
+  private async search(now: number, give: (events: ChannelEvent[]) => Promise<void>, mine: () => void, write: Write) {
     const due = [...this.queue!].filter(([, key]) => Number(key.split(":")[2]) <= now).sort((a, b) => a[1] < b[1] ? -1 : 1).slice(0, BATCH);
     if (!due.length) return;
     const rows = (await Promise.all(due.map(async ([task, key]) => ({task, w: await this.kept.get<Waiting>(key)})))).filter((r): r is {task: string; w: Waiting} => !!r.w), me = await this.d.me();
@@ -108,25 +111,25 @@ export class Seeker {
       if (error && NEVER.has(String(error))) { over.push(() => this.done(task)); continue; }
       if (error || !Array.isArray(found)) {   // one that never succeeds holds nobody
         const n = (w.n ?? 0) + 1;
-        if (n >= TRIES) { lost++; over.push(() => this.done(task)); } else over.push(() => this.put(task, {...w, n}, now + LATER_MS));
+        if (n >= TRIES) { lost++; over.push(() => this.done(task)); } else over.push(() => this.put(write, task, {...w, n}, now + LATER_MS));
         continue;
       }
       for (const m of found) {
         const id = String(m.id);
         if (given.has(id) || m.isSystem || m.forward || !(Number(m.authorId ?? m.author_id) > 0) || !String(m.text ?? "").toUpperCase().includes("[USER=" + me)) continue;
-        const event = await this.d.called({task, chat: w.chat, id});
+        const event = await this.d.called({task, chat: w.chat, id}, write);
         given.add(id);
         if (event) events.push(event);
       }
       const last = Date.parse(found.at(-1)?.date);
       // As many as one answer holds: the rest is asked for from the last of them.
-      if (found.length >= PAGE && last > w.from) over.push(() => this.put(task, {chat: w.chat, from: last}, now)); else over.push(() => this.done(task));
+      if (found.length >= PAGE && last > w.from) over.push(() => this.put(write, task, {chat: w.chat, from: last}, now)); else over.push(() => this.done(task));
     }
     mine();
     for (let i = 0; i < events.length; i += 100) await give(events.slice(i, i + 100));
     mine();
-    if (events.length) await this.kept.set("seek:given", [...given].slice(-GIVEN));
-    for (const run of over) await run();
+    if (events.length) await write("seek:given", [...given].slice(-GIVEN));
+    for (const run of over) { mine(); await run(); }
     if (lost) this.d.log(`${lost} tasks could not be searched for mentions`);
     if (limit) throw limit;
   }

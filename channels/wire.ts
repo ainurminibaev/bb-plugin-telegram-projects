@@ -31,7 +31,7 @@ export function wire(z: typeof Zod) {
     z.object({type: z.literal("delete"), place, id}).strict(),
     z.object({type: z.literal("button"), place, id, messageId: id, from: person, data: z.string().max(200)}).strict(),
     z.object({type: z.literal("member"), place, title: z.string().max(255).optional(), id, at: moment, person, joined: z.boolean(), by: person.optional()}).strict(),
-    z.object({type: z.literal("stranger"), place, id, at: moment, from: person}).strict(),
+    z.object({type: z.literal("stranger"), place, id, at: moment, from: person, outside: z.literal(true).optional()}).strict(),
   ]);
   return {channelCallInput, channelHello, channelEvent};
 }

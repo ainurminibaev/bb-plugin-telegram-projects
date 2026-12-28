@@ -10,7 +10,7 @@ const {channelCallInput} = wire(z);
 export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetch; idleMs?: number; gapMs?: number; connectMs?: number; refusedMs?: number; seekMs?: number; now?: () => number} = {}) {
   const settings = bb.settings.define({
     receive: {type: "boolean", label: "Получать сообщения портала (включает накопление событий у учётной записи агента)", default: false},
-    webhook: {type: "string", secret: true, label: "Входящий вебхук учётной записи агента (права: im, user, disk)"},
+    webhook: {type: "string", secret: true, label: "Входящий вебхук учётной записи агента (права: im, user, disk; для задач ещё task и sonet_group)"},
     bridge: {type: "string", label: "Плагин моста", default: "telegram-projects"},
   });
   const webhook = async () => String((await settings.get()).webhook ?? "").trim();

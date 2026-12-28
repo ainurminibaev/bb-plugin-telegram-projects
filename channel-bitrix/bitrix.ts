@@ -7,7 +7,7 @@ import {z} from "zod";
 import {wire} from "../channels/wire";
 import {fromBb, MESSAGE_MAX, ownWords, plain, toBb} from "./bbcode";
 import {Portal, PortalError} from "./portal";
-import {type Found, Seeker} from "./seek";
+import {type Found, Seeker, type Write} from "./seek";
 
 const {channelEvent} = wire(z);
 
@@ -48,16 +48,19 @@ export class BitrixChannel implements Channel {
   private me?: Person;
   private kept: Kept;
   private seeker: Seeker; private open?: Open;
+  /** Grows with every change of the account: an answer on the way for the former one is not the new one's. */
+  private turn = 0;
   constructor(private portal: Portal, kept: Kept, private log: (line: string) => void = () => {}, private test: {now?: () => number; waitMs?: number} = {}) {
     // A failure of the storage must not look like an event that cannot be read: that one is skipped, this one is waited out.
     const sure = <A extends unknown[], R>(run: (...a: A) => Promise<R>) => async (...a: A) => { try { return await run(...a); } catch { throw new PortalError("storage_failed", true); } };
     this.kept = {get: sure(kept.get) as Kept["get"], set: sure(kept.set), delete: sure(kept.delete), list: sure(kept.list)};
-    this.seeker = new Seeker(portal, this.kept, {me: async () => (await this.self()).id, log, now: test.now, called: found => this.found(found)});
+    this.seeker = new Seeker(portal, this.kept, {me: async () => (await this.self()).id, log, now: test.now, called: (found, write) => this.found(found, write)});
   }
 
   async self(): Promise<Person> {
     if (this.me) return this.me;
-    const user = await this.portal.call<{ID: string; NAME?: string; LAST_NAME?: string}>("user.current");
+    const turn = this.turn, user = await this.portal.call<{ID: string; NAME?: string; LAST_NAME?: string}>("user.current");
+    if (turn !== this.turn) throw new PortalError("webhook_changed", false);
     return this.me = {id: String(user.ID), name: [user.NAME, user.LAST_NAME].filter(Boolean).join(" ") || "Агент"};
   }
 
@@ -85,7 +88,7 @@ export class BitrixChannel implements Channel {
   /** Safe to repeat: what was collected stays. */
   subscribe = () => this.portal.call("im.v2.Event.subscribe", {}, "write");
   /** Another account or portal: nothing known of the former one is true for it. A foreign number would delete its events unread. */
-  async forget() { this.me = undefined; await this.seeker.forget(); for (const key of ["offset", ...await this.kept.list("away:"), ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
+  async forget() { this.turn++; this.me = undefined; this.tasksSeen.clear(); this.about.clear(); await this.seeker.forget(); for (const key of ["offset", ...await this.kept.list("away:"), ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
   /** Of the chats the bridge calls opened by a mention — those opened under this account: on another portal the same number is another chat. */
   async stillOpen(chats: string[]) {
     const mine = new Set((await this.kept.list("opened:")).map(key => key.slice("opened:".length)));
@@ -155,7 +158,7 @@ export class BitrixChannel implements Channel {
   }
   seeking = () => this.seeker.state();
   /** The same rules as for an event: a colleague with access opens the chat, of anyone else only the number is told. */
-  private async found({task, chat: number, id}: Found): Promise<ChannelEvent | undefined> {
+  private async found({task, chat: number, id}: Found, write: Write): Promise<ChannelEvent | undefined> {
     const chat = "chat" + number, place: Place = {chat, topic: NO_TOPIC}, me = (await this.self()).id, open = this.open!;
     if (await this.inside(chat)) return undefined;   // its events come by themselves
     const {task: about} = await this.portal.call<{task?: any}>("tasks.task.get", {taskId: Number(task), select: ["ID", "TITLE"]});
@@ -164,9 +167,9 @@ export class BitrixChannel implements Channel {
       throw error;
     });
     if (!event || event.onlyQuoted || event.forwardedFrom !== undefined || !event.mentions?.includes(me) || !event.from.name || event.from.bot || event.from.id === me) return undefined;
-    await this.kept.set("away:" + chat, {task, at: Date.now()} satisfies Away);
-    if (event.from.external || event.from.id !== open.owner && !open.people?.includes(event.from.id)) return {type: "stranger", place, id, at: event.at, from: {id: event.from.id}};
-    await this.kept.set("opened:" + chat, true);
+    await write("away:" + chat, {task, at: Date.now()} satisfies Away);
+    if (event.from.external || event.from.id !== open.owner && !open.people?.includes(event.from.id)) return {type: "stranger", place, id, at: event.at, from: {id: event.from.id}, outside: true};
+    await write("opened:" + chat, true);
     if (!open.chats.includes(chat)) open.chats = [...open.chats, chat];
     return event;
   }
@@ -175,12 +178,13 @@ export class BitrixChannel implements Channel {
     for await (const users of this.users(chat)) if (users.some(u => String(u.id) === me)) return true;
     return false;
   }
-  /** Which task it is, while the agent is still not in its chat. */
+  /** Which task it is, while the agent is still not in its chat. It is entered only when a colleague has opened it: for anyone else not a word is written there. */
   private async awayFrom(chat: string): Promise<Away | undefined> {
     const away = await this.kept.get<Away>("away:" + chat);
-    if (!away || !await this.inside(chat)) return away;
-    await this.kept.delete("away:" + chat);
-    return undefined;
+    if (!away) return undefined;
+    if (await this.inside(chat)) { await this.kept.delete("away:" + chat); return undefined; }
+    if (!await this.kept.get("opened:" + chat)) throw new PortalError("ACCESS_DENIED", false);
+    return away;
   }
   /**
    * The first words in such a task: the portal's other call writes them and makes the agent an observer, but does not tell
@@ -189,7 +193,13 @@ export class BitrixChannel implements Channel {
   private async enter(chat: string, task: string, text: string): Promise<string> {
     const me = (await this.before(() => this.self())).id, latest = () => this.portal.call<{messages?: any[]}>("im.dialog.messages.search", {CHAT_ID: Number(chat.slice(4)), ORDER: {ID: "DESC"}, LIMIT: 20});
     const last = Math.max(0, ...((await this.before(latest)).messages ?? []).map(m => Number(m.id)));
-    await this.portal.call("tasks.task.chat.message.send", {fields: {taskId: Number(task), text}}, "write", 3);
+    // The mark is of one entering: taken out of the task later, the agent comes back only when it is called again.
+    const entered = () => this.kept.delete("away:" + chat);
+    await this.portal.call("tasks.task.chat.message.send", {fields: {taskId: Number(task), text}}, "write", 3).catch(async error => {
+      if (!(error instanceof PortalError) || error.left) await entered();
+      throw error;
+    });
+    await entered().catch(() => {});
     const start = (said: unknown) => fromBb(String(said ?? "")).text.trim().slice(0, 50);
     for (let n = 0; n < 4; n++) {
       if (n) await new Promise(resolve => setTimeout(resolve, this.test.waitMs ?? 1000));
@@ -417,18 +427,39 @@ export class BitrixChannel implements Channel {
     }
     // The chat of a task can be read by one who is not in it.
     const me = (await this.self()).id;
-    if (people.some(p => p.id === me)) return {people};
-    const away = await this.kept.get<Away>("away:" + o.place.chat);
-    if (!away) return {gone: true};
-    await this.onlyColleagues(away.task, people);
+    const away = await this.kept.get<Away>("away:" + o.place.chat), here = people.some(p => p.id === me);
+    if (away && here) await this.kept.delete("away:" + o.place.chat);
+    if (!away && !here) return {gone: true};
+    const task = away?.task ?? await this.taskOf(o.place.chat);
+    if (task) await this.onlyColleagues(task, people);
     return {people};
   };
-  /** Called into a task from outside: whoever else can see it than its chat shows makes its people «not learnt». */
+  /** What a chat was made for never changes. */
+  private about = new Map<string, string | undefined>();
+  private async taskOf(chat: string) {
+    if (!this.about.has(chat)) {
+      const c = await this.portal.call<any>("im.dialog.get", {DIALOG_ID: chat});
+      if (this.about.size > 5000) this.about.clear();
+      this.about.set(chat, c?.entity_type === "TASKS_TASK" ? String(c.entity_id) : undefined);
+    }
+    return this.about.get(chat);
+  }
+  private tasksSeen = new Map<string, {at: number; roles: string[]; inner: boolean}>();
+  /**
+   * A task is seen by more people than its chat shows: by those of its project too. A project open to outsiders, one not
+   * known, or somebody of the task absent from its chat makes its people «not learnt». Asked for again after five minutes.
+   */
   private async onlyColleagues(task: string, people: Person[]) {
-    const {task: t} = await this.portal.call<{task?: any}>("tasks.task.get", {taskId: Number(task), select: ["ID", "GROUP_ID", "CREATED_BY", "RESPONSIBLE_ID", "ACCOMPLICES", "AUDITORS"]});
-    const roles = [t?.createdBy, t?.responsibleId, ...[t?.accomplices ?? []].flat(), ...[t?.auditors ?? []].flat()].map(String), group = Number(t?.groupId ?? NaN);
-    if (!Number.isFinite(group) || roles.some(id => !people.some(p => p.id === id))) throw new PortalError("task_people_unknown", false);
-    if (group > 0 && (await this.portal.call<any[]>("sonet_group.get", {FILTER: {ID: group}})).find(g => Number(g.ID) === group)?.IS_EXTRANET !== "N") throw new PortalError("task_people_unknown", false);
+    let seen = this.tasksSeen.get(task);
+    const now = (this.test.now ?? Date.now)();
+    if (!seen || now - seen.at > 300_000) {
+      const {task: t} = await this.portal.call<{task?: any}>("tasks.task.get", {taskId: Number(task), select: ["ID", "GROUP_ID", "CREATED_BY", "RESPONSIBLE_ID", "ACCOMPLICES", "AUDITORS"]});
+      const group = Number(t?.groupId ?? NaN), roles = [t?.createdBy, t?.responsibleId, ...[t?.accomplices ?? []].flat(), ...[t?.auditors ?? []].flat()].map(String);
+      const inner = group === 0 || group > 0 && (await this.portal.call<any[]>("sonet_group.get", {FILTER: {ID: group}})).find(g => Number(g.ID) === group)?.IS_EXTRANET === "N";
+      if (this.tasksSeen.size > 5000) this.tasksSeen.clear();
+      this.tasksSeen.set(task, seen = {at: now, roles, inner});
+    }
+    if (!seen.inner || seen.roles.some(id => !people.some(p => p.id === id))) throw new PortalError("task_people_unknown", false);
   }
   /** Departments change rarely: asked for again after five minutes. */
   private tree?: {at: number; of: Map<string, {name: string; parent?: string}>};
@@ -472,7 +503,8 @@ export class BitrixChannel implements Channel {
   /** Read by its number for one who was let in after writing it. A mention in it opens the chat, as its event would have. */
   message: Channel["message"] = async o => {
     try {
-      const event = await this.read(o);
+      const away = o.place.direct ? undefined : await this.kept.get<Away>("away:" + o.place.chat);
+      const event = await this.read(o, away && {type: "TASKS_TASK", id: away.task});
       if (!event) return {refused: "missing"};
       if (!o.place.direct && event.mentions?.includes((await this.self()).id) && !event.onlyQuoted) await this.kept.set("opened:" + o.place.chat, true);
       return {event};

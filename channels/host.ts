@@ -2,7 +2,7 @@ import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
 import type {Store} from "../model";
 import {messageTopic} from "../ingress";
-import type {Channel, ChannelEvent, Person, Place} from "./channel";
+import {type Channel, type ChannelEvent, NO_TOPIC, type Person, type Place} from "./channel";
 import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
 import {ChannelPort} from "./port";
 import {ChannelAccess, type AccessDeps} from "./access";
@@ -114,6 +114,8 @@ type Live = {looks: Map<string, Look>; /** What of the setting has no effect, th
   /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined; looking?: Promise<void>};
 /** What has not gone in yet and when it is tried again. */
 type Tries = {n: number; first: number; next: number};
+/** This person called the agent from this chat, where it is not. */
+const outsideKey = (chat: string, account: string) => `outside:${chat}:${account}`;
 const HOUR = 3600_000, NOT_CONNECTED_MS = 15 * 60_000;
 
 /** Runs every connected channel in a loop of its own: a channel that hangs or fails holds nobody else, Telegram least of all. */
@@ -186,7 +188,7 @@ export class ChannelHost {
     const about = (account: string, w: {place: Place; id: string}, at: number) => ({type: "stranger" as const, place: w.place, id: w.id, at, from: {id: account}});
     const accounts = new ChannelAccess({base, channel, self: self.id, owner: setting.owner, telegram: () => this.d.telegram?.(),
       give: event => port.run(() => port.again(event)), busy: update => port.busy(update), wake: () => live.wake(), log: said => this.tell(`${channel.name}: ${said}`),
-      say: (place, text, replyTo) => channel.send({place, body: {text}, ...(replyTo && {replyTo})}),
+      say: (account, place, text, replyTo) => { const at = this.answersIn(port, place, account); return channel.send({place: at, body: {text}, ...(replyTo && at === place && {replyTo})}); },
       line: (account, w, at, outcome) => void this.polite(live, about(account, w, at), outcome)});
     now?.stop.abort();
     const note = () => {
@@ -229,9 +231,17 @@ export class ChannelHost {
     l.wake();
     for (const e of strangers) if (e.place.direct ? l.setting.strangers || l.access : l.setting.open === "mention") void this.stranger(l, e);
   }
+  /**
+   * Where a person without access is answered. Called from a chat the agent is not in, it writes nothing there — the first
+   * word would make it a member at an outsider's wish — but in private.
+   */
+  private answersIn(port: ChannelPort, place: Place, account: string): Place {
+    return !place.direct && port.store.get(outsideKey(place.chat, account)) ? {chat: account, topic: NO_TOPIC, direct: true} : place;
+  }
   /** Past the port on purpose: this place is closed for everything else. Nobody waits for it: a failure is only told. */
   private async stranger(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>) {
     if (e.place.direct && e.place.chat !== e.from.id || e.from.id === l.setting.owner || e.from.id === l.self.id) return;
+    if (!e.place.direct) { const key = outsideKey(e.place.chat, e.from.id); if (e.outside) l.port.store.put(key, Date.now()); else if (l.port.store.get(key)) l.port.store.del(key); }
     // Has access, yet did not open the chat: the adapter's list was old, or this is an assistant, whose groups the owner opens.
     if (!e.place.direct && l.listed(e.from.id) && l.port.people().some(p => p.id === e.from.id)) return;
     if (l.access && !e.from.bot && !e.from.external && !l.listed(e.from.id)) return l.access.arrive(e.from.id, {place: e.place, id: e.id}, e.at);
@@ -240,11 +250,12 @@ export class ChannelHost {
   /** The words are the same as in Telegram; how often they are said is decided there too. */
   private async polite(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>, outcome: AccessOutcome = "unasked") {
     try {
-      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, place: e.place.chat, bot: e.from.bot, at: e.at, now: Date.now(), outcome},
+      const place = this.answersIn(l.port, e.place, e.from.id);
+      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, place: place.chat, bot: e.from.bot, at: e.at, now: Date.now(), outcome},
         async text => {
           // Not in this chat itself: nothing is said, and the hour is not spent.
-          const found = e.place.direct ? undefined : await l.port.peopleOf(e.place);
-          return found && "gone" in found ? {ok: false} : l.channel.send({place: e.place, body: {text}, ...(!e.place.direct && {replyTo: e.id})});
+          const found = place.direct ? undefined : await l.port.peopleOf(place);
+          return found && "gone" in found ? {ok: false} : l.channel.send({place, body: {text}, ...(!place.direct && {replyTo: e.id})});
         }));
     } catch (error) { this.tell(`${l.port.name}: line to a stranger: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
   }

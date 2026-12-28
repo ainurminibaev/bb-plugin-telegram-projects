@@ -14,7 +14,7 @@ export class FakePortal {
   departments: any[] = [{ID: "1", NAME: "Компания"}, {ID: "5", NAME: "Проекты", PARENT: "1"}, {ID: "8", NAME: "Сметы", PARENT: "5"}, {ID: "6", NAME: "Кадры", PARENT: "1"}];
   staff: any[] = [{ID: "9", ACTIVE: true, NAME: "Мира", LAST_NAME: "Тестова", WORK_POSITION: "инженер", UF_DEPARTMENT: [8], USER_TYPE: "employee"}];
   /** By number. The chat of a task is `chat`; whoever has a part in it is in the chat too. */
-  tasks: Record<number, {id: number; chat: number; at: number; createdBy: number; responsibleId: number; auditors: number[]; group: number}> = {};
+  tasks: Record<number, {id: number; chat: number; at: number; createdBy: number; responsibleId: number; auditors: number[]; group: number}> = {501: {id: 501, chat: 44, at: 0, createdBy: 7, responsibleId: 7, auditors: [], group: 0}};
   groups: Record<number, {IS_EXTRANET: string}> = {};
   /** What one search costs the portal, in seconds. */
   searchCost = 0.02; now = () => Date.now();
