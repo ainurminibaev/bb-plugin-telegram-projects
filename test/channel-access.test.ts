@@ -7,8 +7,8 @@ import {canManageGroup, handleSetupUpdate} from "../setup-screens";
 import {UNSURE} from "../channels/guard";
 import {makeMessageDispatchHookContext} from "@get-bb/plugin-sdk/testing";
 import {hasAccess, hasFullAccess, mayChangeRules} from "../rights";
-import {ACCESS_LINES, answerStranger} from "../strangers";
-import type {ChannelEvent, Colleague, Place} from "../channels/channel";
+import {ACCESS_LINES, ASKED_IN_TASK, answerStranger} from "../strangers";
+import {type ChannelEvent, type Colleague, NO_TOPIC, type Place} from "../channels/channel";
 import {bridge, memory, mention, open, OWNER, until} from "./channel-bridge";
 import {said, TrainingChannel} from "./training-channel";
 
@@ -220,6 +220,19 @@ test("a mention in a chat by a colleague without access opens the chat only afte
     const j = b.telegram.findIndex(t => t.method === "sendMessage" && /Сотрудник 10/.test(t.body.text));
     await b.press(b.telegram[j].body.reply_markup.inline_keyboard.flat()[0].callback_data, j + 1);
     await until(() => b.turns.length === 2, "ответ второму"); assert.match(b.turns[1].words, /и мне/);
+  } finally { await b.close(); }
+});
+
+test("called in a task the agent is not in: a colleague hears in private that the answer will be in the task; whom the staff list does not know hears nothing", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [{...open(c), open: "mention"}]);
+  try {
+    await b.harness.behavior.setSettings({channelAccessAsk: true}); await b.connect(c); c.colleagues = [colleague(9), {...colleague(11), external: true}];
+    const call = (id: string) => ({type: "stranger" as const, place: {chat: "43", topic: NO_TOPIC}, id: "m" + id, at: Date.now(), from: {id}, outside: true as const});
+    await b.give(c, call("11"), call("12")); const row = (id: string, kind: string) => b.rows()["channel:training:portal:" + kind + id];
+    await until(() => ["11", "12"].every(id => row("43:m" + id, "taken:") && !row(id, "ask:")), "внешние разобраны");
+    await b.give(c, call("9")); await until(() => c.sent.length, "строка в личке");
+    assert.deepEqual(c.sent.map(m => [m.chat, m.text]), [["9", ASKED_IN_TASK]]); assert.match(ASKED_IN_TASK, /отвечу в задаче, как только доступ откроют\.$/);
+    assert.equal(b.telegram.filter(t => /Сотрудник 9/.test(t.body.text)).length, 1); assert.equal(b.telegram.some(t => /Сотрудник 1[12]/.test(t.body.text)), false);
   } finally { await b.close(); }
 });
 

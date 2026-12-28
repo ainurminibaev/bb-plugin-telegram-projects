@@ -116,7 +116,7 @@ export type AccessDeps = {
   /** A line in the channel under the message named. */
   say: (account: string, place: Place, text: string, replyTo?: string) => Promise<unknown>;
   /** Tells the person in one line what came of their request; how often is decided there. */
-  line: (account: string, written: Written, at: number, outcome: AccessOutcome) => void;
+  line: (account: string, written: Written, at: number, outcome: AccessOutcome, external?: true) => void;
   wake: () => void; log: (line: string) => void; now?: () => number;
 };
 
@@ -254,7 +254,7 @@ export class ChannelAccess {
           departments: who.departments.slice(0, 10).map(d => ({id: d.id, name: clean(d.name) || d.id}))} satisfies Ask);
       }
     });
-    for (const o of outsiders) this.d.line(o.id, o.written, o.at, "unasked");
+    for (const o of outsiders) this.d.line(o.id, o.written, o.at, "unasked", true);
   }
   /** The saved requests of those let in go to the agent in turn, a few at a time: many opened at once do not all begin together. */
   private async release() {

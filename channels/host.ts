@@ -189,7 +189,7 @@ export class ChannelHost {
     const accounts = new ChannelAccess({base, channel, self: self.id, owner: setting.owner, telegram: () => this.d.telegram?.(),
       give: event => port.run(() => port.again(event)), busy: update => port.busy(update), wake: () => live.wake(), log: said => this.tell(`${channel.name}: ${said}`),
       say: (account, place, text, replyTo) => { const at = this.answersIn(port, place, account); return channel.send({place: at, body: {text}, ...(replyTo && at === place && {replyTo})}); },
-      line: (account, w, at, outcome) => void this.polite(live, about(account, w, at), outcome)});
+      line: (account, w, at, outcome, external) => { const e = about(account, w, at); void this.polite(live, external ? {...e, from: {...e.from, external}} : e, outcome); }});
     now?.stop.abort();
     const note = () => {
       const guests = port.linked().filter(p => !port.people().some(one => one.id === p.id)).map(p => p.id);
@@ -250,8 +250,9 @@ export class ChannelHost {
   /** The words are the same as in Telegram; how often they are said is decided there too. */
   private async polite(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>, outcome: AccessOutcome = "unasked") {
     try {
-      const place = this.answersIn(l.port, e.place, e.from.id);
-      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, place: place.chat, bot: e.from.bot, at: e.at, now: Date.now(), outcome},
+      const place = this.answersIn(l.port, e.place, e.from.id), inTask = place !== e.place;
+      if (inTask && e.from.external) return;   // the agent is never the first to write to a person of another organization
+      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, place: place.chat, bot: e.from.bot, at: e.at, now: Date.now(), outcome, inTask},
         async text => {
           // Not in this chat itself: nothing is said, and the hour is not spent.
           const found = place.direct ? undefined : await l.port.peopleOf(place);

@@ -33,7 +33,7 @@ export type ChannelEvent =
    * chat that is not open (only while `mention` is on). Never with the words.
    */
   | {type: "stranger"; place: Place; id: string; at: number; from: Person;
-      /** The agent is not in this chat: nothing is written there, the person is answered in private. */ outside?: true};
+      /** The agent is not in the chat of this task: nothing is written there, a colleague is answered in private, a guest is not. */ outside?: true};
 
 /**
  * How an adapter keeps in touch. Times are milliseconds. It calls the bridge's channelConnect at its start and every

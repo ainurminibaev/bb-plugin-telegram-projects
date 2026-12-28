@@ -157,7 +157,7 @@ export class BitrixChannel implements Channel {
     await this.seeker.step(give);
   }
   seeking = () => this.seeker.state();
-  /** The same rules as for an event: a colleague with access opens the chat, of anyone else only the number is told. */
+  /** The same rules as for an event: a colleague with access opens the chat, of any other colleague only the number is told, a guest calls nobody. */
   private async found({task, chat: number, id}: Found, write: Write): Promise<ChannelEvent | undefined> {
     const chat = "chat" + number, place: Place = {chat, topic: NO_TOPIC}, me = (await this.self()).id, open = this.open!;
     if (await this.inside(chat)) return undefined;   // its events come by themselves
@@ -166,9 +166,9 @@ export class BitrixChannel implements Channel {
       if (error instanceof PortalError && !passing(error)) return undefined;
       throw error;
     });
-    if (!event || event.onlyQuoted || event.forwardedFrom !== undefined || !event.mentions?.includes(me) || !event.from.name || event.from.bot || event.from.id === me) return undefined;
+    if (!event || event.onlyQuoted || event.forwardedFrom !== undefined || !event.mentions?.includes(me) || !event.from.name || event.from.bot || event.from.external || event.from.id === me) return undefined;
     await write("away:" + chat, {task, at: Date.now()} satisfies Away);
-    if (event.from.external || event.from.id !== open.owner && !open.people?.includes(event.from.id)) return {type: "stranger", place, id, at: event.at, from: {id: event.from.id}, outside: true};
+    if (event.from.id !== open.owner && !open.people?.includes(event.from.id)) return {type: "stranger", place, id, at: event.at, from: {id: event.from.id}, outside: true};
     await write("opened:" + chat, true);
     if (!open.chats.includes(chat)) open.chats = [...open.chats, chat];
     return event;

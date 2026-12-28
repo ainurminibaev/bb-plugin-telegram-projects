@@ -55,11 +55,11 @@ test("the tasks the agent is in are left to their events; a quoted mention, a pr
   assert.deepEqual(s.got, []); assert.equal(s.portal.calls.some(c => c.method === "batch:im.dialog.messages.search" && c.params.CHAT_ID === "71"), false);
 });
 
-test("whoever has no access is named without a word and opens nothing, a guest too", async () => {
+test("a colleague without access is named without a word and opens nothing; a guest calls nobody", async () => {
   const s = setup(); s.portal.users[10] = {id: 10, name: "Коллега", type: "user"}; s.portal.task(601, 71, [7, 10, 11]); await s.begin();
   s.clock.at += MIN; s.portal.say(71, 10, ME + "секрет 1"); s.portal.say(71, 11, ME + "секрет 2");
   await s.pass(10);
-  assert.deepEqual(s.got.map((e: any) => [e.type, e.from]), [["stranger", {id: "10"}], ["stranger", {id: "11"}]]);
+  assert.deepEqual(s.got.map((e: any) => [e.type, e.from]), [["stranger", {id: "10"}]]);
   assert.deepEqual(await s.channel.stillOpen(["chat71"]), []); assert.doesNotMatch(JSON.stringify([s.got, [...s.rows]]), /секрет/);
 });
 
@@ -206,5 +206,11 @@ test("the bridge asks for the search when it is set, shows how it goes, and answ
     await b.give(c, {type: "stranger", place: {chat: "43", topic: NO_TOPIC}, id: "m900", at: Date.now(), from: {id: "30"}, outside: true});
     await until(() => c.sent.length > before, "ответ в личке");
     assert.deepEqual([c.sent.at(-1)!.chat, "replyTo" in c.sent.at(-1)!, c.sent.some(m => m.chat === "43")], ["30", false, false]);
+    // A guest of another organization: no line at all, neither there nor in private; the next colleague is answered after them.
+    const said30 = c.sent.length;
+    await b.give(c, {type: "stranger", place: {chat: "43", topic: NO_TOPIC}, id: "m901", at: Date.now(), from: {id: "31", external: true}, outside: true},
+      {type: "stranger", place: {chat: "43", topic: NO_TOPIC}, id: "m902", at: Date.now(), from: {id: "32"}, outside: true});
+    await until(() => c.sent.length > said30, "ответ следующему");
+    assert.deepEqual(c.sent.slice(said30).map(m => m.chat), ["32"]);
   } finally { await b.close(); }
 });
