@@ -4,7 +4,7 @@ import type {Store, Telegram} from "./model";
 /**
  * The request of a person without access and the card of the one who decides — one for every messenger (С136, С175). The card goes
  * to a private chat in Telegram; several people are one list in it. What differs — who decides, what can be opened and how — is the
- * source's: people of Telegram's groups (access-ask.ts) or accounts of another channel (channels/access.ts).
+ * source's: people of Telegram (access-ask.ts) or accounts of another channel (channels/access.ts).
  */
 export type AskState = /** no card with this person has gone yet */ "asking" | "pending" | "opened" | "denied";
 /** Without a name it is not known yet who this is: there is nothing to ask about. */
@@ -27,14 +27,18 @@ export type CardSource<A extends AccessAsk> = {
   /** Buttons that open; «Не открывать» is common. */
   offers: (asks: Asked<A>[], decider: number, one: boolean) => Offer[][];
   own?: (of: any) => {lines: string[]; offers: Offer[][]};
-  /** Whether this person may decide it now: the right may have been taken away since the card. */
+  /** Requests this person may not decide any more: the right was taken away since the card. They go to somebody else (`passOn`), whose number it returns. */
+  lost?: (user: number, asks: Asked<A>[]) => Promise<Asked<A>[]>; passOn?: (asks: Asked<A>[]) => number;
+  /** Whether such a press is this person's at all. */
   may: (user: number, asks: Asked<A>[], act: string) => Promise<boolean>;
   /** Both within one record of the store. */
   open: (act: string, arg: string | undefined, asks: Asked<A>[], from: any, view: CardView | undefined) => Decision | undefined;
   refuse: (asks: Asked<A>[]) => Decision;
-  footer?: {text: string; callback_data: string}[];
+  footer?: (decider: number) => {text: string; callback_data: string}[];
   /** A card is not edited for new people more often than this. */ gap?: number;
 };
+/** Where a decision can be changed later. */
+export const WHO_MAY = [{text: "👥 Кто может мне поручать", callback_data: "rs:a"}];
 const HOUR = 3600_000, RETRY = 60_000, SHOWN = 30;
 export const clean = (v: unknown, max = 64) => String(v ?? "").replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
 
@@ -46,6 +50,12 @@ export function changeAsk<A extends AccessAsk>(c: Pick<CardSource<A>, "store" | 
   if (now) c.store.put(c.asks + id, {...now, ...change});
 }
 const undecided = (state?: AskState) => state === "asking" || state === "pending";
+/** What the card shows is not so any more, though nobody pressed in it. */
+export async function redrawCard<A extends AccessAsk>(c: CardSource<A>, decider: number, now = Date.now(), done?: string) {
+  const at = c.card(decider), cur = c.store.get<Card>(at);
+  if (cur) c.store.put(at, {...cur, nonce: "", tried: undefined, done: done ? [...cur.done, done].slice(-SHOWN) : cur.done} satisfies Card);
+  return showCard(c, decider, now);
+}
 const waitingFor = <A extends AccessAsk>(c: CardSource<A>, decider: number) => asksOf<A>(c).filter(a => a.name && undecided(a.state) && c.mine(a, decider));
 /** The card could not be shown when it was last tried. */
 export const cardFailed = <A extends AccessAsk>(c: CardSource<A>, decider: number) => !!c.store.get<Card>(c.card(decider))?.tried;
@@ -122,7 +132,7 @@ function screenOf<A extends AccessAsk>(c: CardSource<A>, card: Card, waiting: As
   if (many) return screen([`Ко мне обращаются люди без доступа: ${waiting.length}.`, "", ...waiting.slice(0, SHOWN).map(a => "• " + c.line(a)), ...(waiting.length > SHOWN ? [`• и ещё ${waiting.length - SHOWN}`] : []),
     "", "Открыть им доступ ко мне?", ...(done.length ? ["", ...done] : [])],
     [...c.offers(waiting, decider, false), [{text: "Решить по одному", act: "s"}], [{text: `Не открывать никому из списка (${waiting.length})`, act: "n"}]]);
-  return screen(done.length ? done : ["Решать больше нечего."], [], c.footer);
+  return screen(done.length ? done : ["Решать больше нечего."], [], c.footer?.(decider));
 }
 
 type Press = {id: string; from?: any; data?: string; message?: {message_id: number; chat?: {id?: number}}};
@@ -135,13 +145,22 @@ export async function pressCard<A extends AccessAsk>(c: CardSource<A>, cb: Press
   if (card()?.message !== message || message === undefined) return undefined;
   const stale = async (): Promise<true> => {
     await answer("Список изменился, посмотрите ещё раз.");
-    const cur = card();
-    if (cur) { c.store.put(at, {...cur, nonce: "", tried: undefined} satisfies Card); await showCard(c, user, now); }
+    await redrawCard(c, user, now);
     return true;
   };
   // What is on the screen is not what there is now: nothing is decided by it.
   const shown = waitingFor(c, user).filter(a => a.state === "pending"), targets = kind === "p" ? shown.filter(a => a.id === arg) : shown;
   if (card()!.nonce !== nonce || kind === "p" && !targets.length) return stale();
+  const lost = await c.lost?.(user, shown) ?? [];
+  if (card()?.nonce !== nonce) return stale();
+  if (lost.length) {
+    // One lost right must not hold the others: these requests leave the list, and the rest is decided by the next press.
+    const to = c.passOn!(lost);
+    await redrawCard(c, user, now, `Передал владельцу, у вас больше нет права решать: ${lost.map(a => a.name).join(", ")}.`);
+    await answer(lost.length < shown.length ? "Часть просьб теперь решает владелец. Посмотрите список ещё раз." : "Это решает владелец.");
+    await showCard(c, to, now);
+    return true;
+  }
   if (!await c.may(user, targets, act)) { await answer("Это решает владелец."); return true; }
   if (card()?.nonce !== nonce) return stale();   // decided while the right was being checked
   let decision: Decision = {said: ""};

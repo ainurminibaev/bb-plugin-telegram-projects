@@ -1,4 +1,4 @@
-import {asksOf, cardFailed, changeAsk, clean, showCard, turnCard, type AccessAsk, type Asked, type CardSource, type Decision} from "../access-card";
+import {asksOf, cardFailed, changeAsk, clean, showCard, turnCard, WHO_MAY, type AccessAsk, type Asked, type CardSource, type Decision} from "../access-card";
 import type {Store, Telegram} from "../model";
 import type {AccessOutcome} from "../strangers";
 import type {Channel, ChannelEvent, Colleague, Place} from "./channel";
@@ -163,6 +163,11 @@ export class ChannelAccess {
     const row = this.part.list<Waiting>("wait:").find(r => r.value.account === account && r.value.place.chat === written.place.chat && r.value.update === undefined);
     if (row && !row.value.ids.includes(written.id)) this.part.put(row.key, {...row.value, ids: [...row.value.ids, written.id].slice(-WRITTEN)} satisfies Waiting);
     return !!row;
+  }
+  /** A message already taken from the common intake waits here until the channel says who this is: it is nowhere else, so nothing may skip it. */
+  putAside(account: string, written: Written) {
+    if (!this.hold(account, written)) wait(this.part, {account, name: this.part.get<Opened>("open:" + account)?.name ?? "", place: written.place, ids: [written.id], at: this.now()});
+    this.d.wake();
   }
   /**
    * Whether this account still has its access, asked of the channel at the moment of the call. undefined — the channel does
@@ -332,7 +337,7 @@ export class ChannelAccess {
         for (const a of list) deny(part, a.id, a.name, now);
         return {said: "Не открываю", done: `Не открыто: ${names(list)}.`, then: async () => { for (const a of last) if (a.written) this.d.line(a.id, a.written, now, "denied"); }};
       },
-      footer: [{text: "👥 Кто может мне поручать", callback_data: "rs:a"}],
+      footer: () => WHO_MAY,
     };
   }
   private many(view: Many) {

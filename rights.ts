@@ -448,7 +448,9 @@ export function peopleNote(store: Store, bot: number, owner: number, sender: num
   if (sender === owner) {
     lines.push("Пишет владелец.");
     const open = accessList(store, bot).map((p) => p.name).filter(Boolean);
-    const waiting = store.list<{ state?: string; name?: string }>(`employee:private:access:${bot}:${owner}:`)
+    // Asked in private: by the common card, or by one of their own sent before 0.9.121.
+    const waiting = [...store.list<{ state?: string; name?: string }>(`employee:private:access:${bot}:${owner}:`),
+      ...store.list<{ state?: string; name?: string; chat?: number }>(`access-ask:${bot}:`).filter((r) => (r.value.chat ?? 0) > 0)]
       .map((r) => r.value).filter((v) => v.state === "pending").map((v) => v.name || "без имени");
     lines.push(`Личка с тобой открыта: ${open.length ? open.join(", ") : "никому, кроме владельца"}.` +
       (waiting.length ? ` Ждут одобрения владельца: ${waiting.join(", ")}.` : "") +

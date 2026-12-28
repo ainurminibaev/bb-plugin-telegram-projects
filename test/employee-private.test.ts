@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "../employee-private";
+import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePolicyKey} from "../employee-private";
+import {askForAccess,askInPrivate,handleAccessAnswer} from "../access-ask";
+import {ACCESS_LINES} from "../strangers";
 import {sendRefusal} from "../send-command";
 import {acceptGroupUpdate} from "../ingress";
 import {bindGroupTopic} from "../group-worker";
@@ -19,7 +21,8 @@ function harness(greet=false){
   const binds:number[]=[];
   const greetings:{subject:number;talkedBefore:boolean}[]=[];
   const transport=(chat:number)=>(async(method:string,p:any)=>{sent.push({chat,method,...p});return {message_id:sent.length};}) as any;
-  const d={store:store as any,owner:OWNER,bot:BOT,transport,current:()=>true,
+  const ctx={store,bot:BOT,owner:OWNER,botUsername:"acme_bot",tg:transport,zones:[],role:"",letIn:(person:number,name:string)=>letPersonIn(d,person,name)} as any;
+  const d:any={store:store as any,askAccess:(message:any)=>askInPrivate(ctx,message),owner:OWNER,bot:BOT,transport,current:()=>true,
     bindPerson:async(subject:number,name:string)=>{
       binds.push(subject);
       bindGroupTopic(store as any,{chatId:subject,topicId:0,threadId:"thr_"+subject,privateChat:true,ownerOnly:true,
@@ -31,9 +34,11 @@ function harness(greet=false){
   let seq=0;
   const say=(from:number,text:string)=>{const u={update_id:++seq,message:{message_id:100+seq,date:2_000_000_000,
     chat:{id:from,type:"private"},from:{id:from,first_name:"Алиса"},text}};return {u,handled:acceptPrivateEmployeeUpdate(d,u)};};
-  const tap=(from:number,data:string,messageId:number)=>acceptPrivateEmployeeUpdate(d,{update_id:++seq,
-    callback_query:{id:"c"+seq,from:{id:from},data,message:{message_id:messageId,chat:{id:from,type:"private"}}}});
-  return {store,sent,binds,say,tap,d,greetings};
+  const tap=(from:number,data:string,messageId:number):Promise<boolean>=>{
+    const u={update_id:++seq,callback_query:{id:"c"+seq,from:{id:from},data,message:{message_id:messageId,chat:{id:from,type:"private"}}}};
+    return data.startsWith("aa:") ? handleAccessAnswer(ctx,u) : acceptPrivateEmployeeUpdate(d,u);
+  };
+  return {store,sent,binds,say,tap,d,greetings,ctx};
 }
 
 test("a stranger gets one notice and the owner one card with buttons",async()=>{
@@ -41,16 +46,17 @@ test("a stranger gets one notice and the owner one card with buttons",async()=>{
   assert.equal(await h.say(ALICE,"привет").handled,true);
   assert.match(h.sent.find(x=>x.chat===ALICE).text,/Запрос администратору отправлен, отвечу здесь/);
   const card=h.sent.find(x=>x.chat===OWNER);
-  assert.match(card.text,/Запрос личного доступа: Алиса/);
-  assert.deepEqual(card.reply_markup.inline_keyboard[0].map((b:any)=>b.text),["Разрешить","Отказать"]);
+  assert.match(card.text,/Алиса пишет мне в личку.*\n\nTelegram ID: 21/s);
+  assert.deepEqual(card.reply_markup.inline_keyboard[0].map((b:any)=>b.text),["Открыть"]);
   assert.equal(await h.say(ALICE,"ещё раз").handled,true);
   assert.equal(h.sent.filter(x=>x.chat===OWNER).length,1,"no second card while the request waits");
   await h.say(ALICE,"и ещё").handled;
   assert.equal(h.sent.filter(x=>x.chat===ALICE).length,1,"several messages in a row — one answer");
-  const key=h.store.list<any>("employee:private:access:")[0];
-  h.store.put(key.key,{...key.value,at:Date.now()-2*3600_000});
-  await h.say(ALICE,"прошёл час").handled;
-  assert.equal(h.sent.filter(x=>x.chat===OWNER).length,2,"a fresh card after an hour without a decision");
+  const back=(ms:number)=>{ for (const {key,value} of h.store.list<any>("")) if (typeof value?.at==="number") h.store.put(key,{...value,at:value.at-ms}); };
+  back(3600_000); await h.say(ALICE,"прошёл час").handled;
+  assert.equal(h.sent.at(-1).text,ACCESS_LINES.asked[1]); assert.equal(h.sent.filter(x=>x.chat===OWNER).length,1);
+  back(86400_000); await h.say(ALICE,"прошли сутки").handled;
+  assert.equal(h.sent.filter(x=>x.chat===OWNER && x.method==="editMessageText").length,1,"asked anew the next day");
   assert.equal(h.binds.length,0);
 });
 
@@ -81,20 +87,62 @@ test("approval puts the person on the one access list; the chat goes to an ordin
   assert.deepEqual(h.binds,[ALICE],"a second message reuses the binding");
 });
 
-test("revoking access unbinds the chat; the thread and its history stay in BB",async()=>{
-  const h=harness();
-  await h.say(ALICE,"привет").handled;
-  const card=h.sent.find(x=>x.chat===OWNER);
-  const id=h.sent.indexOf(card)+1;
-  await h.tap(OWNER,card.reply_markup.inline_keyboard[0][0].callback_data,id);
+/** A person asked about by a card of their own, as 0.9.120 sent it. */
+function oldCard(h:ReturnType<typeof harness>,state="pending",at=Date.now()) {
+  const nonce="0123456789abcdef".repeat(2);
+  h.store.put(`employee:private:access:${BOT}:${OWNER}:${ALICE}`,{owner:OWNER,bot:BOT,subject:ALICE,nonce,state,name:"Алиса",at,noticeId:70});
+  h.store.put(`employee:private:decision:${BOT}:${OWNER}:${nonce}`,ALICE);
+  return (act:string,from=OWNER)=>h.tap(from,`ep:${act}:${nonce}`,70);
+}
+test("cards sent before the update still work: allow, then revoke; the thread and its history stay in BB",async()=>{
+  const h=harness(), press=oldCard(h);
+  await h.say(ALICE,"ну как?").handled; assert.equal(h.sent.at(-1).text,ACCESS_LINES.asked[0]); assert.equal(h.sent.filter(x=>x.chat===OWNER).length,0,"no second card beside the old one");
+  await press("allow",ALICE); assert.equal(hasAccess(h.store as any,BOT,OWNER,ALICE),false);
+  await press("allow"); assert.equal(hasAccess(h.store as any,BOT,OWNER,ALICE),true);
   await h.say(ALICE,"вопрос").handled;
-  const revoke=h.sent.find(x=>x.method==="editMessageReplyMarkup").reply_markup.inline_keyboard[0][0].callback_data;
-  assert.equal(await h.tap(OWNER,revoke,id),true);
+  assert.match(h.sent.find(x=>x.method==="editMessageReplyMarkup").reply_markup.inline_keyboard[0][0].callback_data,/^ep:revoke:/);
+  assert.equal(await press("revoke"),true);
   assert.equal(hasAccess(h.store as any,BOT,OWNER,ALICE),false);
   assert.equal(h.store.get(privatePolicyKey(ALICE)),undefined);
   const {u,handled}=h.say(ALICE,"а теперь?");
   assert.equal(await handled,true,"a new request card instead of a reply");
   assert.equal(acceptGroupUpdate(h.store as any,u,OWNER,BOT),false);
+  assert.match(h.sent.filter(x=>x.chat===OWNER && x.method==="sendMessage").at(-1).text,/Алиса пишет мне в личку/);
+});
+
+test("an old card: refused in the new words; undecided for a day, the person moves to the common list",async()=>{
+  const h=harness(), press=oldCard(h); await press("deny");
+  assert.equal(h.sent.filter(x=>x.chat===ALICE).at(-1).text,ACCESS_LINES.denied[0]); assert.equal(hasAccess(h.store as any,BOT,OWNER,ALICE),false);
+  const late=harness(), dead=oldCard(late,"pending",Date.now()-86400_000); await late.say(ALICE,"привет").handled;
+  assert.equal(late.sent.filter(x=>x.chat===OWNER && x.method==="sendMessage").length,1); await dead("allow"); assert.equal(hasAccess(late.store as any,BOT,OWNER,ALICE),false);
+});
+
+test("several people in private are one list; a refusal is told at once and is final",async()=>{
+  const h=harness(true); for (const id of [21,22,23]) await h.say(id,"привет").handled;
+  const cards=h.sent.filter(x=>x.chat===OWNER && x.method==="sendMessage"); assert.equal(cards.length,1);
+  const list=()=>h.sent.filter(x=>x.chat===OWNER && x.method==="editMessageText").at(-1), id=h.sent.indexOf(cards[0])+1;
+  const press=(text:string)=>h.tap(OWNER,list().reply_markup.inline_keyboard.flat().find((b:any)=>b.text===text).callback_data,id);
+  assert.match(list().text,/без доступа: 3/); await press("Решить по одному"); await press("Не открывать");
+  assert.equal(h.sent.filter(x=>x.chat===21).at(-1).text,ACCESS_LINES.denied[0]); await press("‹ Назад"); await press("Везде (2)");
+  assert.deepEqual(accessList(h.store as any,BOT).map(p=>p.id),[22,23]); assert.deepEqual(h.binds,[22,23]);
+  await h.say(21,"ну пожалуйста").handled; assert.equal(h.sent.filter(x=>x.chat===OWNER && x.method==="sendMessage").length,1);
+});
+
+test("asked in a group and in private, in either order: each goes to the one who decides it; «everywhere» answers both",async()=>{
+  const CHAT=-1001000000101, LENA=11;
+  for (const first of ["group","private"]) {
+    const h=harness(), tg=h.ctx.tg; h.ctx.tg=(chat:number)=>async(m:string,p:any)=>m==="getChatMember" ? {status:"administrator"} : tg(chat)(m,p);
+    h.store.put(`rights:${BOT}:access`,[{id:LENA,name:"Лена"}]); h.store.put(`visibility:${BOT}:group:${CHAT}`,{title:"Склад",addedBy:LENA});
+    h.store.put(`group:policy:${CHAT}:0`,{chatId:CHAT,topicId:0,threadId:"t0",botId:BOT,botUsername:"acme_bot",addressName:"Борис",ownerOnly:true,requireMention:true});
+    const group=()=>askForAccess(h.ctx,{message:{message_id:5,date:Date.now()/1000,chat:{id:CHAT,type:"supergroup"},from:{id:ALICE,first_name:"Алиса"},text:"Борис, помоги"}});
+    const alone=()=>h.say(ALICE,"привет").handled;
+    if (first==="group") { await group(); await alone(); } else { await alone(); await group(); }
+    const to=(who:number)=>h.sent.filter(x=>x.chat===who && x.method==="sendMessage");
+    assert.deepEqual([to(LENA).length,to(OWNER).length],[1,1],first); assert.match(to(LENA)[0].text,/«Склад»/); assert.match(to(OWNER)[0].text,/в личку/);
+    await h.tap(OWNER,to(OWNER)[0].reply_markup.inline_keyboard[0][0].callback_data,h.sent.indexOf(to(OWNER)[0])+1);
+    assert.equal(hasAccess(h.store as any,BOT,OWNER,ALICE),true); assert.match(to(CHAT).at(-1).text,/Алиса, доступ открыт/);
+    assert.match(h.sent.filter(x=>x.chat===LENA && x.method==="editMessageText").at(-1).text,/Решать больше нечего/);
+  }
 });
 
 test("the owner's own chat is not touched",async()=>{

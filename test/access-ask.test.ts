@@ -234,3 +234,17 @@ test("«отправлен» is said only when the card has gone; it goes later,
   await remindAccessCards(h.ctx,NOW+3800_000); assert.equal(h.messages(OWNER).length,2); assert.match(h.messages(OWNER)[1].text,/без доступа: 2/);
   await remindAccessCards(h.ctx,NOW+9*3600_000); assert.equal(h.messages(OWNER).length,2,"одного напоминания хватит");
 });
+
+test("a right lost in one group does not hold the requests of another: that group's go to the owner",async()=>{
+  const OTHER=-1001000000102, admins=new Set([CHAT,OTHER]), h=harness({addedBy:LENA}), tg=h.ctx.tg;
+  h.ctx.tg=(chat:number)=>async(m:string,p:any)=>m==="getChatMember" ? {status:admins.has(p.chat_id) ? "administrator" : "member"} : tg(chat)(m,p);
+  h.store.put(`visibility:${BOT}:group:${OTHER}`,{chat:OTHER,title:"Цех",addedBy:LENA});
+  h.store.put(`group:policy:${OTHER}:0`,{chatId:OTHER,topicId:0,threadId:"o0",botId:BOT,botUsername:"acme_bot",addressName:"Борис",ownerOnly:true,requireMention:true});
+  saveGroupSettings(h.store,BOT,OTHER,{who:"access",data:"internal",workingTools:true});
+  await h.say("@acme_bot привет",guest(1)); await h.say("@acme_bot привет",{...guest(2),chat:{id:OTHER,type:"supergroup"}});
+  admins.delete(CHAT); await tap(h,"Решить по одному",LENA);
+  assert.match(shown(h,LENA).text,/Гость2/); assert.doesNotMatch(shown(h,LENA).text,/Гость1.*обращается/); assert.match(shown(h,OWNER).text,/Гость1.*«Склад»/s);
+  assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,201),false);
+  await tap(h,"В этом чате"); assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,201),true); assert.equal(hasToolsIn(h.store,BOT,OWNER,OTHER,202),false);
+  await tap(h,"В этом чате",LENA); assert.equal(hasToolsIn(h.store,BOT,OWNER,OTHER,202),true);
+});

@@ -1,18 +1,18 @@
-import {randomUUID} from "node:crypto";
 import type {Store,Telegram} from "./model";
 import {accessList,hasAccess,setAccess} from "./rights";
 import type {GroupTopicPolicy} from "./ingress";
 import {answerStranger,type AccessOutcome} from "./strangers";
 
-// A person writes to an employee bot in private. Without access the person gets one notice and
-// the owner gets one card with buttons. Access is the same list the group settings use: a person
-// either has access to the employee or not. A person with access talks to an ordinary thread of the
-// employee, with the same instructions and tools; the group pipeline carries the messages.
+// A person writes to an employee bot in private. Without access the owner is asked by the card common to all places (access-ask.ts).
+// Access is the same list the group settings use: a person either has access to the employee or not. A person with access talks to
+// an ordinary thread of the employee, with the same instructions and tools; the group pipeline carries the messages.
 type Access={owner:number;bot:number;subject:number;nonce:string;state:"pending"|"approved"|"denied"|"revoked";
   noticeId?:number;approvalUpdate?:number};
 type Dependencies={store:Store;owner:number;bot:number;transport:(chatId:number)=>Telegram;current:()=>boolean;
   /** Binds the person's private chat to an ordinary employee thread. Returns false while that is not possible. */
   bindPerson:(subject:number,name:string)=>Promise<boolean>;
+  /** Asks the owner about a person without access and answers them. */
+  askAccess:(message:any)=>Promise<unknown>;
   /** С62: asks the person's conversation to write first — a short greeting and what the agent can do. */
   greetPerson?:(subject:number,name:string,talkedBefore:boolean,late?:boolean)=>Promise<boolean>};
 const greetedKey=(bot:number,subject:number)=>`employee:private:greeted:${bot}:${subject}`;
@@ -117,29 +117,20 @@ export async function acceptPrivateEmployeeUpdate(d:Dependencies,update:any) {
   }
   const key=accessKey(bot,owner,subject);
   const existing=store.get<Access & {at?:number}>(key);
-  if (existing?.state==="pending") {
-    // A request left without a decision: the owner gets a fresh card after an hour.
-    if ((existing.at ?? 0) > Date.now()-3600_000) {
-      await tellOutcome(d,subject,existing.noticeId ? "asked" : "unasked");
-      return true;
-    }
+  // Asked by a card of their own before 0.9.121: it still works; undecided for a day, they are asked about anew.
+  if (existing?.state==="pending" && existing.noticeId && (existing.at ?? 0)>Date.now()-86400_000) {
+    await tellOutcome(d,subject,"asked");
+    return true;
   }
-  // Denied or revoked people may ask again; the owner sees one new card per request.
-  const nonce=randomUUID().replaceAll("-","");
-  const name=personName(message.from);
-  const row={owner,bot,subject,nonce,state:"pending" as const,name,at:Date.now()};
-  store.atomic(()=>{
-    store.put(key,row);
-    store.put(nonceKey(bot,owner,nonce),subject);
-  });
-  const username=/^[A-Za-z0-9_]{1,32}$/.test(message.from.username??"") ? " @"+message.from.username : "";
-  if (!d.current()) return true;
-  // The reservation precedes the send. An unknown Telegram outcome never creates a duplicate card.
-  const sent=await transport(owner)("sendMessage",{chat_id:owner,text:`Запрос личного доступа: ${name||"пользователь"}${username}\nTelegram ID: ${subject}`,
-    reply_markup:{inline_keyboard:[[{text:"Разрешить",callback_data:"ep:allow:"+nonce},{text:"Отказать",callback_data:"ep:deny:"+nonce}]]}}).catch(()=>undefined);
-  const asked=positive(sent?.message_id);
-  if (asked && d.current()) store.put(key,{...row,noticeId:sent.message_id});
-  // «Запрос отправлен» only when the card has gone.
-  if (d.current()) await tellOutcome(d,subject,asked ? "asked" : "unasked");
+  if (existing?.state==="pending") store.del(key);
+  await d.askAccess(message);
   return true;
+}
+
+/** The owner let the person in by the common card. */
+export async function letPersonIn(d:Dependencies,subject:number,name:string) {
+  // The mark by which a greeting that failed is asked again.
+  d.store.put(accessKey(d.bot,d.owner,subject),{owner:d.owner,bot:d.bot,subject,nonce:"",state:"approved",name} satisfies Access & {name:string});
+  if (d.current() && !await greetApproved(d,subject,name))
+    await d.transport(subject)("sendMessage",{chat_id:subject,text:"Доступ разрешён."}).catch(()=>{});
 }

@@ -378,7 +378,7 @@ export class ChannelHost {
       // The channel does not say yet whether this is still a colleague. In a private chat only they wait for it; in a group the
       // message is put aside and given later, or the owner and everybody else there would wait too.
       if (still === undefined && chat > 0) return "setting" as const;
-      if (still === undefined) { if (written && calls(m, port.bot)) access.arrive(account, written, Number(m.date) * 1000); return true; }
+      if (still === undefined) { if (written && calls(m, port.bot)) access.putAside(account, written); return true; }
       if (!still) { if (written) access.arrive(account, written, Number(m.date) * 1000); return true; }
       if (written && access.hold(account, written)) return true;
     }

@@ -12,6 +12,7 @@ const ALLOWED: Record<string, string> = {
   "outbound-message.ts": "the conversion itself (agentText, sendFormattedText, sendFormattedFile, captions, edits)",
   "chat.ts": "the owner's chat: renders through renderTelegramParts, falls back to plainFromHtml; its own service lines",
   "group-worker.ts": "group answers: parts of renderTelegramParts, captions through formattedCaption, plainFromHtml fallback",
+  "access-card.ts": "С175: the card about people without access — the bridge's own words",
   "access-ask.ts": "С136: whom to ask for access, the card with buttons, its outcome — the bridge's own words",
   "limit-notice.ts": "one line to the owner about a used-up model limit — the bridge's own words",
   "stalled-schedule.ts": "С162: one line that a schedule does not run while the model's limit is used up — the bridge's own words, sent without markup",

@@ -333,3 +333,16 @@ test("no one let in through a channel sets up its chats, though the messenger ca
   assert.deepEqual(await Promise.all([9, 10, 17, 7].map(id => canManageGroup(ctx, id, -100))), [false, false, true, true]);
   assert.deepEqual([9, 10, 17, 7].map(id => [hasAccess, hasFullAccess, mayChangeRules].map(f => f(base, 5, 7, id))), [[true, true, false], [true, false, false], [true, true, true], [true, true, true]]);
 });
+
+test("a request given to the agent and not read yet is not lost when the channel falls silent: one answer when it speaks again", async () => {
+  const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
+  try {
+    await b.harness.behavior.setSettings({channelAccessAsk: true}); await b.connect(c); c.crowd.set("42", [{id: "9", name: "Сотрудник 9"}]);
+    c.colleagues = undefined; b.put(...portal(9, "person", Date.now() - 2 * 3600_000));
+    const words = said("9", "42", "@агент посчитай", mention(c)) as Message; c.kept.set(words.id, {...words, at: Date.now()});
+    b.put(`channel:training:portal:taken:42:${words.id}`, Date.now()); await b.give(c, words);
+    const waiting = () => Object.keys(b.rows()).filter(k => k.includes("portal:wait:")); await until(() => waiting().length === 1, "просьба отложена"); assert.equal(b.turns.length, 0);
+    c.colleagues = [colleague(9)]; const key = waiting()[0]; b.put(key, {...b.rows()[key], next: 0});
+    await until(() => b.turns.length, "ответ", 25_000); await new Promise(r => setTimeout(r, 400)); assert.equal(b.turns.length, 1); assert.match(b.turns[0].words, /посчитай/);
+  } finally { await b.close(); }
+});

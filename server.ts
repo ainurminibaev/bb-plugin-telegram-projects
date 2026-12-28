@@ -19,7 +19,7 @@ import {placeOf,turnAuthorOf} from "./turn-author";
 import {topicStateKey,isTopicPaused} from "./topic-lifecycle";
 import {checkEventEdit,eventTurn,eventVerbs,forgetEventPause,scheduleStalled,stalledOf,type EventVerb,type Maker} from "./stalled-schedule";
 import {askTopic,goneTopic,markDeletedBefore,pauseRetired,retireTopic,topicMissing,topicQuestion,topicSeen} from "./topic-gone";
-import {acceptPrivateEmployeeUpdate,greetPendingApproved,privatePolicyKey} from "./employee-private";
+import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
@@ -91,7 +91,7 @@ import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForS
 import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
-import {askForAccess, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
+import {askForAccess, askInPrivate, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
 import {tidyStrangers} from "./strangers";
 import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -1003,10 +1003,19 @@ export default async function plugin(rawBb: BbPluginApi) {
       }
     }
   };
+  /** People's private chats with an employee: who may write, and how their conversation is made. */
+  const privateAccess = (owner:number,bot:number,signal:AbortSignal) => ({store,owner,bot,
+    current:()=>ownerId()===owner && botId()===bot && !stateTransferBusy,
+    transport:(chatId:number)=>telegram(botToken,signal,15000,()=>chatId,apiRoot),
+    bindPerson:(subject:number,name:string)=>bindConversation(owner,bot,{chatId:subject,topicId:0,
+      title:"Личка: "+(name||subject),privateChat:true,allowedSenderIds:[subject],acceptAfterSecond:0},signal),
+    askAccess:async(message:any)=>askInPrivate(await setupContext(signal),message),
+    greetPerson});
   const setupContext = async (signal: AbortSignal) => {
     const cfg = await settings.get();
     return {
       wakeChannels: () => channels?.wake(),
+      letIn: (person: number, name: string) => letPersonIn(privateAccess(ownerId()!, botId()!, signal), person, name),
       store, sdk: bb.sdk, bot: botId()!, owner: ownerId()!, botUsername: username || store.get<string>("bot:username") || "",
       tg: (chat: number) => telegram(botToken, signal, 15_000, () => chat, apiRoot),
       zones: String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z: string) => z.trim()).filter(Boolean).slice(0, 30),
@@ -5163,11 +5172,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             botId() && ownerId() && Date.now()-greetSweepAt>60_000) {
           greetSweepAt=Date.now();
           const owner=ownerId()!, bot=botId()!;
-          await greetPendingApproved({store,owner,bot,transport:chatId=>telegram(botToken,signal,15000,()=>chatId,apiRoot),
-            current:()=>ownerId()===owner && botId()===bot && !stateTransferBusy,
-            bindPerson:(subject,name)=>bindConversation(owner,bot,{chatId:subject,topicId:0,
-              title:"Личка: "+(name||subject),privateChat:true,allowedSenderIds:[subject],acceptAfterSecond:0},signal),
-            greetPerson}).catch(()=>{});
+          await greetPendingApproved(privateAccess(owner,bot,signal)).catch(()=>{});
         }
         // Hold updates until the chat bridge exists, so none is consumed and lost.
         if (!cfg.enabled || stateTransferBusy || (cfg.chatEnabled && ownerId() && !bridge)) {
@@ -5268,14 +5273,7 @@ export default async function plugin(rawBb: BbPluginApi) {
               continue;
             }
             if (!legacyOperations && cfg.employeePrivateRequests && cfg.installKind==="employee" && cfg.chatEnabled &&
-                privateOwner && privateBot && await acceptPrivateEmployeeUpdate({
-                  store,owner:privateOwner,bot:privateBot,
-                  current:()=>ownerId()===privateOwner && botId()===privateBot && !stateTransferBusy,
-                  transport:chatId=>telegram(botToken,signal,15000,()=>chatId,apiRoot),
-                  bindPerson:(subject,name)=>bindConversation(privateOwner,privateBot,{chatId:subject,topicId:0,
-                    title:"Личка: "+(name||subject),privateChat:true,allowedSenderIds:[subject],acceptAfterSecond:0},signal),
-                  greetPerson,
-              },u)) {
+                privateOwner && privateBot && await acceptPrivateEmployeeUpdate(privateAccess(privateOwner,privateBot,signal),u)) {
                 store.put("ingress:offset",u.update_id+1);
                 chatWake?.();
                 continue;

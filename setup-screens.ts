@@ -45,6 +45,8 @@ export type SetupContext = {
   onApproveGroup?: (pending: PendingGroupApproval, mode?: IntroMode) => Promise<void>;
   /** С136: this agent's working tools in people's words, from the platform; undefined — it did not say. */
   workingTools?: () => Promise<string[] | undefined>;
+  /** The owner let in a person who wrote in private: their conversation is made and the agent writes first. */
+  letIn?: (person: number, name: string) => Promise<unknown>;
   /** The owner has changed the access of people of other channels: requests that waited for it go on at once. */
   wakeChannels?: () => void;
   /** When somebody last wrote in the group, ms (0 — never); undefined — the archive cannot be read. */
