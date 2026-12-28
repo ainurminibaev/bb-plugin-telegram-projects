@@ -3,7 +3,7 @@ import {turnMixedKey,turnParticipantsKey} from "./delete-command";
 import {sameWords} from "./own-send";
 import {promisedWords,recordPromiseLabel,type PromiseLabel} from "./promise-labels";
 import {startOfRequest} from "./repeat-start";
-import {agentBots,hasAccess,hasToolsIn} from "./rights";
+import {agentBots,hasToolsIn,trustIn} from "./rights";
 import {stripTelegramMarkers,type ReplyRoute,type ReplyRoutes} from "./reply-routing";
 import {startingRequest} from "./schedule-requester";
 import {turnAskers,turnAt,type AskersDeps} from "./turn-askers";
@@ -19,7 +19,7 @@ export const RESULT_RULE="Итог хода уходит в чат ответо�
 
 /** People whose words open the same to the agent. Nobody else's message may join their turn: it would lower its rights. */
 function rank({store,bot,owner}:AskersDeps,chat:number,id:number) {
-  return id===owner ? 4 : hasAccess(store,bot,owner,id) ? 3 : hasToolsIn(store,bot,owner,chat,id) ? 2 : agentBots(store).includes(id) ? 1 : 0;
+  return trustIn(store,bot,owner,id)*10 || (hasToolsIn(store,bot,owner,chat,id) ? 2 : agentBots(store).includes(id) ? 1 : 0);
 }
 export type Entry={to:"join";turn:string}|{/** Its own turn, after this one. */to:"queue"}|{/** A turn is only starting: ask again in a moment. */to:"later"};
 
@@ -48,7 +48,7 @@ export function noteJoined({store,bot,owner}:Pick<AskersDeps,"store"|"bot"|"owne
   if (forwarded) routes.markForwardedTurn(thread,turn);
   else if (senderId===owner) return;
   // The least trusted of those who joined stays: the owner, then people with access, then anyone else.
-  const trust=(id:number)=>id===owner ? 2 : hasAccess(store,bot,owner,id) ? 1 : 0;
+  const trust=(id:number)=>trustIn(store,bot,owner,id);
   const key=turnMixedKey(thread,turn), before=store.get<number>(key), ids=store.get<number[]>(turnParticipantsKey(thread,turn)) ?? [];
   if (!ids.includes(senderId)) store.put(turnParticipantsKey(thread,turn),[...ids,senderId]);
   if (before===undefined || trust(senderId)<trust(before)) store.put(key,senderId);

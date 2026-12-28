@@ -549,7 +549,7 @@ test("a channel's name stays with its plugin after a restart, until that plugin 
   } finally { await b.close(); }
 });
 
-test("a stranger gets one polite line a day, only when it is switched on; nothing they wrote is kept, programs get none", async () => {
+test("a stranger gets one polite line, only when it is switched on; nothing they wrote is kept, programs get none", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c)]);
   const from = (id: string, more: object = {}): ChannelEvent => ({type: "stranger", place: {chat: id, topic: NO_TOPIC, direct: true}, id: "m" + Math.random(), at: Date.now(), from: {id, ...more}});
   const real = Date.now, settle = () => new Promise(r => setTimeout(r, 60));
@@ -557,7 +557,7 @@ test("a stranger gets one polite line a day, only when it is switched on; nothin
     await b.connect(c); await b.give(c, from("9")); await settle(); assert.equal(c.sent.length, 0, "выключено");
     await b.harness.behavior.setSettings({channels: JSON.stringify([{...open(c), strangers: true}])}); assert.equal((await b.connect(c) as any).strangers, true);
     await b.give(c, from("9"), from("9"), from("10", {bot: true}), from("7")); await settle(); await b.give(c, from("9")); await settle();
-    assert.deepEqual(c.sent.map(s => [s.chat, s.text]), [["9", "Здравствуйте! Я пока отвечаю не всем. Доступ открывает мой куратор."]]);
+    assert.deepEqual(c.sent.map(s => [s.chat, s.text]), [["9", "Здравствуйте! У вас нет доступа ко мне. Чтобы его получить, обратитесь к администратору."]]);
     assert.equal(b.turns.length + b.spawned.length, 0);
     c.answer = () => ({ok: false, code: "unavailable", reason: "away"}); await b.give(c, from("11")); await settle(); c.answer = () => undefined;
     await b.give(c, from("11")); await settle(); assert.equal(c.sent.length, 2, "точно не ушло — ответит в следующий раз");

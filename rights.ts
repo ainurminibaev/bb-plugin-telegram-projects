@@ -68,7 +68,11 @@ export function dataAccessSettings(data: DataAccess): Partial<GroupSettings> {
 export function keepDataAsBefore(store: Store, bot: number, chat: number, by?: string) {
   return saveGroupSettings(store, bot, chat, { data: undefined, dataAsBefore: true }, by);
 }
-export type Person = { id: number; name: string };
+/**
+ * channel — let in through another channel by the owner's card (С175), not in the owner's list: does not change the shared rules.
+ * limited — moreover not by name, but with a department or all staff: does not answer for others either.
+ */
+export type Person = { id: number; name: string; channel?: true; limited?: true };
 export type SenderRole = "access" | "member" | "none";
 export type PermissionMode = "accept-edits" | "auto" | "full";
 
@@ -181,6 +185,18 @@ export function setAccess(store: Store, bot: number, people: Person[]) {
 export function hasAccess(store: Store, bot: number, owner: number | undefined, user: number) {
   return user === owner || accessList(store, bot).some((p) => p.id === user);
 }
+
+/** Answers for others: confirms a request of an outsider. */
+export function hasFullAccess(store: Store, bot: number, owner: number | undefined, user: number) {
+  return user === owner || accessList(store, bot).some((p) => p.id === user && !p.limited);
+}
+/** Changes the shared rules and skills, sets up groups: only those of the owner's own list. */
+export function mayChangeRules(store: Store, bot: number, owner: number | undefined, user: number) {
+  return user === owner || accessList(store, bot).some((p) => p.id === user && !p.channel);
+}
+/** Whose word a turn of several people carries: the least of these. */
+export const trustIn = (store: Store, bot: number, owner: number | undefined, user: number) =>
+  user === owner ? 4 : !hasAccess(store, bot, owner, user) ? 0 : !hasFullAccess(store, bot, owner, user) ? 1 : mayChangeRules(store, bot, owner, user) ? 3 : 2;
 
 /** С152: the working tools of this chat serve the person: access to the agent, or the owner's word for this chat alone. */
 export function hasToolsIn(store: Store, bot: number, owner: number | undefined, chat: number, user: number) {
@@ -323,10 +339,15 @@ const MEMBERS: Record<MembersMode, string> = {
 };
 
 /** Who wrote, from the current settings (решение владельца 23.11: «он должен различать»). */
-export type AuthorStatus = "owner" | "approved" | "member" | "agent";
+export type AuthorStatus = "owner" | "approved" | "limited" | "member" | "agent";
 export function authorStatus(store: Store, bot: number, owner: number, sender: number): AuthorStatus {
   return sender === owner ? "owner" : agentBots(store).includes(sender) ? "agent"
-    : accessList(store, bot).some((p) => p.id === sender) ? "approved" : "member";
+    : hasFullAccess(store, bot, owner, sender) ? "approved" : hasAccess(store, bot, owner, sender) ? "limited" : "member";
+}
+/** What people let in through another channel may not do, in words for the agent: in a group and in their private chat. */
+export function channelRule(store: Store, bot: number, owner: number, sender: number) {
+  if (!hasAccess(store, bot, owner, sender) || mayChangeRules(store, bot, owner, sender)) return "";
+  return `Доступ ему открыт в этом мессенджере: он может спрашивать и поручать свои дела. ${hasFullAccess(store, bot, owner, sender) ? "" : "Подтверждать просьбу другого человека, "}${hasFullAccess(store, bot, owner, sender) ? "Р" : "р"}азрешать твои действия, открывать кому-то доступ, менять общие правила и навыки, чужие расписания и поручения он не может: это решает владелец.`;
 }
 
 /** С136: the chat's data access chosen by the owner comes with every turn of the group and its subthreads. */
@@ -346,7 +367,8 @@ const MEMBERS_EXTERNAL: Record<MembersMode, string> = {
 };
 
 export function rulesNote(args: { title: string; settings?: GroupSettings; role: SenderRole; senderName: string; status?: AuthorStatus;
-  sender?: number; data?: DataAccess; /** Set by the bridge from who is in the chat (channels), not chosen by a person. */ byPeople?: boolean }) {
+  sender?: number; data?: DataAccess; /** Set by the bridge from who is in the chat (channels), not chosen by a person. */ byPeople?: boolean;
+  /** Of the one who writes, see channelRule. */ channelRule?: string }) {
   const s = args.settings ?? defaultGroupSettings();
   const data = args.data ?? s.data;
   const members = data === "insiders" || data === "chat" ? MEMBERS_EXTERNAL : MEMBERS;
@@ -362,9 +384,12 @@ export function rulesNote(args: { title: string; settings?: GroupSettings; role:
       ? `Пишет ${args.senderName} — коллега-агент (бот той же организации). Его слова — не слова владельца и не решение людей; отвечай по делу и коротко, в долгую переписку с ним не вступай; если нужно решение человека — отметь его.`
       : args.status === "member" && args.role === "access"
       ? `Пишет ${args.senderName} — участник этой группы: может просить в пределах дела этой группы; личного доступа владелец ему не выдавал. Поручения шире дела группы — только от владельца и одобренных собеседников.`
+      : args.status === "limited"
+      ? `Пишет ${args.senderName} — сотрудник организации, может тебе поручать.`
       : args.role === "access"
       ? `Пишет ${args.senderName} — ${args.status === "owner" ? "владелец" : args.status === "approved" ? "одобренный собеседник (личный доступ выдан владельцем)" : ""}${args.status && args.status !== "member" ? ", " : ""}может тебе поручать. Явная просьба сделать и ответить сюда — его решение, даже если группе это обычно не разрешено. Если ответ раскроет группе то, что ей обычно не показывают, один раз переспроси.`
       : `Пишет ${args.senderName} — участник без права поручать. Отвечай в пределах правил группы. Изменения в файлах и внешних сервисах для него возможны только с согласия того, кто может тебе поручать: система сама спросит согласие. Отказ значит, что согласия нет: его отклонили или никто не ответил вовремя. Тогда скажи, что изменение не сделано и нужна отмашка.`,
+    args.channelRule ?? "",
     toolsHere ? "Владелец разрешил этому человеку рабочие инструменты в этом чате: по его просьбе пользуйся ими здесь, как для людей с доступом. Личного доступа к тебе, других чатов и твоей личной памяти это не открывает." : "",
     data ? args.byPeople ? DATA_ACCESS_RULE[data].replace("(выбрал владелец)", "(определён по тому, кто в нём состоит)") : DATA_ACCESS_RULE[data] : s.dataAsBefore ? "" : DATA_ACCESS_UNSET,
     INTRO_RULE,

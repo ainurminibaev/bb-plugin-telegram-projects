@@ -5,10 +5,10 @@ import { privacyKey } from "./group-visibility";
 import { currentGroup } from "./group-migration";
 import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
-import { channelAccessRows } from "./channels/access";
+import { changeChannelAccess, channelAccessRows } from "./channels/access";
 import { introModeKey, type IntroMode } from "./group-presentation";
 import {
-  accessList, activeGroupSettings, groupOnModeration, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT, workingToolsLine,
+  accessList, activeGroupSettings, groupOnModeration, installKind, defaultGroupSettings, groupSettings, hasAccess, mayChangeRules, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT, workingToolsLine,
   pendingGroupKey, type GroupSettings, type MembersMode, type DataAccess,
 } from "./rights";
 
@@ -45,6 +45,8 @@ export type SetupContext = {
   onApproveGroup?: (pending: PendingGroupApproval, mode?: IntroMode) => Promise<void>;
   /** С136: this agent's working tools in people's words, from the platform; undefined — it did not say. */
   workingTools?: () => Promise<string[] | undefined>;
+  /** The owner has changed the access of people of other channels: requests that waited for it go on at once. */
+  wakeChannels?: () => void;
   /** When somebody last wrote in the group, ms (0 — never); undefined — the archive cannot be read. */
   lastMessage?: (chat: number) => number | undefined;
 };
@@ -108,7 +110,7 @@ export function accessScreen(store: Store, bot: number) {
   const people = accessList(store, bot), channels = channelAccessRows(store);
   return {
     text: ["Поручать мне могут:", "• вы", ...people.map((p) => "• " + p.name), ...channels.lines,
-      "Они могут давать мне поручения в группах и решают, разрешить ли действие по просьбе остальных участников. Остальным я в личке не отвечаю."].join("\n"),
+      "Они могут давать мне поручения в группах и решают, разрешить ли действие по просьбе остальных участников. Остальным я в личке не отвечаю.", ...channels.notes].join("\n"),
     reply_markup: { inline_keyboard: [
       [{ text: "➕ Добавить человека", callback_data: "rs:aa" }],
       ...people.map((p) => [{ text: "✖ " + p.name, callback_data: "rs:ar:" + p.id }]),
@@ -527,7 +529,7 @@ async function providerOf(ctx: SetupContext, chat: number) {
 
 export async function canManageGroup(ctx: SetupContext, user: number, chat: number) {
   if (user === ctx.owner) return true;
-  if (!hasAccess(ctx.store, ctx.bot, ctx.owner, user)) return false;
+  if (!mayChangeRules(ctx.store, ctx.bot, ctx.owner, user)) return false;
   try {
     const m = await ctx.tg(chat)<{ status: string }>("getChatMember", { chat_id: chat, user_id: user });
     return ["creator", "administrator"].includes(m.status);
@@ -612,7 +614,8 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
       ] } });
       return true;
     }
-    if (action === "ar") setAccess(ctx.store, ctx.bot, accessList(ctx.store, ctx.bot).filter((p) => p.id !== Number(arg)));
+    if (action === "ar" && !/^\d+$/.test(arg ?? "")) { changeChannelAccess(ctx.store, data.slice("rs:ar:".length)); ctx.wakeChannels?.(); }
+    else if (action === "ar") setAccess(ctx.store, ctx.bot, accessList(ctx.store, ctx.bot).filter((p) => p.id !== Number(arg)));
     if (action === "ad") {
       const n = accessList(ctx.store, ctx.bot).length;
       await show({ text: n ? `Поручать мне могут вы и ещё ${n}.` : "Поручать мне можете только вы." });

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askForAccess,handleAccessAnswer,tidyAccessAsks} from "../access-ask";
+import {askForAccess,handleAccessAnswer,remindAccessCards,tidyAccessAsks} from "../access-ask";
+import {ACCESS_LINES} from "../strangers";
 import {accessList,groupSettings,hasAccess,hasToolsIn,saveGroupSettings,setAccess} from "../rights";
 
 const OWNER=7, BOT=5, CHAT=-1001000000101, LENA=11, PETR=99, NOW=1_800_000_000_000;
@@ -45,7 +46,7 @@ test("a person without access who calls the agent by name hears whom to ask, and
   const h=harness();
   assert.equal(await h.say("Борис, подготовь сводку"),true);
   assert.equal(h.messages(CHAT).length,1);
-  assert.match(h.messages(CHAT)[0].text,/Доступ открывает Анна\. Просьба уже отправлена/);
+  assert.equal(h.messages(CHAT)[0].text,"Здравствуйте! У вас пока нет доступа ко мне. Запрос администратору отправлен, отвечу здесь, как только доступ откроют.");
   assert.equal(h.messages(CHAT)[0].reply_parameters.message_id,61);
   const card=h.messages(OWNER)[0];
   assert.match(card.text,/Пётр \(@petr\).*«Склад»/);
@@ -113,14 +114,14 @@ test("a refusal opens nothing, and the one who refused is not asked about the pe
   assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,PETR),false); assert.equal(h.messages(CHAT).length,1);
   for (const day of [1,2]) await h.say("@acme_bot привет",{},NOW+day*86400_000);
   assert.equal(h.messages(CHAT).length,3); assert.equal(h.messages(OWNER).length,1);
-  assert.doesNotMatch(h.messages(CHAT)[2].text,/отправлена/);
+  assert.equal(h.messages(CHAT)[2].text,"Администратор пока не открыл вам доступ. По этому вопросу обратитесь к нему.");
 });
 
 test("who added the agent decides if they may set up the group; only this chat, and the owner is told",async()=>{
   const h=harness({addedBy:LENA,admins:[LENA]}); await h.say("@acme_bot привет");
   assert.equal(h.messages(OWNER).length,0);
   assert.deepEqual(h.buttons(h.messages(LENA)[0]),["В этом чате","Не открывать"]);
-  assert.match(h.messages(CHAT)[0].text,/Доступ открывает Лена/);
+  assert.equal(h.messages(CHAT)[0].text,ACCESS_LINES.asked[0]);
   await h.press(LENA,"В этом чате");
   assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,PETR),true);
   assert.match(h.messages(OWNER)[0].text,/Пётр теперь может.*«Склад»/);
@@ -145,7 +146,7 @@ test("the right to decide is checked at the press; another person's press and a 
 
 test("the owner who is not in the chat is not named there",async()=>{
   const h=harness({admins:[],members:[]}); await h.say("@acme_bot привет");
-  assert.match(h.messages(CHAT)[0].text,/Доступ открывает мой куратор\. Просьба уже отправлена/);
+  assert.equal(h.messages(CHAT)[0].text,ACCESS_LINES.asked[0]);
 });
 
 test("a personal assistant offers no access for one chat",async()=>{
@@ -153,9 +154,83 @@ test("a personal assistant offers no access for one chat",async()=>{
   assert.deepEqual(h.buttons(h.messages(OWNER)[0]),["Везде","Не открывать"]);
 });
 
-test("many strangers in one day: the owner gets ten cards, everyone gets the line",async()=>{
+test("many strangers in one day: the owner gets one list, everyone gets the line",async()=>{
   const h=harness();
-  for (let i=0;i<12;i++) await h.say("@acme_bot привет",{from:{id:200+i,first_name:"Гость"}});
-  assert.equal(h.messages(OWNER).length,10); assert.equal(h.messages(CHAT).length,12);
+  for (let i=0;i<20;i++) await h.say("@acme_bot привет",{from:{id:200+i,first_name:"Гость"+i}});
+  assert.equal(h.messages(OWNER).length,1); assert.deepEqual(h.messages(CHAT).map(m=>m.text),Array(20).fill(ACCESS_LINES.asked[0]));
+  const list=h.sent.filter(x=>x.method==="editMessageText").at(-1);
+  assert.match(list.text,/без доступа: 20/); assert.match(list.text,/• Гость19, группа «Склад»/);
+  assert.deepEqual(h.buttons(list),["В этом чате (20)","Везде (20)","Решить по одному","Не открывать никому из списка (20)"]);
   tidyAccessAsks(h.store,BOT,NOW+31*86400_000); assert.equal(h.store.list("access-ask:").length,0);
+});
+
+/** The card as it is on the screen now: the last message to this person with what was edited in it. */
+const shown=(h:ReturnType<typeof harness>,to:number)=>{
+  const first=h.messages(to).at(-1)!, id=500+h.sent.indexOf(first)+1, edit=h.sent.filter(x=>x.method==="editMessageText" && x.to===to && x.message_id===id).at(-1);
+  return {id,...(edit ?? first)};
+};
+const tap=(h:ReturnType<typeof harness>,button:string,from=OWNER)=>{
+  const card=shown(h,from), data=card.reply_markup?.inline_keyboard.flat().find((b:any)=>b.text===button)?.callback_data;
+  assert.ok(data,`${button}: ${h.buttons(card)}`);
+  return handleAccessAnswer(h.ctx,{callback_query:{id:"x",from:{id:from,first_name:"Имя"},data,message:{message_id:card.id,chat:{id:from,type:"private"}}}});
+};
+const guest=(n:number)=>({from:{id:200+n,first_name:"Гость"+n}});
+
+test("repeats: five messages in a row get one answer, an hour later a short one; each chat has its own",async()=>{
+  const h=harness();
+  for (let i=0;i<5;i++) await h.say("@acme_bot привет",{},NOW+i*1000);
+  assert.equal(h.messages(CHAT).length,1);
+  await h.say("@acme_bot привет",{},NOW+3600_000+5000);
+  assert.equal(h.messages(CHAT)[1].text,"Запрос ещё ждёт ответа администратора."); assert.equal(h.messages(OWNER).length,1);
+  await tap(h,"Не открывать"); await h.say("@acme_bot привет",{},NOW+3700_000); await h.say("@acme_bot привет",{},NOW+2*3600_000+200_000);
+  assert.deepEqual(h.messages(CHAT).slice(2).map(m=>m.text),[ACCESS_LINES.denied[0],"Доступа пока нет, обратитесь к администратору."]);
+});
+
+test("the list one by one: each decision is about the person on the screen; a list that has changed decides nothing",async()=>{
+  const h=harness(); for (const n of [1,2]) await h.say("@acme_bot привет",guest(n));
+  const card=shown(h,OWNER), stale=card.reply_markup.inline_keyboard.flat()[1].callback_data;
+  await h.say("@acme_bot привет",guest(3));
+  await handleAccessAnswer(h.ctx,{callback_query:{id:"x",from:{id:OWNER},data:stale,message:{message_id:card.id,chat:{id:OWNER}}}});
+  assert.match(h.sent.filter(x=>x.method==="answerCallbackQuery").at(-1).text,/изменился/); assert.equal(accessList(h.store,BOT).length,1);
+  await tap(h,"Решить по одному"); await tap(h,"Везде"); await tap(h,"Не открывать");
+  // Someone new while the owner looks at one person: that press is not about them.
+  await h.say("@acme_bot привет",guest(4)); await tap(h,"В этом чате");
+  assert.deepEqual(accessList(h.store,BOT).map(p=>p.id),[LENA,201]); assert.deepEqual(groupSettings(h.store,BOT,CHAT)?.toolsFor?.map(p=>p.id),[203]);
+  assert.match(shown(h,OWNER).text,/Гость4/); await tap(h,"Не открывать"); assert.equal(h.messages(OWNER).length,1);
+  assert.equal(h.messages(CHAT).filter(m=>/доступ открыт/.test(m.text)).length,2);
+});
+
+test("people of several groups in one list: each is opened in their own chat",async()=>{
+  const h=harness(), OTHER=-1001000000102;
+  h.store.put(`visibility:${BOT}:group:${OTHER}`,{chat:OTHER,title:"Цех",administrator:true,event:4,joined:4,addedBy:OWNER});
+  h.store.put(`group:policy:${OTHER}:0`,{chatId:OTHER,topicId:0,threadId:"o0",botId:BOT,botUsername:"acme_bot",addressName:"Борис",ownerOnly:true,requireMention:true});
+  saveGroupSettings(h.store,BOT,OTHER,{who:"access",data:"internal",workingTools:true});
+  await h.say("@acme_bot привет",guest(1)); await h.say("@acme_bot привет",{...guest(2),chat:{id:OTHER,type:"supergroup"}});
+  await tap(h,"Каждому в своём чате (2)");
+  assert.deepEqual([CHAT,OTHER].map(chat=>[201,202].map(id=>hasToolsIn(h.store,BOT,OWNER,chat,id))),[[true,false],[false,true]]);
+  assert.match(h.messages(OTHER).at(-1).text,/Гость2, доступ открыт/);
+});
+
+test("a card of one person sent before the update still works, also beside a new list",async()=>{
+  for (const [act,open] of [["c",true],["e",true],["n",false]] as const) {
+    const h=harness(), nonce="ab".repeat(12), row={nonce,at:NOW,chat:CHAT,topic:0,message:60,person:PETR,name:"Пётр",username:"petr",state:"pending",decider:OWNER,card:44};
+    h.store.put(`access-ask:${BOT}:${PETR}`,row); await h.say("@acme_bot привет",guest(1));
+    assert.doesNotMatch(shown(h,OWNER).text,/Пётр/);
+    const old=(from=OWNER)=>handleAccessAnswer(h.ctx,{callback_query:{id:"x",from:{id:from},data:`aa:${act}:${nonce}`,message:{message_id:44,chat:{id:from}}}});
+    await old(LENA); assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,PETR),false);
+    await old(); await old();
+    assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,PETR),open); assert.equal(hasAccess(h.store,BOT,OWNER,PETR),act==="e");
+    assert.equal(h.sent.filter(x=>x.method==="editMessageText" && x.message_id===44).length,1); assert.equal(h.sent.at(-1).text,"Уже решено.");
+    assert.equal(h.messages(CHAT).filter(m=>/Пётр, доступ открыт/.test(m.text)).length,open ? 1 : 0);
+  }
+});
+
+test("«отправлен» is said only when the card has gone; it goes later, and people who came long after a card are told of by a new one",async()=>{
+  const blocked=[OWNER], h=harness({blocked}); await h.say("@acme_bot привет");
+  assert.equal(h.messages(CHAT)[0].text,"Здравствуйте! У вас нет доступа ко мне. Чтобы его получить, обратитесь к администратору.");
+  blocked.length=0; await remindAccessCards(h.ctx,NOW+120_000); assert.equal(h.messages(OWNER).length,1);
+  await h.say("@acme_bot привет",{},NOW+130_000); assert.equal(h.messages(CHAT)[1].text,ACCESS_LINES.asked[0]);
+  await h.say("@acme_bot привет",guest(1),NOW+600_000); await remindAccessCards(h.ctx,NOW+700_000); assert.equal(h.messages(OWNER).length,1);
+  await remindAccessCards(h.ctx,NOW+3800_000); assert.equal(h.messages(OWNER).length,2); assert.match(h.messages(OWNER)[1].text,/без доступа: 2/);
+  await remindAccessCards(h.ctx,NOW+9*3600_000); assert.equal(h.messages(OWNER).length,2,"одного напоминания хватит");
 });

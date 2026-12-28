@@ -43,7 +43,7 @@ const inboxKey = (update: number) => `inbox:${String(update).padStart(12, "0")}`
  * taken away: what waits is not given to the agent, ready answers and results of schedules do not go. Nothing is erased.
  */
 export function channelStore(base: Store, channel: Pick<Channel, "name" | "title">, closed: (chat: number) => boolean = () => false, folders?: string,
-  access: () => {id: number; name: string}[] = () => []): Store {
+  access: () => {id: number; name: string; channel?: true; limited?: true}[] = () => []): Store {
   const prefix = partOf(channel.name);
   // Telegram's queue goes strictly in order, so whatever is below this mark was handled. Here conversations overtake each other.
   const hidden = (key: string) => { if (key === "ingress:offset") return true; const chat = /^(?:group:policy|visibility:\d+:group):(-?\d+)/.exec(key)?.[1]; return chat !== undefined && closed(Number(chat)); };
@@ -86,7 +86,7 @@ export type PortOptions = {
   /** Which data the agent brings into a group with people of other organizations; for `opens` only. */
   outsiders?: DataAccess;
   /** The channel's accounts of people who have access to the agent at this moment. */
-  people?: () => {id: string; name: string}[];
+  people?: () => {id: string; name: string; /** See Person. */ channel?: true; limited?: true}[];
   /** A directory only this process writes to: files on their way to the channel and from it. */
   spool: string;
   log?: (line: string) => void;
@@ -104,7 +104,7 @@ export class ChannelPort implements ChannelScope {
     const {channel, base} = o;
     this.name = channel.name;
     this.store = channelStore(base, channel, chat => this.closed(chat), o.folders,
-      () => this.people().map(p => ({id: this.number("person", p.id), name: p.name})));
+      () => this.people().map(p => ({id: this.number("person", p.id), name: p.name, ...(p.channel && {channel: true as const}), ...(p.limited && {limited: true as const})})));
     base.atomic(() => {
       const known = base.get<string[]>("channel:registry") ?? [];
       if (!known.includes(this.name)) base.put("channel:registry", [...known, this.name]);

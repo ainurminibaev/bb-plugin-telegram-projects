@@ -38,7 +38,7 @@ import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
 import {withoutDeleted} from "./deleted";
 import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
-import {DISCLOSURE,accessModeKey,agentBots,authorStatus,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
+import {DISCLOSURE,accessModeKey,agentBots,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
 import {aboutNote,dataByPeople} from "./channels/about";
 import {forumName} from "./forum-defaults";
 import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideChooser} from "./fast-decide";
@@ -1089,8 +1089,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const senderName=r.senderName ?? "участник";
       const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
-        ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,sender:r.senderId,status:authorStatus(store,botId,owner,r.senderId),
+        ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.${(rule=>rule && " "+rule)(channelRule(store,botId,owner,r.senderId))}\n${DISCLOSURE}`
+        : rulesNote({title,settings,role,senderName,sender:r.senderId,status:authorStatus(store,botId,owner,r.senderId),channelRule:channelRule(store,botId,owner,r.senderId),
             byPeople:!!store.channel && dataByPeople(store,botId,r.chatId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.

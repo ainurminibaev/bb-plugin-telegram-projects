@@ -1,5 +1,6 @@
 // С138, 0.9.118: a chat where the agent is a member is opened by its mention from a person with access. The portal here is
 // one in memory and the messenger a training one; the bridge is the whole plugin (channel-bridge.ts).
+import {ACCESS_LINES} from "../strangers";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {BitrixChannel, type Kept, type Open} from "../channel-bitrix/bitrix";
@@ -162,13 +163,13 @@ test("the bridge itself does not open a chat for a guest, a program, one without
   } finally { await b.close(); }
 });
 
-test("one without access hears once a day whom to ask, under their own message; with an outsider there — without names; the chat stays closed", async () => {
+test("one without access hears that they have none, under their own message; the chat stays closed", async () => {
   const {c, b, chat} = await office();
   try {
     c.crowd.set("42", [colleague("7", "Ольга Хозяйка"), colleague("8")]); c.crowd.set("43", [colleague("7", "Ольга Хозяйка"), guest]); c.crowd.set("44", "gone"); await b.connect(c);
     await b.give(c, stranger("8", "42", "501"), stranger("8", "42", "502"), stranger("30", "43", "503"), stranger("31", "44", "504"), stranger("32", "45", "505"), stranger("9", "42", "506"), stranger("7", "42", "507"));
     await until(() => c.sent.length === 3, "три строки"); await quiet();
-    assert.deepEqual(c.sent.map(s => [s.chat, s.replyTo, /Ольга/.test(s.text!), /мой куратор/.test(s.text!)]).sort(), [["42", "501", true, false], ["43", "503", false, true], ["45", "505", false, true]]);
+    assert.deepEqual(c.sent.map(s => [s.chat, s.replyTo, s.text]).sort(), [["42", "501", ACCESS_LINES.unasked[0]], ["43", "503", ACCESS_LINES.unasked[0]], ["45", "505", ACCESS_LINES.unasked[0]]]);
     assert.deepEqual([chat("42").since, b.turns.length], [undefined, 0]);
     await b.give(c, stranger("31", "42", "508")); await until(() => c.sent.length === 4, "там, где агента нет, строка не потрачена");
   } finally { await b.close(); }
@@ -182,7 +183,7 @@ test("in an opened chat one without access hears the same line and gets no turn;
     await b.give(c, said("8", "42", "между собой")); await quiet(); assert.equal(c.sent.length, 1);
     await b.give(c, said("8", "42", "сделай", mention(c)), said("8", "42", "ну сделай", mention(c)));
     await until(() => c.sent.length === 2, "строка"); await quiet();
-    assert.equal(c.sent.length, 2); assert.match(c.sent[1].text!, /Доступ открывает Ольга Хозяйка\./); assert.equal(b.turns.length, 1);
+    assert.equal(c.sent.length, 2); assert.equal(c.sent[1].text, ACCESS_LINES.unasked[0]); assert.equal(b.turns.length, 1);
   } finally { await b.close(); }
 });
 

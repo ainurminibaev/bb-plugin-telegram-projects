@@ -88,11 +88,11 @@ import {guardWatch} from "./channels/guard";
 import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,scheduleAddress,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
-import {askForAccess, handleAccessAnswer, refusedCall, tidyAccessAsks} from "./access-ask";
-import {handleChannelAccess} from "./channels/access";
+import {askForAccess, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
+import {tidyStrangers} from "./strangers";
 import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
 import {
@@ -579,8 +579,14 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
     channels: {
       type: "string",
-      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"people\":[{\"account\":\"номер человека в канале\",\"person\":номер в Telegram}] — чьи это учётные записи, доступ берётся из списка доступа,\"ask\":true — о сотруднике без доступа спрашивать владельца карточкой в Telegram, доступ хранится по учётной записи канала,\"strangers\":true — раз в сутки вежливая строка постороннему,\"open\":\"mention\" — чат, где агент участник, открывает его отметка от человека с доступом (без этого — только названные чаты),\"outsiders\":\"chat\" — чат с внешними: только этот чат (или \"insiders\" — своим всё),\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
+      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"people\":[{\"account\":\"номер человека в канале\",\"person\":номер в Telegram}] — чьи это учётные записи, доступ берётся из списка доступа,\"strangers\":true — раз в сутки вежливая строка постороннему,\"open\":\"mention\" — чат, где агент участник, открывает его отметка от человека с доступом (без этого — только названные чаты),\"outsiders\":\"chat\" — чат с внешними: только этот чат (или \"insiders\" — своим всё),\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
       default: "",
+    },
+    // A setting of its own, not a field of «channels»: an earlier version does not read it, so going back to one needs nothing.
+    channelAccessAsk: {
+      type: "boolean",
+      label: "Другие каналы: о сотруднике без доступа спрашивать владельца карточкой в Telegram (доступ хранится по учётной записи канала; только у цифрового сотрудника)",
+      default: false,
     },
     enabled: {
       type: "boolean",
@@ -1000,6 +1006,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   const setupContext = async (signal: AbortSignal) => {
     const cfg = await settings.get();
     return {
+      wakeChannels: () => channels?.wake(),
       store, sdk: bb.sdk, bot: botId()!, owner: ownerId()!, botUsername: username || store.get<string>("bot:username") || "",
       tg: (chat: number) => telegram(botToken, signal, 15_000, () => chat, apiRoot),
       zones: String(cfg.knowledgeZones ?? "").split(/\n|,/).map((z: string) => z.trim()).filter(Boolean).slice(0, 30),
@@ -2770,7 +2777,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       const people=answer ? answerTurnPeople(threadId,started.id,answer.by)
         : sendParticipants(store,threadId,started.id,caller.kind==="owner" ? owner : undefined);
       if (ownerId()!==owner || botId()!==bot || stateTransferBusy) return null;
-      return turnAuthorOf(people,owner,id=>hasAccess(store,bot,owner,id),placeOf(store,threadId,caller,owner));
+      return turnAuthorOf(people,owner,id=>hasFullAccess(store,bot,owner,id),placeOf(store,threadId,caller,owner));
     },
   }, {experimental_discoverable:false});
   const windowDeps = async () => {
@@ -4421,7 +4428,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           const {title,numbers}=connected.get(chatId)!;
           if (groups.at(-1)?.busy) { groups.push({chatId,title:title || "группа",inside:[],unchecked:[],error:"telegram_429",busy:true}); continue; }
           // Those nobody approved, who joined or wrote: the archive has no word of a group on moderation.
-          const strangers=[...numbers].flatMap(n=>store.get<{id:number;name:string;channel?:boolean}[]>(`gm:unknown:${bot}:${n}`) ?? []).filter(p=>!p.channel);
+          const strangers=[...numbers].flatMap(n=>store.get<{id:number;name:string;channel?:true}[]>(`gm:unknown:${bot}:${n}`) ?? []).filter(p=>!p.channel);
           const tg=telegram(botToken,lifetime.signal,15_000,()=>chatId,apiRoot);
           groups.push(await groupMembers(tg,{chatId,title,bot,owner:ownerId(),access:accessList(store,bot),agents:agentBots(store),
             strangers,writers:archive ? [...numbers].flatMap(n=>archive!.writersOf(bot,n)) : undefined}));
@@ -4787,7 +4794,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelCaller=async(ctx:{experimental_caller?:{kind:string;pluginId?:string}})=>{
     const plugin=ctx?.experimental_caller?.kind==="plugin" ? ctx.experimental_caller.pluginId : undefined;
     if (!plugin) throw Error("channel_not_allowed");
-    const read=readChannelSettings((await settings.get()).channels), broken=read.broken.some(p=>p==="*" || p===plugin);
+    const cfg=await settings.get(), read=readChannelSettings(cfg.channels,cfg.channelAccessAsk), broken=read.broken.some(p=>p==="*" || p===plugin);
     // A setting that cannot be read is a mistake, not a refusal: the adapter keeps what it has and asks again.
     const setting=read.list.find(s=>s.plugin===plugin) ?? (broken ? channels!.settingOf(plugin) : undefined);
     if (!setting) throw Error(broken ? "channel_setting_invalid: "+read.error : "channel_not_allowed");
@@ -4828,7 +4835,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     async start(signal) {
       while (!signal.aborted) {
         const cfg=await settings.get();
-        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels) : {list:[],broken:[]});
+        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels,cfg.channelAccessAsk) : {list:[],broken:[]});
         await new Promise<void>(resolve=>{ const t=setTimeout(done,5000); function done(){ clearTimeout(t); signal.removeEventListener("abort",done); resolve(); }
           signal.addEventListener("abort",done,{once:true}); });
       }
@@ -5109,7 +5116,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       const tg = telegram(botToken, signal, 40_000, ownerId, apiRoot);
       const sendGroupVisibility = async () => {
         if (!legacyOperations) {
-          tidyAccessAsks(store,botId()!,Date.now());
+          tidyAccessAsks(store,botId()!,Date.now()); tidyStrangers(store,Date.now());
+          await remindAccessCards(await setupContext(signal));
           tidyReaders(store,Date.now());
           return notifyGroupsAdded(await setupContext(signal));
         }
@@ -5329,12 +5337,7 @@ export default async function plugin(rawBb: BbPluginApi) {
               store.put("ingress:offset", u.update_id + 1);
               continue;
             }
-            if (!legacyOperations && botId() && ownerId() && /^p[al]:/.test(String(u.callback_query?.data ?? "")) &&
-                await handleChannelAccess({base:telegramStore,owner:ownerId()!,tg:telegram(botToken,signal,15_000,()=>ownerId()!,apiRoot),live:name=>channels?.access(name) ?? [],list:()=>accessScreen(telegramStore,botId()!)},u)) {
-              store.put("ingress:offset", u.update_id + 1);
-              continue;
-            }
-            if (!legacyOperations && botId() && ownerId() && String(u.callback_query?.data ?? "").startsWith("aa:") && await handleAccessAnswer(await setupContext(signal), u)) {
+            if (!legacyOperations && botId() && ownerId() && String(u.callback_query?.data ?? "").startsWith("aa:") && await handleAccessAnswer(await setupContext(signal), u, (channels?.access() ?? []).map(access=>access.source()))) {
               store.put("ingress:offset", u.update_id + 1);
               continue;
             }

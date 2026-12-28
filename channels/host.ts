@@ -5,9 +5,9 @@ import {messageTopic} from "../ingress";
 import type {Channel, ChannelEvent, Person, Place} from "./channel";
 import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
 import {ChannelPort} from "./port";
-import {ChannelAccess, DENIED_LINE, type AccessDeps} from "./access";
+import {ChannelAccess, type AccessDeps} from "./access";
 import {channelThreadKey} from "./scope";
-import {answerStranger, refusalLine, tidyStrangers} from "../strangers";
+import {answerStranger, tidyStrangers, type AccessOutcome} from "../strangers";
 import {refusedCall} from "../access-ask";
 import {type Guard, UNSURE} from "./guard";
 import {accessList, installKind} from "../rights";
@@ -31,18 +31,18 @@ const channelSetting = z.object({
   outsiders: z.enum(["chat", "insiders"]).default("chat"),
   /** Whether a person who is not served gets one polite line a day in the private chat (strangers.ts). */
   strangers: z.boolean().default(false),
-  /**
-   * Of a colleague without access the owner is asked with a card in Telegram, and what they decide opens the channel's own
-   * accounts, departments or all staff (access.ts). Off — nothing opened so is in force. An employee's only.
-   */
-  ask: z.literal(true).optional(),
   /** The folder where this channel's conversations get theirs, if the installation has none for conversations. */
   folders: z.string().min(1).max(500).optional(),
 }).strict();
-export type ChannelSetting = z.infer<typeof channelSetting>;
+export type ChannelSetting = z.infer<typeof channelSetting> & {
+  /**
+   * The bridge's setting «channelAccessAsk»: of a colleague without access the owner is asked with a card in Telegram, and what
+   * they decide opens the channel's own accounts, departments or all staff (access.ts). Off — nothing opened so is in force.
+   */
+  ask?: true};
 /** `broken` — plugins whose entry cannot be read, «*» when it is not clear whose: they go on as they were, and `error` is shown. */
 export type ChannelSettings = {list: ChannelSetting[]; broken: string[]; error?: string};
-export function readChannelSettings(raw: unknown): ChannelSettings {
+export function readChannelSettings(raw: unknown, ask = false): ChannelSettings {
   const text = String(raw ?? "").trim();
   if (!text) return {list: [], broken: []};
   let rows: unknown;
@@ -51,7 +51,7 @@ export function readChannelSettings(raw: unknown): ChannelSettings {
   const out: ChannelSettings = {list: [], broken: []}, wrong: string[] = [];
   for (const row of rows) {
     const read = channelSetting.safeParse(row), plugin = typeof row?.plugin === "string" && row.plugin ? row.plugin : "*";
-    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push(read.data); continue; }
+    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push({...read.data, ...(ask && {ask: true as const})}); continue; }
     if (!read.success) out.broken.push(plugin);
     wrong.push(`${plugin}: ${read.success ? "указан дважды, действует первая запись" : read.error.issues.map(i => `${i.path.join(".") || "запись"} — ${i.message}`).join("; ")}`);
   }
@@ -173,15 +173,14 @@ export class ChannelHost {
       people: () => {
         const bot = base.get<number>("bot:id"), access = bot === undefined ? [] : accessList(base, bot);
         const known = access.flatMap(p => [...linked.links].filter(([, person]) => person === p.id).map(([id]) => ({id, name: p.name})));
-        return asks() ? [...known, ...accounts.people().filter(p => !known.some(one => one.id === p.id))] : known;
+        return asks() ? [...known, ...accounts.people().filter(p => !known.some(one => one.id === p.id)).map(p => ({...p, channel: true as const}))] : known;
       }});
     const listed = (account: string) => { const person = linked.links.get(account), bot = base.get<number>("bot:id"); return person !== undefined && bot !== undefined && accessList(base, bot).some(p => p.id === person); };
-    const line = (e: Extract<ChannelEvent, {type: "stranger"}>, words?: string) => void this.polite(live, e, words);
     const about = (account: string, w: {place: Place; id: string}, at: number) => ({type: "stranger" as const, place: w.place, id: w.id, at, from: {id: account}});
     const accounts = new ChannelAccess({base, channel, self: self.id, owner: setting.owner, telegram: () => this.d.telegram?.(),
       give: event => port.run(() => port.again(event)), busy: update => port.busy(update), wake: () => live.wake(), log: said => this.tell(`${channel.name}: ${said}`),
       say: (place, text, replyTo) => channel.send({place, body: {text}, ...(replyTo && {replyTo})}),
-      outsider: (account, w, at) => line(about(account, w, at)), refused: (account, w, at) => line(about(account, w, at), DENIED_LINE)});
+      line: (account, w, at, outcome) => void this.polite(live, about(account, w, at), outcome)});
     now?.stop.abort();
     const note = () => {
       const guests = port.linked().filter(p => !port.people().some(one => one.id === p.id)).map(p => p.id);
@@ -231,28 +230,25 @@ export class ChannelHost {
     if (l.access && !e.from.bot && !e.from.external && !l.listed(e.from.id)) return l.access.arrive(e.from.id, {place: e.place, id: e.id}, e.at);
     await this.polite(l, e);
   }
-  /** Other words — to one who is not let in: said as the ordinary line is, once a day. */
-  private async polite(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>, words?: string) {
+  /** The words are the same as in Telegram; how often they are said is decided there too. */
+  private async polite(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>, outcome: AccessOutcome = "unasked") {
     try {
-      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, bot: e.from.bot, at: e.at, now: Date.now(), ...(words ? {line: async () => words} : !e.place.direct && {line: () => this.refusal(l, e.place)})},
-        text => l.channel.send({place: e.place, body: {text}, ...(!e.place.direct && {replyTo: e.id})})));
+      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, place: e.place.chat, bot: e.from.bot, at: e.at, now: Date.now(), outcome},
+        async text => {
+          // Not in this chat itself: nothing is said, and the hour is not spent.
+          const found = e.place.direct ? undefined : await l.port.peopleOf(e.place);
+          return found && "gone" in found ? {ok: false} : l.channel.send({place: e.place, body: {text}, ...(!e.place.direct && {replyTo: e.id})});
+        }));
     } catch (error) { this.tell(`${l.port.name}: line to a stranger: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
   }
-  /** The words to one who may not call the agent in this group: a name only among colleagues, and only of someone there. None — the agent is not there itself. */
-  private async refusal(l: Live, place: Place) {
-    const found = await l.port.peopleOf(place);
-    if (found && "gone" in found) return undefined;
-    return refusalLine(!found || found.people.some(p => p.external) ? undefined : found.people.find(p => p.id === l.setting.owner)?.name);
-  }
-  /** С136 in a channel: who may not call the agent in a chat it serves is told so once a day, and nothing of the message is passed on. */
+  /** С136 in a channel: who may not call the agent in a chat it serves is told so, and nothing of the message is passed on. */
   private refuse(l: Live, update: Record<string, any>) {
     const {port} = l, owner = port.ownerId(), call = owner && refusedCall(port.store, port.bot, owner, update, Date.now());
     if (!call) return;
     const at = Number(update.message.date) * 1000;
-    if (l.access) return l.access.arrive(port.account(call.person), {place: port.placeOf(call.chat), id: port.messageId(call.message)}, at);
-    void port.run(() => answerStranger(port.store, {person: port.account(call.person), at, now: Date.now(), line: () => this.refusal(l, port.placeOf(call.chat))},
-      text => port.transport(call.chat)("sendMessage", {chat_id: call.chat, text, reply_parameters: {message_id: call.message}}).then(() => ({ok: true}), () => ({ok: false, unknown: true}))))
-      .catch(error => this.tell(`${port.name}: line about access: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
+    const account = port.account(call.person), written = {place: port.placeOf(call.chat), id: port.messageId(call.message)};
+    if (l.access) return l.access.arrive(account, written, at);
+    void this.polite(l, {type: "stranger", place: written.place, id: written.id, at, from: {id: account}});
   }
   /**
    * Who is in the group, asked for one message; undefined — no answer yet, the loop is woken when it comes. An answer serves
@@ -379,7 +375,10 @@ export class ChannelHost {
     const from = (update.message ?? update.edited_message ?? update.callback_query)?.from?.id, account = access && from ? port.account(from) : "";
     if (access?.has(account) && !own!.listed(account)) {
       const still = await access.quick(account), written = m && {place: port.placeOf(chat, messageTopic(m)), id: port.messageId(m.message_id)};
-      if (still === undefined) return "setting" as const;   // the channel does not say yet whether this is still a colleague
+      // The channel does not say yet whether this is still a colleague. In a private chat only they wait for it; in a group the
+      // message is put aside and given later, or the owner and everybody else there would wait too.
+      if (still === undefined && chat > 0) return "setting" as const;
+      if (still === undefined) { if (written && calls(m, port.bot)) access.arrive(account, written, Number(m.date) * 1000); return true; }
       if (!still) { if (written) access.arrive(account, written, Number(m.date) * 1000); return true; }
       if (written && access.hold(account, written)) return true;
     }

@@ -2,6 +2,7 @@ import {randomUUID} from "node:crypto";
 import type {Store,Telegram} from "./model";
 import {accessList,hasAccess,setAccess} from "./rights";
 import type {GroupTopicPolicy} from "./ingress";
+import {answerStranger,type AccessOutcome} from "./strangers";
 
 // A person writes to an employee bot in private. Without access the person gets one notice and
 // the owner gets one card with buttons. Access is the same list the group settings use: a person
@@ -38,6 +39,9 @@ export async function greetPendingApproved(d:Dependencies) {
 const accessKey=(bot:number,owner:number,subject:number)=>`employee:private:access:${bot}:${owner}:${subject}`;
 const nonceKey=(bot:number,owner:number,nonce:string)=>`employee:private:decision:${bot}:${owner}:${nonce}`;
 export const privatePolicyKey=(subject:number)=>`group:policy:${subject}:0`;
+/** What came of the request, in the words said in every messenger, and as rarely. */
+const tellOutcome=(d:Dependencies,subject:number,outcome:AccessOutcome,now=Date.now())=>answerStranger(d.store,{person:String(subject),place:String(subject),at:now,now,outcome},
+  text=>d.transport(subject)("sendMessage",{chat_id:subject,text}).then(()=>({ok:true}),()=>({ok:false,unknown:true})));
 const positive=(id:unknown):id is number=>typeof id==="number" && Number.isSafeInteger(id) && id>0;
 const cleanName=(value:unknown)=>typeof value==="string" ? value.replace(/[\p{Cc}\p{Cf}]/gu," ").trim().slice(0,80) : "";
 const personName=(from:any)=>[cleanName(from?.first_name),cleanName(from?.last_name)].filter(Boolean).join(" ");
@@ -85,7 +89,8 @@ export async function acceptPrivateEmployeeUpdate(d:Dependencies,update:any) {
       reply_markup:{inline_keyboard:next==="approved"?[[{text:"Отозвать доступ",callback_data:"ep:revoke:"+nonce}]]:[]}}).catch(()=>{});
     const status=next==="approved"?"Доступ разрешён.":next==="denied"?"В доступе отказано.":"Доступ отозван.";
     await tg("answerCallbackQuery",{callback_query_id:callback.id,text:status}).catch(()=>{});
-    if (d.current() && next!=="approved") await transport(subject)("sendMessage",{chat_id:subject,text:status}).catch(()=>{});
+    if (d.current() && next==="denied") await tellOutcome(d,subject,"denied");
+    if (d.current() && next==="revoked") await transport(subject)("sendMessage",{chat_id:subject,text:status}).catch(()=>{});
     // С62: approved — the agent greets the person itself; the plain notice only when the greeting cannot be asked.
     if (d.current() && next==="approved" && !await greetApproved(d,subject,row.name ?? ""))
       await transport(subject)("sendMessage",{chat_id:subject,text:status}).catch(()=>{});
@@ -111,14 +116,11 @@ export async function acceptPrivateEmployeeUpdate(d:Dependencies,update:any) {
     return true;
   }
   const key=accessKey(bot,owner,subject);
-  const existing=store.get<Access & {at?:number;waitNotified?:true}>(key);
+  const existing=store.get<Access & {at?:number}>(key);
   if (existing?.state==="pending") {
-    // A request left without a decision: tell the person once, and give the owner a fresh card after an hour.
+    // A request left without a decision: the owner gets a fresh card after an hour.
     if ((existing.at ?? 0) > Date.now()-3600_000) {
-      if (!existing.waitNotified) {
-        store.put(key,{...existing,waitNotified:true});
-        await transport(subject)("sendMessage",{chat_id:subject,text:"Запрос уже у владельца. Как только он решит, я отвечу."}).catch(()=>{});
-      }
+      await tellOutcome(d,subject,existing.noticeId ? "asked" : "unasked");
       return true;
     }
   }
@@ -131,12 +133,13 @@ export async function acceptPrivateEmployeeUpdate(d:Dependencies,update:any) {
     store.put(nonceKey(bot,owner,nonce),subject);
   });
   const username=/^[A-Za-z0-9_]{1,32}$/.test(message.from.username??"") ? " @"+message.from.username : "";
-  await transport(subject)("sendMessage",{chat_id:subject,
-    text:"Запрос отправлен владельцу. Отвечу, как только он подтвердит."}).catch(()=>{});
   if (!d.current()) return true;
   // The reservation precedes the send. An unknown Telegram outcome never creates a duplicate card.
   const sent=await transport(owner)("sendMessage",{chat_id:owner,text:`Запрос личного доступа: ${name||"пользователь"}${username}\nTelegram ID: ${subject}`,
     reply_markup:{inline_keyboard:[[{text:"Разрешить",callback_data:"ep:allow:"+nonce},{text:"Отказать",callback_data:"ep:deny:"+nonce}]]}}).catch(()=>undefined);
-  if (positive(sent?.message_id) && d.current()) store.put(key,{...row,noticeId:sent.message_id});
+  const asked=positive(sent?.message_id);
+  if (asked && d.current()) store.put(key,{...row,noticeId:sent.message_id});
+  // «Запрос отправлен» only when the card has gone.
+  if (d.current()) await tellOutcome(d,subject,asked ? "asked" : "unasked");
   return true;
 }

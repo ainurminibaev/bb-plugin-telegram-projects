@@ -6,7 +6,7 @@ import {channelThreadKey} from "./channels/scope";
 import {threadMissing} from "./archived-thread";
 import {answerOfRequest} from "./owner-ask";
 import {peopleOfRequest,turnMixedKey,turnParticipantsKey,type TurnRequest} from "./delete-command";
-import {agentBots, groupOnModeration, groupSettings, hasAccess, hasToolsIn} from "./rights";
+import {agentBots, groupOnModeration, groupSettings, hasAccess, hasFullAccess, hasToolsIn, mayChangeRules} from "./rights";
 import {ReplyRoutes} from "./reply-routing";
 import {automationIdPattern,automationOfRequest} from "./schedule-requester";
 import type {GroupTopicPolicy} from "./ingress";
@@ -472,7 +472,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string): 
 
 /** С112: what is set up in a turn someone without access joined is that person's, not the one's who began it. */
 export const leastTrusted = (store: Store, bot: number, owner: number, people: number[]) =>
-  people.find(id => id !== owner && !hasAccess(store, bot, owner, id)) ?? people[0];
+  people.find(id => !hasAccess(store, bot, owner, id)) ?? people.find(id => !hasFullAccess(store, bot, owner, id)) ?? people.find(id => !mayChangeRules(store, bot, owner, id)) ?? people[0];
 
 /** Whether the working tools serve this turn of a group's conversation (or of its subthread), and if not — why. */
 export async function toolsRefusal(deps: AskersDeps, threadId: string, chat: number, asked?: Askers):
@@ -539,7 +539,8 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
   const {store, bot} = deps, place = await deps.conversation();
   const stalled = await deps.stalled?.(place as Conversation | undefined);
   const also = stalled && {stdout: JSON.stringify({stalled})};
-  const named = (people: Iterable<number>) => JSON.stringify({...(stalled && {stalled}), people: [...people].map(id =>
+  // The guard lets those named here change the shared rules. Of a turn with someone who may not, nobody is named: the tools serve it all the same.
+  const named = (people: Iterable<number>) => JSON.stringify({...(stalled && {stalled}), people: ([...people].some(id => hasAccess(store, bot, deps.owner, id) && !mayChangeRules(store, bot, deps.owner, id)) ? [] : [...people]).map(id =>
     ({id, name: id === deps.owner ? "владелец" : personName(store, bot, id), ...(agentBots(store).includes(id) && {agent: true})}))});
   // A private chat speaks for its one person.
   if (place?.kind === "person" && place.subject !== undefined)

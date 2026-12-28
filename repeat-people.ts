@@ -1,6 +1,6 @@
 import type {Store} from "./model";
 import {conversationOfThread} from "./archive-access";
-import {hasAccess} from "./rights";
+import {trustIn} from "./rights";
 import {turnMixedKey,turnParticipantsKey} from "./delete-command";
 
 /**
@@ -35,7 +35,7 @@ export function joinRepeat(store:Store,thread:string,turn:string,original:string
     return own?.forwarded || own?.unknown ? {forwarded:true} : undefined;
   }
   if (kept==="unknown") {store.put(unknownKey(thread,turn),true); return undefined;}
-  const {bot,owner}=kept,trust=(id:number)=>id===owner ? 2 : hasAccess(store,bot,owner,id) ? 1 : 0;
+  const {bot,owner}=kept,trust=(id:number)=>trustIn(store,bot,owner,id);
   // As with a message joining a turn: the owner lowers nothing, the one who began it is known without this.
   const joined=kept.people.filter(id=>id!==owner && id!==author);
   if (joined.length) {

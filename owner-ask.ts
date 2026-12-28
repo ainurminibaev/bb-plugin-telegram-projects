@@ -29,7 +29,7 @@ export function messageLink(chat: number, topic: number, message: number) {
   return `https://t.me/c/${id.slice(4)}/${topic > 0 ? topic + "/" : ""}${message}`;
 }
 
-const STATUS = {owner: "владелец", approved: "одобренный собеседник", member: "участник группы", agent: "коллега-агент"} as const;
+const STATUS = {owner: "владелец", approved: "одобренный собеседник", limited: "сотрудник, доступ открыт в мессенджере", member: "участник группы", agent: "коллега-агент"} as const;
 
 /**
  * С137: whose request a question is about is named by the agent, never guessed from the last message here: a message

@@ -1,38 +1,35 @@
-import {randomBytes} from "node:crypto";
+import {asksOf, cardFailed, changeAsk, clean, showCard, turnCard, type AccessAsk, type Asked, type CardSource, type Decision} from "../access-card";
 import type {Store, Telegram} from "../model";
+import type {AccessOutcome} from "../strangers";
 import type {Channel, ChannelEvent, Colleague, Place} from "./channel";
 
 /**
- * С175: access of people of a channel who are not in Telegram. Who has none and calls the agent hears that the curator is
- * being asked; the owner gets one card in Telegram, a list when there are several people. The decision is kept by the
- * channel's account, for one person, for a department or for all staff. Of what was written only the numbers of the
- * messages are kept: after «Открыть» they are read from the channel and answered.
- * Every record is the channel's own part of the store; only the owner decides.
+ * С175: access of people of a channel who are not in Telegram. The request, the card of the owner and the words are the same as for
+ * people of Telegram's groups (access-card.ts, strangers.ts); here is what a channel adds: its staff, by whom an account is
+ * checked, a department or all staff opened at once, and the answer to what was written before the access was opened.
+ * The decision is kept by the channel's account. Of what was written only the numbers of the messages are kept: after
+ * «Открыть» they are read from the channel. Every record is the channel's own part of the store; only the owner decides.
  */
 type By = "person" | "all" | `d:${string}`;
 type Opened = {name: string; at: number; by: By; /** When the channel last confirmed that this is still a colleague. */ checked: number};
 type Rule = {name: string; at: number};
 type Written = {place: Place; id: string};
-type Ask = {at: number; name: string; position?: string; departments: {id: string; name: string}[]; written: Written[];
-  /** new — the channel has not said yet who this is. */
-  state: "new" | "pending" | "denied"; next?: number; first?: number};
+type Ask = AccessAsk & {position?: string; departments: {id: string; name: string}[]; written: Written[];
+  /** While the channel has not said who this is. */ next?: number; first?: number; /** What the person has heard about it. */ told?: AccessOutcome};
 /** Opened, not answered yet. update — the message is given to the agent and this is its number. */
 type Waiting = {account: string; name: string; place: Place; ids: string[]; at: number; update?: number; given?: number; next?: number};
-type View = {kind: "list"} | {kind: "one"; account: string} | {kind: "departments"} | {kind: "counting" | "sure"; of: string; name: string; count?: number; failed?: true};
-type Card = {nonce: string; rev: number; message?: number; sent?: number; view: View; dirty: boolean; /** Someone is in the list since the owner was last notified. */ added?: true;
-  edited?: number; next?: number; done: string[]};
+/** Screens of the owner's card about many people at once. */
+type Many = {step: "departments"} | {step: "counting" | "sure"; of: string; name: string; count?: number; failed?: true};
 
-const DAY = 86400_000, HOUR = 3600_000, KEEP = 30 * DAY, FRESH = 60_000, RETRY = 60_000, PART = "portal:";
+const DAY = 86400_000, HOUR = 3600_000, KEEP = 30 * DAY, FRESH = 60_000, RETRY = 60_000, SILENT = 5 * 60_000, PART = "portal:";
 /** People in one question to the channel, saved requests being answered at once, messages of one person kept. */
-const PORTION = 50, AT_ONCE = 2, WRITTEN = 10;
+const PORTION = 50, AT_ONCE = 2, WRITTEN = 50;
 /** A card is not changed more often: twenty people in a minute make one list, not twenty edits. */
 const EDIT_GAP = 5000;
 const SHOWN = 30, MENU = 12;
-export const ASKING_LINE = "Здравствуйте! Спрашиваю у куратора, можно ли мне взять вашу просьбу. Отвечу здесь.";
-export const DENIED_LINE = "Спасибо за обращение. Взять вашу просьбу не могу: доступ ко мне для вас не открыт.";
+const EXPIRED_LINE = "Не получилось ответить на вашу просьбу. Напишите, пожалуйста, ещё раз.";
 const LOST_LINE = "Доступ открыт. Напишите, пожалуйста, вашу просьбу ещё раз.";
 
-const clean = (v: unknown, max = 64) => String(v ?? "").replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
 const people = (n: number) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? "человек" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "человека" : "человек"}`;
 const partOf = (base: Store, channel: string): Pick<Store, "get" | "put" | "del" | "list" | "atomic"> => {
   const prefix = `channel:${channel}:${PART}`;
@@ -40,9 +37,11 @@ const partOf = (base: Store, channel: string): Pick<Store, "get" | "put" | "del"
     list: <T>(p: string) => base.list<T>(prefix + p).map(r => ({key: r.key.slice(prefix.length), value: r.value}))};
 };
 type Part = ReturnType<typeof partOf>;
+const ASKS = "ask:";
 const rules = (part: Part) => part.list<Rule>("rule:").map(r => ({of: r.key.slice(5), ...r.value}));
 const opened = (part: Part) => part.list<Opened>("open:").map(r => ({id: r.key.slice(5), ...r.value}));
-const asks = (part: Part, state?: Ask["state"]) => part.list<Ask>("ask:").map(r => ({id: r.key.slice(4), ...r.value})).filter(a => !state || a.state === state).sort((a, b) => a.at - b.at);
+const asks = (part: Part) => asksOf<Ask>({store: part, asks: ASKS});
+const denied = (part: Part) => asks(part).filter(a => a.state === "denied");
 /** The rule that lets this colleague in; «all» is the last, so that closing a department is seen in the list. */
 const ruleFor = (part: Part, who: Colleague): By | undefined => who.external ? undefined :
   who.departments.map(d => `d:${d.id}` as const).find(d => part.get("rule:" + d)) ?? (part.get("rule:all") ? "all" : undefined);
@@ -51,27 +50,42 @@ const ruleFor = (part: Part, who: Colleague): By | undefined => who.external ? u
 export function channelAccess(base: Store) {
   return (base.get<string[]>("channel:registry") ?? []).map(channel => {
     const part = partOf(base, channel);
-    return {channel, title: part.get<string>("title") ?? channel, rules: rules(part), people: opened(part).filter(p => p.by === "person"), denied: asks(part, "denied")};
+    return {channel, title: part.get<string>("title") ?? channel, rules: rules(part), people: opened(part).sort((a, b) => Number(a.by !== "person") - Number(b.by !== "person")), denied: denied(part)};
   }).filter(c => c.rules.length || c.people.length || c.denied.length);
 }
 const ruleName = (r: {of: string; name: string}) => r.of === "all" ? "все сотрудники" : `отдел «${r.name}»`;
-/** The part of that list about channels: lines and buttons. */
+/** The part of that list about channels: lines and buttons. A press is «rs:ar:<channel>:<x|o>:<whom>», see changeChannelAccess. */
 export function channelAccessRows(base: Store) {
-  const lines: string[] = [], buttons: {text: string; callback_data: string}[][] = [];
-  const button = (text: string, data: string) => { if (Buffer.byteLength(data) <= 64) buttons.push([{text: clean(text, 60), callback_data: data}]); };
+  const lines: string[] = [], notes: string[] = [], buttons: {text: string; callback_data: string}[][] = [];
+  const button = (text: string, data: string) => { data = "rs:ar:" + data; if (Buffer.byteLength(data) <= 64) buttons.push([{text: clean(text, 60), callback_data: data}]); };
   for (const c of channelAccess(base)) {
-    for (const r of c.rules) { lines.push(`• ${ruleName(r)} (${c.title}), кроме внешних`); button(`✖ ${ruleName(r)} (${c.title})`, `pl:r:${c.channel}:${r.of}`); }
-    for (const p of c.people.slice(0, SHOWN)) { lines.push(`• ${p.name} (${c.title})`); button(`✖ ${p.name} (${c.title})`, `pl:p:${c.channel}:${p.id}`); }
+    for (const r of c.rules) { lines.push(`• ${ruleName(r)} (${c.title}), кроме внешних`); button(`✖ ${ruleName(r)} (${c.title})`, `${c.channel}:x:rule:${r.of}`); }
+    for (const p of c.people.slice(0, SHOWN)) {
+      lines.push(`• ${p.name} (${c.title}${p.by === "person" ? "" : p.by === "all" ? ", как все сотрудники" : ", по отделу"})`);
+      button(`✖ ${p.name} (${c.title})`, `${c.channel}:x:open:${p.id}`);
+    }
     if (c.people.length > SHOWN) lines.push(`• и ещё ${c.people.length - SHOWN} (${c.title})`);
     if (c.denied.length) lines.push(`Не открыто (${c.title}): ${c.denied.slice(0, SHOWN).map(p => p.name).join(", ")}`);
-    for (const p of c.denied.slice(0, MENU)) button(`➕ ${p.name} (${c.title})`, `pl:o:${c.channel}:${p.id}`);
+    for (const p of c.denied.slice(0, MENU)) button(`➕ ${p.name} (${c.title})`, `${c.channel}:o:${ASKS}${p.id}`);
+    if (c.people.length || c.rules.length) notes.push(`${c.title}: мои общие правила эти люди не меняют, а кто вошёл по отделу или вместе со всеми, ещё и не решает по просьбам остальных.`);
   }
-  return {lines, buttons};
+  return {lines, notes, buttons};
+}
+/** What a button of that list does; the caller has made sure that it is the owner who presses. */
+export function changeChannelAccess(base: Store, press: string) {
+  const [, channel, act, kind, id] = /^([a-z][a-z0-9]{1,15}):([xo]):(rule:|open:|ask:)(.{1,60})$/.exec(press) ?? [];
+  if (!channel) return;
+  const part = partOf(base, channel), now = Date.now();
+  base.atomic(() => {
+    if (act === "x" && kind === "rule:") { part.del("rule:" + id); for (const p of opened(part)) if (p.by === id) part.del("open:" + p.id); }
+    if (act === "x" && kind === "open:") { const row = part.get<Opened>("open:" + id); part.del("open:" + id); if (row) deny(part, id, row.name, now); }
+    if (act === "o" && kind === ASKS) { const ask = part.get<Ask>(ASKS + id); if (ask?.state === "denied") open(part, id, ask.name, "person", now, 0); }
+  });
 }
 
 function open(part: Part, id: string, name: string, by: By, now: number, checked = now) {
   part.put("open:" + id, {name, at: now, by, checked} satisfies Opened);
-  const ask = part.get<Ask>("ask:" + id);
+  const ask = part.get<Ask>(ASKS + id);
   if (!ask) return;
   // Each place gets its own answer; several messages in one place are one request.
   const places = new Map<string, Waiting>();
@@ -80,14 +94,15 @@ function open(part: Part, id: string, name: string, by: By, now: number, checked
     row.ids.push(w.id); places.set(w.place.chat, row);
   }
   for (const row of places.values()) wait(part, row);
-  part.del("ask:" + id);
+  part.del(ASKS + id);
 }
 function wait(part: Part, row: Waiting) {
   const n = (part.get<number>("wait-last") ?? 0) + 1;
   part.put("wait-last", n); part.put(`wait:${String(n).padStart(9, "0")}`, row);
 }
-function deny(part: Part, id: string, name: string, now: number, ask?: Ask) {
-  part.put("ask:" + id, {at: now, name, departments: [], written: [], state: "denied", ...(ask?.position && {position: ask.position})} satisfies Ask);
+/** Kept until the owner takes it back: a rule for everybody must not let in one whom they refused. */
+function deny(part: Part, id: string, name: string, now: number) {
+  part.put(ASKS + id, {at: now, name, departments: [], written: [], state: "denied"} satisfies Ask);
 }
 
 export type AccessDeps = {
@@ -100,10 +115,8 @@ export type AccessDeps = {
   busy: (update: number) => boolean;
   /** A line in the channel under the message named. */
   say: (place: Place, text: string, replyTo?: string) => Promise<unknown>;
-  /** What an outsider or a program hears: nobody is asked about them. */
-  outsider: (account: string, written: Written, at: number) => void;
-  /** One polite line a day. */
-  refused: (account: string, written: Written, at: number) => void;
+  /** Tells the person in one line what came of their request; how often is decided there. */
+  line: (account: string, written: Written, at: number, outcome: AccessOutcome) => void;
   wake: () => void; log: (line: string) => void; now?: () => number;
 };
 
@@ -124,14 +137,8 @@ export class ChannelAccess {
     });
   }
   private now() { return this.d.now?.() ?? Date.now(); }
-  people() { return opened(this.part).map(p => ({id: p.id, name: p.name})); }
-  private card() { return this.part.get<Card>("card"); }
-  /** The card shows something else from now on; buttons of what it showed before are dead at once. */
-  private show(view: View = {kind: "list"}, more: Partial<Card> = {}) {
-    const c = this.card();
-    if (c) this.part.put("card", {...c, ...more, view, rev: c.rev + 1, dirty: true, added: undefined, next: undefined} satisfies Card);
-  }
-
+  /** In force are those the channel has confirmed within a day; the others come back when it answers again. */
+  people() { return opened(this.part).filter(p => this.now() - p.checked <= DAY).map(p => ({id: p.id, name: p.name, ...(p.by !== "person" && {limited: true as const})})); }
   /** Someone without access wrote or called the agent. Only the number of the message is noted; the rest is done in step(). */
   arrive(account: string, written: Written, at: number) {
     const now = this.now(), {part} = this;
@@ -139,12 +146,16 @@ export class ChannelAccess {
     const taken = `taken:${written.place.chat}:${written.id}`;
     if (now - at > DAY || account === this.d.owner || account === this.d.self || part.get(taken)) return;
     part.put(taken, now);
-    const ask = part.get<Ask>("ask:" + account), has = part.get<Opened>("open:" + account);
+    const ask = part.get<Ask>(ASKS + account), has = part.get<Opened>("open:" + account);
     // Let in a moment ago, and the adapter has not heard of it yet.
     if (has) { if (!this.hold(account, written)) wait(part, {account, name: has.name, place: written.place, ids: [written.id], at: now}); this.d.wake(); return; }
-    if (ask?.state === "denied") { this.d.refused(account, written, at); return; }
-    if (ask) { if (ask.written.length < WRITTEN) part.put("ask:" + account, {...ask, written: [...ask.written, written]} satisfies Ask); return; }
-    part.put("ask:" + account, {at, name: "", departments: [], written: [written], state: "new", first: now} satisfies Ask);
+    if (ask?.state === "denied") { this.d.line(account, written, at, "denied"); return; }
+    if (ask) {
+      if (ask.written.length < WRITTEN) part.put(ASKS + account, {...ask, written: [...ask.written, written]} satisfies Ask);
+      if (ask.told) this.d.line(account, written, at, ask.told);
+      return;
+    }
+    part.put(ASKS + account, {at, name: "", departments: [], written: [written], state: "asking", first: now} satisfies Ask);
     this.d.wake();
   }
   /** What is written while the first request still waits for its turn goes with it: one answer, and in order. */
@@ -205,43 +216,40 @@ export class ChannelAccess {
   // ---- the work, beside the channel's loop: a slow channel or Telegram holds nobody's messages ----
   step(): Promise<void> {
     return this.stepping ??= (async () => {
-      for (const part of [this.recognize, this.release, this.recheck, this.render])
+      for (const part of [this.recognize, this.render, this.release, this.recheck])
         try { await part.call(this); } catch (error) { this.d.log(`access: ${clean((error as Error)?.message ?? error, 200)}`); }
     })().finally(() => { this.stepping = undefined; });
   }
   /** Who the new ones are: a colleague under a rule is let in, any other gets into the list, an outsider does not. */
   private async recognize() {
-    const now = this.now(), fresh = asks(this.part, "new").filter(a => (a.next ?? 0) <= now).slice(0, PORTION);
+    const now = this.now(), fresh = asks(this.part).filter(a => a.state === "asking" && !a.name && (a.next ?? 0) <= now).slice(0, PORTION);
     if (!fresh.length) return;
     let found: Colleague[];
     try { found = await this.staff({ids: fresh.map(a => a.id)}); }
     catch {
       // Not known who they are: nothing is opened and nothing is promised, they wait.
-      for (const {id, ...ask} of fresh) if (now - (ask.first ?? now) > DAY) this.part.del("ask:" + id); else this.part.put("ask:" + id, {...ask, next: now + RETRY} satisfies Ask);
+      for (const {id} of fresh) {
+        const ask = this.part.get<Ask>(ASKS + id)!, silent = now - (ask.first ?? now);
+        if (silent > DAY) { this.part.del(ASKS + id); continue; }
+        const tell = silent >= SILENT && !ask.told;
+        changeAsk<Ask>(this.source(), id, {next: now + RETRY, ...(tell && {told: "unasked"})});
+        if (tell) this.d.line(id, ask.written[0], ask.at, "unasked");
+      }
       return;
     }
-    const asked: {id: string; written: Written}[] = [], outsiders: {id: string; written: Written; at: number}[] = [];
+    const outsiders: {id: string; written: Written; at: number}[] = [];
     this.d.base.atomic(() => {
       for (const {id} of fresh) {
-        const ask = this.part.get<Ask>("ask:" + id), who = found.find(p => p.id === id);
-        if (ask?.state !== "new") continue;
-        if (!who || who.external) { this.part.del("ask:" + id); outsiders.push({id, written: ask.written[0], at: ask.at}); continue; }
+        const ask = this.part.get<Ask>(ASKS + id), who = found.find(p => p.id === id);
+        if (ask?.state !== "asking" || ask.name) continue;
+        if (!who || who.external) { this.part.del(ASKS + id); outsiders.push({id, written: ask.written[0], at: ask.at}); continue; }
         const name = clean(who.name) || "Сотрудник " + id, by = ruleFor(this.part, who);
         if (by) { open(this.part, id, name, by, this.now()); continue; }
-        this.part.put("ask:" + id, {at: ask.at, written: ask.written, state: "pending", name, ...(clean(who.position) && {position: clean(who.position)}),
+        this.part.put(ASKS + id, {at: ask.at, written: ask.written, state: "asking", name, ...(ask.told && {told: ask.told}), ...(clean(who.position) && {position: clean(who.position)}),
           departments: who.departments.slice(0, 10).map(d => ({id: d.id, name: clean(d.name) || d.id}))} satisfies Ask);
-        asked.push({id, written: ask.written[0]});
       }
-      if (asked.length) this.added();
     });
-    for (const o of outsiders) this.d.outsider(o.id, o.written, o.at);
-    await Promise.allSettled(asked.map(a => this.d.say(a.written.place, ASKING_LINE, a.written.place.direct ? undefined : a.written.id)));
-  }
-  private added() {
-    const c = this.card();
-    if (!c) this.part.put("card", {nonce: randomBytes(6).toString("hex"), rev: 1, view: {kind: "list"}, dirty: true, added: true, done: []} satisfies Card);
-    // While the owner looks at something else in the card it is left alone: the list is shown anew after it.
-    else this.part.put("card", {...c, added: true, ...(c.view.kind === "list" && {dirty: true, rev: c.rev + 1})} satisfies Card);
+    for (const o of outsiders) this.d.line(o.id, o.written, o.at, "unasked");
   }
   /** The saved requests of those let in go to the agent in turn, a few at a time: many opened at once do not all begin together. */
   private async release() {
@@ -258,7 +266,7 @@ export class ChannelAccess {
         if (allowed === undefined) throw Error("not known");
         event = await this.request(w);
       } catch {
-        if (now - w.at > DAY) this.part.del(key); else this.part.put(key, {...w, next: now + RETRY} satisfies Waiting);
+        if (now - w.at > DAY) { this.part.del(key); await this.d.say(w.place, EXPIRED_LINE, w.place.direct ? undefined : w.ids.at(-1)).catch(() => {}); } else this.part.put(key, {...w, next: now + RETRY} satisfies Waiting);
         continue;
       }
       // Taken away while it was being read.
@@ -289,139 +297,80 @@ export class ChannelAccess {
     if (old.length && now - (this.part.get<number>("rechecked") ?? 0) > RETRY) { this.part.put("rechecked", now); await this.check(old.map(p => p.id)); }
     if (now - this.tidied < HOUR) return;
     this.tidied = now;
-    for (const a of asks(this.part)) if (now - a.at > KEEP) this.part.del("ask:" + a.id);
+    for (const a of asks(this.part)) if (a.state !== "denied" && now - a.at > KEEP) this.part.del(ASKS + a.id);   // a refusal has no term
     for (const {key, value} of this.part.list<number>("taken:")) if (now - value > 2 * DAY) this.part.del(key);
   }
 
   // ---- the card in Telegram ----
+  /** The card, and then the words: «запрос отправлен» is said only when it has been. */
   private async render() {
-    let c = this.card();
-    const now = this.now(), to = this.d.telegram();
-    if (!c || !to || (c.next ?? 0) > now) return;
-    const waiting = asks(this.part, "pending");
-    // An edited message rings no bell: people who came long after the card are told of by a new one.
-    const again = c.message !== undefined && !!c.added && waiting.length > 0 && now - (c.sent ?? 0) > HOUR && now - (c.edited ?? 0) > 60_000;
-    if (!c.dirty && !again) return;
-    if (c.message !== undefined && !again && now - (c.edited ?? 0) < EDIT_GAP && c.view.kind === "list" && c.added) return;
-    if (again && c.view.kind !== "list") this.part.put("card", c = {...c, view: {kind: "list"}, rev: c.rev + 1});
-    const screen = this.screen(c, waiting);
-    const sending = () => to.tg("sendMessage", {chat_id: to.owner, ...screen}) as Promise<{message_id: number}>;
-    let message = c.message;
-    try {
-      if (c.message !== undefined && !again) {
-        try { await to.tg("editMessageText", {chat_id: to.owner, message_id: c.message, ...screen}); }
-        catch (error) { if (!/telegram_400/.test(String((error as {code?: string})?.code))) throw error; message = (await sending()).message_id; }
-      } else {
-        message = (await sending()).message_id;
-        if (c.message !== undefined) await to.tg("editMessageReplyMarkup", {chat_id: to.owner, message_id: c.message, reply_markup: {inline_keyboard: []}}).catch(() => {});
-      }
-    } catch (error) { const cur = this.card(); if (cur) this.part.put("card", {...cur, next: now + RETRY}); throw error; }
-    const cur = this.card();
-    if (!cur || cur.nonce !== c.nonce) return;
-    const sent = message !== c.message ? this.now() : c.sent;
-    const same = cur.rev === c.rev;
-    // Everything is decided: the next person begins a new card.
-    if (same && !waiting.length && c.view.kind === "list") { this.part.del("card"); return; }
-    this.part.put("card", {...cur, message, sent, edited: this.now(), dirty: !same, next: undefined, ...(message !== c.message && same && {added: undefined})} satisfies Card);
-  }
-  private screen(c: Card, waiting: ReturnType<typeof asks>) {
-    const key = (act: string) => `pa:${c.nonce}:${c.rev}:${act}`, title = this.d.channel.title;
-    const button = (text: string, act: string) => { const data = key(act); return Buffer.byteLength(data) > 64 ? [] : [{text: clean(text, 60), callback_data: data}]; };
-    const about = (a: Ask) => [a.name, a.position, a.departments[0]?.name].filter(Boolean).join(", ");
-    const screen = (lines: string[], rows: {text: string; callback_data: string}[][]) => ({text: lines.join("\n").slice(0, 4000), reply_markup: {inline_keyboard: rows.filter(r => r.length)}});
-    const back = button("‹ Назад", "l"), {view} = c;
-    if (view.kind === "counting") return screen([`Считаю, сколько это людей: ${view.of === "all" ? "все сотрудники" : `отдел «${view.name}»`}…`], [back]);
-    if (view.kind === "sure") {
-      if (view.failed || !view.count) return screen([view.failed ? `${title} сейчас не говорит, сколько это людей. Попробуйте чуть позже.` : "В этом отделе нет сотрудников."], [back]);
-      const denied = asks(this.part, "denied").length;
-      return screen([view.of === "all" ? `Открыть доступ ко мне всем сотрудникам (${title}): ${people(view.count)}?` : `Открыть доступ ко мне отделу «${view.name}» вместе с его подотделами (${title}): ${people(view.count)}?`, "",
-        "Они смогут поручать мне, как люди из вашего списка доступа. Внешних это не касается. Новые сотрудники получат доступ сами, уволенные его потеряют.",
-        ...(denied ? ["Кому вы отказали, останутся без доступа."] : [])], [button(`Да, открыть: ${people(view.count)}`, "y"), back]);
+    const source = this.source(), now = this.now(), decider = this.d.telegram()?.owner;
+    if (decider !== undefined) await showCard(source, decider, now);
+    const failed = decider === undefined || cardFailed(source, decider);
+    for (const a of asks(this.part)) {
+      const told = a.state === "pending" ? "asked" : a.state === "asking" && a.name && failed ? "unasked" : undefined;
+      if (!told || told === a.told) continue;
+      changeAsk<Ask>(source, a.id, {told});
+      if (a.written.length) this.d.line(a.id, a.written[0], a.at, told);
     }
-    if (view.kind === "departments") {
-      const all = new Map(waiting.flatMap(a => a.departments.slice(0, 1)).map(d => [d.id, d.name]));
-      return screen(["Какому отделу открыть доступ ко мне? Перед открытием покажу, сколько там людей."], [...[...all].slice(0, MENU).map(([id, name]) => button(name, "d:" + id)), back]);
+  }
+  /** What is the channel's own in the card. */
+  source(): CardSource<Ask> {
+    const {part} = this, title = this.d.channel.title, names = (list: Ask[]) => list.map(a => a.name).join(", ");
+    const line = (a: Ask) => [a.name, a.position, a.departments[0]?.name].filter(Boolean).join(", ");
+    return {
+      id: `channel:${this.d.channel.name}`, store: part, asks: ASKS, card: () => "card", mine: () => true, gap: EDIT_GAP, line,
+      tg: () => this.d.telegram()?.tg ?? (async () => { throw Error("not_connected"); }),
+      about: a => `${line(a)} обращается ко мне в ${title}`,
+      offers: (list, _, one) => [[{text: one ? "Открыть" : `Открыть всем из списка (${list.length})`, act: "o"}],
+        ...(list.some(a => a.departments.length) ? [[{text: "Открыть отделу…", act: "m", wide: true as const}]] : []), [{text: "Всем сотрудникам…", act: "e", wide: true}]],
+      own: (of: Many) => this.many(of),
+      may: async user => user === this.d.telegram()?.owner,
+      open: (act, arg, list, _, view) => this.decide(act, arg, list, view?.kind === "own" ? view.of as Many : undefined),
+      refuse: list => {
+        const now = this.now(), last = list.map(a => ({id: a.id, written: a.written.at(-1)}));
+        for (const a of list) deny(part, a.id, a.name, now);
+        return {said: "Не открываю", done: `Не открыто: ${names(list)}.`, then: async () => { for (const a of last) if (a.written) this.d.line(a.id, a.written, now, "denied"); }};
+      },
+      footer: [{text: "👥 Кто может мне поручать", callback_data: "rs:a"}],
+    };
+  }
+  private many(view: Many) {
+    const title = this.d.channel.title;
+    if (view.step === "departments") {
+      const all = new Map(asks(this.part).filter(a => a.state === "pending").flatMap(a => a.departments.slice(0, 1)).map(d => [d.id, d.name]));
+      return {lines: ["Какому отделу открыть доступ ко мне? Перед открытием покажу, сколько там людей."], offers: [...all].slice(0, MENU).map(([id, name]) => [{text: name, act: "d", arg: id}])};
     }
-    const one = view.kind === "one" ? waiting.find(a => a.id === view.account) ?? waiting[0] : waiting.length === 1 ? waiting[0] : undefined;
-    const done = c.done.slice(-SHOWN);
-    if (one) return screen([...(waiting.length > 1 ? [`Осталось решить: ${people(waiting.length)}.`, ""] : done.length ? [...done, ""] : []),
-      `${about(one)} обращается ко мне в ${title}, но доступа ко мне пока нет. Открыть?`],
-      [[...button("Открыть", "o:" + one.id), ...button("Не открывать", "n:" + one.id)],
-        ...(waiting.length > 1 ? [back] : [button("Открыть отделу…", one.departments.length ? "m" : "l"), button("Всем сотрудникам…", "e")])]);
-    if (waiting.length) return screen([`В ${title} ко мне обращаются люди без доступа: ${waiting.length}.`, "", ...waiting.slice(0, SHOWN).map(a => "• " + about(a)),
-      ...(waiting.length > SHOWN ? [`• и ещё ${waiting.length - SHOWN}`] : []), "", "Открыть им доступ ко мне?", ...(done.length ? ["", ...done] : [])],
-      [button(`Открыть всем из списка (${waiting.length})`, "a"), button("Решить по одному", "s"), button("Открыть отделу…", "m"), button("Всем сотрудникам…", "e"), button(`Не открывать никому из списка (${waiting.length})`, "x")]);
-    return screen([...(done.length ? done : ["Решать больше нечего."]), "", "Изменить это можно в списке «Кто может мне поручать»."], [[{text: "👥 Кто может мне поручать", callback_data: "rs:a"}]]);
+    if (view.step === "counting") return {lines: [`Считаю, сколько это людей: ${view.of === "all" ? "все сотрудники" : `отдел «${view.name}»`}…`], offers: []};
+    if (view.failed || !view.count) return {lines: [view.failed ? `${title} сейчас не говорит, сколько это людей. Попробуйте чуть позже.` : "Сотрудников здесь нет."], offers: []};
+    return {lines: [view.of === "all" ? `Открыть доступ ко мне всем сотрудникам (${title}): ${people(view.count)}?` : `Открыть доступ ко мне отделу «${view.name}» вместе с его подотделами (${title}): ${people(view.count)}?`, "",
+      "Они смогут поручать мне и спрашивать о рабочих данных, которые мне доступны. Подтверждать чужие просьбы, открывать доступ и менять мои правила они не смогут. Внешних это не касается. Новые сотрудники получат доступ сами, уволенные его потеряют.",
+      ...(denied(this.part).length ? ["Кому вы отказали, останутся без доступа."] : [])], offers: [[{text: `Да, открыть: ${people(view.count)}`, act: "y"}]]};
   }
-  /** A press on the card. The words for the notice, or nothing when the card is not this channel's. */
-  press(nonce: string, rev: number, act: string, arg: string | undefined, message: number): string | undefined {
-    const c = this.card(), {part} = this, now = this.now();
-    if (!c || c.nonce !== nonce) return undefined;
-    // What is on the screen is not what there is now: nothing is decided by it.
-    if (c.rev !== rev || c.message !== message) { this.part.put("card", {...c, dirty: true, added: undefined}); this.d.wake(); return "Список изменился, посмотрите ещё раз."; }
-    const waiting = asks(part, "pending"), one = waiting.find(a => a.id === arg);
-    const next = (): View => c.view.kind === "one" && waiting.length > 1 ? {kind: "one", account: waiting.find(a => a.id !== arg)!.id} : {kind: "list"};
-    let said = "";
-    this.d.base.atomic(() => {
-      const note = (line: string, view: View = {kind: "list"}) => this.show(view, {done: [...c.done, line].slice(-SHOWN)});
-      if (act === "o" && one) { open(part, one.id, one.name, "person", now, 0); note(`Открыто: ${one.name}.`, next()); said = "Открыто"; }
-      else if (act === "n" && one) { this.refuse(one, now); note(`Не открыто: ${one.name}.`, next()); said = "Не открываю"; }
-      else if (act === "a" && waiting.length) { for (const a of waiting) open(part, a.id, a.name, "person", now, 0); note(`Открыто: ${waiting.map(a => a.name).join(", ")}.`); said = `Открыто: ${waiting.length}`; }
-      else if (act === "x" && waiting.length) { for (const a of waiting) this.refuse(a, now); note(`Не открыто: ${waiting.map(a => a.name).join(", ")}.`); said = "Не открываю"; }
-      else if (act === "s" && waiting.length) this.show({kind: "one", account: waiting[0].id});
-      else if (act === "m") this.show({kind: "departments"});
-      else if (act === "e") { this.count("all", ""); said = "Считаю"; }
-      else if (act === "d" && arg) { this.count(arg, waiting.flatMap(a => a.departments).find(d => d.id === arg)?.name ?? arg); said = "Считаю"; }
-      else if (act === "y" && c.view.kind === "sure" && c.view.count) {
-        const {of, name} = c.view, by: By = of === "all" ? "all" : `d:${of}`;
-        part.put("rule:" + by, {name, at: now} satisfies Rule);
-        // A department with those under it: each person carries all the departments above theirs.
-        for (const a of waiting) if (of === "all" || a.departments.some(d => d.id === of)) open(part, a.id, a.name, by, now, 0);
-        note(`Открыто: ${ruleName({of: by, name})}, ${people(c.view.count)}.`); said = "Открыто";
-      }
-      else this.show();
-    });
-    this.d.wake();
-    return said;
-  }
-  private refuse(a: ReturnType<typeof asks>[number], now: number) {
-    deny(this.part, a.id, a.name, now, a);
-    const w = a.written.at(-1);
-    if (w) void this.d.say(w.place, DENIED_LINE, w.place.direct ? undefined : w.id).catch(() => {});
-  }
-  /** Beside everything: counting a big company takes a while. */
-  private count(of: string, name: string) {
-    this.show({kind: "counting", of, name});
-    const rev = this.card()?.rev;
-    const show = (more: object) => { if (this.card()?.rev === rev) { this.show({kind: "sure", of, name, ...more}); this.d.wake(); } };
-    void this.staff(of === "all" ? {} : {department: of}).then(all => show({count: all.filter(p => !p.external && p.id !== this.d.owner && p.id !== this.d.self).length}), () => show({failed: true}))
-      .catch(error => this.d.log(clean((error as Error)?.message, 200)));
-  }
-}
-
-type Callback = {id: string; from?: {id?: number}; data?: string; message?: {message_id: number; chat?: {id?: number}}};
-/** Buttons of the card and of the owner's list. True — the update was one of them. Only the owner, only in their own chat with the agent. */
-export async function handleChannelAccess(o: {base: Store; owner: number; tg: Telegram; live: (channel?: string) => ChannelAccess[]; list: () => object}, update: any): Promise<boolean> {
-  const cb = update?.callback_query as Callback | undefined, data = String(cb?.data ?? "");
-  const card = /^pa:([a-f0-9]{12}):(\d{1,9}):([a-z])(?::(.{1,100}))?$/.exec(data), listed = /^pl:([rpo]):([a-z][a-z0-9]{1,15}):(.{1,100})$/.exec(data);
-  if (!cb || !card && !listed) return false;
-  const answer = (text: string) => o.tg("answerCallbackQuery", {callback_query_id: cb.id, ...(text && {text})}).then(() => {}, () => {});
-  if (cb.from?.id !== o.owner || cb.message?.chat?.id !== o.owner) { await answer("Это решает владелец."); return true; }
-  if (card) {
-    for (const access of o.live()) {
-      const said = access.press(card[1], Number(card[2]), card[3], card[4], cb.message.message_id);
-      if (said !== undefined) { await answer(said); return true; }
+  private decide(act: string, arg: string | undefined, list: Asked<Ask>[], view: Many | undefined): Decision | undefined {
+    const {part} = this, now = this.now();
+    if (act === "o" && list.length) {
+      for (const a of list) open(part, a.id, a.name, "person", now, 0);
+      return {said: "Открыто", done: `Открыто: ${list.map(a => a.name).join(", ")}.`, then: async () => this.d.wake()};
     }
-    await answer(o.live().length ? "Эта просьба уже не действует." : "Этот мессенджер сейчас не подключён."); return true;
+    if (act === "m") return {said: "", view: {kind: "own", of: {step: "departments"} satisfies Many}};
+    if (act === "e" || act === "d" && arg) {
+      const of = act === "e" ? "all" : arg!, name = act === "e" ? "" : list.flatMap(a => a.departments).find(d => d.id === arg)?.name ?? arg!;
+      const counting: Many = {step: "counting", of, name};
+      return {said: "Считаю", view: {kind: "own", of: counting}, then: async () => { void this.count(counting); }};   // beside everything: a big company takes a while
+    }
+    if (act === "y" && view?.step === "sure" && view.count) {
+      const {of, name} = view, by: By = of === "all" ? "all" : `d:${of}`;
+      part.put("rule:" + by, {name, at: now} satisfies Rule);
+      // A department with those under it: each person carries all the departments above theirs.
+      for (const a of asks(part)) if (a.state !== "denied" && a.name && (of === "all" || a.departments.some(d => d.id === of))) open(part, a.id, a.name, by, now, 0);
+      return {said: "Открыто", done: `Открыто: ${ruleName({of: by, name})}, ${people(view.count)}.`, then: async () => this.d.wake()};
+    }
+    return undefined;
   }
-  const [, act, channel, id] = listed!, part = partOf(o.base, channel), now = Date.now();
-  o.base.atomic(() => {
-    if (act === "r") { part.del("rule:" + id); for (const p of opened(part)) if (p.by === id) part.del("open:" + p.id); }
-    if (act === "p") { const row = part.get<Opened>("open:" + id); part.del("open:" + id); if (row) deny(part, id, row.name, now); }
-    if (act === "o") { const ask = part.get<Ask>("ask:" + id); if (ask?.state === "denied") open(part, id, ask.name, "person", now, 0); }
-  });
-  for (const access of o.live(channel)) void access.step().catch(() => {});
-  await o.tg("editMessageText", {chat_id: o.owner, message_id: cb.message.message_id, ...o.list()}).catch(() => {});
-  await answer(act === "o" ? "Открыто" : "Доступ снят");
-  return true;
+  private async count(counting: Extract<Many, {of: string}>) {
+    const {of, name} = counting, owner = this.d.telegram()?.owner;
+    const found = await this.staff(of === "all" ? {} : {department: of}).then(all => ({count: all.filter(p => !p.external && p.id !== this.d.owner && p.id !== this.d.self).length}), () => ({failed: true as const}));
+    if (owner !== undefined) await turnCard(this.source(), owner, counting, {step: "sure", of, name, ...found} satisfies Many, this.now()).catch(() => {});
+  }
 }

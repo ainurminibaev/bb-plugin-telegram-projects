@@ -5,7 +5,7 @@ import {ReplyRoutes} from "./reply-routing";
 import {answerOfRequest,answerOfUpdate} from "./owner-ask";
 import {PROMISE_NOTE_MARKER} from "./promise-labels";
 import {peopleOfRepeat,turnUnknown} from "./repeat-people";
-import {hasAccess} from "./rights";
+import {trustIn} from "./rights";
 
 /**
  * С80: deleting a message in the conversation's own chat. The bot's own message — always (within Telegram's term);
@@ -50,7 +50,7 @@ export function authorOfTurn(store:Store,threadId:string,turnId:string|undefined
   const joined=store.get<number>(turnMixedKey(threadId,turnId));
   if (joined===undefined) return author;
   // Whoever joins never adds rights to a turn somebody without them began.
-  const trust=(id:number)=>id===owner ? 2 : hasAccess(store,bot,owner,id) ? 1 : 0;
+  const trust=(id:number)=>trustIn(store,bot,owner,id);
   return trust(joined)<=trust(author) ? joined : author;
 }
 export const turnParticipantsKey=(thread:string,turn:string)=>`group:turn-participants:${thread}:${turn}`;

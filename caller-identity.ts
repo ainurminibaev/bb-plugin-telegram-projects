@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Store, Telegram } from "./model";
 import { conversationOfThread, deletedTopicOf, movedConversationOfThread } from "./archive-access";
-import { hasAccess, installKind, type InstallKind } from "./rights";
+import { hasAccess, trustIn, installKind, type InstallKind } from "./rights";
 import { sendParticipants, turnStartedByMessage } from "./delete-command";
 
 /**
@@ -85,8 +85,8 @@ export async function resolveThreadCaller(args: {
       const participants = sendParticipants(store, threadId, turnId).filter(positiveInt);
       // Includes the starter and everyone the bridge marked as joining. A later author can lower
       // the turn's rights, never raise them. A tie cannot pick one person's private identity over another's.
-      const rank = (id: number) => id === ownerId ? 3 : adminIds.includes(id) ? 2 :
-        positiveInt(botId) && positiveInt(ownerId) && hasAccess(store, botId, ownerId, id) ? 1 : 0;
+      const rank = (id: number) => id === ownerId ? 5 : adminIds.includes(id) ? 4 :
+        positiveInt(botId) && positiveInt(ownerId) ? trustIn(store, botId, ownerId, id) : 0;
       let minimum = Infinity;
       for (const id of participants) {
         const trust = rank(id);

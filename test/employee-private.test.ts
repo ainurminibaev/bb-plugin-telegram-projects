@@ -39,15 +39,14 @@ function harness(greet=false){
 test("a stranger gets one notice and the owner one card with buttons",async()=>{
   const h=harness();
   assert.equal(await h.say(ALICE,"привет").handled,true);
-  assert.match(h.sent.find(x=>x.chat===ALICE).text,/Запрос отправлен владельцу/);
+  assert.match(h.sent.find(x=>x.chat===ALICE).text,/Запрос администратору отправлен, отвечу здесь/);
   const card=h.sent.find(x=>x.chat===OWNER);
   assert.match(card.text,/Запрос личного доступа: Алиса/);
   assert.deepEqual(card.reply_markup.inline_keyboard[0].map((b:any)=>b.text),["Разрешить","Отказать"]);
   assert.equal(await h.say(ALICE,"ещё раз").handled,true);
   assert.equal(h.sent.filter(x=>x.chat===OWNER).length,1,"no second card while the request waits");
-  assert.equal(h.sent.at(-1).text,"Запрос уже у владельца. Как только он решит, я отвечу.");
   await h.say(ALICE,"и ещё").handled;
-  assert.equal(h.sent.filter(x=>x.chat===ALICE).length,2,"told once while waiting");
+  assert.equal(h.sent.filter(x=>x.chat===ALICE).length,1,"several messages in a row — one answer");
   const key=h.store.list<any>("employee:private:access:")[0];
   h.store.put(key.key,{...key.value,at:Date.now()-2*3600_000});
   await h.say(ALICE,"прошёл час").handled;
