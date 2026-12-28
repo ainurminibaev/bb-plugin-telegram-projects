@@ -90,8 +90,14 @@ export async function bridge(channels: TrainingChannel[], setting: object[], age
   };
   let {bb, harness} = createFakePluginHost({pluginId: "telegram-projects", settings: {enabled: true, chatEnabled: true, botToken: "123:fake-token",
     telegramInboxRoot: dir, telegramFileHostId: "host_files", conversationFoldersRoot: join(dir, "talks"), channels: setting.length ? JSON.stringify(setting) : ""}, sdk: sdk as any});
-  const before = globalThis.fetch;
+  const before = globalThis.fetch, pressed: any[] = []; const ingress: {controller: AbortController; done: Promise<unknown>}[] = [];
   globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/getUpdates")) {
+      const rest = pressed.filter(u => u.update_id >= (JSON.parse(String(init?.body ?? "{}")).offset ?? 0));
+      if (!rest.length) await new Promise(resolve => setTimeout(resolve, 30));
+      return Response.json({ok: true, result: rest});
+    }
+    if (String(url).endsWith("/getMe")) return Response.json({ok: true, result: {id: BOT, username: "sample_bot"}});
     telegram.push({method: String(url).split("/").at(-1)!, body: JSON.parse(String(init?.body ?? "{}"))});
     return Response.json({ok: true, result: {message_id: telegram.length, chat: {id: 1}}});
   };
@@ -111,10 +117,18 @@ export async function bridge(channels: TrainingChannel[], setting: object[], age
       return () => { db.prepare("DROP TRIGGER no_insert").run(); db.prepare("DROP TRIGGER no_update").run(); };
     },
     async reload() { service.controller.abort(); watch.controller.abort(); await service.done; await watch.done; ({bb, harness} = await harness.lifecycle.reload(plugin as any) as any); service = harness.behavior.runService("channels"); watch = harness.behavior.runService("channel-guard"); },
+    /** A press of a button in Telegram's private chat; by whom — the owner unless said otherwise. */
+    async press(data: string, message: number, by = OWNER) {
+      if (!ingress.length) {
+        await harness.behavior.setSettings({installKind: "employee"});
+        ingress.push(...["telegram-chat", "telegram-ingress"].map(name => harness.behavior.runService(name) as any));
+      }
+      pressed.push({update_id: pressed.length + 1, callback_query: {id: "cb" + pressed.length, from: {id: by, first_name: "Кто-то"}, data, message: {message_id: message, chat: {id: by, type: "private"}}}});
+    },
     connect: (c: TrainingChannel) => harness.behavior.callRpc("channelConnect", {hello: c.hello(), self: {id: c.me.id, name: c.me.name}}, as(c)),
     give: (c: TrainingChannel, ...e: ChannelEvent[]) => harness.behavior.callRpc("channelEvents", {name: c.name, events: e}, as(c)),
     cli: (thread: string, ...argv: string[]) => harness.behavior.runCli(argv, {threadId: thread, projectId: "proj_owner"} as any),
-    async close() { service.controller.abort(); watch.controller.abort(); await watch.done; await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; process.env.PATH = path; rmSync(dir, {recursive: true, force: true}); }};
+    async close() { for (const one of ingress) one.controller.abort(); for (const one of ingress) await one.done; service.controller.abort(); watch.controller.abort(); await watch.done; await harness.lifecycle.dispose(); await service.done; globalThis.fetch = before; process.env.HOME = home; process.env.PATH = path; rmSync(dir, {recursive: true, force: true}); }};
 }
 export const open = (c: TrainingChannel, chats: string[] = [], owner = "7") => ({plugin: "plugin-" + c.name, owner, chats});
 export const mention = (c: TrainingChannel) => ({mentions: [c.me.id]});

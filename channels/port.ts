@@ -36,6 +36,7 @@ const BOT_BASE = 9_000_000_000_000_000;
 const goneKey = (chat: number, message: number) => `gone:${chat}:${message}`;
 const SEEN_MS = 8 * 86400_000, CHOICE_MS = 7 * 86400_000;
 const partOf = (name: string) => `channel:${name}:`;
+const inboxKey = (update: number) => `inbox:${String(update).padStart(12, "0")}`;
 
 /**
  * `closed` — chats taken out of the settings. The common part does not find their conversations, as if access had been
@@ -278,6 +279,7 @@ export class ChannelPort implements ChannelScope {
   }
   /** The channel's own account of a person the common part knows by a number. */
   account(person: number) { return this.id("person", person); }
+  messageId(message: number) { return this.id("message", message); }
   private once(key: string) {
     if (this.store.get("seen:" + key)) return false;
     this.store.put("seen:" + key, Date.now());
@@ -333,9 +335,27 @@ export class ChannelPort implements ChannelScope {
         let update: Record<string, any> | undefined;
         // An event with an impossible number would be refused forever and hold those after it.
         try { update = this.update(event); } catch (error) { if ((error as Error).message !== "channel_id_not_numeric") throw error; this.o.log?.(`${this.name}: event with a wrong id skipped`); }
-        if (update) this.store.put(`inbox:${String(update.update_id).padStart(12, "0")}`, update);
+        if (update) this.store.put(inboxKey(update.update_id), update);
       }
     });
+  }
+  /**
+   * A request that waited until its author was given access goes in as a new message, though it was seen when nobody could
+   * answer it. Its number, or nothing — the place is closed for it.
+   */
+  again(event: Extract<ChannelEvent, {type: "message"}>): number | undefined {
+    if (!this.o.open(event.place, event.from) && !this.openedBy(event)) return undefined;
+    this.store.del(`seen:message:${this.address(event.place).chat}:${this.number("message", event.id)}`);
+    const since = this.since(event.place.chat), before = this.store.get<number>("update-last") ?? 0;
+    // Said before the chat was opened, yet it is what the chat is opened for.
+    this.receive([since && !event.place.direct ? {...event, at: Math.max(event.at, since.at)} : event]);
+    const update = this.store.get<number>("update-last") ?? 0;
+    return update > before && this.store.get(inboxKey(update)) ? update : undefined;
+  }
+  /** Whether the message of this number is still waiting or being answered. */
+  busy(update: number) {
+    const job = this.store.get<{state: string}>(`group:in:${this.bot}:${update}`);
+    return !!this.store.get(inboxKey(update)) || !!job && !["done", "revoked"].includes(job.state);
   }
   inbox() { return this.store.list<Record<string, any>>("inbox:"); }
   /** Gives a message to the common intake; false — nobody serves this place yet. */

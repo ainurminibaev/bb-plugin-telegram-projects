@@ -97,6 +97,15 @@ export interface Channel {
   people(o: {place: Place}): Promise<{people: Person[]} | {gone: true}>;
   /** What was said in the chat before, oldest first: the last `limit` messages, or those before the one named. */
   history(o: {place: Place; before?: string; limit: number}): Promise<{messages: Said[]} | {refused: "missing" | "unsupported"}>;
+  /**
+   * The organization's own people working there now: those named (who left it is absent), those of a department with the
+   * ones under it, or everybody. Guests of other organizations and programs are not among them. Throws when not learnt.
+   */
+  staff(o: {ids?: string[]; department?: string}): Promise<{people: Colleague[]}>;
+  /** One message whole, as its event would bring it; for a request that waited until its author was given access. */
+  message(o: {place: Place; id: string}): Promise<{event: Extract<ChannelEvent, {type: "message"}>} | {refused: "missing"}>;
 }
+/** One of the messenger's people. departments — their own first, then those above it. external — not of the staff. */
+export type Colleague = {id: string; name: string; position?: string; departments: {id: string; name: string}[]; external?: true};
 export type Said = {id: string; at: number; from: Person; text: string; files?: string[]};
-export const channelCalls = ["self", "send", "edit", "remove", "react", "working", "fetch", "member", "people", "history"] as const;
+export const channelCalls = ["staff", "message", "self", "send", "edit", "remove", "react", "working", "fetch", "member", "people", "history"] as const;

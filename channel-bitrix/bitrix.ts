@@ -1,7 +1,7 @@
 import {randomInt} from "node:crypto";
 import {readFile, stat, writeFile} from "node:fs/promises";
 import {join} from "node:path";
-import type {Attachment, Button, Capabilities, Channel, ChannelEvent, Person, Place, Receipt, Refusal} from "../channels/channel";
+import type {Attachment, Button, Capabilities, Channel, ChannelEvent, Colleague, Person, Place, Receipt, Refusal} from "../channels/channel";
 import {NO_TOPIC} from "../channels/channel";
 import {z} from "zod";
 import {wire} from "../channels/wire";
@@ -29,6 +29,8 @@ const TRANSIENT = new Set(["network", "timeout", "QUERY_LIMIT_EXCEEDED", "OPERAT
 const passing = (error: PortalError) => error.left || TRANSIENT.has(error.code) || /^http_5/.test(error.code);
 /** How many times a portion of events is taken anew for the sake of its files' names. */
 const FILE_WAITS = 3;
+/** The portal gives people and departments by so many, whatever is asked. */
+const PAGE = 50;
 
 /**
  * Bitrix24, where the agent is an ordinary user of the portal. The portal collects the user's events itself; the adapter
@@ -150,8 +152,11 @@ export class BitrixChannel implements Channel {
         this.nameless = true;   // the rest of this portion is not asked about either
       }
     }
+    return this.attached(chat, ids, found?.files);
+  }
+  private attached(chat: string, ids: string[], files?: any[]): Attachment[] {
     return ids.slice(0, 20).map(id => {
-      const f = found?.files?.find(x => String(x.id) === id), ext = String(f?.extension ?? "").toLowerCase();
+      const f = files?.find(x => String(x.id) === id), ext = String(f?.extension ?? "").toLowerCase();
       const kind = f?.isVoiceNote ? "voice" : f?.type === "image" || f?.image ? "image" : f?.type === "video" ? "video" : "file";
       return {kind, ref: `${chat}:${id}`, name: String(f?.name ?? "файл").slice(0, 255), ...(Number.isSafeInteger(f?.size) && {size: f.size}),
         ...(kind === "voice" && {mime: ext === "ogg" ? "audio/ogg" : ext === "webm" ? "audio/webm" : "audio/mpeg"})};
@@ -342,6 +347,64 @@ export class BitrixChannel implements Channel {
     // The chat of a task can be read by one who is not in it.
     const me = (await this.self()).id;
     return people.some(p => p.id === me) ? {people} : {gone: true};
+  };
+  /** Departments change rarely: asked for again after five minutes. */
+  private tree?: {at: number; of: Map<string, {name: string; parent?: string}>};
+  private async departments() {
+    if (this.tree && Date.now() - this.tree.at < 300_000) return this.tree.of;
+    const of = new Map<string, {name: string; parent?: string}>();
+    for (let start = 0; ; start += PAGE) {
+      const rows = await this.portal.call<any[]>("department.get", {sort: "ID", order: "ASC", start});
+      for (const d of rows) of.set(String(d.ID), {name: String(d.NAME ?? "").slice(0, 200), ...(Number(d.PARENT) > 0 && {parent: String(d.PARENT)})});
+      if (rows.length < PAGE) break;
+      if (of.size > 5000) throw new PortalError("too_many_departments", false);
+    }
+    this.tree = {at: Date.now(), of};
+    return of;
+  }
+  /** Only who the portal plainly calls its working employee, in a department: a guest, a dismissed one, a program and an unknown kind are not. */
+  staff: Channel["staff"] = async o => {
+    const tree = await this.departments(), me = (await this.self()).id;
+    const above = (id: string) => { const path: string[] = []; for (let at: string | undefined = id; at && tree.has(at) && !path.includes(at); at = tree.get(at)!.parent) path.push(at); return path; };
+    const ids = o.ids?.filter(id => /^[1-9]\d{0,14}$/.test(id));
+    if (ids && !ids.length) return {people: []};
+    const inside = o.department === undefined ? undefined : [...tree.keys()].filter(id => above(id).includes(o.department!));
+    if (inside && !inside.length) return {people: []};
+    const people = new Map<string, Colleague>();
+    for (let start = 0; ; start += PAGE) {
+      const rows = await this.portal.call<any[]>("user.get", {sort: "ID", order: "ASC", start,
+        filter: {ACTIVE: true, USER_TYPE: "employee", ...(ids && {ID: ids.map(Number)}), ...(inside && {UF_DEPARTMENT: inside.map(Number)})}});
+      for (const u of rows) {
+        const id = String(u.ID), own = [u.UF_DEPARTMENT ?? []].flat().map(String).filter(d => Number(d) > 0);
+        // The filter is the portal's business; what is let in is checked here.
+        if (u.ACTIVE !== true || u.USER_TYPE !== "employee" || !own.length || id === me || ids && !ids.includes(id)) continue;
+        const departments = [...new Set([...own, ...own.flatMap(above)])].slice(0, 50).map(d => ({id: d, name: tree.get(d)?.name || d}));
+        if (inside && !departments.some(d => d.id === o.department)) continue;
+        people.set(id, {id, name: ([u.NAME, u.LAST_NAME].filter(Boolean).join(" ") || "Сотрудник " + id).slice(0, 200), ...(u.WORK_POSITION && {position: String(u.WORK_POSITION).slice(0, 200)}), departments});
+      }
+      if (rows.length < PAGE) break;
+      if (start > 20_000) throw new PortalError("too_many_people", false);
+    }
+    return {people: [...people.values()]};
+  };
+  /** Read by its number for one who was let in after writing it. A mention in it opens the chat, as its event would have. */
+  message: Channel["message"] = async o => {
+    try {
+      const got = await this.portal.call<{messages?: any[]; users?: any[]; files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: o.place.chat, FIRST_ID: Number(o.id) - 1, LIMIT: 1});
+      const m = got.messages?.find(x => String(x.id) === o.id), by = m && got.users?.find(u => String(u.id) === String(m.author_id)), me = (await this.self()).id;
+      if (!m || !by || !(Number(m.author_id) > 0) || m.params?.IS_DELETED === "Y") return {refused: "missing"};
+      const said = fromBb(String(m.text ?? "")), calls = callsMe({text: m.text ?? ""}, me), files = [m.params?.FILE_ID ?? []].flat().map(String), replied = m.params?.REPLY_ID && String(m.params.REPLY_ID);
+      const chat = o.place.direct ? undefined : await this.portal.call<any>("im.dialog.get", {DIALOG_ID: o.place.chat});
+      const type = String(chat?.entity_type ?? "").slice(0, 200), of = String(chat?.entity_id ?? "").slice(0, 200);
+      if (!o.place.direct && calls) await this.kept.set("opened:" + o.place.chat, true);
+      return {event: {type: "message", place: o.place, ...(chat?.name && {title: String(chat.name).slice(0, 255)}), ...(type && of && {about: {type, id: of, ...(KINDS[type] && {kind: KINDS[type]})}}),
+        id: o.id, at: Date.parse(m.date) || Date.now(), from: person(by), text: said.text, ...(files.length && {attachments: this.attached(o.place.chat, files, got.files)}),
+        ...(replied && {replyTo: {id: replied}}), ...((m.forward || m.params?.FORWARD_ID) && {forwardedFrom: ""}), ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)}),
+        ...(!o.place.direct && said.mentions.includes(me) && !calls && {onlyQuoted: true as const})}};
+    } catch (error) {
+      if (error instanceof PortalError && !passing(error)) { this.log("a waiting request was not given: " + error.code); return {refused: "missing"}; }
+      throw error;
+    }
   };
   /** Always before a message named: without it the portal begins with what this account has not read, however old. */
   history: Channel["history"] = async o => {

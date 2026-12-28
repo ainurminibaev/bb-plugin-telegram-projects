@@ -11,6 +11,8 @@ export class FakePortal {
     42: {id: 42, type: "chat", name: "Стройка", entityType: "", entityId: "", users: [50, 7, 9, 11, 12]},
     43: {id: 43, type: "chat", name: "Чужой чат", entityType: "", entityId: "", users: [50, 9]},
     44: {id: 44, type: "tasksTask", name: "Смета", entityType: "TASKS_TASK", entityId: "501", users: [7]}};
+  departments: any[] = [{ID: "1", NAME: "Компания"}, {ID: "5", NAME: "Проекты", PARENT: "1"}, {ID: "8", NAME: "Сметы", PARENT: "5"}, {ID: "6", NAME: "Кадры", PARENT: "1"}];
+  staff: any[] = [{ID: "9", ACTIVE: true, NAME: "Мира", LAST_NAME: "Тестова", WORK_POSITION: "инженер", UF_DEPARTMENT: [8], USER_TYPE: "employee"}];
   messages: Message[] = []; calls: {method: string; params: any}[] = []; subscribed = false;
   queue: any[] = []; files: Record<string, {name: string; body: string; extra?: object}> = {};
   /** Breaks the next call of a method: an error of the portal, or a break of the line before or after the work is done. */
@@ -62,9 +64,14 @@ export class FakePortal {
       case "im.dialog.messages.get": if (p.LAST_ID) {
         const older = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id < p.LAST_ID).slice(-p.LIMIT).reverse();
         return {messages: older.map(x => ({id: x.id, author_id: x.author, date: new Date().toISOString(), text: x.text, params: x.params})), users: [...new Set(older.map(x => x.author))].filter(Boolean).map(id => this.users[id]), files: older.flatMap(x => x.files ?? [])};
-      } else { const m = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id > p.FIRST_ID).slice(0, p.LIMIT); return {messages: m, files: m.flatMap(x => x.files ?? [])}; }
+      } else { const m = this.messages.filter(x => x.chat === this.dialog(p.DIALOG_ID).id && x.id > p.FIRST_ID).slice(0, p.LIMIT); return {messages: m.map(x => ({id: x.id, author_id: x.author, date: new Date().toISOString(), text: x.text, params: x.params})), users: [...new Set(m.map(x => x.author))].filter(Boolean).map(id => this.users[id]), files: m.flatMap(x => x.files ?? [])}; }
       case "im.v2.File.upload": { const id = String(900 + Object.keys(this.files).length); this.files[id] = {name: p.fields.name, body: Buffer.from(p.fields.content, "base64").toString()}; return {file: {id: Number(id)}, messageId: this.say(this.dialog(p.dialogId).id, 50, p.fields.message ?? "", {FILE_ID: [id]})}; }
       case "im.v2.File.download": if (!this.files[p.fileId]) throw "FILE_NOT_FOUND"; return {downloadUrl: this.link ?? WEBHOOK + "download/?token=" + p.fileId};
+      case "im.dialog.get": { const c = this.dialog(p.DIALOG_ID); return {id: c.id, name: c.name, entity_type: c.entityType, entity_id: c.entityId}; }
+      case "department.get": return this.departments.slice(p.start ?? 0, (p.start ?? 0) + 50);
+      // As the documentation says: fifty at once, the department itself without those under it.
+      case "user.get": return this.staff.filter(u => (p.filter.ACTIVE === undefined || u.ACTIVE === p.filter.ACTIVE) && (!p.filter.ID || p.filter.ID.map(String).includes(u.ID)) &&
+        (!p.filter.UF_DEPARTMENT || u.UF_DEPARTMENT.some((d: number) => p.filter.UF_DEPARTMENT.includes(d)))).slice(p.start ?? 0, (p.start ?? 0) + 50);
       default: throw "ERROR_METHOD_NOT_FOUND";
     }
   }

@@ -5,6 +5,7 @@ import { privacyKey } from "./group-visibility";
 import { currentGroup } from "./group-migration";
 import { checkBotGroupRights } from "./bot-rights";
 import type { Store, Telegram } from "./model";
+import { channelAccessRows } from "./channels/access";
 import { introModeKey, type IntroMode } from "./group-presentation";
 import {
   accessList, activeGroupSettings, groupOnModeration, installKind, defaultGroupSettings, groupSettings, hasAccess, openGroupLock, saveGroupSettings, markOwnerMemoryChoice, setSettingsActor, setAccess, saveDataAccess, DATA_ACCESS_LABEL, DATA_ACCESS_HINT, workingToolsLine,
@@ -104,13 +105,14 @@ export function welcomeScreen(ctx: Pick<SetupContext, "role" | "botUsername"> & 
 }
 
 export function accessScreen(store: Store, bot: number) {
-  const people = accessList(store, bot);
+  const people = accessList(store, bot), channels = channelAccessRows(store);
   return {
-    text: ["Поручать мне могут:", "• вы", ...people.map((p) => "• " + p.name),
+    text: ["Поручать мне могут:", "• вы", ...people.map((p) => "• " + p.name), ...channels.lines,
       "Они могут давать мне поручения в группах и решают, разрешить ли действие по просьбе остальных участников. Остальным я в личке не отвечаю."].join("\n"),
     reply_markup: { inline_keyboard: [
       [{ text: "➕ Добавить человека", callback_data: "rs:aa" }],
       ...people.map((p) => [{ text: "✖ " + p.name, callback_data: "rs:ar:" + p.id }]),
+      ...channels.buttons,
       [{ text: "Готово", callback_data: "rs:ad" }],
     ] as Button[][] },
   };

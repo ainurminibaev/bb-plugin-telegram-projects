@@ -92,7 +92,8 @@ import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettin
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
 import {askForAccess, handleAccessAnswer, refusedCall, tidyAccessAsks} from "./access-ask";
-import { handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
+import {handleChannelAccess} from "./channels/access";
+import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
 import {
   classifyThread,
@@ -578,7 +579,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
     channels: {
       type: "string",
-      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"people\":[{\"account\":\"номер человека в канале\",\"person\":номер в Telegram}] — чьи это учётные записи, доступ берётся из списка доступа,\"strangers\":true — раз в сутки вежливая строка постороннему,\"open\":\"mention\" — чат, где агент участник, открывает его отметка от человека с доступом (без этого — только названные чаты),\"outsiders\":\"chat\" — чат с внешними: только этот чат (или \"insiders\" — своим всё),\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
+      label: "Другие каналы (JSON): [{\"plugin\":\"…\",\"owner\":\"номер владельца в канале\",\"chats\":[\"номера открытых чатов\"],\"people\":[{\"account\":\"номер человека в канале\",\"person\":номер в Telegram}] — чьи это учётные записи, доступ берётся из списка доступа,\"ask\":true — о сотруднике без доступа спрашивать владельца карточкой в Telegram, доступ хранится по учётной записи канала,\"strangers\":true — раз в сутки вежливая строка постороннему,\"open\":\"mention\" — чат, где агент участник, открывает его отметка от человека с доступом (без этого — только названные чаты),\"outsiders\":\"chat\" — чат с внешними: только этот чат (или \"insiders\" — своим всё),\"folders\":\"папка разговоров канала, если у установки своей нет\"}]; пусто — только Telegram",
       default: "",
     },
     enabled: {
@@ -4726,6 +4727,8 @@ export default async function plugin(rawBb: BbPluginApi) {
     } finally { port.forgetFile(got.file_path); }
   }
   channels=new ChannelHost({base:telegramStore,spool:channelSpool,
+    telegram:()=>{ const owner=telegramStore.get<number>("owner:id");
+      return owner && botToken ? {owner,tg:telegram(botToken,lifetime.signal,15_000,()=>owner,apiRoot)} : undefined; },
     log:line=>bb.log.warn("Channel "+line),
     erase:(bot,chat,message)=>{ try { archive?.erase(bot,chat,message); } catch { /* the archive never blocks intake */ } },
     record:(port,update)=>{ try { archive?.record(port.bot,update as never); } catch { /* the archive never blocks intake */ } },
@@ -4809,9 +4812,10 @@ export default async function plugin(rawBb: BbPluginApi) {
       // Shown in the state, but not let in: the adapter must not begin collecting what nobody may read yet.
       const unready=await channels!.unready(hello.name);
       if (unready) throw Error("channel_not_ready: "+unready);
-      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers,...(setting.open==="mention" && {mention:true as const,opened:port.openedChats() ?? []}),
+      const asks=!!setting.ask && installKind(telegramStore)==="employee";
+      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers || asks,...(setting.open==="mention" && {mention:true as const,opened:port.openedChats() ?? []}),
         // With those the channel calls guests now: only their next words show that they are colleagues again.
-        ...(setting.people!==undefined && {people:installKind(telegramStore)==="employee" ? port.linked().map(p=>p.id) : []})};
+        ...((setting.people!==undefined || asks) && {people:installKind(telegramStore)==="employee" ? port.linked().map(p=>p.id) : []})};
     },
     channelEvents:async({name,events},ctx)=>{
       const {plugin}=await channelCaller(ctx);
@@ -5322,6 +5326,11 @@ export default async function plugin(rawBb: BbPluginApi) {
             const profilePath=legacyOperations ? process.env.BB_TELEGRAM_EMPLOYEE_PROFILE : undefined;
             const configured=profilePath!==undefined ? readEmployeeProfile(profilePath) : undefined;
             if (botId() && ownerId() && await handleConsentCallback(consentContext(signal), u)) {
+              store.put("ingress:offset", u.update_id + 1);
+              continue;
+            }
+            if (!legacyOperations && botId() && ownerId() && /^p[al]:/.test(String(u.callback_query?.data ?? "")) &&
+                await handleChannelAccess({base:telegramStore,owner:ownerId()!,tg:telegram(botToken,signal,15_000,()=>ownerId()!,apiRoot),live:name=>channels?.access(name) ?? [],list:()=>accessScreen(telegramStore,botId()!)},u)) {
               store.put("ingress:offset", u.update_id + 1);
               continue;
             }

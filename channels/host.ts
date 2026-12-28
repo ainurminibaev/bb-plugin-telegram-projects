@@ -5,6 +5,7 @@ import {messageTopic} from "../ingress";
 import type {Channel, ChannelEvent, Person, Place} from "./channel";
 import {asideNow, INTAKE_TRIES, messengerAway, putAside, tidyAside} from "../intake";
 import {ChannelPort} from "./port";
+import {ChannelAccess, DENIED_LINE, type AccessDeps} from "./access";
 import {channelThreadKey} from "./scope";
 import {answerStranger, refusalLine, tidyStrangers} from "../strangers";
 import {refusedCall} from "../access-ask";
@@ -30,6 +31,11 @@ const channelSetting = z.object({
   outsiders: z.enum(["chat", "insiders"]).default("chat"),
   /** Whether a person who is not served gets one polite line a day in the private chat (strangers.ts). */
   strangers: z.boolean().default(false),
+  /**
+   * Of a colleague without access the owner is asked with a card in Telegram, and what they decide opens the channel's own
+   * accounts, departments or all staff (access.ts). Off — nothing opened so is in force. An employee's only.
+   */
+  ask: z.literal(true).optional(),
   /** The folder where this channel's conversations get theirs, if the installation has none for conversations. */
   folders: z.string().min(1).max(500).optional(),
 }).strict();
@@ -91,13 +97,15 @@ export type HostDeps = {
   open: (port: ChannelPort, c: {chatId: number; topicId: number; title: string; privateChat: boolean; senderId: number; date: number}, signal: AbortSignal) => Promise<boolean>;
   record: (port: ChannelPort, update: Record<string, any>) => void;
   erase?: (bot: number, chat: number, message: number) => void;
+  /** The owner in Telegram, to be asked about access; nothing — not connected now. */
+  telegram?: AccessDeps["telegram"];
   log: (line: string) => void;
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
 };
 /** What a group's people were found to be for one message; nothing yet — the messenger is still asked. waited — the message waits for it. */
 type Look = {there?: boolean; error?: unknown; waited?: boolean};
-type Live = {looks: Map<string, Look>; /** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
+type Live = {looks: Map<string, Look>; /** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; access?: ChannelAccess; /** Is in Telegram's list of access now. */ listed: (account: string) => boolean; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
   /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number;
   /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined; looking?: Promise<void>};
 /** What has not gone in yet and when it is tried again. */
@@ -157,21 +165,30 @@ export class ChannelHost {
     if (now?.key === key) { now.wrong = wrong; return now.port; }
     // Private chats of people are an employee's; an assistant works in private for the owner alone, as in Telegram.
     const privately = () => installKind(base) === "employee";
+    const asks = () => !!setting.ask && privately();
     const port: ChannelPort = new ChannelPort({channel, base: this.d.base, self, owner: setting.owner, spool: this.d.spool, log: this.d.log, folders: setting.folders, erase: this.d.erase,
       open: (place: Place) => place.direct ? place.chat === setting.owner || privately() && port.people().some(p => p.id === place.chat) : chats.has(place.chat) || setting.open === "mention" && port.opened(place.chat),
       ...(setting.open === "mention" && {outsiders: setting.outsiders, opens: (person: string) => person === setting.owner || privately() && port.people().some(p => p.id === person)}),
       // Looked up at every step: access taken away in Telegram is gone here too, and nothing of it is kept in the channel.
       people: () => {
         const bot = base.get<number>("bot:id"), access = bot === undefined ? [] : accessList(base, bot);
-        return linked.links.size ? access.flatMap(p => [...linked.links].filter(([, person]) => person === p.id).map(([id]) => ({id, name: p.name}))) : [];
+        const known = access.flatMap(p => [...linked.links].filter(([, person]) => person === p.id).map(([id]) => ({id, name: p.name})));
+        return asks() ? [...known, ...accounts.people().filter(p => !known.some(one => one.id === p.id))] : known;
       }});
+    const listed = (account: string) => { const person = linked.links.get(account), bot = base.get<number>("bot:id"); return person !== undefined && bot !== undefined && accessList(base, bot).some(p => p.id === person); };
+    const line = (e: Extract<ChannelEvent, {type: "stranger"}>, words?: string) => void this.polite(live, e, words);
+    const about = (account: string, w: {place: Place; id: string}, at: number) => ({type: "stranger" as const, place: w.place, id: w.id, at, from: {id: account}});
+    const accounts = new ChannelAccess({base, channel, self: self.id, owner: setting.owner, telegram: () => this.d.telegram?.(),
+      give: event => port.run(() => port.again(event)), busy: update => port.busy(update), wake: () => live.wake(), log: said => this.tell(`${channel.name}: ${said}`),
+      say: (place, text, replyTo) => channel.send({place, body: {text}, ...(replyTo && {replyTo})}),
+      outsider: (account, w, at) => line(about(account, w, at)), refused: (account, w, at) => line(about(account, w, at), DENIED_LINE)});
     now?.stop.abort();
     const note = () => {
       const guests = port.linked().filter(p => !port.people().some(one => one.id === p.id)).map(p => p.id);
       return [linked.wrong.length && `связь людей не действует: ${linked.wrong.join("; ").slice(0, 300)}`,
-        guests.length && `связаны, но канал считает их гостями: ${guests.join(", ").slice(0, 100)}`].filter(Boolean).join(" | ") || undefined;
+        asks() && accounts.trouble, guests.length && `связаны, но канал считает их гостями: ${guests.join(", ").slice(0, 100)}`].filter(Boolean).join(" | ") || undefined;
     };
-    const live: Live = {looks: new Map(), note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    const live: Live = {looks: new Map(), ...(asks() && {access: accounts}), listed, note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
     live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));
@@ -204,15 +221,20 @@ export class ChannelHost {
     const strangers = events.filter(e => e.type === "stranger");
     l.port.run(() => l.port.receive(events.filter(e => e.type !== "stranger")));
     l.wake();
-    for (const e of strangers) if (e.place.direct ? l.setting.strangers : l.setting.open === "mention") void this.stranger(l, e);
+    for (const e of strangers) if (e.place.direct ? l.setting.strangers || l.access : l.setting.open === "mention") void this.stranger(l, e);
   }
   /** Past the port on purpose: this place is closed for everything else. Nobody waits for it: a failure is only told. */
   private async stranger(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>) {
     if (e.place.direct && e.place.chat !== e.from.id || e.from.id === l.setting.owner || e.from.id === l.self.id) return;
     // Has access, yet did not open the chat: the adapter's list was old, or this is an assistant, whose groups the owner opens.
-    if (!e.place.direct && l.port.people().some(p => p.id === e.from.id)) return;
+    if (!e.place.direct && l.listed(e.from.id) && l.port.people().some(p => p.id === e.from.id)) return;
+    if (l.access && !e.from.bot && !e.from.external && !l.listed(e.from.id)) return l.access.arrive(e.from.id, {place: e.place, id: e.id}, e.at);
+    await this.polite(l, e);
+  }
+  /** Other words — to one who is not let in: said as the ordinary line is, once a day. */
+  private async polite(l: Live, e: Extract<ChannelEvent, {type: "stranger"}>, words?: string) {
     try {
-      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, bot: e.from.bot, at: e.at, now: Date.now(), ...(!e.place.direct && {line: () => this.refusal(l, e.place)})},
+      await l.port.run(() => answerStranger(l.port.store, {person: e.from.id, bot: e.from.bot, at: e.at, now: Date.now(), ...(words ? {line: async () => words} : !e.place.direct && {line: () => this.refusal(l, e.place)})},
         text => l.channel.send({place: e.place, body: {text}, ...(!e.place.direct && {replyTo: e.id})})));
     } catch (error) { this.tell(`${l.port.name}: line to a stranger: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
   }
@@ -227,6 +249,7 @@ export class ChannelHost {
     const {port} = l, owner = port.ownerId(), call = owner && refusedCall(port.store, port.bot, owner, update, Date.now());
     if (!call) return;
     const at = Number(update.message.date) * 1000;
+    if (l.access) return l.access.arrive(port.account(call.person), {place: port.placeOf(call.chat), id: port.messageId(call.message)}, at);
     void port.run(() => answerStranger(port.store, {person: port.account(call.person), at, now: Date.now(), line: () => this.refusal(l, port.placeOf(call.chat))},
       text => port.transport(call.chat)("sendMessage", {chat_id: call.chat, text, reply_parameters: {message_id: call.message}}).then(() => ({ok: true}), () => ({ok: false, unknown: true}))))
       .catch(error => this.tell(`${port.name}: line about access: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
@@ -259,6 +282,8 @@ export class ChannelHost {
     void port.run(() => port.transport(owner)("sendMessage", {chat_id: owner, text: `Расписание в разговоре «${title}» не запущено: этот чат закрыт в настройках моста.`}))
       .catch(error => this.tell(`${name}: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
   }
+  /** Who keeps the access of a channel's own accounts, for the buttons in Telegram. */
+  access(name?: string) { return [...this.live.values()].flatMap(l => l.access && (name === undefined || l.port.name === name) ? [l.access] : []); }
   wake() { for (const l of this.live.values()) l.wake(); }
   stop() { for (const [name, l] of [...this.live]) this.close(name, l); }
 
@@ -271,7 +296,10 @@ export class ChannelHost {
       const pause = new Promise<void>(resolve => { l.wake = () => { woken = true; resolve(); }; });
       try {
         await this.look(l);
-        if (l.unguarded === undefined) await l.port.run(() => this.pass(l.port, signal, l.trouble));
+        if (l.unguarded === undefined) {
+          void l.access?.step();   // beside the pass: a slow answer about people holds nobody's messages
+          await l.port.run(() => this.pass(l.port, signal, l.trouble));
+        }
         l.error = undefined;
       } catch (error) {
         if (signal.aborted) return;
@@ -347,7 +375,19 @@ export class ChannelHost {
   private told = new Set<string>();
   private async take(port: ChannelPort, key: string, update: Record<string, any>, signal: AbortSignal, trouble?: string) {
     const m = update.message, chat = (m ?? update.edited_message ?? update.callback_query?.message)?.chat.id;
-    if (port.closed(chat)) return true;   // closed since it came
+    const own = this.live.get(port.name), access = own?.port === port ? own.access : undefined;
+    const from = (update.message ?? update.edited_message ?? update.callback_query)?.from?.id, account = access && from ? port.account(from) : "";
+    if (access?.has(account) && !own!.listed(account)) {
+      const still = await access.quick(account), written = m && {place: port.placeOf(chat, messageTopic(m)), id: port.messageId(m.message_id)};
+      if (still === undefined) return "setting" as const;   // the channel does not say yet whether this is still a colleague
+      if (!still) { if (written) access.arrive(account, written, Number(m.date) * 1000); return true; }
+      if (written && access.hold(account, written)) return true;
+    }
+    if (port.closed(chat)) {   // closed since it came
+      // Their access ended meanwhile: they hear the same as anyone without it, not silence.
+      if (access && m && chat > 0 && account && !own!.listed(account)) access.arrive(account, {place: port.placeOf(chat), id: port.messageId(m.message_id)}, Number(m.date) * 1000);
+      return true;
+    }
     const l = this.live.get(port.name), mentions = !!port.o.opens && chat < 0;
     if (mentions && m) {
       if (!l || l.port !== port) return "setting" as const;   // switched off or replaced meanwhile: the message is the next one's

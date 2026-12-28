@@ -396,3 +396,30 @@ test("the adapter's plugin is built apart: what it takes from the bridge asks fo
   visit(join(import.meta.dirname, "../channel-bitrix/server.ts"));
   assert.ok([...seen].some(f => f.endsWith("wire.ts")));
 });
+
+test("С175: the portal's own working people only, whatever its filter gives; a department goes with those under it", async () => {
+  const {portal, channel} = setup();
+  const one = (id: number, more: object = {}) => ({ID: String(id), ACTIVE: true, NAME: "Имя", LAST_NAME: "" + id, WORK_POSITION: "", UF_DEPARTMENT: [6], USER_TYPE: "employee", ...more});
+  portal.staff.push(one(20, {USER_TYPE: "extranet", UF_DEPARTMENT: []}), one(21, {ACTIVE: false}), one(22, {UF_DEPARTMENT: []}), one(23, {USER_TYPE: undefined}), one(24, {USER_TYPE: "email"}), one(50));
+  for (let i = 100; i < 160; i++) portal.staff.push(one(i));
+  assert.deepEqual((await channel.staff({ids: ["9", "20", "21", "22", "23", "24", "50", "чужой"]})).people, [{id: "9", name: "Мира Тестова", position: "инженер",
+    departments: [{id: "8", name: "Сметы"}, {id: "5", name: "Проекты"}, {id: "1", name: "Компания"}]}]);
+  assert.equal((await channel.staff({})).people.length, 61, "по страницам и без самого агента");
+  assert.deepEqual((await channel.staff({department: "5"})).people.map(p => p.id), ["9"]); assert.equal((await channel.staff({department: "777"})).people.length, 0);
+  assert.equal((await channel.staff({ids: ["чужой"]})).people.length, 0, "без номеров — никого, а не всех");
+  portal.trouble["user.get"] = {error: "ACCESS_DENIED"}; await assert.rejects(channel.staff({ids: ["9"]}));
+});
+
+test("С175: a waiting request is read whole by its number; a mention in it opens the chat for what comes next", async () => {
+  const {portal, channel} = setup([]);
+  portal.files["1"] = {name: "смета.xlsx", body: "x"};
+  const first = portal.say(101, 9, "привет"), id = portal.say(101, 9, "сколько [B]осталось[/B]?", {FILE_ID: ["1"]}); portal.say(101, 9, "ещё");
+  const place: Place = {chat: "9", topic: "0", direct: true}, got = await channel.message({place, id: String(id)});
+  assert.ok("event" in got); channelEvent.parse(got.event);
+  assert.deepEqual([got.event.text, got.event.from, got.event.attachments?.map(a => a.name), got.event.place], ["сколько осталось?", {id: "9", name: "Мира"}, ["смета.xlsx"], place]);
+  portal.messages.splice(portal.messages.findIndex(m => m.id === first), 1);
+  assert.deepEqual(await channel.message({place, id: String(first)}), {refused: "missing"}, "удалённое не подменяется следующим");
+  const said = portal.say(43, 9, "[USER=50]Агент[/USER], проверь"), chat: Place = {chat: "chat43", topic: "0"}, call = await channel.message({place: chat, id: String(said)});
+  assert.ok("event" in call); assert.deepEqual([call.event.title, call.event.mentions, call.event.onlyQuoted], ["Чужой чат", ["50"], undefined]);
+  assert.deepEqual(await channel.stillOpen(["chat43", "chat44"]), ["chat43"]);
+});

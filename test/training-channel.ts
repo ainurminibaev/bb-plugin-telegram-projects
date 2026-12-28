@@ -2,7 +2,7 @@
 import {writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {serveChannel} from "../channels/remote";
-import {NO_TOPIC, type Capabilities, type Channel, type ChannelEvent, type Person, type Place, type Receipt, type Said} from "../channels/channel";
+import {NO_TOPIC, type Capabilities, type Channel, type ChannelEvent, type Colleague, type Person, type Place, type Receipt, type Said} from "../channels/channel";
 
 export const PLAIN: Capabilities = {buttons: false, edit: true, remove: true, reactions: false, cleanRemove: false,
   numericIds: true, maxTextLength: 2000, maxFileBytes: 1000};
@@ -37,6 +37,10 @@ export class TrainingChannel implements Channel {
   /** Who is in a chat besides the agent; not named — the messenger does not answer. */
   crowd = new Map<string, Person[] | "gone">(); past = new Map<string, Said[]>();
   people: Channel["people"] = async o => { const all = this.crowd.get(o.place.chat); if (!all) throw Error("no answer"); return all === "gone" ? {gone: true} : {people: [this.me, ...all]}; };
+  /** The staff of the organization; undefined — it does not answer. Requests that wait are read here by their numbers. */
+  colleagues?: Colleague[] = []; kept = new Map<string, ChannelEvent>(); asked: object[] = [];
+  staff: Channel["staff"] = async o => { this.asked.push(o); if (!this.colleagues) throw Error("no answer"); return {people: this.colleagues.filter(p => (!o.ids || o.ids.includes(p.id)) && (!o.department || p.departments.some(d => d.id === o.department)))}; };
+  message: Channel["message"] = async o => { const event = this.kept.get(o.id); return event?.type === "message" ? {event} : {refused: "missing"}; };
   history: Channel["history"] = async o => ({messages: (this.past.get(o.place.chat) ?? []).filter(m => !o.before || Number(m.id) < Number(o.before)).slice(-o.limit)});
   member: Channel["member"] = async o => (this.members.get(o.place.chat) ?? []).includes(o.person);
   /** What the adapter's plugin registers as `channelCall`. JSON both ways, as between two plugins. */
