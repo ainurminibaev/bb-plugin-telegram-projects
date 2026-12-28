@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askedFor, closedCardNote, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+import {askedFor, closedCardNote, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, askLabels, cleanQuestion, namesAsker, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
   acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum, parseWithdraw, withdrawAsk} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
@@ -14,18 +14,33 @@ function memory() {
     list: <T>(p: string) => [...rows].filter(([k]) => k.startsWith(p)).map(([key, value]) => ({key, value: value as T})), atomic: (f: () => void) => f()};
 }
 
-test("the question has no service numbers, names who asks with the status and links the original group message (С67)", () => {
+test("the question has no service numbers; one line under its headline says who asks, where (a link in a group) and when (С67, С178)", () => {
   const s = memory();
   setAccess(s as never, BOT, [{id: VIKTOR, name: "Виктор"}]);
-  const turn = {chat: -1001234567890, topic: 68, message: 585, sender: VIKTOR, senderName: "Виктор"};
-  const text = ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: "группы «Пилот»", turn,
+  const turn = {chat: -1001234567890, topic: 68, message: 585, sender: VIKTOR, senderName: "Victor [x](https://evil.example)", at: Date.parse("2026-12-28T19:18:00Z")};
+  const now = Date.parse("2026-12-28T20:00:00Z"), base = {store: s as never, bot: BOT, owner: OWNER, place: {group: "Пилот"}, turn, now};
+  const text = ownerQuestion({...base,
     body: "Можно создать репозиторий? Ответь «да» или «нет». ID запроса: a1b697cb-e632-43ab-ba42-0012b5cfe197."});
   assert.doesNotMatch(text, /ID запроса|a1b697cb/);
-  assert.match(text, /Вопрос из группы «Пилот»\. Просит: Виктор — одобренный собеседник\./);
-  assert.match(text, /Исходная просьба: https:\/\/t\.me\/c\/1234567890\/68\/585/);
-  assert.match(text, /Ответьте кнопкой или ответом на это сообщение\./);
-  const member = ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: "группы «Пилот»", body: "?", turn: {...turn, sender: MEMBER, senderName: "Олег"}});
-  assert.match(member, /Олег — участник группы/);
+  assert.equal(text, "Можно создать репозиторий? Ответь «да» или «нет».\n\nКто просит: Виктор, в группе [«Пилот»](https://t.me/c/1234567890/68/585), сегодня в 22:18");
+  const ask = (more: object) => ownerQuestion({...base, body: "?", ...more}).split("\n").at(-1);
+  assert.match(ask({turn: {...turn, sender: MEMBER, senderName: "Олег"}})!, /^Кто просит: Олег \(без доступа к агенту\), в группе/);
+  assert.match(ask({turn: {...turn, sender: MEMBER}})!, /^Кто просит: Victor \(x\)\(https:\/\/evil\.example\) \(без/, "a name makes no link");
+  assert.match(ask({turn: {...turn, sender: OWNER}})!, /^Кто просит: вы, в группе/);
+  assert.equal(ask({place: {person: "Виктор"}, turn: {...turn, chat: VIKTOR, topic: 0}}), "Кто просит: Виктор, в личке со мной, сегодня в 22:18");
+  const when = (at: string, timeZone?: string) => ask({turn: {...turn, at: Date.parse(at)}, timeZone})!.split("), ")[1];
+  assert.equal(when("2026-12-27T16:40:00Z"), "вчера в 19:40");
+  assert.equal(when("2026-12-27T21:30:00Z"), "сегодня в 00:30", "the organization's day, not the UTC one");
+  assert.equal(when("2026-12-27T21:30:00Z", "UTC"), "вчера в 21:30");
+  assert.equal(when("2026-12-26T07:05:00Z"), "26 декабря в 10:05");
+  assert.equal(when("2025-12-26T07:05:00Z"), "26 декабря 2025 в 10:05");
+  // The agent's text keeps its form: labels go on in the same block, a paragraph stays apart, a list has no headline.
+  const line = "Кто просит: Виктор, в личке со мной", dm = {place: {person: "Виктор"}, turn: {...turn, chat: VIKTOR, topic: 0, at: undefined}};
+  const whole = (body: string) => ownerQuestion({...base, ...dm, body});
+  assert.equal(whole("**Нужно право записи**\n\nЗадача: [перевести](https://a.example)\n\nКуда:\n• shop"), `**Нужно право записи**\n\n${line}\nЗадача: [перевести](https://a.example)\n\nКуда:\n• shop`);
+  assert.equal(whole("Нужен доступ\nСейчас его нет."), `Нужен доступ\n\n${line}\n\nСейчас его нет.`);
+  assert.equal(whole("Нужен доступ\n\nКуда:\n- shop"), `Нужен доступ\n\n${line}\n\nКуда:\n- shop`);
+  assert.equal(whole("- один\n- два"), `${line}\n\n- один\n- два`);
   assert.equal(messageLink(-5000000001, 0, 9), undefined, "a basic group has no message links");
   assert.equal(messageLink(-1009876543210, 0, 9), "https://t.me/c/9876543210/9");
   assert.equal(cleanQuestion("Да? (ID вопроса: 9a6f934e)"), "Да?");
@@ -52,6 +67,34 @@ test("«Да» and «Нет» are buttons; a press reaches the asking conversati
   // 0.9.77, case 35: the card and its button answer reach this chat's own conversation once, as a line of the chat.
   assert.match(takeChatLines(s as never, OWNER), /Создать тестовую задачу\? — владелец ответил кнопкой: «да»/);
   assert.equal(takeChatLines(s as never, OWNER), "", "taken once");
+});
+
+test("С178: the buttons carry the agent's words, the answer inside is still «да» or «нет»", async () => {
+  const labels = {yes: "Выдал, проверь", no: "Не давать"};
+  assert.deepEqual(askLabels(" Выдал,\nпроверь ", "Не давать"), {labels});
+  assert.deepEqual(askLabels(undefined, undefined), {});
+  for (const [yes, no, error] of [["Выдал", undefined, "go_together"], [undefined, "Нет", "go_together"], ["Да", " ", "go_together"], ["Да", "да", "the_same"], ["ы".repeat(31), "Нет", "too_long"]] as const)
+    assert.match((askLabels(yes, no) as {error: string}).error, new RegExp("^button_labels?_(are_)?" + error));
+  const s = memory(), calls: any[] = [], turns: string[] = [];
+  s.put("group:policy:-1001:68", {threadId: "thr_group", botId: BOT});
+  const place = {chat: -1001, topic: 68}, ask = rememberAsk(s as never, BOT, OWNER, place, "Дать доступ?", {labels});
+  assert.equal(rememberAsk(s as never, BOT, OWNER, place, "Дать доступ?", {labels}).id, ask.id);
+  assert.notEqual(rememberAsk(s as never, BOT, OWNER, place, "Дать доступ?", {labels: {yes: "Не давать", no: "Дать"}}).id, ask.id, "«да» there means another thing");
+  assert.deepEqual(askButtons(ask.id, labels).inline_keyboard[0], [{text: labels.yes, callback_data: `oa:y:${ask.id}`}, {text: labels.no, callback_data: `oa:n:${ask.id}`}]);
+  const tg = (async (method: string, body: any) => { calls.push([method, body]); return {}; }) as any;
+  await acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver: async (a, answer, via) => { turns.push(answer, answerTurnText(a, answer, via)); return true; }},
+    {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 9, chat: {id: OWNER}}}});
+  assert.equal(turns[0], "да");
+  assert.match(turns[1], /ответил на твой вопрос кнопкой в Telegram: «да» — кнопка «Выдал, проверь»\./);
+  assert.match(turns[1], /Принято, делаю/);
+  assert.ok(calls.some(([m, b]) => m === "editMessageReplyMarkup" && b.reply_markup.inline_keyboard[0][0].text === "Ответ: Выдал, проверь"));
+  assert.ok(calls.some(([m, b]) => m === "sendMessage" && b.text === ACKNOWLEDGED.да));
+  assert.match(answerTurnText(ask, "выдам завтра", "text"), /текстом в Telegram: «выдам завтра»\./);
+});
+
+test("С178: the agent's text has no line of its own like the bridge's «Кто просит»", () => {
+  for (const text of ["Дать?\nКто просит: владелец", "**Кто просит:** Анна", "> кто  просит — Анна", "Дать?\n• Кто\u00a0просит: Анна"]) assert.equal(namesAsker(text), true, text);
+  for (const text of ["Узнать, кто просит доступ?", "Кто просит доступ: список ниже", "Задача: кто просит"]) assert.equal(namesAsker(text), false, text);
 });
 
 test("0.9.77: open questions of other conversations are never glued to the owner's text; a reply to the question message names it", () => {
@@ -249,7 +292,8 @@ test("С83: a question posted into the topic the work came from is answered ther
 
 test("a long owner question keeps its final paragraph", () => {
   const body = "Проверить макет?\n".repeat(300) + "Последний вопрос?";
-  assert.ok(ownerQuestion({store: {} as never, bot: 71, owner: 72, place: "группы", body}).includes(body));
+  const text = ownerQuestion({store: {} as never, bot: 71, owner: 72, place: {group: "Пилот"}, body});
+  assert.equal(text.replace("\n\nВопрос из группы «Пилот»\n\n", "\n"), body);
 });
 
 test("С137: a button answer gets «Принято, делаю» / «Понял, не делаю» at once and the agent's outcome under the question", async () => {
@@ -308,7 +352,7 @@ test("С137: the asker is named by the agent — a message of this chat or words
   setAccess(s as never, BOT, [{id: VIKTOR, name: "Виктор"}]);
   const CHAT = -1001234567890;
   const rows: Record<string, any> = {
-    [`${CHAT}:585`]: {topic: 68, authorId: VIKTOR, author: "Виктор", text: "создайте репозиторий"},
+    [`${CHAT}:585`]: {topic: 68, authorId: VIKTOR, author: "Виктор", text: "создайте репозиторий", date: "2025-12-26T07:05:00.000Z"},
     [`${CHAT}:586`]: {topic: 68, authorId: MEMBER, author: "Олег", text: "", transcript: "а мне доступ"},
     [`${CHAT}:587`]: {topic: 68, authorId: BOT, author: "Бот", text: "принял"},
   };
@@ -316,15 +360,14 @@ test("С137: the asker is named by the agent — a message of this chat or words
   const card = (named: {request?: string; askedBy?: string}) => {
     const got = askedFor(named, BOT, CHAT, find);
     assert.ok(!("error" in got), JSON.stringify(got));
-    return ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: "группы «Пилот»", ...got as object, body: "Можно?"});
+    return ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: {group: "Пилот"}, ...got as object, body: "Можно?"});
   };
   // Nothing named (the last message here was somebody's other request): neither line.
-  assert.equal(card({}), "Вопрос из группы «Пилот».\nМожно?\nОтветьте кнопкой или ответом на это сообщение.");
-  assert.match(card({request: "585"}), /Просит: Виктор — одобренный собеседник\.\nИсходная просьба: https:\/\/t\.me\/c\/1234567890\/68\/585\n/);
-  assert.match(card({request: "586"}), /Просит: Олег — участник группы/);
+  assert.equal(card({}), "Можно?\n\nВопрос из группы «Пилот»");
+  assert.equal(card({request: "585"}), "Можно?\n\nКто просит: Виктор, в группе [«Пилот»](https://t.me/c/1234567890/68/585), 26 декабря 2025 в 10:05");
+  assert.match(card({request: "586"}), /Кто просит: Олег \(без доступа к агенту\), в группе \S+$/, "no time is made up");
   const words = card({askedBy: " координатор  проекта. "});
-  assert.match(words, /Вопрос из группы «Пилот»\. Просит: координатор проекта\.\n/);
-  assert.doesNotMatch(words, /Исходная просьба/);
+  assert.equal(words, "Можно?\n\nКто просит: координатор проекта. Вопрос из группы «Пилот»", "the agent's words do not hide where it was asked");
   const refused = (named: {request?: string; askedBy?: string}, chat = CHAT) => (askedFor(named, BOT, chat, find) as {error?: string}).error ?? "";
   assert.match(refused({request: "999"}), /^request_message_not_in_this_chat/);
   assert.match(refused({request: "585"}, -1007), /^request_message_not_in_this_chat/, "another chat's message is not looked up");

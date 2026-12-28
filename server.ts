@@ -36,7 +36,7 @@ import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowI
 import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {askedFor,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
+import {askedFor,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -3457,7 +3457,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       {
         name:"send",
         summary:"Send a message or file to a group topic or a person with access; --ask remembers the question so the answer comes back",
-        usage:"bb telegram-projects send --targets | send ([--chat GROUP] [--topic TOPIC] | --person PERSON|owner | --answer ASK) (--text TEXT | --text-file PATH, not stdin) [--file PATH …] [--reply-to MESSAGE] [--ask [--request MESSAGE | --asked-by \"от кого\"]] [--button \"Подпись[=данные]\"]",
+        usage:"bb telegram-projects send --targets | send ([--chat GROUP] [--topic TOPIC] | --person PERSON|owner | --answer ASK) (--text TEXT | --text-file PATH, not stdin) [--file PATH …] [--reply-to MESSAGE] [--ask [--request MESSAGE | --asked-by \"от кого\"] [--yes \"Подпись\" --no \"Подпись\"]] [--button \"Подпись[=данные]\"]",
       },
       {
         name:"topic",
@@ -3964,6 +3964,9 @@ export default async function plugin(rawBb: BbPluginApi) {
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
+        const words=askLabels(opt.yes,opt.no);
+        if ("error" in words) return {exitCode:2,stderr:words.error};
+        if (words.labels && !ask) return {exitCode:2,stderr:"button_labels_only_with_ask: --yes и --no — подписи кнопок вопроса владельцу, вместе с --ask"};
         const term=opt.until===undefined ? undefined : askTerm(opt.until);
         if (opt.until!==undefined && (!ask || !term)) return {exitCode:2,stderr:"until: только вместе с --ask; срок ожидания ответа — 24h, 90m, 3d или ГГГГ-ММ-ДДTчч:ммZ, не дальше 7 дней"};
         for (let i=0;i<files.length;i++) files[i]=await agentPath(files[i],ctx.cwd,threadId);
@@ -4115,14 +4118,15 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (from?.kind==="group") { handedBy={chat:from.chat,topic:from.topic ?? 0}; target={chat:from.chat,topic:from.topic ?? 0}; }
           }
           // С103: report whether the bot had written before this send; greeting is an agent rule, not a delivery check.
-          const day=archive ? today(archive.lastSent(bot,target.chat,target.topic),Date.now(),orgTimeZone || String((await settings.get()).timeZone ?? "")) : undefined;
+          const timeZone=orgTimeZone || String((await settings.get()).timeZone ?? "");
+          const day=archive ? today(archive.lastSent(bot,target.chat,target.topic),Date.now(),timeZone) : undefined;
           // П28: an ordinary thread of this BB writes to the owner: who it is, the text as sent.
           if (!caller && (target.chat===owner || handedBy) && !opt.answer && (opt.text || opt["text-file"])) {
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
             const thread=await bb.sdk.threads.get({threadId:threadId}).catch(()=>undefined) as {title?:string;projectId?:string}|undefined;
             const project=thread?.projectId ? await bb.sdk.projects.get({projectId:thread.projectId}).catch(()=>undefined) as {name?:string}|undefined : undefined;
             const from=[thread?.title || "тред", project?.name].filter(Boolean).join(" · ");
-            opt.text=`От: ${from}\n${ask ? cleanQuestion(body)+"\nОтветьте кнопкой или ответом на это сообщение." : body}`;
+            opt.text=`От: ${from}\n${ask ? cleanQuestion(body) : body}`;
             delete opt["text-file"];
             if (ask) ownerAsk={thread:threadId};
           }
@@ -4139,11 +4143,12 @@ export default async function plugin(rawBb: BbPluginApi) {
             if ("error" in report) return {exitCode:1,stderr:report.error};
             opt.text=report.text; delete opt["text-file"]; delete opt["reply-to"];
           } else if (target.chat===owner && caller && caller.kind!=="owner" && !opt.answer && (opt.text || opt["text-file"])) {
-            const place=caller?.kind==="person" ? "лички «"+(accessList(store,bot).find(p=>p.id===caller.subject)?.name ?? caller.subject)+"»"
-              : "группы «"+(store.get<{title?:string}>(`visibility:${bot}:group:${caller?.kind==="group" ? caller.chat : 0}`)?.title ?? "группа")+"»";
+            const place=caller.kind==="person" ? {person:accessList(store,bot).find(p=>p.id===caller.subject)?.name ?? named.turn?.senderName ?? "без имени"}
+              : {group:store.get<{title?:string}>(`visibility:${bot}:group:${caller.chat}`)?.title ?? "без названия"};
             const body=opt["text-file"] && opt["text-file"]!=="-" ? await readFile(opt["text-file"],"utf8") : opt.text ?? "";
+            if (namesAsker(body)) return {exitCode:2,stderr:"asker_line_is_the_bridges: строку «Кто просит» ставит мост — убери её из текста; чья просьба, назови через --request <номер сообщения этого чата> или --asked-by \"<от кого>\""};
             const turn=named.turn;
-            opt.text=ownerQuestion({store,bot,owner,place,...named,body});
+            opt.text=ownerQuestion({store,bot,owner,place,...named,body,timeZone});
             delete opt["text-file"];
             ownerAsk={turn};
           }
@@ -4185,18 +4190,20 @@ export default async function plugin(rawBb: BbPluginApi) {
           const linkedRelay=explicitReply===undefined || explicitReply===previousRelay ? previousRelay : undefined;
           const replyTo=explicitReply ?? linkedRelay ?? hit?.place.replyTo;
           let remembered:string|undefined;
-          if (ask && !caller && ownerAsk?.thread && !opt.answer) {
-            const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "",{originThread:ownerAsk.thread,
-              ...(handedBy && {postedChat:handedBy.chat,postedTopic:handedBy.topic})});
-            remembered=asked.id;
-          }
           const ownerThreadAsk=caller?.kind==="owner" && (target.chat===owner || questionToOwnerForum(store,bot,owner,target.chat,target.topic));
           const topicAsk=ask && !opt.answer && (ownerThreadAsk || (caller?.kind==="group" && caller.chat===target.chat &&
             caller.topic===target.topic && !!store.waiting?.own(target.chat,target.topic) && target.topic>=2));
+          if (words.labels && (opt.answer || !(ownerAsk || topicAsk)))
+            return {exitCode:2,stderr:"button_labels_only_for_the_owner: кнопки бывают только под вопросом владельцу с текстом; здесь отправь вопрос без --yes и --no, человек ответит словами"};
+          if (ask && !caller && ownerAsk?.thread && !opt.answer) {
+            const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "",{originThread:ownerAsk.thread,...words,
+              ...(handedBy && {postedChat:handedBy.chat,postedTopic:handedBy.topic})});
+            remembered=asked.id;
+          }
           if (ask && caller && !opt.answer) {
             const origin=caller.kind==="owner" ? {chat:owner,topic:0} : caller.kind==="group" ? {chat:caller.chat,topic:caller.topic ?? 0} : {chat:caller.subject,topic:0};
             const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "",{
-              ...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),// A schedule's run asked somebody else: nobody waits for it in the owner's chat, the answer goes back to the run's thread.
+              ...words,...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),// A schedule's run asked somebody else: nobody waits for it in the owner's chat, the answer goes back to the run's thread.
               // The owner's chat too: an answer only posted there would start nothing, the agent that asked would not know it.
               ...(caller.kind==="owner" && {originThread:threadId}),
               ...(caller.kind==="owner" && !ownerThreadAsk && !scheduledTurn && !othersAnswer && {tellOwner:true as const})});
@@ -4214,7 +4221,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           const actionToken=parsedButtons ? newActionButtonToken() : undefined;
           const actionButtons=parsedButtons?.buttons;
           const buttons=actionButtons && actionToken ? buildActionKeyboard(actionToken,actionButtons)
-            : (ownerAsk || topicAsk) && remembered ? askButtons(remembered) : undefined;
+            : (ownerAsk || topicAsk) && remembered ? askButtons(remembered,words.labels) : undefined;
           const messageIds:number[]=[];
           let unverified=false;
           const mismatches:{incomplete:boolean;note:string}[]=[];
@@ -4289,7 +4296,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             try {
               // The text as the file's caption is formatted as any message (not raw Markdown).
               messageId=await sendFormattedFile(tg,{chatId:target.chat,topicId:target.topic,markdown:text,file,replyTo,
-                ...(buttons && (actionButtons || store.waiting?.own(target.chat,target.topic)) && {replyMarkup:buttons})}, messageIds,checks);
+                ...(buttons && {replyMarkup:buttons})}, messageIds,checks);
               remember(files,"delivered");
             } catch (error) {
               if (error instanceof TextPartFailure) throw error;

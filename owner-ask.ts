@@ -1,20 +1,35 @@
 import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
-import {closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask} from "./send-command";
-import {authorStatus} from "./rights";
+import {closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask, type AskLabels} from "./send-command";
+import {accessList, authorStatus} from "./rights";
+import {saidAt} from "./today";
 
 /**
  * A question to the owner from another conversation (С43, С67).
- * The owner sees where it comes from, who asks and their status, the original request (a link to the group message,
- * or the person's message forwarded), and answers with a button or by replying; the answer comes back to the asking
- * conversation as a turn, so the agent there carries on with the work.
+ * The owner sees who asks, where and when (a link to the group message, or the person's message forwarded), and answers
+ * with a button or by replying; the answer comes back to the asking conversation as a turn, so the agent there carries
+ * on with the work.
  */
 const askMessageKey = (bot: number, messageId: number) => `send:ask-msg:${bot}:${messageId}`;
-export type TurnMessage = {chat: number; topic: number; message: number; sender: number; senderName?: string; text?: string};
+export type TurnMessage = {chat: number; topic: number; message: number; sender: number; senderName?: string; text?: string;
+  /** When it was written, in ms. */
+  at?: number};
 
-export function askButtons(id: string) {
-  return {inline_keyboard: [[{text: "Да", callback_data: `oa:y:${id}`}, {text: "Нет", callback_data: `oa:n:${id}`}]]};
+/** С178: the agent names the two buttons by what they do; inside, the answer stays «да» or «нет». */
+export function askLabels(yes: string | undefined, no: string | undefined): {labels?: AskLabels} | {error: string} {
+  if (yes === undefined && no === undefined) return {};
+  const [y, n] = [yes, no].map(label => (label ?? "").replace(/[\s\p{C}]+/gu, " ").trim());
+  if (!y || !n) return {error: "button_labels_go_together: назови обе кнопки — --yes \"Выдал, проверь\" --no \"Не давать\""};
+  const long = [y, n].find(label => [...label].length > 30);
+  if (long) return {error: `button_label_too_long: подпись кнопки — до 30 знаков: «${long.slice(0, 60)}»`};
+  if (y.toLowerCase() === n.toLowerCase()) return {error: "button_labels_are_the_same: подписи кнопок должны различаться"};
+  return {labels: {yes: y, no: n}};
 }
+export function askButtons(id: string, labels?: AskLabels) {
+  return {inline_keyboard: [[{text: labels?.yes ?? "Да", callback_data: `oa:y:${id}`}, {text: labels?.no ?? "Нет", callback_data: `oa:n:${id}`}]]};
+}
+/** The words on the button the owner pressed. */
+const pressed = (ask: Ask, answer: string) => (answer === "да" ? ask.labels?.yes : answer === "нет" ? ask.labels?.no : undefined) ?? answer;
 
 /** Service numbers never reach the owner: the link between a question and its answer is the button or the reply. */
 export function cleanQuestion(text: string) {
@@ -29,8 +44,6 @@ export function messageLink(chat: number, topic: number, message: number) {
   return `https://t.me/c/${id.slice(4)}/${topic > 0 ? topic + "/" : ""}${message}`;
 }
 
-const STATUS = {owner: "владелец", approved: "одобренный собеседник", limited: "сотрудник, доступ открыт в мессенджере", member: "участник группы", agent: "коллега-агент"} as const;
-
 /**
  * С137: whose request a question is about is named by the agent, never guessed from the last message here: a message
  * number of this chat (its author and link are taken from the bridge's own record) or words, when the request did not
@@ -38,7 +51,7 @@ const STATUS = {owner: "владелец", approved: "одобренный со�
  */
 export type AskedFor = {turn?: TurnMessage; by?: string};
 export function askedFor(named: {request?: string; askedBy?: string}, bot: number, chat: number,
-  find: (chat: number, message: number) => {topic: number; authorId: number; author: string; text: string; transcript?: string} | undefined): AskedFor | {error: string} {
+  find: (chat: number, message: number) => {topic: number; authorId: number; author: string; text: string; transcript?: string; date?: string} | undefined): AskedFor | {error: string} {
   if (named.request !== undefined && named.askedBy !== undefined) return {error: "request_or_asked_by: назови что-то одно — номер сообщения или словами, от кого просьба"};
   if (named.askedBy !== undefined) {
     const by = named.askedBy.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "").slice(0, 120);
@@ -49,21 +62,43 @@ export function askedFor(named: {request?: string; askedBy?: string}, bot: numbe
   const row = message > 0 ? find(chat, message) : undefined;
   if (!row) return {error: "request_message_not_in_this_chat: такого сообщения в этом чате нет; номер — из `bb telegram-projects search-history`, просьба не из чата — --asked-by \"<от кого>\", не знаешь — без обоих"};
   if (row.authorId === bot) return {error: "request_message_is_your_own: это твоё сообщение, назови сообщение того, кто просит"};
-  return {turn: {chat, topic: row.topic, message, sender: row.authorId, ...(row.author && {senderName: row.author}), text: (row.text || row.transcript || "").slice(0, 1500)}};
+  const at = Date.parse(row.date ?? "");
+  return {turn: {chat, topic: row.topic, message, sender: row.authorId, ...(at > 0 && {at}), ...(row.author && {senderName: row.author}), text: (row.text || row.transcript || "").slice(0, 1500)}};
 }
 
-/** The question text the owner gets: place, who and their status, the original request, then the question. */
-export function ownerQuestion(args: {store: Store; bot: number; owner: number; place: string; turn?: TurnMessage; by?: string; body: string}) {
-  const {turn} = args;
-  const who = turn ? `${turn.senderName ?? turn.sender} — ${STATUS[authorStatus(args.store, args.bot, args.owner, turn.sender)]}` : args.by;
-  const link = turn && turn.chat < 0 ? messageLink(turn.chat, turn.topic, turn.message) : undefined;
-  const body = cleanQuestion(args.body);
-  return [
-    `Вопрос из ${args.place}${who ? `. Просит: ${who}` : ""}.`,
-    link ? `Исходная просьба: ${link}` : "",
-    body,
-    "Ответьте кнопкой или ответом на это сообщение.",
-  ].filter(Boolean).join("\n");
+/** Where the question comes from: a person's own chat with the agent, or a group. */
+export type AskPlace = {person: string} | {group: string};
+/** A name or a title inside the bridge's line: one line, and nothing in it becomes a link or formatting. */
+const plainName = (text: string) => text.replace(/[\s\p{C}]+/gu, " ").replace(/\[/g, "(").replace(/\]/g, ")").replace(/[*`]/g, "").replace(/_{2,}/g, "_").trim().slice(0, 120);
+
+/**
+ * С178: the bridge's one line about the request: «Кто просит: Анна, в группе «Пилот», сегодня в 22:18». The person, the
+ * place and the time are the bridge's own record; the agent's words (`by`) stand apart from the place, which is known.
+ */
+export function askerLine(args: {store: Store; bot: number; owner: number; place: AskPlace; turn?: TurnMessage; by?: string; now?: number; timeZone?: string}) {
+  const {turn, place} = args;
+  const from = "group" in place ? `Вопрос из группы «${plainName(place.group)}»` : `Вопрос из лички «${plainName(place.person)}»`;
+  if (!turn) return args.by ? `Кто просит: ${plainName(args.by)}. ${from}` : from;
+  const status = authorStatus(args.store, args.bot, args.owner, turn.sender);
+  const name = status === "owner" ? "вы" : plainName(accessList(args.store, args.bot).find(p => p.id === turn.sender)?.name ?? turn.senderName ?? "") || "участник чата";
+  const link = turn.chat < 0 ? messageLink(turn.chat, turn.topic, turn.message) : undefined;
+  const title = "group" in place ? `«${plainName(place.group)}»` : "";
+  return `Кто просит: ${name}${status === "member" ? " (без доступа к агенту)" : status === "agent" ? " (агент)" : ""}, ` +
+    (title ? `в группе ${link ? `[${title}](${link})` : title}` : "в личке со мной") +
+    (turn.at ? `, ${saidAt(turn.at, args.now ?? Date.now(), args.timeZone)}` : "");
+}
+/** The line about the asker is the bridge's: a like one in the agent's text could not be told from it. */
+export const namesAsker = (body: string) => /^[^\p{L}\p{N}\n]*кто[^\p{L}\p{N}\n]+просит[^\p{L}\p{N}\n]*[:—–-]/imu.test(body);
+
+/** The question text the owner gets: the agent's headline, the line about the request, then the rest of the agent's text. */
+export function ownerQuestion(args: Parameters<typeof askerLine>[0] & {body: string}) {
+  const line = askerLine(args), body = cleanQuestion(args.body), end = body.indexOf("\n");
+  const first = end < 0 ? body : body.slice(0, end), rest = end < 0 ? "" : body.slice(end).replace(/^\s*\n/, "");
+  // A text that begins with a list, a table, a quotation or code has no headline to stand under.
+  if (!first || /^\s*(?:```|~~~|[|>]|[-*+•]\s|\d+[.)]\s)/.test(first)) return [line, body].filter(Boolean).join("\n\n");
+  // «Задача: …» goes on with the same block; anything else is a paragraph of its own.
+  const same = /^[*_]{0,2}\p{L}[\p{L} ]{1,30}:[*_]{0,2}[ \t]+\S/u.test(rest);
+  return `${first.trimEnd()}\n\n${line}${rest && (same ? "\n" : "\n\n")}${rest}`;
 }
 
 export function rememberAskMessage(store: Store, bot: number, messageId: number, askId: string) {
@@ -207,7 +242,7 @@ export async function forwardOriginal(tg: (chat: number) => Telegram, owner: num
 
 export type DeliverAnswer = (ask: Ask, answer: string, via: "button" | "text") => Promise<boolean>;
 export const answerIntro = (ask: Ask, answer: string, via: "button" | "text", who: string) => [
-  `[Мост ${messengerName()}] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой" : "текстом"} в ${messengerName()}: «${answer}».`,
+  `[Мост ${messengerName()}] ${who} ответил на твой вопрос ${via === "button" ? "кнопкой" : "текстом"} в ${messengerName()}: «${answer}»${via === "button" && ask.labels ? ` — кнопка «${pressed(ask, answer)}»` : ""}.`,
   `Вопрос был: «${ask.question.slice(0, 4000)}».`,
 ];
 
@@ -257,10 +292,10 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
   if (ok) await acknowledgeAnswer(d.store, d.bot, ask, answer, cq.message, tgHere);
   // Case 35 (0.9.77): the card and its button answer stay in this chat's own conversation as ordinary lines — the next
   // turn of the owner's chat sees «there was a question …; the owner answered …», nothing is wiped or substituted.
-  if (ok && chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил кнопкой: «${answer}»`);
-  await d.tg("answerCallbackQuery", {callback_query_id: cq.id, text: ok ? `Передал: ${answer}` : "Не удалось передать ответ, попробуйте ещё раз."}).catch(() => {});
+  if (ok && chat === d.owner) rememberChatLine(d.store, d.owner, `в этом чате был вопрос ${ask.question.slice(0, 300)} — владелец ответил кнопкой: «${pressed(ask, answer)}»`);
+  await d.tg("answerCallbackQuery", {callback_query_id: cq.id, text: ok ? `Передал: ${pressed(ask, answer)}` : "Не удалось передать ответ, попробуйте ещё раз."}).catch(() => {});
   if (ok) await tgHere("editMessageReplyMarkup", {chat_id: chat, message_id: cq.message.message_id,
-    reply_markup: {inline_keyboard: [[{text: `Ответ: ${answer}`, callback_data: "oa:done"}]]}}).catch(() => {});
+    reply_markup: {inline_keyboard: [[{text: `Ответ: ${pressed(ask, answer)}`, callback_data: "oa:done"}]]}}).catch(() => {});
   return true;
 }
 

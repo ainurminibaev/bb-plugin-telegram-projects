@@ -21,6 +21,13 @@ export function today(lastSentSeconds: number | undefined, nowMs: number, timeZo
   return { firstToday: !wrote, localTime: clock(nowMs, z), timeZone: z, date: day(nowMs, z), ...(wrote && { lastAt: clock(lastSentSeconds! * 1000, z) }) };
 }
 
+/** «сегодня в 22:18», «вчера в 19:40», then the date: when something was said, for a person. */
+export function saidAt(atMs: number, nowMs: number, timeZone?: string) {
+  const z = zone(timeZone), on = day(atMs, z), before = new Date(Date.parse(day(nowMs, z) + "T12:00:00Z") - 86400_000).toISOString().slice(0, 10);
+  const date = () => new Intl.DateTimeFormat("ru-RU", { timeZone: z, day: "numeric", month: "long", ...(on.slice(0, 4) !== day(nowMs, z).slice(0, 4) && { year: "numeric" }) }).format(atMs).replace(/\s*г\.$/, "");
+  return `${on === day(nowMs, z) ? "сегодня" : on === before ? "вчера" : date()} в ${clock(atMs, z)}`;
+}
+
 /** One line of the turn note. */
 export function todayLine(t: Today) {
   return t.firstToday
