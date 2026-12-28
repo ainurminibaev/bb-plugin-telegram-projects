@@ -180,7 +180,7 @@ export class ChannelPort implements ChannelScope {
     const who = (p: Person) => ({id: this.number("person", p.id), is_bot: p.bot === true, first_name: p.name ?? "участник"});
     const next = () => { const n = (this.store.get<number>("update-last") ?? 0) + 1; this.store.put("update-last", n); return n; };
     if (this.o.opens && !event.place.direct && (event.type === "member" ? event.joined && event.person.external : from?.external)) this.seenOutsider(chat);
-    if (event.type === "member" || event.type === "stranger") return undefined;   // the common intake has nothing of them
+    if (event.type === "member" || event.type === "stranger" || event.type === "results") return undefined;   // the common intake has nothing of them
     if (event.type === "delete") { this.once(`message:${chat}:${this.number("message", event.id)}`); this.forget(chat, topic, this.number("message", event.id)); return undefined; }
     if (event.type === "button") return this.once(`button:${event.id}`) ? this.press(next(), event.id, who(event.from), where, thread, this.number("message", event.messageId), event.data) : undefined;
     const message = {message_id: this.number("message", event.id), date: Math.floor(event.at / 1000), chat: where, from: who(event.from), ...thread};

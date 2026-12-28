@@ -62,7 +62,18 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           }
         }
       };
-      const seeking = seek();
+      const meetings = async () => {
+        for (let said = ""; !signal.aborted; await pause(test.seekMs ?? 2000)) {
+          const now = open;
+          if (!now) continue;
+          try { await channel.meetings(now, events => ask("channelEvents", {name: channel.name, events}, z.object({taken: z.literal(true)}))); said = ""; }
+          catch (error) {
+            const code = error instanceof PortalError ? error.code : "bridge_error";
+            if (!signal.aborted && code !== said) { said = code; warn("results of meetings: " + code); }
+          }
+        }
+      };
+      const beside = [seek(), meetings()];
       while (!signal.aborted) {
         let more = false;
         try {
@@ -78,7 +89,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           if (!open || Date.now() - connected > (test.connectMs ?? 10_000)) {
             const self = await channel.self();
             const allowed = await ask("channelConnect", {hello: {name: channel.name, title: channel.title, capabilities: channel.capabilities, ...(open?.seek && {seek: channel.seeking()})}, self: {id: self.id, name: self.name}},
-              z.object({owner: z.string(), chats: z.array(z.string()), people: z.array(z.string()).optional(), strangers: z.boolean().optional(), mention: z.literal(true).optional(), seek: z.literal(true).optional(), opened: z.array(z.string()).optional()})) as Open & {opened?: string[]};
+              z.object({owner: z.string(), chats: z.array(z.string()), people: z.array(z.string()).optional(), strangers: z.boolean().optional(), mention: z.literal(true).optional(), seek: z.literal(true).optional(), results: z.literal(true).optional(), opened: z.array(z.string()).optional()})) as Open & {opened?: string[]};
             // Only when the bridge has let this channel in: events are not collected for nobody. Marked before it is asked, so
             // that switching off undoes it even if the answer was lost; repeated, for the portal may have dropped it.
             if (!open) { await kv.set("subscribed", true); await channel.subscribe(); }
@@ -102,7 +113,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
         }
         if (!more) await pause(Math.min((test.idleMs ?? 2000) * 2 ** Math.min(failures, 5), 60_000));
       }
-      await seeking;
+      await Promise.all(beside);
     },
   });
 }

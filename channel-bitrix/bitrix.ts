@@ -7,14 +7,15 @@ import {z} from "zod";
 import {wire} from "../channels/wire";
 import {fromBb, MESSAGE_MAX, ownWords, plain, toBb} from "./bbcode";
 import {Portal, PortalError} from "./portal";
+import {isResults, Results} from "./results";
 import {type Found, Seeker, type Write} from "./seek";
 
 const {channelEvent} = wire(z);
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};
-/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote; mention — whether a mention opens one more chat; seek — whether mentions are looked for in the tasks the agent is not in. */
-export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean; mention?: true; seek?: true};
+/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote; mention — whether a mention opens one more chat; seek — whether mentions are looked for in the tasks the agent is not in; results — whether the results of a meeting are given. */
+export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean; mention?: true; seek?: true; results?: true};
 /** The chat of a task the agent was called in and is not in yet. */
 type Away = {task: string; at: number};
 type Pressable = {chat: string; message?: string; options: Record<string, string>; at: number};
@@ -47,7 +48,7 @@ export class BitrixChannel implements Channel {
   readonly capabilities: Capabilities = {buttons: true, edit: true, remove: true, reactions: true, cleanRemove: false, maxTextLength: 18_000, maxFileBytes: 50_000_000, numericIds: false};
   private me?: Person;
   private kept: Kept;
-  private seeker: Seeker; private open?: Open;
+  private seeker: Seeker; private results: Results; private open?: Open;
   /** Grows with every change of the account: an answer on the way for the former one is not the new one's. */
   private turn = 0;
   constructor(private portal: Portal, kept: Kept, private log: (line: string) => void = () => {}, private test: {now?: () => number; waitMs?: number} = {}) {
@@ -55,6 +56,7 @@ export class BitrixChannel implements Channel {
     const sure = <A extends unknown[], R>(run: (...a: A) => Promise<R>) => async (...a: A) => { try { return await run(...a); } catch { throw new PortalError("storage_failed", true); } };
     this.kept = {get: sure(kept.get) as Kept["get"], set: sure(kept.set), delete: sure(kept.delete), list: sure(kept.list)};
     this.seeker = new Seeker(portal, this.kept, {me: async () => (await this.self()).id, log, now: test.now, called: (found, write) => this.found(found, write)});
+    this.results = new Results(portal, this.kept, {me: async () => (await this.self()).id, people: place => this.people({place}), passing, log, now: test.now});
   }
 
   async self(): Promise<Person> {
@@ -88,7 +90,7 @@ export class BitrixChannel implements Channel {
   /** Safe to repeat: what was collected stays. */
   subscribe = () => this.portal.call("im.v2.Event.subscribe", {}, "write");
   /** Another account or portal: nothing known of the former one is true for it. A foreign number would delete its events unread. */
-  async forget() { this.turn++; this.me = undefined; this.tasksSeen.clear(); this.about.clear(); await this.seeker.forget(); for (const key of ["offset", ...await this.kept.list("away:"), ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
+  async forget() { this.turn++; this.me = undefined; this.tasksSeen.clear(); this.about.clear(); await this.seeker.forget(); await this.results.forget(); for (const key of ["offset", ...await this.kept.list("away:"), ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
   /** Of the chats the bridge calls opened by a mention — those opened under this account: on another portal the same number is another chat. */
   async stillOpen(chats: string[]) {
     const mine = new Set((await this.kept.list("opened:")).map(key => key.slice("opened:".length)));
@@ -102,6 +104,8 @@ export class BitrixChannel implements Channel {
     if (!chat?.id) return undefined;
     const direct = chat.type === "private", id = direct ? String(chat.dialogId) : "chat" + chat.id;
     if (direct && id !== open.owner && !open.people?.includes(id)) return open.strangers ? this.stranger(raw, id) : undefined;
+    // Whether the chat is open or not: these words are nobody's message, and they go by a way of their own.
+    if (open.results && !direct && chat.entityType === "CALENDAR" && /^ONIMV2MESSAGE(ADD|UPDATE)$/.test(raw.type) && isResults(message, data.user)) { await this.results.seen(id, message); return undefined; }
     if (!direct && !open.chats.includes(id)) {
       const by = open.mention && raw.type === "ONIMV2MESSAGEADD" ? await this.calledBy(data) : undefined;
       if (!by) return undefined;
@@ -157,6 +161,8 @@ export class BitrixChannel implements Channel {
     await this.seeker.step(give);
   }
   seeking = () => this.seeker.state();
+  /** The results of meetings that have waited long enough. */
+  meetings = (open: Open, give: (events: ChannelEvent[]) => Promise<void>) => open.results ? this.results.step(give) : this.results.off();
   /** The same rules as for an event: a colleague with access opens the chat, of any other colleague only the number is told, a guest calls nobody. */
   private async found({task, chat: number, id}: Found, write: Write): Promise<ChannelEvent | undefined> {
     const chat = "chat" + number, place: Place = {chat, topic: NO_TOPIC}, me = (await this.self()).id, open = this.open!;

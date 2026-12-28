@@ -49,6 +49,17 @@ export class FakePortal {
       additionalMessages: original ? [{id: original.id, authorId: original.author, text: original.text}] : []});
     return m.id;
   }
+  /** Meetings by number: who is invited and how they have answered. The chat of a meeting is made by the portal. */
+  meetings: Record<number, {id: number; people: [number, string][]}> = {};
+  meeting(id: number, chat: number, people: [number, string][]) {
+    this.chats[chat] = {id: chat, type: "calendar", name: "Встреча " + id, entityType: "CALENDAR", entityId: String(id), users: people.map(([one]) => one)};
+    return this.meetings[id] = {id, people};
+  }
+  /** The portal's own program writes the results of a call: the blocks are of the live message's kinds, the words are invented. */
+  results(chat: number, call: number, blocks: object[] = [{MESSAGE: "[B]Итоги[/B]"}, {MESSAGE: "1. Смету сдаёт [USER=9]Мира[/USER]"}], params: object = {}) {
+    this.users[866] = {id: 866, name: "Программа портала", type: "bot", bot: true};
+    return this.say(chat, 866, `Программа проанализировала [URL=/call/${call}]звонок №${call}[/URL]`, {COMPONENT_PARAMS: {SYNC_MESSAGE_CODE: "x", SYNC_MESSAGE_TYPE: "SYNC_ANALYSIS"}, ATTACH: [{ID: 1, DESCRIPTION: "", COLOR: "#000000", BLOCKS: blocks}], ...params});
+  }
   change(id: number, text: string) { const m = this.messages.find(x => x.id === id)!; m.text = text; this.happened("ONIMV2MESSAGEUPDATE", m.chat, {message: {id, chatId: m.chat, authorId: m.author, text, isSystem: false, params: {}}, user: this.users[m.author]}); }
   erase(id: number) { const m = this.messages.find(x => x.id === id)!; this.happened("ONIMV2MESSAGEDELETE", m.chat, {messageId: id, user: this.users[m.author]}); }
   join(chat: number, user: number) { this.chats[chat].users.push(user); this.happened("ONIMV2JOINCHAT", chat, {user: this.users[user]}); }
@@ -105,6 +116,7 @@ export class FakePortal {
         if (!this.chats[t.chat].users.includes(50)) { this.chats[t.chat].users.push(50); t.auditors.push(50); }
         this.say(t.chat, 50, p.fields.text); return {result: true};
       }
+      case "calendar.event.getbyid": { const m = this.meetings[p.id]; return m ? {ID: String(m.id), PARENT_ID: String(m.id), IS_MEETING: true, ATTENDEE_LIST: m.people.map(([id, status]) => ({id, entryId: "1", status}))} : null; }
       case "department.get": return this.departments.slice(p.start ?? 0, (p.start ?? 0) + 50);
       // As the documentation says: fifty at once, the department itself without those under it.
       case "user.get": return this.staff.filter(u => (p.filter.ACTIVE === undefined || u.ACTIVE === p.filter.ACTIVE) && (!p.filter.ID || p.filter.ID.map(String).includes(u.ID)) &&

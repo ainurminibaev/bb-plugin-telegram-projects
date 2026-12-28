@@ -33,7 +33,12 @@ export type ChannelEvent =
    * chat that is not open (only while `mention` is on). Never with the words.
    */
   | {type: "stranger"; place: Place; id: string; at: number; from: Person;
-      /** The agent is not in the chat of this task: nothing is written there, a colleague is answered in private, a guest is not. */ outside?: true};
+      /** The agent is not in the chat of this task: nothing is written there, a colleague is answered in private, a guest is not. */ outside?: true}
+  /**
+   * The messenger's own program has written the results of a meeting into its chat (only while `results` is on). Nobody
+   * has asked the agent for anything: id is the number of that message, text its words without links and calls to people.
+   */
+  | {type: "results"; place: Place; title?: string; about: About; id: string; at: number; from: Person; text: string};
 
 /**
  * How an adapter keeps in touch. Times are milliseconds. It calls the bridge's channelConnect at its start and every
