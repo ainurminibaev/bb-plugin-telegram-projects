@@ -22,12 +22,10 @@ export const LOOK_MS=15_000;
 const USAGE_MS=2*MINUTE;
 
 /** Told to the agent with a message given again: its first turn had begun and was cut off. */
-export const RESUME_NOTE="Ход по этому сообщению оборвал исчерпанный лимит модели, ответа человек не получил. Сначала проверь, что уже сделано и отправлено: "+
+export const RESUME_NOTE="Ход по этому сообщению оборвался, ответа человек не получил. Сначала проверь, что уже сделано и отправлено: "+
   "не делай и не отправляй это второй раз, доведи остальное. Если просьба потеряла смысл, не выполняй её и скажи об этом одной строкой.";
 /** …with a message that waited for the limit and was not given before. */
 export const WAITED_NOTE="Это сообщение ждало, пока был исчерпан лимит модели. Если просьба за это время потеряла смысл, не выполняй её и скажи об этом одной строкой.";
-/** …with a message that joins the carried-on turn of the same person. */
-export const SAME_PERSON_NOTE="Это сообщение прислал тот же человек, пока работа стояла из-за лимита модели. Ответь на всё одним итогом.";
 
 /** …in the owner's chat, with a message after a turn the limit broke. */
 export const cutOffNote=(limit:boolean)=>"Ход по предыдущим сообщениям владельца оборвал "+(limit ? "исчерпанный лимит" : "сбой")+" модели, ответа на них не было. Проверь, что уже сделано и отправлено, "+

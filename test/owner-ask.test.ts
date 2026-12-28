@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {askedFor, closedCardNote, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, cleanQuestion, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
-  acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum} from "../owner-ask";
+  acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum, parseWithdraw, withdrawAsk} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
 import {conversationMoved} from "../conversation-address";
@@ -513,4 +513,111 @@ test("«Нет» and then «всё-таки да» is a new assignment; so are w
   assert.match(note, /закрыт без его ответа/);
   assert.doesNotMatch(note, /он уже ответил/);
   assert.equal(await acceptOwnerAskReply(deps, {...mine, message: {...mine.message, from: {id: MEMBER}}}), false, "another person's reply is never the owner's answer");
+});
+
+/** С168: one asking thread per topic, the cards in the owner's DM, and what Telegram was asked to do. */
+function withdrawing() {
+  const s = memory(), calls: any[] = [], delivered: string[] = [], state = {fail: undefined as Error | undefined, arriving: ""};
+  const tg = (async (method: string, body: any) => { calls.push([method, body]); if (state.fail && method === "editMessageReplyMarkup") throw state.fail; return {message_id: 900}; }) as any;
+  const deliver = async (a: any, answer: string) => { delivered.push(a.id + ":" + answer); closeAsk(s as never, BOT, a.id); return true; };
+  const asked = (topic: number, message: number, question: string) => {
+    s.put(`group:policy:-1001:${topic}`, {threadId: "thr_" + topic});
+    const ask = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic}, question);
+    rememberOwnerCard(s as never, BOT, OWNER, {chat: OWNER, topic: 0, message}, ask.id);
+    return ask.id;
+  };
+  const press = (id: string, message: number, word = "y") => acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver},
+    {callback_query: {id: "c", from: {id: OWNER}, data: `oa:${word}:${id}`, message: {message_id: message, chat: {id: OWNER}}}});
+  const say = (message: number, text: string, update = 1) => acceptOwnerAskReply({store: s as never, bot: BOT, owner: OWNER, tgFor: () => tg, deliver},
+    {update_id: update, message: {message_id: 500 + update, text, from: {id: OWNER}, chat: {id: OWNER}, reply_to_message: {message_id: message, from: {id: BOT}, chat: {id: OWNER}}}});
+  const take = (thread: string, id?: string) => withdrawAsk({store: s as never, bot: BOT, owner: OWNER, tgFor: () => tg, arriving: ask => ask === state.arriving}, thread, id);
+  return {s, calls, delivered, state, asked, press, say, take, edits: () => calls.filter(c => c[0] === "editMessageReplyMarkup")};
+}
+
+test("С168: a question taken back loses its buttons, and an old button or a reply under it starts nothing", async () => {
+  const w = withdrawing(), id = w.asked(68, 42, "Выпускаем?");
+  assert.deepEqual(await w.take("thr_68"), {ask: id, shown: true});
+  assert.deepEqual(w.edits().map(c => [c[1].chat_id, c[1].message_id, c[1].reply_markup.inline_keyboard]), [[OWNER, 42, [[{text: "Ответ больше не нужен", callback_data: "oa:done"}]]]]);
+  assert.equal(await w.press(id, 42), true);
+  assert.match(w.calls.filter(c => c[0] === "answerCallbackQuery").at(-1)[1].text, /отозван/);
+  const lines = () => w.calls.filter(c => c[0] === "sendMessage").map(c => c[1].text);
+  for (const [n, word] of ["да", "Да.", "нет"].entries()) {
+    assert.equal(await w.say(42, word, 10 + n), true, "a bare word starts no turn: it is no permission");
+    assert.equal(await w.say(42, word, 10 + n), true);
+    assert.deepEqual(lines(), Array(n + 1).fill("Вопрос отозван, ответ больше не нужен."), "one line, also when the update comes again");
+  }
+  assert.equal(await w.say(42, "да, и пришли смету", 20), false, "his other words are an ordinary message of his chat");
+  assert.equal(lines().length, 3);
+  assert.match(closedCardNote(w.s as never, OWNER, 42)!, /отозвал.*никуда не передан.*Согласием.*не считай.*своя просьба.*thr_68/);
+  assert.deepEqual(w.delivered, []);
+  assert.deepEqual(await w.take("thr_68", id), {ask: id, already: true, shown: true});
+  assert.equal(w.edits().length, 1, "already shown: nothing is edited again");
+});
+
+test("С168: an answered question is not taken back, and the answer is named to the one who asked only", async () => {
+  for (const [word, answer] of [["y", "да"], ["n", "нет"]]) {
+    const w = withdrawing(), id = w.asked(68, 42, "Выпускаем?");
+    await w.press(id, 42, word);
+    for (const ask of [undefined, id]) assert.match((await w.take("thr_68", ask) as any).error, new RegExp(`already_answered.*«${answer}»`));
+    assert.doesNotMatch((await w.take("thr_other", id) as any).error, /«/);
+    assert.deepEqual(w.delivered, [`${id}:${answer}`]);
+  }
+  const w = withdrawing(), id = w.asked(68, 42, "Когда выпускаем?");
+  assert.equal(await w.say(42, "завтра"), true);
+  assert.match((await w.take("thr_68", id) as any).error, /already_answered.*«завтра»/);
+  assert.doesNotMatch((await w.take("thr_other", id) as any).error, /завтра/);
+  const v = withdrawing(), other = v.asked(68, 42, "Выпускаем?");
+  v.state.arriving = other;
+  assert.match((await v.take("thr_68") as any).error, /answer_arriving/);
+  assert.ok(v.s.get(`send:ask:${BOT}:${other}`), "the answer on its way finds its question");
+  assert.equal(v.edits().length, 0);
+});
+
+test("С168: only one's own question; with several open ones the command asks which", async () => {
+  const w = withdrawing(), mine = w.asked(68, 42, "Выпускаем?"), foreign = w.asked(70, 43, "Удаляем?");
+  const refused = (await w.take("thr_68", foreign) as any).error;
+  assert.match(refused, /not_your_question/); assert.doesNotMatch(refused, /Удаляем/);
+  assert.match((await w.take("thr_none") as any).error, /no_open_question/);
+  const second = w.asked(68, 44, "Пишем клиенту?");
+  const which = (await w.take("thr_68") as any).error;
+  assert.match(which, /which_question/);
+  for (const words of [mine, second, "Выпускаем?", "Пишем клиенту?"]) assert.ok(which.includes(words));
+  assert.doesNotMatch(which, /Удаляем/);
+  assert.equal(w.edits().length, 0);
+  assert.deepEqual(await w.take("thr_68", second), {ask: second, shown: true});
+  await w.press(mine, 42); await w.press(foreign, 43);
+  assert.deepEqual(w.delivered, [`${mine}:да`, `${foreign}:да`], "the other questions still take their answers");
+});
+
+test("С168: Telegram did not take the edit — the question is closed all the same, and the repeated command removes the buttons", async () => {
+  const w = withdrawing(), id = w.asked(68, 42, "Выпускаем?");
+  w.state.fail = new TelegramFailure("network");
+  assert.deepEqual(await w.take("thr_68"), {ask: id, shown: false});
+  await w.press(id, 42);
+  assert.deepEqual(w.delivered, []);
+  w.state.fail = undefined;
+  assert.deepEqual(await w.take("thr_68", id), {ask: id, already: true, shown: true});
+  const v = withdrawing(); v.asked(68, 42, "Выпускаем?");
+  v.state.fail = new TelegramFailure("telegram_400");
+  assert.equal((await v.take("thr_68") as any).shown, true, "a deleted card has no buttons to remove");
+});
+
+test("С168: the command's words", () => {
+  assert.deepEqual(parseWithdraw(["--withdraw"]), {});
+  assert.deepEqual(parseWithdraw(["--withdraw", "--ask", "a1"]), {ask: "a1"});
+  assert.deepEqual(parseWithdraw(["--withdraw", "--ask=a1"]), {ask: "a1"});
+  for (const words of [["--done", "x"], ["--withdraw", "--ask"], ["--withdraw", "лишнее"], ["--withdraw", "--ask", "a1", "x"], ["--withdraw", "--ask", "--done"]])
+    assert.equal(parseWithdraw(words), undefined, words.join(" "));
+});
+
+test("С168: a question asked by the version before", async () => {
+  // The card of an earlier version has no asking thread; a question may also have no card on record at all.
+  const w = withdrawing(), id = w.asked(68, 42, "Выпускаем?"), key = `ask:owner-card:${BOT}:${OWNER}:0:42`;
+  const {thread: _, ...old} = w.s.get(key) as any; w.s.put(key, old);
+  assert.match((await w.take("thr_other", id) as any).error, /not_your_question/);
+  assert.deepEqual(await w.take("thr_68", id), {ask: id, shown: true});
+  assert.equal(await w.say(42, "да"), true); assert.deepEqual(w.delivered, []);
+  const v = withdrawing(), bare = v.asked(68, 42, "Выпускаем?"); v.s.del(key);
+  assert.deepEqual(await v.take("thr_68", bare), {ask: bare, shown: undefined});
+  await v.press(bare, 42); assert.deepEqual(v.delivered, []);
 });

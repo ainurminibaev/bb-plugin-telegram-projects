@@ -6,13 +6,14 @@ import {channelThreadKey} from "./channels/scope";
 import {threadMissing} from "./archived-thread";
 import {answerOfRequest} from "./owner-ask";
 import {peopleOfRequest,turnMixedKey,turnParticipantsKey,type TurnRequest} from "./delete-command";
-import {agentBots, groupSettings, hasAccess, hasToolsIn} from "./rights";
+import {agentBots, groupOnModeration, groupSettings, hasAccess, hasToolsIn} from "./rights";
 import {ReplyRoutes} from "./reply-routing";
 import {automationIdPattern,automationOfRequest} from "./schedule-requester";
+import type {GroupTopicPolicy} from "./ingress";
 import {scheduleRequesterForEdit,scheduleRequesterKey} from "./send-command";
-import {personName,scheduleAddress} from "./schedule-delivery";
+import {addressKey,personName,scheduleAddress} from "./schedule-delivery";
 import {typedByOwner,waitedByOwner} from "./owner-window";
-import {recordRepeat,type RepeatPeople} from "./repeat-people";
+import {recordRepeat,turnUnknown,type RepeatPeople} from "./repeat-people";
 
 /**
  * С152 (owner, 24.12): the agent's working tools serve the people who have access to it, wherever they ask. Who asked
@@ -335,6 +336,8 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string): 
     if (id === threadId && new ReplyRoutes(store).hasForwardedInput(id, turn.id)) words.forwarded = true;
     const requests = await requestsOf(deps, id, turn);
     if (!requests) return blind("requests");
+    // Marked as unknown (repeat-people.ts): nobody vouches for the words in it. A repeat itself is read below, with its whole row.
+    if (turnUnknown(store, id, turn.id) && !requests.some(one => one.data.retryOfRequestId)) return blind("repeat");
     if (!requests.length) {
       // The agent went on by itself, after its own background command: the work is still the previous turn's.
       const earlier = await turnBefore(deps, id, turn);
@@ -556,6 +559,59 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
       `Чтобы оно шло с вашими правами, напишите мне: «разреши расписание ${name ? `«${name}» (${id})` : id}».`).catch(() => store.del(key));
   }
   return {exitCode: 1, stderr: refusalOf[refusal.code], ...also};
+}
+
+/**
+ * Whose a thread is: a guest conversation, or the owner's (an ordinary thread too). Undefined: a deleted topic, a group on moderation,
+ * another channel. BB keeps the thread a schedule was set in, so one replaced by /new (`former`) is judged by the conversation that goes
+ * on in the same chat and topic; nowhere else does a former thread have one (archive-access.ts).
+ */
+async function ownerOrGuest({store, bot, threads, signal}: AskersDeps, threadId: string): Promise<{place: Conversation; former?: true} | undefined> {
+  for (let current: string | undefined = threadId, depth = 0; current; depth++) {
+    if (depth > 50 || store.get(channelThreadKey(current))) return undefined;
+    const scope = store.get<string>("group:thread:" + current), policy = scope ? store.get<GroupTopicPolicy>(scope) : undefined;
+    let place = conversationOfThread(store, current), former: true | undefined;
+    if (!place && scope) {
+      if (!policy?.threadId || scope !== `group:policy:${policy.chatId}:${policy.topicId}` || store.get("conversation:closed:" + policy.threadId)) return undefined;
+      const now = conversationOfThread(store, policy.threadId);
+      if (policy.privateChat ? now?.kind !== "person" || now.subject !== policy.chatId : now?.kind !== "group" || now.chat !== policy.chatId || now.topic !== policy.topicId) return undefined;
+      place = now; former = true;
+    }
+    if (place?.kind === "group") {
+      if (groupOnModeration(store, bot, place.chat)) return undefined;
+      // The owner's own topics are his conversation, as for the platform's guard.
+      if (policy?.ownerTopic || policy?.ownerSharedProject) place = {kind: "owner"};
+    }
+    if (place) return {place, former};
+    current = (await threads.get({threadId: current, signal}) as {parentThreadId?: string | null}).parentThreadId ?? undefined;
+  }
+  return {place: {kind: "owner"}};
+}
+type ProgramRights = {ok: true; /** who is written down as having set the schedule */ author: "none" | "owner" | "other"} |
+  {ok: false; reason: "author_unknown" | "no_access" | "unknown_conversation"};
+/**
+ * Whether a program run by a schedule may use what its conversation may, now: it has no turn to be judged by, so the one who set it
+ * is, by the rule for a schedule's run with the agent. One set for another person never has the owner's rights: `author` tells.
+ */
+export async function scheduleRights(deps: AskersDeps, automation: string, threadId: string): Promise<ProgramRights> {
+  const {store, bot, owner} = deps, no = (reason: "author_unknown" | "no_access" | "unknown_conversation") => ({ok: false as const, reason});
+  const found = await ownerOrGuest(deps, threadId).catch(() => undefined);
+  if (!found) return no("unknown_conversation");
+  const {place, former} = found;
+  const by = scheduleSetBy(store, bot, automation), may = (id: number) => id === owner || hasAccess(store, bot, owner, id);
+  // Records that differ or cannot be read are not «no record»: nobody is known then, wherever it was set.
+  const written = by !== undefined || store.list(`schedule:req:${bot}:`).some(({key}) => key.endsWith(":" + automation)) || !!store.get(addressKey(bot, automation));
+  // A former thread's topic may have become the owner's after the schedule was set: without a record only a private chat is known.
+  if (by === undefined && (written || place.kind === "group" || former && place.kind !== "person")) return no("author_unknown");
+  const yes = {ok: true as const, author: by === undefined ? "none" as const : by === owner ? "owner" as const : "other" as const};
+  if (by !== undefined && place.kind !== "group" && !may(by)) return no("no_access");
+  if (place.kind === "owner") return yes;
+  // A private chat speaks for its one person, as in checkTools.
+  if (place.kind === "person") return may(place.subject) ? yes : no("no_access");
+  // As the platform's guard judges a turn: the chat's data access first, the older switch only where that was never chosen.
+  const rights = groupSettings(store, bot, place.chat);
+  if (rights?.data ? rights.data === "chat" : !(rights?.workingTools ?? (rights?.who ?? "access") === "access")) return no("no_access");
+  return await toolsRefusal(deps, threadId, place.chat, {people: new Set([by!]), schedules: new Map([[automation, by]]), unknown: []}) ? no("no_access") : yes;
 }
 
 export const allowScheduleUsage = "bb telegram-projects allow-schedule --automation <id> --project <project> [--by <Telegram id of a person with access>]";

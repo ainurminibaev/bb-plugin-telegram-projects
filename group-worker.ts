@@ -1,7 +1,7 @@
 import {startOfRequest} from "./repeat-start";
-import {stoppedByPerson} from "./limit-owed";
+import {answersFor,answerTo,carryOn as carryOnTurn,endOf,entryOf,finalOf,follow,joinNote,labelFor,noteJoined,RESULT_RULE,RESUME_MS,isWork,type Said} from "./turn-entry";
 import {carriedOnLine,failedTurnLine,tellOwnerLimit} from "./limit-notice";
-import {answersAt,GONE_MS,LimitWait,LOOK_MS,mayAskForOwner,quietFor,RESUME_NOTE,SAME_PERSON_NOTE,TURN_MS,WAITED_NOTE,type Repeat} from "./limit-wait";
+import {answersAt,GONE_MS,LimitWait,LOOK_MS,mayAskForOwner,quietFor,RESUME_NOTE,TURN_MS,WAITED_NOTE,type Next} from "./limit-wait";
 import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
@@ -28,17 +28,17 @@ import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,re
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedArtifactKind,routedCaption} from "./routed-message";
-import {ReplyRoutes, routeMarker, busyAnswerText, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
-import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promisedWords, promiseWatchKey, recordPromiseLabel, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
+import {ReplyRoutes, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
+import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
-import {turnAuthorKey,turnMixedKey,turnParticipantsKey} from "./delete-command";
+import {turnAuthorKey} from "./delete-command";
 import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
 import {withoutDeleted} from "./deleted";
 import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
-import {DISCLOSURE,accessModeKey,agentBots,hasAccess,authorStatus,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
+import {DISCLOSURE,accessModeKey,agentBots,authorStatus,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
 import {aboutNote,dataByPeople} from "./channels/about";
 import {forumName} from "./forum-defaults";
 import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideChooser} from "./fast-decide";
@@ -70,6 +70,9 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
 
 /** The message to reply to was deleted. */
 const replyGone=(error:TelegramFailure)=>/message to be replied not found/i.test(error.detail);
+/** Every message the job's answer is for. */
+const asksOf=(job:Job)=>[...new Set([job.route.messageId,...(job.asks ?? [])])].filter(id=>id>0);
+const alsoFor=(job:Job,ids:number[])=>{const all=[...new Set([...asksOf(job),...ids])]; if (all.length>1) job.asks=all;};
 /**
  * 0.9.79: a number for a job the bridge makes itself (a further labelled answer, a watched final): negative, so it never
  * meets a Telegram update, unique, and growing in time — the queue goes by number, so later answers go later.
@@ -111,7 +114,7 @@ export const editedInTurnKey=(threadId:string)=>"group:edited-in-turn:"+threadId
  */
 export function collectChain(store:Store,botId:number,job:Job) {
   const r=job.route;
-  const same=store.list<Job>(`group:in:${botId}:`).filter(({value:j})=>j.state==="pending" && !j.retryAfterPlugin && j.ownerId===job.ownerId &&
+  const same=store.list<Job>(`group:in:${botId}:`).filter(({value:j})=>j.state==="pending" && j.ownerId===job.ownerId &&
     j.revision===job.revision && j.route.chatId===r.chatId && j.route.topicId===r.topicId && j.route.threadId===r.threadId &&
     j.route.senderId===r.senderId && j.route.arrivedAt!==undefined && j.route.updateId>0)
     .sort((a,b)=>a.value.route.updateId-b.value.route.updateId);
@@ -143,20 +146,18 @@ type Job = {
   /** Files of the answer that are in the chat already. */ filesWent?:string[];
   /** 0.9.75: this message went into the turn of an earlier one of the same person. */
   mergedInto?:number;
-  /** С106: the edited message this answer replies to. */
+  /** The message this answer goes under, when it is not its own: the latest of several, or one the agent edited (С106). */
   replyTo?:number;
+  /** The other messages this answer is for: when the one it goes under is deleted, it goes under the latest of the rest. */
+  asks?:number[];
+  /** Of those, the ones Telegram no longer has. */
+  deleted?:number[];
   /** When the message was given to the thread; a submitted message without a turn does not live forever. */
   /** The turn read last and when it took its first request: what was sent before it is another turn's. */
   turnSeen?:{turn:string;at:number};
   /** BB never took this message, so the bot's own «⏳» line under it is not an answer. */ untaken?:true;
   /** For a press: the last reply under the question before the press was given to the agent. */ repliedBefore?:number;
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
-  /** Something joined the turn after the answer was written: a later NO_REPLY is about that, not about the answer. */
-  joined?:true;
-  /** Where in the thread's events the answer was written. */
-  answerSeq?:number;
-  /** Its turn ended with the final given to another message that joined it: the message waits to be closed. */
-  turnEndedAt?:number;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   /** The answer certainly did not leave: when to send it again, and since when it is being tried. */
   sendRetryAt?:number; sendFirstAt?:number;
@@ -166,12 +167,10 @@ type Job = {
   imageIndex?:number; failedImages?:string[];
   opaqueFiles?:SavedTelegramFile[]; captionSent?:true;
   cursor?:number; turnId?:string; answer?:string; part?:number;
-  /** Sent into a running turn: the selector of its separate answer; busyOnce — the plain retry is under way. */
-  busyLabel?:string; busyOnce?:true;
+  /** It joined a running turn: the turn's one «⏳» line is under the message that began it. */ joined?:true;
+  /** Since when a turn that is only starting is waited for, to join it. */ entryAt?:number;
   /** The message goes again because its answer did not reach the person: the agent is told so. */
   resendLost?:true;
-  /** The turn it joined ended with no answer of its own to it: given once more, and the agent may hold it answered. */
-  unanswered?:true;
   /** С158: its turn failed and BB repeats it: the message stays, and the repeat's answer is its answer. */
   broken?:{turn:string;at:number;limit?:true;until?:number;/** Something else was asked for since. */newer?:true;/** BB asked for the repeat; its machine has not taken it yet. */begins?:number;lookAt?:number;goneAt?:number};
   /** The first request of the chain BB repeats for this message. */ carried?:string;
@@ -183,11 +182,7 @@ type Job = {
   /** Kept back: not looked at again before this. */ checkAt?:number;
   /** The mark of this message in BB: found in its queue, the message is waiting there, not lost. */
   token?:string; queuedAt?:number;
-  /** A previous labelled reply is not a receipt for the final displaced by a plugin. */
-  retryAfterPlugin?:true;
   /** С45/С46: the visible sign and the live status of this message. */
-  /** 0.9.77: the agent worked on after its message; a later message makes that one interim, not the answer. */
-  interim?:true;
   acked?:true; stage?:Stage; stageShown?:true; guest?:boolean;
   agentLine?:string; step?:string; startedAt?:number; progressAt?:number; progressText?:string;
   voiceFeedback?:true; voiceEchoId?:number;
@@ -200,19 +195,15 @@ async function sendCaptioned(tg:Telegram,payload:(html:boolean)=>{method:string;
     throw error;
   });
 }
-type TurnWatch={threadId:string;turn:string;afterSeq:number;route:GroupInput;ownerId:number;revision?:string;at:number;
-  final?:string; labelAt?:number; taskId?:string; replyTo?:number;
-  /** 0.9.79: the label of the message this watch follows and the last labelled answer already given to it. */
-  label?:string; labelled?:string};
-const GROUP_TOOL_ITEMS=new Set(["commandExecution","mcpToolCall","toolCall","fileChange","webSearch"]);
 /** Said with a message sent again because the answer to it did not reach the person, so the agent does not take its
  * earlier answer for delivered and stay silent. */
 export const RESEND_LOST_NOTE="Это сообщение передаётся повторно: ответ на него до человека не дошёл. Если ты уже отвечал на него, "+
   "тот ответ не доставлен — ответь на него заново обычным итогом.";
-/** The turn it joined is over and said nothing for it apart: only the agent knows whether the turn's answer covers it. */
-export const UNANSWERED_NOTE="Это сообщение пришло, пока ты работал, и отдельного ответа на него не было. Из той работы в чат ушёл только её последний ответ; "+
-  "написанное по ходу и блоки с неверной меткой не доставлены. Если сам последний ответ полностью отвечает и на это сообщение, итог этого хода — ровно NO_REPLY. "+
-  "Иначе ответь на него обычным итогом; просит что-то сделать, а оно не сделано, — сделай. Сделанное не повторяй.";
+/** What the agent has said in a turn, read by whichever message of the turn comes first, and whose message its final answers. */
+type TurnSaid=Said&{upTo:number;since?:number;holder?:number;at0:number;/** When BB was asked to carry the turn on. */asked?:number};
+const turnSaidKey=(threadId:string,turn:string)=>`group:said:${threadId}:${turn}`;
+/** A turn that is only starting is waited for this long, to join it; then the message goes by itself. */
+const ENTRY_WAIT_MS=10_000;
 
 // Keep thread ownership after disconnect: history may already contain group messages.
 export const groupTaskNote = (taskId:string) =>
@@ -443,10 +434,11 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       before=events[events.length-1].seq;
     }
   }
+  const askers={store,bot:botId,owner,threads:sdk.threads,signal};
   async function acceptRequest(threadId:string,turn:string,id:string,seq:number) {
     // A queued tell can be requested before our submission cursor, then accepted into our turn.
     if (!routes.routeOf(threadId,id)) await readRequest(threadId,id,seq);
-    routes.accept(threadId,turn,id);
+    routes.accept(threadId,turn,id,seq);
   }
   async function readRequest(threadId:string,id:string,seq:number) {
     for await (const e of earlierEvents(threadId,seq,["client/turn/requested"]))
@@ -463,25 +455,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
     }
     routes.requested(threadId,data);
-  }
-  // A plugin can request work before our cursor and join it later. Only requests
-  // actually accepted by this turn can claim its unlabelled reply.
-  async function pluginJoined(threadId:string,turn:string,through:number) {
-    const joined=new Set(routes.requestIds(threadId,turn).slice(1));
-    if (!joined.size) return false;
-    for await (const e of earlierEvents(threadId,through+1,["client/turn/requested"])) {
-      if (e.type!=="client/turn/requested" || !joined.delete(e.data.requestId)) continue;
-      const req=e.data;
-      // The person's answer to Codex's question continues this very task: it has the task's own route.
-      if (req.originPluginId && req.originPluginId!=="telegram-projects" && routes.routeOf(threadId,req.requestId)?.kind!=="telegram" &&
-          !(req.initiator==="system" && req.systemMessageKind?.startsWith("child-"))) return true;
-      if (!joined.size) break;
-    }
-    return false;
-  }
-  function requestFinal(source:Pick<Job,"route"|"ownerId"|"revision"|"taskId"|"replyTo">):Job {
-    return {route:source.route,ownerId:source.ownerId,revision:source.revision,taskId:source.taskId,
-      replyTo:source.replyTo,state:"pending",acked:true,retryAfterPlugin:true};
   }
   // ---- С158: what the model's limit broke goes on when it opens ----
   const limit=new LimitWait({store,sdk,signal}), zone=()=>carryOn.zone?.() || "Europe/Moscow";
@@ -520,7 +493,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   }
   /** The message is given to the thread anew: its turn was cut off, and BB will not repeat it. */
   const again=(job:Job)=>{
-    for (const field of ["broken","carried","token","busyLabel","busyOnce","submittedAt","turnSeen","turnId","turnEndedAt","answer","answerSeq","interim","joined",
+    for (const field of ["broken","carried","token","submittedAt","turnSeen","turnId","answer","joined","entryAt",
       "started","untaken","queuedAt","openAt","checkAt"] as const) delete job[field];
     job.state="pending"; job.waited=true; job.resume=true;
   };
@@ -537,13 +510,30 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   async function keepBroken(key:string,job:Job,turn:string,e:{seq:number;createdAt?:number},next:{original:string;limit:boolean;at?:number}) {
     const r=job.route, mine=job.token && routes.requestOf(job.token);
     if (mine) routes.carry(r.threadId,mine,next.original);
-    for (const field of ["turnId","turnEndedAt","answer","answerSeq","interim","joined","started","step","agentLine"] as const) delete job[field];
+    for (const field of ["turnId","answer","started","step","agentLine"] as const) delete job[field];
     job.carried=next.original;
     job.broken={turn,at:e.createdAt ?? Date.now(),...(next.limit && {limit:true as const}),...(next.at && {until:next.at})};
     dropProgress(job);
     if (!next.limit) return;
     limit.broke(r.threadId,turn);
     await tellLimit(key,job,next.at,job.broken.at);
+  }
+  /** A restart of BB cut the turn off: BB carries it on by itself, or is asked to, once. */
+  async function resumed(said:TurnSaid,saidKey:string,threadId:string,chain:ReadonlyMap<string,string>,e:{seq:number;createdAt?:number;data:{status?:string}}):Promise<Next> {
+    const rows=await limit.repeats(threadId), row=rows?.find(x=>[...chain.values()].includes(x.original));
+    if (row) return {original:row.original,limit:row.limit,...(row.at && {at:row.at})};
+    const after=await sdk.threads.events.list({threadId,afterSeq:String(e.seq),order:"asc",limit:"100",types:["client/turn/requested"],signal}).catch(()=>undefined);
+    if (!rows || !after) return "later";
+    const again=after.flatMap(x=>x.type==="client/turn/requested" && x.data.retryOfRequestId && [...chain.keys(),...chain.values()].includes(x.data.retryOfRequestId) ? [x.data.retryOfRequestId] : [])[0];
+    if (again) return {original:again,limit:false};
+    // Something else has begun since: BB would refuse, and the message is given again by itself.
+    if (after.length) return {original:[...chain.values()].at(-1)!,limit:false};
+    if (Date.now()-(e.createdAt ?? 0)<RESUME_MS) return "later";
+    // The program went down again in the repeat itself: this work may be what brings it down.
+    if (e.data.status==="failed" && [...chain].some(([id,original])=>id!==original)) return undefined;
+    if (said.asked!==undefined) return Date.now()-said.asked<GONE_MS ? "later" : undefined;
+    said.asked=Date.now(); store.put(saidKey,said);
+    return await carryOnTurn(sdk.threads,threadId) ? "later" : undefined;
   }
   /**
    * The message was given while an earlier turn of the thread was still going (a new topic's opening words, a schedule), and
@@ -615,7 +605,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     if (r.updateId<=0 || r.click || job.followUp) return;
     // Hours may lie between them: forwarded words never become the person's own by standing next to them.
     const others=(m:GroupInput)=>!!m.forwarded && !m.typedComment, silent=(m:GroupInput)=>!!(m.ownerUnaddressed || m.leaderUnaddressed || m.quietAck);
-    const same=store.list<Job>(`group:in:${botId}:`).filter(({key:other,value:j})=>other!==key && j.state==="pending" && j.waited && !j.retryAfterPlugin && !j.followUp &&
+    const same=store.list<Job>(`group:in:${botId}:`).filter(({key:other,value:j})=>other!==key && j.state==="pending" && j.waited && !j.followUp &&
       !j.route.click && !j.route.voice && j.route.updateId>0 && j.route.senderId===r.senderId && j.route.chatId===r.chatId && j.route.topicId===r.topicId &&
       j.route.threadId===r.threadId && j.ownerId===job.ownerId && j.revision===job.revision && others(j.route)===others(r) &&
       !answered(j.route) && !store.channel?.deleted?.(j.route.chatId,j.route.messageId)).sort((a,b)=>a.value.route.updateId-b.value.route.updateId);
@@ -633,119 +623,30 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     // One of them asked the agent: the whole is a request, whatever was said by the way.
     if (![r,...same.map(m=>m.value.route)].every(silent)) {delete r.ownerUnaddressed; delete r.leaderUnaddressed; delete r.quietAck;}
-    const last=after.at(-1); if (last) job.replyTo??=last.value.route.messageId;
+    if (after.length) job.replyTo=Math.max(job.replyTo ?? 0,...after.flatMap(m=>asksOf(m.value)));
+    alsoFor(job,same.flatMap(m=>asksOf(m.value)));
     job.waited=true;
     store.atomic(()=>{store.put(key,job); for (const m of same) store.put(m.key,{...m.value,state:"ready",answer:NO_REPLY,mergedInto:r.updateId});});
   }
-  /** The turn that runs was asked for by this very person: the message joins it, and one final answers all. Others may have
-   *  joined it by a label; whose rights the turn has is counted elsewhere (sendParticipants, turnAskers). */
-  async function joinsOwn(r:GroupInput) {
-    const turn=(await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",types:["turn/started"],signal}))[0];
-    if (turn?.scope.kind!=="turn") return false;
-    const requests=routes.taskRequestIds(r.threadId,turn.scope.turnId);
-    return requests.length>0 && requests.every(id=>{
-      const to=routes.routeOf(r.threadId,id);
-      return to?.kind==="telegram" && to.chatId===r.chatId && to.topicId===r.topicId && to.updateId>0 && !routes.cancelled(to) &&
-        store.get<number>(turnAuthorKey(r.threadId,to.updateId))===r.senderId;
-    });
-  }
-  const starters=new Map<string,string|undefined>();
-  async function starterRequest(threadId:string,turn:string,through:number) {
-    const key=JSON.stringify([threadId,turn]);
-    if (starters.has(key)) return starters.get(key);
-    let first:string|undefined;
-    for await (const e of earlierEvents(threadId,through+1,["turn/input/accepted","turn/completed"])) {
-      if (e.scope.kind!=="turn") continue;
-      if (e.type==="turn/completed" && e.scope.turnId!==turn) break;
-      if (e.type==="turn/input/accepted" && e.scope.turnId===turn) first=e.data.clientRequestId;
-    }
-    starters.set(key,first);
-    return first;
-  }
   const destinationOf=(r:GroupInput)=>({kind:"telegram" as const,chatId:r.chatId,topicId:r.topicId,
     updateId:r.updateId,messageId:r.messageId,...(r.forwarded && !r.typedComment && {forwardedOnly:true as const})});
-  // Separate messages from one verified group author can share one final. This
-  // is a delivery decision only; it confers no permissions or delegated claims.
-  async function finalFor(r:GroupInput,turn:string,through:number) {
-    const dest=destinationOf(r);
-    const first=await starterRequest(r.threadId,turn,through);
-    const owners=routes.taskRequestIds(r.threadId,turn);
-    if (!first || first!==owners[0]) return;
-    const exact=routes.destination(r.threadId,turn);
-    if (exact) return routes.sameTask(exact,dest) ? "deliver" : undefined;
-    if (owners.length<2 || r.updateId<=0) return;
-    let latest=0, included=false;
-    for (const id of owners) {
-      const route=routes.routeOf(r.threadId,id);
-      if (route?.kind!=="telegram" || route.chatId!==r.chatId || route.topicId!==r.topicId ||
-          !route.messageId || route.updateId<=0 || routes.cancelled(route) ||
-          store.get<number>(turnAuthorKey(r.threadId,route.updateId))!==r.senderId) return;
-      latest=Math.max(latest,route.messageId);
-      if (routes.sameTask(route,dest)) included=true;
+  for (const {key,value} of store.list<TurnSaid>("group:said:")) if (Date.now()-value.at0>86400_000) store.del(key);
+  /** Answers apart, by the label of a message: they go at once, whichever turn they are written in. */
+  function promised(threadId:string,policy:Pick<GroupTopicPolicy,"chatId"|"topicId"|"revision">,e:{seq:number;turn?:string;text:string}) {
+    for (const ans of extractPromiseAnswers(e.text)) {
+      const entry=resolvePromiseLabel(store,threadId,ans.label,{chatId:policy.chatId,topicId:policy.topicId,botId,ownerId:owner,kind:"group"});
+      if (!entry || e.seq<=(entry.afterSeq ?? 0) || normalizePromiseWords(ans.body)===entry.lastDeliveredWords ||
+          ["",NO_REPLY].includes(stripTelegramMarkers(ans.body).trim()) ||
+          routes.cancelled({kind:"telegram",chatId:entry.chatId,topicId:entry.topicId,updateId:entry.updateId,messageId:entry.messageId})) continue;
+      markPromiseDelivered(store,threadId,ans.label,ans.body);
+      const updateId=nextSyntheticId(store);
+      store.put(`group:in:${botId}:${updateId}`,{
+        ownerId:owner,revision:policy.revision,state:"ready",turnId:e.turn,
+        answer:ans.body,replyTo:entry.messageId,
+        route:{kind:"group",chatId:entry.chatId,topicId:entry.topicId,senderId:owner,
+          threadId,messageId:entry.messageId,updateId,text:""},
+      } satisfies Job);
     }
-    if (included) return r.messageId===latest ? "deliver" : "covered";
-  }
-  for (const {key,value:w} of store.list<TurnWatch>(`group:turn-watch:${botId}:`)) {
-    if (signal.aborted) return;
-    if (Date.now()-w.at>6*3600_000) {store.del(key);continue;}
-    let events;
-    try {
-      events=await sdk.threads.events.list({threadId:w.threadId,afterSeq:String(w.afterSeq),order:"asc",limit:"100",signal,
-        types:["client/turn/requested","turn/input/accepted","item/completed","turn/completed"]});
-    } catch {continue;}
-    let done=false;
-    for (const e of events as any[]) {
-      const previous=w.afterSeq;
-      w.afterSeq=Math.max(w.afterSeq,e.seq);
-      if (e.type==="client/turn/requested") await requested(w.threadId,e.data,e.seq);
-      if (e.scope?.kind!=="turn" || e.scope.turnId!==w.turn) continue;
-      if (e.type==="turn/input/accepted") await acceptRequest(w.threadId,w.turn,e.data.clientRequestId,e.seq);
-      // The text outside answer blocks is the turn's own answer, also when it shares the message with a block.
-      const rest=e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId ?
-        splitBusyAnswers(e.data.item.text).rest : "";
-      if (rest) w.final=rest;
-      // 0.9.79: another answer with the same label in this turn («прочитаю и пришлю», then the result) goes too, as a
-      // reply to the same message; only a word-for-word repeat of the last one is dropped.
-      const again=w.label && e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId ?
-        busyAnswerText(e.data.item.text,w.label) : undefined;
-      if (again && sameWords(again)!==sameWords(w.labelled ?? "")) {
-        w.labelled=again;
-        if (w.label) markPromiseDelivered(store,w.threadId,w.label,again);
-        const updateId=nextSyntheticId(store);
-        store.put(`group:in:${botId}:${updateId}`,{ownerId:w.ownerId,revision:w.revision,state:"ready",turnId:w.turn,
-          answer:again,...(w.replyTo && {replyTo:w.replyTo}),route:{...w.route,updateId}} satisfies Job);
-      }
-      if (e.type==="turn/completed") {
-        const said=stripTelegramMarkers(w.final ?? "").replace(/<!--[\s\S]*?-->/g,"").trim();
-        const ownsFinal=await finalFor(w.route,w.turn,e.seq)==="deliver";
-        // Already sent into this place by command during the turn: no second copy.
-        const wrote=store.get<{chat:number;topic:number;sent?:{at:number}[]}>(sentInTurnKey(w.threadId));
-        const sentHere=!!wrote && wrote.chat===w.route.chatId && wrote.topic===(w.route.topicId ?? 0) &&
-          (wrote.sent ?? []).some(x=>x.at>=(w.labelAt ?? w.at) && (e.createdAt===undefined || x.at<=e.createdAt));
-        // Of several watches of this turn the one that has its final decides; none — the last of them.
-        if (ownsFinal || !store.list<TurnWatch>(`group:turn-watch:${botId}:${w.threadId}:${w.turn}`).some(o=>o.key!==key && o.value.turn===w.turn))
-          store.waiting?.completed(w.threadId,w.turn,ownsFinal && sentHere && e.data.status==="completed");
-        if (ownsFinal && !sentHere && e.data.status==="completed" && said && said!==NO_REPLY) {
-          if (await pluginJoined(w.threadId,w.turn,e.seq)) {
-            const retryKey=`group:in:${botId}:${w.route.updateId}`;
-            // Finish sending the labelled reply before reusing its job key.
-            if (store.get(retryKey)) {w.afterSeq=previous;break;}
-            store.atomic(()=>{store.put(retryKey,requestFinal(w));store.del(key);});
-          } else {
-            const updateId=nextSyntheticId(store);
-            store.put(`group:in:${botId}:${updateId}`,{ownerId:w.ownerId,revision:w.revision,state:"ready",turnId:w.turn,
-              answer:w.final,route:{...w.route,updateId}} satisfies Job);
-          }
-        }
-        done=true; break;
-      }
-    }
-    // A turn that never ends (cut off, the thread idle for long): stop watching.
-    if (!done && !events.length && Date.now()-w.at>30*60_000) {
-      const status=await sdk.threads.get({threadId:w.threadId,signal}).then((t:any)=>t.status).catch(()=>undefined);
-      if (status && status!=="active") done=true;
-    }
-    if (done) store.del(key); else store.put(key,w);
   }
   const pending=store.list<Job>(`group:in:${botId}:`);
   pending.sort((a,b)=>a.value.route.updateId-b.value.route.updateId);
@@ -771,25 +672,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const prevSeq=store.get<number>("group:last-seq:"+w.threadId) ?? 0;
       if (e.seq>prevSeq) store.put("group:last-seq:"+w.threadId,e.seq);
       if (e.type==="item/completed" && e.data.item?.type==="agentMessage" && !e.data.item.parentToolCallId) {
-        for (const ans of extractPromiseAnswers(String(e.data.item.text ?? ""))) {
-          // An answer to a message that joined a running turn is sent by that message's own task, still waiting for it.
-          if (store.list<Job>(`group:in:${botId}:`).some(({value:j})=>j.busyLabel===ans.label && j.state==="submitted")) continue;
-          const entry=resolvePromiseLabel(store,w.threadId,ans.label,{
-            chatId:policy.chatId,topicId:policy.topicId,botId,ownerId:owner,kind:"group",
-          });
-          if (entry && e.seq>(entry.afterSeq ?? 0) &&
-              !routes.cancelled({kind:"telegram",chatId:entry.chatId,topicId:entry.topicId,updateId:entry.updateId,messageId:entry.messageId}) &&
-              normalizePromiseWords(ans.body)!==entry.lastDeliveredWords) {
-            markPromiseDelivered(store,w.threadId,ans.label,ans.body);
-            const updateId=nextSyntheticId(store);
-            store.put(`group:in:${botId}:${updateId}`,{
-              ownerId:owner,revision:policy.revision,state:"ready",turnId:e.scope?.turnId,
-              answer:ans.body,replyTo:entry.messageId,
-              route:{kind:"group",chatId:entry.chatId,topicId:entry.topicId,senderId:owner,
-                threadId:w.threadId,messageId:entry.messageId,updateId,text:""},
-            } satisfies Job);
-          }
-        }
+        promised(w.threadId,policy,{seq:e.seq,turn:e.scope?.turnId,text:String(e.data.item.text ?? "")});
       }
       if (e.type==="turn/completed") completed=true;
     }
@@ -970,7 +853,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     const updateProgress=async()=>{
       // A message nobody addressed to the agent shows nothing while it works: its answer (if any) is the only sign.
       if ((!job.voiceFeedback && (!visibleProgress || policy.ownerSharedProject || r.ownerUnaddressed ||
-          r.leaderUnaddressed || r.quietAck)) || r.updateId<=0 || job.progressId===null) return;
+          r.leaderUnaddressed || r.quietAck)) || r.updateId<=0 || job.progressId===null || job.joined) return;
       const text=progressText({agentLine:job.agentLine,step:job.step,guest:job.guest,
         startedAt:job.startedAt ?? Date.now(),...(job.voiceFeedback && {quietMs:0})});
       if (!text || text===job.progressText || Date.now()-(job.progressAt ?? 0)<5000) return;
@@ -991,25 +874,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         } finally { end(); }
       } catch { /* A status failure must not stop the actual reply. */ }
     };
-    const finalUnavailable="Не удалось получить итог по вашему сообщению.";
-    if (job.retryAfterPlugin && job.state==="pending") {
-      const thread=await sdk.threads.get({threadId:r.threadId,signal});
-      const provider=thread.providerId;
-      const role=senderRole(store,botId,owner,r.chatId,r.senderId,provider);
-      if (thread.deletedAt) throw Error("thread_not_found");
-      if (executor || role==="none" || !belongsToGroup(thread)) {finish("revoked");continue;}
-      if (!await live(thread)) continue;
-      const latest=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",signal});
-      {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
-      const {token,label}=routes.labelledIngress(r.threadId,dest);
-      job.token=token; job.busyLabel=label; job.cursor=latest[0]?.seq ?? 0;
-      job.state="submitted"; job.submittedAt=Date.now();
-      // Persist before send: even an uncertain SDK receipt must never trigger another request.
-      store.put(key,job);
-      await sdk.threads.send({threadId:r.threadId,mode:"queue-if-active",
-        permissionMode:permissionModeFor(role,provider,store.get<PermissionMode>(accessModeKey)),
-        input:[{type:"text",mentions:[],text:`Итог по сообщению №${r.messageId} не доставлен человеку. Дай готовый итог одним сообщением: начни отдельной строкой [telegram-answer:${label}] и закончи строкой [/telegram-answer]. Работу не повторяй.`},routeMarker(token)]});
-    }
     if (job.state==="pending" && r.voice) {
       // С50: a long transcription in one chat never holds the others — it runs in the background and is taken
       // on a later pass.
@@ -1075,6 +939,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         // Topic window: the merged messages are in this turn — the next turn does not bring them again as new.
         if (r.windowUpTo!==undefined) r.windowUpTo=Math.max(r.windowUpTo,mr.messageId);
         store.put(m.key,{...m.job,state:"ready",answer:NO_REPLY,mergedInto:r.updateId});
+        job.replyTo=Math.max(job.replyTo ?? 0,mr.messageId); alsoFor(job,asksOf(m.job));   // one answer for all of them, under the latest
       }
       if (chain.members.length || r.collectUntil!==undefined) {delete r.collectUntil; delete r.arrivedAt; store.put(key,job);}
     }
@@ -1229,8 +1094,16 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             byPeople:!!store.channel && dataByPeople(store,botId,r.chatId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
-      const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если реплика обращена не к тебе (он говорит с другими людьми), ничего не делай и ответь ровно "+NO_REPLY+"." : "";
-      const leader=r.leaderUnaddressed ? "Сообщение в теме без отметки; ты ведёшь эту тему. Если оно обращено не к тебе или ответ не нужен, ничего не делай и ответь ровно "+NO_REPLY+"." : "";
+      // С105: a message that comes while the thread works joins the turn when that opens nothing more to anybody, else has its own.
+      // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
+      const active=(thread as {status?:string}).status==="active", planned=active && addressedRunActive(store,r.threadId);
+      const submission=destinationOf(r);
+      const entry=active && !planned && r.updateId>0 ? await entryOf(askers,routes,r.threadId,{chatId:r.chatId,topicId:r.topicId,senderId:r.senderId,forwarded:!!submission.forwardedOnly}) : undefined;
+      if (entry?.to==="later" && Date.now()-(job.entryAt??=Date.now())<ENTRY_WAIT_MS) {store.put(key,job); continue;}
+      const joins=entry?.to==="join" ? entry.turn : undefined;
+      const leave=joins ? "не учитывай его" : "ничего не делай и ответь ровно "+NO_REPLY;
+      const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если сообщение обращено не к тебе (он говорит с другими людьми), "+leave+"." : "";
+      const leader=r.leaderUnaddressed ? "Сообщение в теме без отметки; ты ведёшь эту тему. Если оно обращено не к тебе или ответ не нужен, "+leave+"." : "";
       // Agents in chats (items 5 and 7): who leads the topic, which colleagues are here, a colleague called once.
       const topic=topicNote(store,policy,agentBots(store),id=>store.get<string>(`chat:agent-name:${id}`),
         agentBots(store).includes(r.senderId));
@@ -1246,7 +1119,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       // otherwise one line (0.9.59).
       const rulesVersionKey="group:rules-version:"+r.threadId;
       const inForce=policy.projectId && turnRules ? await turnRules(policy.projectId).catch(()=>null) : null;
-      const placeRule="Итог хода в этом разговоре уходит человеку, чьё сообщение начало ход; ответ другому треду отправляй командой bb thread tell, не итогом.";
+      const placeRule=RESULT_RULE+" Ответ другому треду отправляй командой bb thread tell, не итогом.";
       const rulesVersion=JSON.stringify([inForce?.version,placeRule]);
       const changedRules=store.get<string>(rulesVersionKey)!==rulesVersion;
       const rulesInForce=changedRules ? [inForce && `Правила обновлены (версия ${inForce.version}). Прежние формулировки правил в этом разговоре отменены — следуй этим:\n\n${inForce.text}`,placeRule].filter(Boolean).join("\n") :
@@ -1254,10 +1127,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const permissionMode=permissionModeFor(role,provider,store.get<PermissionMode>(accessModeKey));
       const latest=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",signal});
       {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
-      // A message that arrives while the thread works goes into the running turn and gets its own answer
-      // there, as in the owner's chat. If that turn ends without it, the message is sent again in turn order.
-      // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
-      const planned=(thread as {status?:string}).status==="active" && addressedRunActive(store,r.threadId);
       // Deleted by its author while this was being prepared: the question is dropped, a line of it goes out of the question.
       if (store.channel?.deleted) {
         if (r.messageId>0 && !r.click && store.channel.deleted(r.chatId,r.messageId)) {finish("revoked"); continue;}
@@ -1265,50 +1134,30 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (left!==r) {store.put(key,{...job,route:left}); continue;}
       }
       if (planned && r.messageId>0 && !r.ownerUnaddressed && !r.leaderUnaddressed && !r.quietAck) holdForSchedule(store,{thread:r.threadId,chat:r.chatId,topic:r.topicId,message:r.messageId});
-      const busy=(thread as {status?:string}).status==="active" && !job.busyOnce && !planned;
-      const submission=destinationOf(r);
-      const sameTask=busy && !!job.waited && r.updateId>0 && !r.click && await joinsOwn(r);
-      const metadata=busy && !sameTask ? routes.busyIngress(r.threadId,submission,undefined,senderName) : [routes.ingress(r.threadId,submission)];
-      if (sameTask) routes.markFollowUp(metadata[0]);
-      job.token=/route:([^\]]+)/.exec(metadata[0]?.text ?? "")?.[1];
-      if (busy && !sameTask) job.busyLabel=/\[telegram-answer:([a-f0-9-]+)\]/.exec(metadata[1]?.text ?? "")?.[1];
-      else delete job.busyLabel;
-      // A message joining a running turn lowers that turn's rights to its author's before the agent sees it (review 0.9.77).
-      if (busy && (r.senderId!==owner || submission.forwardedOnly)) {
-        const running=(await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",types:["turn/started"],signal}))[0];
-        // The least trusted of those who joined stays: the owner, then people with access, then anyone else.
-        const trust=(id:number)=>id===owner ? 2 : hasAccess(store,botId,owner,id) ? 1 : 0;
-        const key=running?.scope.kind==="turn" ? turnMixedKey(r.threadId,running.scope.turnId) : undefined;
-        if (running?.scope.kind==="turn") {
-          if (submission.forwardedOnly) routes.markForwardedTurn(r.threadId,running.scope.turnId);
-          const participants=turnParticipantsKey(r.threadId,running.scope.turnId);
-          const ids=store.get<number[]>(participants) ?? [];
-          if (!ids.includes(r.senderId)) store.put(participants,[...ids,r.senderId]);
-        }
-        const before=key ? store.get<number>(key) : undefined;
-        if (key && (before===undefined || trust(r.senderId)<trust(before))) store.put(key,r.senderId);
-      }
+      const marker=routes.ingress(r.threadId,submission), aside=!!(r.ownerUnaddressed || r.leaderUnaddressed || r.quietAck && r.chatId<0);
+      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const})});
+      job.token=/route:([^\]]+)/.exec(marker.text)?.[1];
+      if (joins) {job.joined=true; noteJoined(askers,routes,r.threadId,joins,r.senderId,!!submission.forwardedOnly);} else delete job.joined;
+      delete job.entryAt;
       job.cursor=latest[0]?.seq ?? 0;
       if (job.cursor>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,job.cursor);
-      if (r.updateId>0 && r.messageId>0) {
-        recordPromiseLabel(store,{
-          label:job.busyLabel,threadId:r.threadId,chatId:r.chatId,topicId:r.topicId,
-          messageId:r.messageId,updateId:r.updateId,botId,ownerId:owner,revision:job.revision,
-          senderName,excerpt:String(r.ownText ?? r.text ?? ""),afterSeq:job.cursor,kind:"group",
-        });
-      }
+      const label=r.updateId>0 && r.messageId>0 ? labelFor(store,{
+        threadId:r.threadId,chatId:r.chatId,topicId:r.topicId,
+        messageId:r.messageId,updateId:r.updateId,botId,ownerId:owner,revision:job.revision,
+        senderName,excerpt:String(r.ownText ?? r.text ?? ""),afterSeq:job.cursor,kind:"group",
+      }) : undefined;
       delete r.examples;
       job.state="submitted"; job.submittedAt=Date.now();
       store.put(key,job);
       // The mode persists for later messages of the thread, so every group message sets it.
-      await sdk.threads.send({threadId:r.threadId,mode:busy ? "steer-if-active" : "queue-if-active",permissionMode,
-        input:[{type:"text",text:r.text,mentions:[]},...localInputs,...metadata,{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
+      await sdk.threads.send({threadId:r.threadId,mode:joins ? "steer-if-active" : "queue-if-active",permissionMode,
+        input:[{type:"text",text:r.text,mentions:[]},...localInputs,marker,{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
           ...(rulesInForce ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInForce,mentions:[]}] : []),
           ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : []),
-          ...(job.unanswered && !job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:UNANSWERED_NOTE,mentions:[]}] : []),
+          ...(joins && label ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:joinNote({messageId:r.messageId,name:senderName,label})}] : []),
           ...(job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:RESEND_LOST_NOTE,mentions:[]}] : []),
           ...(job.resume || job.waited ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],
-            text:[job.resume ? RESUME_NOTE : WAITED_NOTE,...(sameTask ? [SAME_PERSON_NOTE] : [])].join("\n")}] : [])]});
+            text:job.resume ? RESUME_NOTE : WAITED_NOTE}] : [])]});
       if (job.voiceFeedback) await updateProgress();
       if (changedRules) store.put(rulesVersionKey,rulesVersion);
       markHanded(store,r.threadId,r.windowUpTo);
@@ -1316,6 +1165,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     if (job.state==="submitted") {
       const events=await sdk.threads.events.list({threadId:r.threadId,afterSeq:String(job.cursor??0),limit:"100",signal,
         types:["client/turn/requested","turn/input/accepted","item/started","item/completed","turn/completed"]});
+      const seen=(seq:number)=>{if (seq>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,seq);};
       for (const e of events) {
         if (e.type==="client/turn/requested") {
           await requested(r.threadId,e.data,e.seq);
@@ -1333,144 +1183,88 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               delete job.broken; job.queuedAt=e.createdAt ?? Date.now(); job.startedAt=Date.now();
             }
             if (job.turnSeen?.turn!==turn) job.turnSeen={turn,at:e.createdAt ?? 0};
-            if (job.turnId===turn && job.answer!==undefined && !job.interim) job.joined=true;
           }
-          const chain=e.type==="turn/completed" ? new Map(routes.requestIds(r.threadId,turn).map(id=>[id,routes.repeatOf(r.threadId,id) ?? id])) : undefined;
-          const here=(request=job.token && routes.requestOf(job.token))=>!!chain && (!!request && chain.has(request) || !!job.carried && [...chain.values()].includes(job.carried));
-          if (e.type==="turn/completed" && e.data.status==="failed" && here()) {
-            const next=await limit.after(r.threadId,chain!,e.createdAt ?? Date.now());
-            if (signal.aborted) return;
-            if (next==="later") {store.put(key,job); continue jobs;}   // BB decides about a repeat in a moment: read again
-            if (next) {
-              await keepBroken(key,job,turn,e,next);
-              job.cursor=e.seq; if (e.seq>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,e.seq);
-              continue;
-            }
+          const chain=new Map(routes.requestIds(r.threadId,turn).map(id=>[id,routes.repeatOf(r.threadId,id) ?? id]));
+          const here=(request=job.token && routes.requestOf(job.token))=>!!request && chain.has(request) || !!job.carried && [...chain.values()].includes(job.carried);
+          if (!here()) {job.cursor=e.seq; seen(e.seq); continue;}
+          job.turnId=turn; job.started=true;
+          // Read once for the turn, whichever of its messages comes first.
+          const saidKey=turnSaidKey(r.threadId,turn), said=store.get<TurnSaid>(saidKey) ?? {upTo:0,at0:Date.now()};
+          const text=e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId ? e.data.item.text : undefined;
+          if (e.type==="item/started" && isWork(e.data.item)) job.step=stepLabel(e.data.item as never);
+          const {rest}=splitBusyAnswers(text ?? ""), words=stripTelegramMarkers(rest).trim();
+          if (words) job.agentLine??=firstLine(words) || undefined;
+          if (e.seq>said.upTo) {
+            if (e.type==="turn/input/accepted") said.since??=e.createdAt;
+            if (text!==undefined) promised(r.threadId,policy,{seq:e.seq,turn,text});
+            follow(said,e as never,words ? rest : undefined);
+            said.upTo=e.seq; store.put(saidKey,said);
           }
-          if (e.type==="turn/completed" && e.data.status==="completed" && here()) limit.worked(r.threadId);
-          const label=job.busyLabel;
-          if (job.retryAfterPlugin) {
-            if (label && routes.sameTask(routes.busyAnswer(r.threadId,turn,label),dest)) {
-              const item=e.type==="item/completed" ? e.data.item : undefined;
-              const body=item?.type==="agentMessage" && !item.parentToolCallId ? busyAnswerText(item.text,label) : undefined;
-              const result=body && stripTelegramMarkers(body).trim();
-              if (result && result!==NO_REPLY) {
-                job.answer=body; job.turnId=turn; job.state="ready";
-              } else if (e.type==="turn/completed") {
-                job.answer=finalUnavailable; job.stage="failed"; job.state="ready";
+          if (e.type==="turn/completed") {
+            // A message that joined earlier may not have read this far yet: the turn is closed in the order they came.
+            if (store.list<Job>(`group:in:${botId}:`).some(({key:other,value:j})=>other!==key && j.state==="submitted" && j.route.threadId===r.threadId && j.turnId===turn &&
+                j.route.updateId<r.updateId && (j.cursor ?? 0)<e.seq && !job.broken)) {store.put(key,job); continue jobs;}
+            const how=await endOf(args=>sdk.threads.events.list({...args,signal}),r.threadId,e);
+            if (how==="failed" || how==="cut") {
+              const next=how==="failed" ? await limit.after(r.threadId,chain,e.createdAt ?? Date.now()) : await resumed(said,saidKey,r.threadId,chain,e);
+              if (signal.aborted) return;
+              if (next==="later") {store.put(key,job); continue jobs;}   // BB decides about a repeat in a moment: read again
+              if (next) {
+                await keepBroken(key,job,turn,e,next);
+                job.cursor=e.seq; seen(e.seq);
+                continue;
               }
             }
-            job.cursor=e.seq; if (e.seq>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,e.seq);
-            if (job.state==="ready") break;
-            continue;
-          }
-          const exact=routes.destination(r.threadId,turn);
-          let ownsFinal=routes.sameTask(exact,dest);
-          if (r.updateId>0 && (label || !exact) && (e.type==="turn/completed" || e.type==="item/completed")) {
-            const disposition=await finalFor(r,turn,e.seq);
-            ownsFinal=disposition==="deliver";
-            if (disposition==="covered" && e.type==="turn/completed") {
-              job.turnId=turn; job.answer=NO_REPLY; job.state="ready";
+            if (how==="done") limit.worked(r.threadId);
+            const final=how==="done" ? finalOf(said) : undefined, since=said.since ?? job.submittedAt;
+            if (said.holder===undefined) {
+              const live=(update:number)=>{const j=store.get<Job>(`group:in:${botId}:${update}`); return update===r.updateId || j?.state==="submitted";};
+              const to=answerTo(store,routes,r.threadId,turn,{before:final?.seq,since,skip:route=>!live(route.updateId)}) ?? routes.destination(r.threadId,turn);
+              said.holder=to?.kind==="telegram" && live(to.updateId) ? to.updateId : 0; store.put(saidKey,said);
+              if (!said.holder) logLine(`group turn ${turn} of ${r.threadId} is over: no message is left to answer`);
             }
-          }
-          if (label && routes.busyAnswer(r.threadId,turn,label)) {
-            // This message joined a running turn: its answer is the enclosed one.
-            const enclosed=e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId ?
-              busyAnswerText(e.data.item.text,label) : undefined;
-            // The same message may carry the turn's own answer outside the block: the watch keeps it as the final.
-            const outside=enclosed && e.type==="item/completed" && e.data.item.type==="agentMessage" ? splitBusyAnswers(e.data.item.text).rest : "";
-            if (enclosed) {
-              markPromiseDelivered(store,r.threadId,label,enclosed);
-              job.turnId=turn; job.answer=enclosed; job.state="ready";
-              // The turn goes on after this answer: if a subthread's completion joins it, its final is that result.
-              // The watch follows the rest of the turn: further answers with this label always; the unlabelled final
-              // only when the turn is this message's (checked again when the turn ends).
-              // Every message has a watch of its own: the answer to the next one does not end the waiting for this one's result.
-              store.put(`group:turn-watch:${botId}:${r.threadId}:${turn}:${label}`,{threadId:r.threadId,turn,afterSeq:e.seq,
-                route:r,ownerId:job.ownerId,revision:job.revision,at:Date.now(),labelAt:e.createdAt,taskId:job.taskId,replyTo:job.replyTo,
-                label,labelled:enclosed,...(stripTelegramMarkers(outside).trim() && {final:outside})} satisfies TurnWatch);
+            // Something the bridge does not know joined: the turn has no address any more, and each of its people is told.
+            if (final && !routes.destination(r.threadId,turn) && routes.lostTask(r.threadId,turn)) {
+              if (answeredBeyond(r,job.progressId)) job.answer=NO_REPLY;
+              else {job.answer="Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."; job.stage="failed";}
             }
-            else if (e.type==="turn/completed" && !ownsFinal) {
-              // The turn ended without that answer: send the message again, in turn order — unless the bot has already
-              // replied to it (С105): then it is answered and not given twice.
-              // The bot's own «⏳» line under the message is not an answer to it. A turn stopped by a person is not taken up again.
-              if (answeredBeyond(r,job.progressId) ||
-                  e.data.status==="interrupted" && await stoppedByPerson(args=>sdk.threads.events.list({...args,signal}),r.threadId,e.seq)) {job.turnId=turn; job.answer=NO_REPLY; job.state="ready";}
-              else {
-                dropProgress(job); job.busyOnce=true; delete job.busyLabel; job.state="pending";
-                // Only the last answer of a turn asked for from this very place comes here: another thread's or an event's stays
-                // unseen. Who began the turn is read from BB: the bridge may know only what joined it.
-                const first=e.data.status==="completed" ? await starterRequest(r.threadId,turn,e.seq) : undefined, from=first ? routes.routeOf(r.threadId,first) : undefined;
-                const told=from?.kind==="telegram" && !routes.cancelled(from) && from.chatId===r.chatId && (from.topicId ?? 0)===(r.topicId ?? 0);
-                if (told) job.unanswered=true; else job.resendLost=true;
+            // The turn's one final is under another message, and it answers for this one too.
+            else if (said.holder!==r.updateId) {
+              job.answer=NO_REPLY;
+              // It broke down: each of its people is told, once, under the latest of what they still wait for.
+              if ((how==="failed" || how==="cut") && !promisedWords(store,r.threadId,r,since)) {
+                const from=(update:number)=>store.get<Job>(`group:in:${botId}:${update}`)?.route.senderId;
+                const open=answersFor(store,routes,r.threadId,turn,{since}).map(route=>route.updateId);
+                if (open.includes(r.updateId) && !open.some(update=>update>r.updateId && from(update)===r.senderId)) {
+                  job.answer=await failedTurnLine({store,sdk,bot:botId,owner,transport,signal},r.threadId,turn); job.stage="failed";
+                }
               }
             }
-          }
-          if (job.state==="submitted" && ownsFinal) {
-            job.started=true;
-            if (e.type==="item/started" && GROUP_TOOL_ITEMS.has(e.data.item.type)) {
-              job.step=stepLabel(e.data.item as never);
-              // 0.9.77: work went on after the agent's message — if it writes again, that message was interim.
-              if (job.turnId===turn && job.answer!==undefined) job.interim=true;
-            }
-            if (e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
-              const text=e.data.item.text;
-              const {answers,rest}=splitBusyAnswers(text);
-              if (!job.agentLine && (r.updateId<=0 || answers.length>0 || !await pluginJoined(r.threadId,turn,e.seq)))
-                job.agentLine=firstLine(stripTelegramMarkers(text).replace(/\[\/?telegram-answer(?::[a-f0-9-]+)?\]/g,"").trim()) || undefined;
-              // Answers to other messages that joined this turn are not this message's answer; the text outside their
-              // blocks is, wherever the blocks stand (a block and the answer often come as one message). A message of
-              // blocks only leaves the answer as it was.
-              const own=label ? busyAnswerText(text,label) : undefined;
-              const mine=own ?? (rest===text ? text : stripTelegramMarkers(rest).trim() ? rest : undefined);
-              if (job.interim) {delete job.answer; delete job.interim; delete job.joined;}
-              const silent=(answer:string|undefined)=>[NO_REPLY,""].includes(stripTelegramMarkers(answer ?? "").trim());
-              if (mine && !(job.joined && silent(mine) && !silent(job.answer))) {job.turnId=turn; job.answer=mine; job.answerSeq=e.seq; delete job.joined;}
-            }
-            if (e.type==="turn/completed") {
+            else {
               const wrote=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(r.threadId));
-              const here=!!wrote && wrote.chat===r.chatId && wrote.topic===(r.topicId ?? 0);
-              const final=job.turnId===turn ? sameWords(stripTelegramMarkers(job.answer ?? "").replace(/\[\/?telegram-answer(?::[a-f0-9-]+)?\]/g,"")) : "";
+              const inPlace=!!wrote && wrote.chat===r.chatId && wrote.topic===(r.topicId ?? 0), spoken=final && sameWords(stripTelegramMarkers(final.text));
               // The final answer repeats what the agent already sent here in this turn: no second copy. An interim
-              // message («взял, будет готово через 10 минут») never hides the real result («Готово.»): a part only
-              // counts as a repeat for a long answer, and only texts sent during this task count.
+              // message («взял, будет готово через 10 минут») never hides the real result («Готово.»).
               // Only an exact repeat (words, without spacing and formatting) of what the agent sent here during this
               // very turn is skipped; a lost answer is worse than a double one, so any doubt publishes.
-              const since=Math.max(job.submittedAt ?? 0,job.turnSeen?.turn===turn ? job.turnSeen.at : 0);
-              const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=since);
+              const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=(since ?? 0));
               // A deferred task the bridge started itself (no person waiting): any send here in it is the answer.
               // The owner's answer to a group's question is a person's turn: only an exact repeat is skipped.
-              const repeated=(here && (job.followUp ? sentNow.length>0 : !!final && sentNow.some(x=>x.t===final))) ||
-                (!!final && !localArtifacts(job.answer ?? "",{relative:true}).length && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},job.submittedAt).includes(final) ||
-                  sameWords(promisedWords(store,r.threadId,r,job.submittedAt) ?? "")===final));
-              if (e.data.status!=="completed") {job.answer=await failedTurnLine({store,sdk,bot:botId,owner,transport,signal},r.threadId,turn); job.stage="failed";}
-              else if (repeated) job.answer=NO_REPLY;
-              // С79: no service line; the reaction stays. Silence only when the agent gave this message nothing: its
-              // text outside other messages' answer blocks is taken above, so a mixed message never ends here.
-              else if (job.turnId!==turn || !job.answer?.trim()) job.answer=NO_REPLY;
-              // An answer written before the notice came is this message's own: it goes as it is.
-              else if (r.updateId>0 && job.answer.trim()!==NO_REPLY && await pluginJoined(r.threadId,turn,job.answerSeq ?? e.seq)) {
-                store.put(key,{...requestFinal(job),progressId:job.progressId});
-                continue jobs;
-              }
-              store.waiting?.completed(r.threadId,turn,e.data.status==="completed" && here && job.answer===NO_REPLY);
-              job.state="ready";
+              const repeated=(inPlace && (job.followUp ? sentNow.length>0 : !!spoken && sentNow.some(x=>x.t===spoken))) ||
+                (!!spoken && !localArtifacts(final!.text,{relative:true}).length && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},since).includes(spoken) ||
+                  sameWords(promisedWords(store,r.threadId,r,since) ?? "")===spoken));
+              alsoFor(job,answersFor(store,routes,r.threadId,turn,{before:final?.seq,since}).flatMap(route=>route.messageId ?? []));
+              if (how==="stopped") job.answer="Остановлено.";
+              else if (how!=="done") {job.answer=await failedTurnLine({store,sdk,bot:botId,owner,transport,signal},r.threadId,turn); job.stage="failed";}
+              // С79: no service line; the reaction stays.
+              else if (repeated || !final?.text.trim()) job.answer=NO_REPLY;
+              else job.answer=final.text;
+              store.waiting?.completed(r.threadId,turn,how==="done" && inPlace && job.answer===NO_REPLY);
             }
-          }
-          // Its own turn ended, but another message that joined the turn took the final: this one is closed below once
-          // the thread has been quiet a while (19.12: such a message stayed «in work» for three weeks).
-          else if (job.state==="submitted" && !label && e.type==="turn/completed" && job.turnId===turn)
-            job.turnEndedAt=e.createdAt ?? Date.now();
-          // It had joined the turn that failed, and the repeat ended with the final of another message. The same person's
-          // final answered both; anybody else's message is given again.
-          if (job.state==="submitted" && !label && !ownsFinal && job.carried && !job.broken && e.type==="turn/completed" && e.data.status==="completed" && here()) {
-            const to=routes.routeOf(r.threadId,job.carried);
-            if (answered(r) || to?.kind==="telegram" && store.get<number>(turnAuthorKey(r.threadId,to.updateId))===r.senderId) {
-              job.turnId=turn; job.answer=NO_REPLY; job.state="ready";
-            } else again(job);
+            job.state="ready";
           }
         }
-        job.cursor=e.seq; if (e.seq>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,e.seq);
+        job.cursor=e.seq; seen(e.seq);
         if (job.state!=="submitted") break;
       }
       if (job.state==="submitted" && events.length<100 && await takeBack(job)) {store.put(key,job); continue;}
@@ -1480,18 +1274,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (job.state==="submitted") continue;
       }
       // A message the thread never took up (no turn, the thread idle) is given once more, then closed honestly.
-      if (job.retryAfterPlugin && job.state==="submitted" && events.length<100 && Date.now()-(job.submittedAt ?? 0)>LOST_SUBMIT_MS) {
-        // Still in BB's queue behind a schedule's run: not lost, it will be answered.
-        const queue=job.token ? await sdk.threads.queuedMessages?.list({threadId:r.threadId}).catch(()=>null) : undefined;
-        if (queue===null) continue;
-        if (queue?.some(row=>JSON.stringify(row).includes(job.token!))) {job.submittedAt=Date.now(); store.put(key,job); continue;}
-        job.answer=finalUnavailable; job.stage="failed"; job.state="ready";
-      }
-      // A message never taken up, or whose turn ended with no answer of its own (its final went to another message of
-      // the same turn), is closed once the thread has been quiet a while: never left «in work» for good.
-      const quietSince=Math.max(job.submittedAt ?? 0,job.turnEndedAt ?? 0,job.queuedAt ?? 0);
-      if (!job.retryAfterPlugin && job.state==="submitted" && events.length<100 && (!job.turnId || !job.busyLabel) &&
-          Date.now()-quietSince>LOST_SUBMIT_MS) {
+      const quietSince=Math.max(job.submittedAt ?? 0,job.queuedAt ?? 0);
+      if (job.state==="submitted" && events.length<100 && Date.now()-quietSince>LOST_SUBMIT_MS) {
         const t=await sdk.threads.get({threadId:r.threadId,signal}).catch(()=>undefined);
         // On the employee's pause the thread is quiet by design: nothing is lost, nothing is closed.
         const queue=job.token && !job.turnId ? await sdk.threads.queuedMessages?.list({threadId:r.threadId}).catch(()=>null) : undefined;
@@ -1518,8 +1302,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           // The bot's own «⏳» line under the message is not an answer to it.
           if (job.turnId ? answeredBeyond(r,job.progressId) : answered(r)) {job.answer=NO_REPLY; job.state="ready";}
           else if (!job.resubmitted) {
-            job.resubmitted=true; job.busyOnce=true; job.resendLost=true; delete job.busyLabel; delete job.submittedAt;
-            delete job.turnId; delete job.turnEndedAt; delete job.answer; delete job.interim; delete job.started; job.state="pending";
+            job.resubmitted=true; job.resendLost=true; delete job.joined; delete job.submittedAt;
+            delete job.turnId; delete job.answer; delete job.started; job.state="pending";
           }
           else {job.answer="Это сообщение у меня потерялось и осталось без ответа — повторите его, пожалуйста."; job.stage="failed"; job.state="ready";}
         }
@@ -1527,7 +1311,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       store.put(key,job);
       // On the employee's pause a message waiting for its end shows only the «seen» sign; the live line comes when
       // its turn really starts.
-      if (job.state==="submitted" && !job.retryAfterPlugin && (job.started || !await isPaused())) await updateProgress();
+      if (job.state==="submitted" && (job.started || !await isPaused())) await updateProgress();
     }
     // С45: the bridge's service reaction over the chosen one: a question, a refusal or a failure.
     if (job.state==="ready" && job.stage && !job.stageShown && r.updateId>0) {
@@ -1536,7 +1320,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     // NO_REPLY means "say nothing" in any group turn, not only in a scheduled check: the reaction stays as the sign.
     if (job.state==="ready" && stripTelegramMarkers(job.answer ?? "").trim()===NO_REPLY) {
-      if (job.unanswered) logLine(`group message ${r.messageId}, put to the agent again: ${answeredBeyond(r,job.progressId) ? "answered" : "the agent holds it answered already"}`);
       finish("done");continue;
     }
     let sendingFiles=true;   // the answer's files go first; a refusal there may be about media only
@@ -1757,8 +1540,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       // Refused for good: it certainly did not arrive, and the same words would be refused again.
       if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous || error instanceof PartlySent) && !["telegram_rights","telegram_403"].includes(error.code) && store.get(key)) {
-        // The question was deleted by its author meanwhile: nobody waits for the answer.
+        // The question was deleted by its author meanwhile: nobody waits for the answer, unless it is for other messages too.
         const gone=replyGone(error);
+        if (gone) {
+          (job.deleted ??= []).push(job.replyTo ?? r.messageId);
+          const left=asksOf(job).filter(id=>!job.deleted!.includes(id));
+          if (left.length) {job.replyTo=Math.max(...left); store.put(key,job); continue;}
+        }
         if (!gone && !onWay) store.put(`group:unsure:${botId}:${r.updateId}`,{chatId:r.chatId,...(r.senderName && {senderName:r.senderName}),at:Date.now(),
           refused:error.code} satisfies Unsure);
         if (!gone && onWay) {

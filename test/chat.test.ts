@@ -14,6 +14,8 @@ import { join } from "node:path";
 import { ChatBridge, inputSchema, setFollowupStartWait, splitText, type ChatInput } from "../chat";
 import { TelegramFailure, type Store } from "../model";
 const OWNER_ID = 700000001;
+/** Everything the agent is given with a message, the hidden words too. */
+const words = (send: any) => send.input.map((block: any) => block.text ?? "").join("\n");
 function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Promise<{path: string; name: string; bytes: number; sha256: string}>, transcribe?: () => Promise<string>, collectMs = 0, captureOwnerGroupPost?: (threadId:string, owner:number)=>boolean) {
   const data = new Map<string, any>();
   const calls: any[] = [];
@@ -25,6 +27,7 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
   let malformedAlbum = false;
   let lostReceiptMethod: string | undefined;
   let events: any[] = [];
+  let begun: any[] = [];
   let interactions: any[] = [];
   let noticeSources: string[] = [];
   let ownerNow = OWNER_ID;
@@ -104,7 +107,9 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
       output: async () => ({ output: "Ответ из BB" }),
       events: {
         list: async (a: any) =>
-          a.order === "desc"
+          begun.length && a.types?.length <= 2
+            ? begun.filter((e) => e.seq > Number(a.afterSeq ?? 0) && e.seq < Number(a.beforeSeq ?? Infinity) && a.types.includes(e.type)).sort((x, y) => a.order === "desc" ? y.seq - x.seq : x.seq - y.seq)
+            : a.order === "desc"
             ? [{ seq: 99 }]
             : events.filter((e) => e.seq > Number(a.afterSeq)),
       },
@@ -174,6 +179,11 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
       callback: "bb:" + action[0].slice("chat:button:".length),
     });
   };
+  const begin = (turnId: string, input: unknown[], data: object = {originPluginId: "telegram-projects", initiator: "user"}, ended = false) => {
+    const scope = {kind: "turn", turnId}, createdAt = Date.now(), requestId = "fixture-" + turnId;
+    begun = [{type: "client/turn/requested", scope: {kind: "thread"}, data: {requestId, ...data, input}}, {type: "turn/started", scope, data: {}},
+      {type: "turn/input/accepted", scope, data: {clientRequestId: requestId}}, ...(ended ? [{type: "turn/completed", scope, data: {status: "completed"}}] : [])].map((e, i) => ({...e, seq: i + 1, createdAt}));
+  };
   return {
     data,
     abort: () => controller.abort(),
@@ -196,16 +206,21 @@ function fixture(receiveAttachment?: (input: ChatInput, threadId: string) => Pro
       deliveryFailure = error;
       failedAttempts = attempts;
     },
-    acceptTelegramTurn: (turnId: string, threadId = "thr_one") => {
+    /** The thread works on a turn that this request began. */
+    running: (...turn: Parameters<typeof begin>) => { begin(...turn); thread.status = "active"; },
+    acceptTelegramTurn: (turnId: string, threadId = "thr_one", at: {topicId?: number; messageId?: number; updateId?: number} = {}) => {
       const routes = new ReplyRoutes(store);
-      const marker = routes.ingress(threadId, {kind:"telegram",chatId:OWNER_ID,topicId:100,updateId:1});
+      const marker = routes.ingress(threadId, {kind:"telegram",chatId:OWNER_ID,topicId:100,updateId:1,...at});
       routes.requested(threadId, {requestId:"fixture-"+turnId,originPluginId:"telegram-projects",input:[marker]});
       routes.accept(threadId,turnId,"fixture-"+turnId);
+      begin(turnId, [marker]);
       store.put("reply:active-turn:"+threadId,turnId);
     },
     setEvents: (v: any[]) => {
       events = v;
     },
+    /** BB's note before the end of a turn that a person stopped. */
+    personStopped() { begun = [{seq: 0.5, type: "system/thread/interrupted", scope: {kind: "thread"}, data: {reason: "manual-stop"}}]; },
     setQuestions: (v: any[]) => {
       interactions = v;
     },
@@ -1172,6 +1187,11 @@ test("dispatch queues steering and splits grouped tasks through the native queue
       subject:{...notice.subject,outcomes:[{threadId:"child",turnId:"specific",status:"completed"}]}}}]})).action,"wait");
     assert.equal((await f.bridge.admitDispatch({...ctx,thread:{id:"unrelated"}})).action,"proceed");
     assert.equal((await f.bridge.admitDispatch({...ctx,attempt:"start-turn"})).action,"proceed");
+    // A group's thread: people's messages from the queue go one by one, each with its own rights and address; BB's own rows as BB has them.
+    const two = (originPluginId:string|null) => ({...ctx,thread:{id:"thr_a_group"},attempt:"start-turn",originPluginId,queuedMessages:[{id:"a",originPluginId},{id:"b",originPluginId}]});
+    assert.equal((await f.bridge.admitDispatch(two(null))).action,"proceed"); assert.equal(f.store.get("reply:separate-queue:thr_a_group"),undefined);
+    assert.equal((await f.bridge.admitDispatch(two("telegram-projects"))).action,"wait"); assert.ok(f.store.get("reply:separate-queue:thr_a_group"));
+    f.store.del("reply:separate-queue:thr_a_group");
     const boundaries:any[] = [];
     f.sdk.threads.queuedMessages = {list:async () => [{id:"bb-task"},{id:"telegram-task"}], setGroupBoundary:async (args:any) => boundaries.push(args)};
     const grouped = {...ctx,attempt:"start-turn",queuedMessages:[{id:"bb-task"},{id:"telegram-task"}]};
@@ -1450,6 +1470,7 @@ test("a run stopped with the stop button still says «Остановлено.»"
     await f.bridge.handle(f.input("/stop"));
     await f.press("stop");
     f.setEvents([{seq:1,type:"turn/completed",scope:{kind:"turn",turnId:"parent"},data:{status:"interrupted"}}]);
+    f.personStopped();
     f.thread.status = "idle";
     await f.bridge.observe();
     await f.bridge.flush();
@@ -1668,6 +1689,8 @@ test("failed child notifies parent chat with actual retry time, deduplicates and
   let errors=f.sent.filter(x=>x.text?.startsWith('⚠️ Исследование'));
   assert.equal(errors.length,1);assert.ok(errors[0].text.includes('достигнут лимит'));assert.ok(errors[0].text.includes('МСК'));assert.ok(!JSON.stringify(f.sent).includes('PRIVATE TOKEN'));
   retries=[];await f.bridge.observe();await f.bridge.flush();
+  assert.equal(f.sent.filter(x=>x.text?.startsWith('⚠️ Исследование')).length,1,'it may be only starting');
+  const now=Date.now;Date.now=()=>now()+61_000;try{await f.bridge.observe();await f.bridge.flush();}finally{Date.now=now;}
   errors=f.sent.filter(x=>x.text?.startsWith('⚠️ Исследование'));assert.equal(errors.length,2);assert.ok(errors[1].text.includes('не запланирован'));
   child.status='idle';await f.bridge.observe();await f.bridge.flush();assert.equal(f.sent.filter(x=>x.text?.startsWith('⚠️ Исследование')).length,2);
  }finally{f.cleanup();}
@@ -2590,17 +2613,14 @@ for (const order of ["forward-first","question-first"]) test("forwarded photo po
       assert.equal(first.length,1);
       assert.equal(first[0][1].mode,"queue-if-active");
       const marker=first[0][1].input[1];
-      f.sdk.threads.events.list=async()=>[
-        {seq:12,type:"turn/input/accepted",scope:{kind:"turn",turnId:"q-turn"},data:{clientRequestId:"q-req"}},
-        {seq:11,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"q-req",originPluginId:"telegram-projects",input:[marker]}},
-      ];
+      f.running("q-turn",[marker]);
       await f.bridge.handle(b);
       const sends=f.calls.filter(c=>c[0]==="send");
       assert.equal(sends.length,2);
       assert.equal(sends[1][1].mode,"steer-if-active");
-      assert.match(sends[1][1].input[0].text,/^Пересланное \(дополнение к сообщению пользователя выше, это одно поручение\):\n/);
-      const id=sends[1][1].input[1].text.match(/route:([^\]]+)/)[1];
-      assert.equal(f.store.get<any>("reply:ingress:"+id).route.updateId,question.updateId);
+      assert.match(sends[1][1].input[0].text,/Пересланное[\s\S]*Новость канала/);
+      const id=words(sends[1][1]).match(/reply-route:([^\]]+)/)![1], ingress=f.store.get<any>("reply:ingress:"+id);
+      assert.equal(ingress.route.updateId,forward.updateId); assert.equal(ingress.joins,"q-turn");
     }
   } finally {f.cleanup();}
 });
@@ -2612,22 +2632,15 @@ for (const running of [true,false]) test("late question joins the running forwar
     const forward={...f.input("Пост канала"),forwarded:true,sentAt:200};
     await f.bridge.handle(forward);
     const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
-    f.sdk.threads.events.list=async()=>[
-      {seq:21,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"f-req",originPluginId:"telegram-projects",input:[marker]}},
-      {seq:22,type:"turn/input/accepted",scope:{kind:"turn",turnId:"f-turn"},data:{clientRequestId:"f-req"}},
-      ...(running ? [] : [{seq:23,type:"turn/completed",scope:{kind:"turn",turnId:"f-turn"},data:{status:"completed"}}]),
-    ];
+    f.running("f-turn",[marker],undefined,!running);
+    setFollowupStartWait(1);
     const question={...f.input("Как это попробовать?"),sentAt:215};
     await f.bridge.handle(question);
     const send=f.calls.filter(c=>c[0]==="send").at(-1)[1];
     assert.equal(send.mode,running ? "steer-if-active" : "queue-if-active");
-    assert.equal(send.input[0].text.startsWith("Вопрос пользователя к пересланному выше"),running);
-    const id=send.input[1].text.match(/route:([^\]]+)/)[1];
-    assert.equal(f.store.get<any>("reply:ingress:"+id).route.updateId,running ? forward.updateId : question.updateId);
-    // An unrelated message long after the forward is never merged.
-    await f.bridge.handle({...f.input("Другая задача"),sentAt:400});
-    assert.equal(f.calls.filter(c=>c[0]==="send").at(-1)[1].mode,"queue-if-active");
-  } finally {f.cleanup();}
+    const ingress=f.store.get<any>("reply:ingress:"+words(send).match(/reply-route:([^\]]+)/)![1]);
+    assert.equal(ingress.route.updateId,question.updateId); assert.equal(ingress.joins,running ? "f-turn" : undefined);
+  } finally {f.cleanup(); setFollowupStartWait(2500);}
 });
 
 test("П5: a message that follows the owner's text while that turn runs joins it, not a second request", async () => {
@@ -2637,46 +2650,14 @@ test("П5: a message that follows the owner's text while that turn runs joins it
     const first={...f.input("Посмотри, что не так на странице"),sentAt:300};
     await f.bridge.handle(first);
     const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
-    f.sdk.threads.events.list=async()=>[
-      {seq:31,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"t-req",originPluginId:"telegram-projects",input:[marker]}},
-      {seq:32,type:"turn/input/accepted",scope:{kind:"turn",turnId:"t-turn"},data:{clientRequestId:"t-req"}},
-    ];
+    f.running("t-turn",[marker]);
     await f.bridge.handle({...f.input("вот снимок"),sentAt:309});
     const send=f.calls.filter(c=>c[0]==="send").at(-1)[1];
     assert.equal(send.mode,"steer-if-active");
-    assert.match(send.input[0].text,/^Дополнение к сообщению пользователя выше \(пришло следом/);
+    assert.equal(send.input[0].text,"вот снимок"); assert.match(send.input.map((x:any)=>x.text ?? "").join("\n"),/прислал [^,]+, пока ты работал\. Итог хода уходит в чат ответом на последнее сообщение/);
     // The bridge's own admission hook lets its follow-up join the running turn (it used to queue it as a new turn).
     const ctx:any={thread:f.thread,attempt:"join-turn",initiator:"user",originPluginId:"telegram-projects",queuedMessages:[],input:{blocks:send.input}};
     assert.equal((await f.bridge.admitDispatch(ctx)).action,"proceed");
-  } finally {f.cleanup();}
-});
-
-for (const how of ["answer queued", "turn ended meanwhile"]) test("a message after the previous one was answered is a new one, not «пока ты работал»: " + how, async () => {
-  const f=fixture();
-  try {
-    await f.bridge.handle(f.input("start"));
-    const first={...f.input("а кто получит отчёт?"),sentAt:600};
-    await f.bridge.handle(first);
-    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
-    const running=[
-      {seq:51,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"a-req",originPluginId:"telegram-projects",input:[marker]}},
-      {seq:52,type:"turn/input/accepted",scope:{kind:"turn",turnId:"a-turn"},data:{clientRequestId:"a-req"}},
-    ];
-    let calls=0;
-    f.sdk.threads.events.list=async()=>how==="answer queued" || ++calls<2 ? running
-      : [...running,{seq:53,type:"turn/completed",scope:{kind:"turn",turnId:"a-turn"},data:{status:"completed"}}];
-    if (how==="answer queued") {
-      const route=f.store.get<any>("reply:ingress:"+marker.text.match(/route:([^\]]+)/)[1]).route;
-      f.store.put("chat:out:event:rev:turn-a-turn",{topicId:0,text:"Отчёт получит только проект.",taskRoute:route,retryAt:0,at:Date.now()});
-    }
-    const second={...f.input("а помощник его получит?"),sentAt:606};
-    await f.bridge.handle(second);
-    const send=f.calls.filter(c=>c[0]==="send").at(-1)[1];
-    assert.equal(send.mode,"queue-if-active");
-    assert.doesNotMatch(send.input[0].text,/Дополнение к сообщению пользователя выше/);
-    assert.match(send.input[0].text,/а помощник его получит\?/);
-    const id=send.input.find((i:any)=>/route:/.test(i.text ?? "")).text.match(/route:([^\]]+)/)[1];
-    assert.equal(f.store.get<any>("reply:ingress:"+id).route.updateId,second.updateId,"answered as its own message");
   } finally {f.cleanup();}
 });
 
@@ -2700,17 +2681,10 @@ test("П5: a follow-up waits for the first message's turn that is still starting
     await f.bridge.handle(first);
     const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
     f.thread.status="active";
-    let calls=0;
-    f.sdk.threads.events.list=async()=>(++calls<2) ? [
-      {seq:41,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"s-req",originPluginId:"telegram-projects",input:[marker]}},
-    ] : [
-      {seq:41,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"s-req",originPluginId:"telegram-projects",input:[marker]}},
-      {seq:42,type:"turn/input/accepted",scope:{kind:"turn",turnId:"s-turn"},data:{clientRequestId:"s-req"}},
-    ];
+    setTimeout(()=>f.running("s-turn",[marker]),8);
     await f.bridge.handle({...f.input("и ещё одно"),sentAt:506});
     const send=f.calls.filter(c=>c[0]==="send").at(-1)[1];
     assert.equal(send.mode,"steer-if-active");
-    assert.match(send.input[0].text,/^Дополнение к сообщению пользователя выше/);
   } finally {f.cleanup(); setFollowupStartWait(2500);}
 });
 
@@ -2927,23 +2901,19 @@ test("private chat and menu still work alongside shared forum roots",async()=>{
   } finally {f.cleanup();}
 });
 
-for (const primary of ["bb", "telegram"]) test("busy owner can receive a reply during " + primary + " work", async () => {
+test("an answer apart by its label: in this turn or a later one of the same conversation; an unknown label is dropped", async () => {
   const f = fixture();
   try {
     await f.bridge.handle(f.input("Start"));
     const scope = {kind:"turn", turnId:"long-turn"};
     const routes = new ReplyRoutes(f.store);
-    if (primary === "telegram") f.acceptTelegramTurn(scope.turnId);
-    else {
-      routes.requested("thr_one", {requestId:"original", initiator:"user"});
-      routes.accept("thr_one", scope.turnId, "original");
-    }
+    f.acceptTelegramTurn(scope.turnId, "thr_one", {messageId:1});
     f.thread.status = "active";
     const question = f.input("What has finished?");
     await f.bridge.handle(question);
     const send = f.calls.filter(c => c[0] === "send").at(-1)[1];
     assert.equal(send.mode, "steer-if-active");
-    const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(send.input.at(-1).text)![1];
+    const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(words(send))![1];
     const ctx:any = {thread:f.thread, attempt:"join-turn", initiator:"user", originPluginId:"telegram-projects",
       queuedMessages:[], input:{blocks:send.input}};
     assert.equal((await f.bridge.admitDispatch(ctx)).action, "proceed");
@@ -2965,61 +2935,13 @@ for (const primary of ["bb", "telegram"]) test("busy owner can receive a reply d
     // 0.9.81: a valid label works in any turn of the same conversation within 24h; an unknown label is dropped.
     assert.equal(f.sent.some(x => x.text?.includes("Follow-up from another turn")), true);
     assert.equal(f.sent.some(x => x.text?.includes("Unknown label")), false);
-    assert.equal(routes.destination("thr_one", scope.turnId)?.kind, primary);
+    assert.equal(routes.destination("thr_one", scope.turnId)?.kind, "telegram");
     f.setEvents([{seq:6, type:"turn/completed", scope, data:{status:"completed"}}]);
     await f.bridge.observe(); await f.bridge.flush();
-    assert.equal(f.sent.filter(x => x.text === "Original result").length, primary === "telegram" ? 1 : 0);
+    assert.equal(f.sent.filter(x => x.text === "Original result").length, 1);
     assert.equal(f.sent.filter(x => x.text === "Your answer").length, 1);
   } finally { f.cleanup(); }
 });
-
-for (const final of ["NO_REPLY", " \nNO_REPLY\t ", "\n \t"]) {
-  test(`paired busy reply survives a silent final and restart: ${JSON.stringify(final)}`, async () => {
-    const f = fixture();
-    try {
-      f.store.put("chat:binding:0", {topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"paired",ready:true,cursor:0});
-      f.thread.status = "active";
-      const question = f.input("Как продвигается работа?", 0);
-      await f.bridge.handle(question);
-      const dispatch = f.calls.filter(c => c[0] === "send").at(-1)?.[1];
-      assert.equal(dispatch.mode, "steer-if-active");
-      const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(dispatch.input.at(-1).text)![1];
-      const scope = {kind:"turn",turnId:"busy-final"};
-      const assistant = (seq:number, text:string) => ({seq,type:"item/completed",scope,data:{item:{type:"agentMessage",text}}});
-      const wrapped = (body:string) => `[telegram-answer:${label}]\n${body}\n[/telegram-answer]`;
-      const answer = "Последняя проверка закончилась.";
-      f.thread.status = "idle";
-      f.setEvents([
-        {seq:1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"busy-check",originPluginId:"telegram-projects",input:dispatch.input}},
-        {seq:2,type:"turn/input/accepted",scope,data:{clientRequestId:"busy-check"}},
-        ...(!final.trim() ? [assistant(3, wrapped(" NO_REPLY "))] : []),
-        assistant(4, wrapped(answer)),
-      ]);
-      await f.bridge.observe();
-      await f.bridge.flush();
-
-      f.setEvents([
-        assistant(5, final),
-        {seq:6,type:"turn/completed",scope,data:{status:"completed"}},
-      ]);
-      const restarted = f.restart();
-      await restarted.observe();
-      await restarted.flush();
-      await restarted.observe();
-      await restarted.flush();
-      const sent = f.sent.filter(m => m.method === "sendMessage");
-      assert.equal(sent.length, 1);
-      assert.equal(sent[0].text, answer);
-      const outbox = f.store.list<{taskRoute?:{chatId:number;messageId?:number};sentId?:number}>("chat:out:event:paired:");
-      assert.equal(outbox.length, 1);
-      assert.ok(outbox[0].value.sentId);
-      assert.equal(outbox[0].value.taskRoute?.chatId, OWNER_ID);
-      assert.equal(outbox[0].value.taskRoute?.messageId, question.messageId);
-      assert.equal(sent[0].message_thread_id, undefined);
-      assert.equal(sent[0].reply_parameters?.message_id, question.messageId);
-    } finally { f.cleanup(); }
-  });
-}
 
 for (const final of ["NO_REPLY", " \nNO_REPLY\t ", "\n \t", "В логе указан NO_REPLY."]) {
   test(`paired idle reply preserves meaningful text only: ${JSON.stringify(final)}`, async () => {
@@ -3070,9 +2992,7 @@ for (const busy of [false,true]) for (const kind of ["html","photo-caption","pho
       const oldRoute={kind:"telegram" as const,chatId:OWNER_ID,topicId:0,updateId:70,messageId:80};
       if (busy) {
         f.thread.status="active";
-        const original=routes.ingress("thr_one",oldRoute);
-        routes.requested("thr_one",{requestId:"earlier",originPluginId:"telegram-projects",input:[original]});
-        routes.accept("thr_one",scope.turnId,"earlier");
+        f.acceptTelegramTurn(scope.turnId,"thr_one",oldRoute);
       }
 
       const input=f.input("Return the sample.",0);
@@ -3083,7 +3003,7 @@ for (const busy of [false,true]) for (const kind of ["html","photo-caption","pho
       const caption=kind==="photo-caption"?"Нейтральная подпись":undefined;
       const markup=kind==="html"?`[${name}](${path} "telegram:document")`:
         caption?(busy?`[${caption}](${path})`:`${caption}\n\n![](${path})`):`![](${path})`;
-      const wrapped=busy?dispatch.input.at(-1).text.match(/telegram-answer:([a-f0-9-]+)/)?.[1]:undefined;
+      const wrapped=busy?words(dispatch).match(/telegram-answer:([a-f0-9-]+)/)?.[1]:undefined;
       if (busy) assert.ok(wrapped);
       const response=wrapped?`[telegram-answer:${wrapped}]\n${markup}\n[/telegram-answer]`:markup;
       const events=[
@@ -3116,195 +3036,6 @@ for (const busy of [false,true]) for (const kind of ["html","photo-caption","pho
   });
 }
 
-test("a busy reply can recover an exact selector with two pending requests and one receipt after restart", async () => {
-  const f = fixture();
-  try {
-    f.store.put("chat:binding:0", {topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"paired",ready:true,cursor:0});
-    f.thread.status = "active";
-    const inputs = [f.input("Что со сборкой?", 0), f.input("Что с отчётом?", 0)];
-    for (const input of inputs) await f.bridge.handle(input);
-    const dispatches = f.calls.filter(call => call[0] === "send").map(call => call[1]);
-    assert.deepEqual(dispatches.map(d => d.mode), ["steer-if-active", "steer-if-active"]);
-    const selectors = dispatches.map(d => /\[telegram-answer:([a-f0-9]{8})\]/.exec(d.input.at(-1).text)![1]);
-    assert.notEqual(selectors[0], selectors[1]);
-
-    const routes = new ReplyRoutes(f.store);
-    const foreign = "1decbe44-a1d3-43ed-b714-6bc35e6f5871";
-    routes.record("thr_one", "another-request", {kind:"telegram",chatId:OWNER_ID,topicId:0,updateId:88,messageId:99});
-    routes.accept("thr_one", "another-turn", "another-request");
-    f.store.put("reply:busy-answer:" + foreign, "another-request");
-    assert.ok(routes.busyAnswer("thr_one", "another-turn", foreign));
-
-    const scope = {kind:"turn",turnId:"current"};
-    const assistant = (seq:number, selector:string, body:string) => ({
-      seq,type:"item/completed",scope,
-      data:{item:{type:"agentMessage",text:`[telegram-answer:${selector}]\n${body}\n[/telegram-answer]`}},
-    });
-    // Pick a real one-character typo that cannot equal either pending code.
-    const typo = [..."0123456789abcdef"].map(digit => selectors[1].slice(0, 7) + digit)
-      .find(candidate => !selectors.includes(candidate))!;
-    const events = [
-      ...dispatches.flatMap((d, index) => [
-        {seq:index*2+1,type:"client/turn/requested",scope:{kind:"thread"},
-          data:{requestId:"check-"+index,originPluginId:"telegram-projects",input:d.input}},
-        {seq:index*2+2,type:"turn/input/accepted",scope,data:{clientRequestId:"check-"+index}},
-      ]),
-      assistant(5, typo, "Отчёт готов."),
-      assistant(6, foreign, "Отчёт готов."),
-    ];
-    f.thread.status = "idle";
-    f.setEvents(events);
-    await f.bridge.observe();
-    await f.bridge.flush();
-    assert.equal(f.sent.filter(m => m.method === "sendMessage").length, 0);
-    assert.equal(f.store.list("chat:out:event:paired:busy-request:").length, 0);
-
-    const exact = assistant(7, selectors[1], "Отчёт готов.");
-    f.setEvents([...events, exact, {seq:8,type:"turn/completed",scope,data:{status:"completed"}}]);
-    await f.restart().observe();
-    await f.restart().flush();
-    const deliveryWatch = f.store.get<{cursor:number}>("reply:watch:paired")!;
-    f.store.put("reply:watch:paired", {...deliveryWatch,cursor:6});
-    await f.restart().observe(); // Re-observe the same event from the persisted ledger.
-    await f.restart().flush();
-
-    const sends = f.sent.filter(m => m.method === "sendMessage");
-    assert.deepEqual(sends.map(m => [m.text, m.reply_parameters?.message_id]), [["Отчёт готов.", inputs[1].messageId]]);
-    const outboxKey = "chat:out:event:paired:busy-request:" + selectors[1];
-    const receipt = f.store.get<{sentId:number;taskRoute:{updateId:number;messageId:number}}>(outboxKey)!;
-    assert.ok(receipt.sentId > 0);
-    assert.equal(f.store.get("chat:receipt:" + outboxKey + ":0"), receipt.sentId);
-    assert.equal(receipt.taskRoute.updateId, inputs[1].updateId);
-    assert.equal(receipt.taskRoute.messageId, inputs[1].messageId);
-    assert.equal(f.store.list("chat:out:event:paired:busy-request:").length, 1);
-  } finally { f.cleanup(); }
-});
-
-test("a UUID issued before the short-selector upgrade remains deliverable in exactly its accepted turn", async () => {
-  const f = fixture();
-  try {
-    const binding = {topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"paired",ready:true,cursor:0};
-    f.store.put("chat:binding:0", binding);
-    const routes = new ReplyRoutes(f.store);
-    const uuid = "11111111-1111-4111-8111-111111111111";
-    const token = "22222222-2222-4222-8222-222222222222";
-    const input = f.input("Какой статус?", 0);
-    const marker = routes.ingress("thr_one", {kind:"telegram",chatId:OWNER_ID,topicId:0,
-      updateId:input.updateId,messageId:input.messageId}, undefined, undefined, undefined, token);
-    f.store.put("reply:busy-ingress:" + token, uuid);
-    const root = {kind:"turn",turnId:"legacy-turn"};
-    const result = `[telegram-answer:${uuid}]\nСборка закончилась.\n[/telegram-answer]`;
-    f.setEvents([
-      {seq:1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"legacy",originPluginId:"telegram-projects",input:[marker]}},
-      {seq:2,type:"turn/input/accepted",scope:root,data:{clientRequestId:"legacy"}},
-      {seq:3,type:"item/completed",scope:{...root,turnId:"foreign-turn"},data:{item:{type:"agentMessage",text:result}}},
-      {seq:4,type:"item/completed",scope:root,
-        data:{item:{type:"agentMessage",text:result.replace(uuid, uuid.slice(0,-1)+"0")}}},
-    ]);
-    await f.bridge.observe();
-    await f.bridge.flush();
-    assert.equal(f.sent.filter(m => m.method === "sendMessage").length, 0);
-    f.setEvents([{seq:5,type:"item/completed",scope:root,data:{item:{type:"agentMessage",text:result}}}]);
-    await f.restart().observe();
-    await f.restart().flush();
-    assert.deepEqual(f.sent.filter(m => m.method === "sendMessage").map(m => [m.text, m.reply_parameters?.message_id]),
-      [["Сборка закончилась.", input.messageId]]);
-  } finally { f.cleanup(); }
-});
-
-for (const outcome of ["saved", "wrong-selector", "conflicting", "unknown-receipt", "rebound"] as const) {
-  test(`native completion recovers a saved busy reply without starting a turn: ${outcome}`, async () => {
-    const f = fixture();
-    try {
-      const binding = {topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"paired",ready:true,cursor:0};
-      f.store.put("owner:id", OWNER_ID);
-      f.store.put("chat:binding:0", binding);
-      f.thread.status = "active";
-      const inputs = [f.input("Статус сборки?", 0),f.input("Статус отчёта?", 0)];
-      for (const input of inputs) await f.bridge.handle(input);
-      const dispatched = f.calls.filter(call => call[0] === "send").map(call => call[1]);
-      const labels = dispatched.map(d => /\[telegram-answer:([a-f0-9]{8})\]/.exec(d.input.at(-1).text)![1]);
-      const scope = {kind:"turn",turnId:"original"};
-      const output = (seq:number, label:string, body:string) => ({
-        seq,type:"item/completed",scope,data:{item:{type:"agentMessage",text:
-          `[telegram-answer:${label}]\n${body}\n[/telegram-answer]`}},
-      });
-      const before = [
-        ...dispatched.flatMap((d,index) => [
-          {seq:2*index+1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"ack-"+index,
-            originPluginId:"telegram-projects",target:{kind:"steer",expectedTurnId:scope.turnId},input:d.input}},
-          {seq:2*index+2,type:"turn/input/accepted",scope,data:{clientRequestId:"ack-"+index}},
-        ]),
-        output(5,labels[0],"Сборка готова."),
-      ];
-      f.thread.status = "idle";
-      f.setEvents(before);
-      await f.bridge.observe();
-      await f.bridge.flush();
-      const label = outcome === "wrong-selector" ? "33333333-3333-4333-8333-333333333333" : labels[1];
-      const completed = [output(6,label,"Отчёт готов."),
-        ...(outcome === "conflicting" ? [output(7,label,"Отчёт ещё готовится.")] : []),
-        {seq:8,type:"turn/completed",scope,data:{status:"completed"}}];
-      if (outcome === "rebound") f.store.put("chat:binding:0",{...binding,revision:"changed"});
-      f.setEvents([...before,...completed]);
-      const restarted=f.restart();
-      await restarted.observe();
-      if (outcome === "unknown-receipt") f.failNextDelivery(new TelegramFailure("telegram_network",0,true));
-      await restarted.flush();
-      const watch=f.store.get<{cursor:number}>("reply:watch:paired")!;
-      f.store.put("reply:watch:paired",{...watch,cursor:0});
-      await f.restart().observe();
-      await f.restart().flush();
-      const sends=f.sent.filter(m => m.method==="sendMessage");
-      const uncertain=outcome==="unknown-receipt", rebound=outcome==="rebound";
-      // Nothing usable was written for the second message: the agent is asked about it, and the owner hears no service line.
-      const status=outcome==="wrong-selector" || outcome==="conflicting";
-      assert.deepEqual(sends.map(m=>[m.reply_parameters?.message_id,m.text]),[
-        [inputs[0].messageId,"Сборка готова."],
-        ...(uncertain || rebound || status ? [] : [[inputs[1].messageId,"Отчёт готов."]]),
-      ]);
-      const rows=f.store.list<{taskRoute:{messageId:number};busyExact:string;evidence:{completedSeq?:number;itemSeq?:number}}>("chat:out:busy-exact:");
-      assert.equal(rows.length,rebound || status?1:2);
-      const recovered=rows.find(row=>row.value.taskRoute.messageId===inputs[1].messageId)?.value;
-      if (!rebound && !status) {
-        assert.equal(recovered?.busyExact,uncertain?"unknown":"sent");
-        assert.equal(f.store.list("group:unsure:").length,uncertain?1:0);   // not known: the owner is told
-        assert.equal(recovered?.evidence.completedSeq,8);
-        assert.equal(recovered?.evidence.itemSeq,6);
-      }
-      assert.equal(f.calls.filter(call=>call[0]==="send").length,2);
-      assert.deepEqual(f.store.list<{joined:{route:{messageId:number}}[]}>("limit:owed:").map(row=>row.value.joined.map(j=>j.route.messageId)),status ? [[inputs[1].messageId]] : []);
-    } finally {f.cleanup();}
-  });
-}
-
-test("an existing busy reply from 0.9.44 prevents replay under a new event sequence",async()=>{
-  const f=fixture();
-  try {
-    f.store.put("chat:binding:0",{topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"paired",ready:true,cursor:0});
-    const routes=new ReplyRoutes(f.store);
-    const scope={kind:"turn",turnId:"ongoing"};
-    f.thread.status="active";
-    routes.requested("thr_one",{requestId:"bb-task"});
-    routes.accept("thr_one",scope.turnId,"bb-task");
-    const input=f.input("Check file.",0);
-    await f.bridge.handle(input);
-    const dispatch=f.calls.filter(c=>c[0]==="send").at(-1)?.[1];
-    const label=dispatch.input.at(-1).text.match(/telegram-answer:([a-f0-9-]+)/)[1];
-    f.store.put("chat:out:event:paired:busy:30",{ownerId:OWNER_ID,topicId:0,text:"",sentId:388,at:1,retryAt:0,
-      taskRoute:{kind:"telegram",chatId:OWNER_ID,topicId:0,updateId:input.updateId,messageId:input.messageId}});
-    f.setEvents([
-      {seq:1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"probe",originPluginId:"telegram-projects",input:dispatch.input}},
-      {seq:2,type:"turn/input/accepted",scope,data:{clientRequestId:"probe"}},
-      {seq:31,type:"item/completed",scope,data:{item:{type:"agentMessage",
-        text:`[telegram-answer:${label}]\nDuplicate response\n[/telegram-answer]`}}},
-    ]);
-    await f.bridge.observe(); await f.bridge.flush();
-    assert.equal(f.sent.some(x=>x.text?.includes("Duplicate response")),false);
-    assert.equal(f.store.list("chat:out:event:paired:").length,1);
-  } finally {f.cleanup();}
-});
-
 for (const busy of [false,true]) for (const kind of ["photo","document"] as const) {
   test(`paired ${kind} album in ${busy?"busy":"ordinary"} turn has three ordered positions and one addressed result`,async t=>{
     let now=Date.now();
@@ -3330,11 +3061,7 @@ for (const busy of [false,true]) for (const kind of ["photo","document"] as cons
       const routes=new ReplyRoutes(f.store);
       if (busy) {
         f.thread.status="active";
-        const original=routes.ingress("thr_one",{
-          kind:"telegram",chatId:OWNER_ID,topicId:0,messageId:8,updateId:8,
-        });
-        routes.requested("thr_one",{requestId:"prior",originPluginId:"telegram-projects",input:[original]});
-        routes.accept("thr_one",scope.turnId,"prior");
+        f.acceptTelegramTurn(scope.turnId,"thr_one",{topicId:0,messageId:8,updateId:8});
       }
       const message=(id:number,updateId:number)=>({
         update_id:updateId,message:{chat:{type:"private",id:OWNER_ID},from:{id:OWNER_ID},message_id:id,
@@ -3371,7 +3098,7 @@ for (const busy of [false,true]) for (const kind of ["photo","document"] as cons
       // In the fixture the model's answer is injected as a BB event. Actual model
       // acceptance and ordinal reasoning are checked separately on the local stand.
       const markdown=[11,12,13].map(id=>`[Caption ${id}](${root}/asset-${id}.${ext})`).join("\n")+"\nNeighboring text.";
-      const label=busy ? dispatch.input.at(-1).text.match(/telegram-answer:([a-f0-9-]+)/)?.[1] : undefined;
+      const label=busy ? words(dispatch).match(/telegram-answer:([a-f0-9-]+)/)?.[1] : undefined;
       const text=label?`[telegram-answer:${label}]\n${markdown}\n[/telegram-answer]`:markdown;
       f.setEvents([
         {seq:1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"album-request",originPluginId:"telegram-projects",input:dispatch.input}},
@@ -3477,9 +3204,10 @@ async function nativeBusyEvents(f:ReturnType<typeof fixture>, input:ChatInput, r
   f.store.put("owner:id",OWNER_ID);
   f.store.put("chat:binding:0",{topicId:0,projectId:"proj_one",threadId:"thr_one",revision:"paired",ready:true,cursor:0});
   f.thread.status="active";
+  f.acceptTelegramTurn("native-busy","thr_one",{topicId:0,messageId:8,updateId:8});
   await f.bridge.handle(input);
   const send=f.calls.find(call=>call[0]==="send")[1];
-  const tag=send.input.at(-1).text.match(/telegram-answer:([a-f0-9]{8})/)?.[1];
+  const tag=words(send).match(/telegram-answer:([a-f0-9]{8})/)?.[1];
   assert.ok(tag);
   const scope={kind:"turn",turnId:"native-busy"};
   f.thread.status="idle";
@@ -3519,41 +3247,10 @@ for (const kind of ["photo","document"] as const) test(`lost ${kind} receipt sta
     assert.equal(files.length,1);
     assert.equal(files[0].reply_parameters.message_id,input.messageId);
     assert.deepEqual(Buffer.from(await files[0][kind].arrayBuffer()),bytes);
-    assert.equal(f.store.list("chat:out:busy-exact:").length,0);
     assert.ok(f.store.list("chat:file:").some(row=>row.value==="uncertain"));
     assert.equal(f.calls.filter(call=>call[0]==="send" && !/Файл не приложен/.test(call[1].input?.[0]?.text ?? "")).length,1);
     assert.ok(f.calls.some(call=>call[0]==="send" && /доставка не подтверждена/.test(call[1].input?.[0]?.text ?? "")),"the agent learns the delivery is unconfirmed");
   } finally {f.cleanup();rmSync(root,{recursive:true,force:true});}
-});
-
-test("a native busy request with an explicit silent reply does not create a recovery notice",async()=>{
-  const f=fixture();
-  try {
-    const input=f.input("Не отвечай.",0);
-    await nativeBusyEvents(f,input," NO_REPLY ");
-    await f.bridge.observe();await f.bridge.flush();await f.restart().flush();
-    assert.equal(f.sent.filter(row=>row.method==="sendMessage").length,0);
-    assert.equal(f.store.list("chat:out:busy-exact:").length,0);
-  } finally {f.cleanup();}
-});
-
-test("a late album part stops saved busy text already queued in the shared outbox",async()=>{
-  const f=fixture();
-  try {
-    const input=f.input("Проверь порядок вложений.",0);
-    const albumKey="fixture-late-album";
-    f.store.put("chat:in:"+input.updateId,{input:{...input,albumKey},state:"done",at:Date.now()});
-    await nativeBusyEvents(f,input,"Порядок проверен.");
-    await f.bridge.observe();
-    const exact=f.store.list<{busyExact:string}>("chat:out:busy-exact:");
-    assert.equal(exact.length,1);
-    assert.equal(exact[0].value.busyExact,"queued");
-    f.store.put(albumKey,{changed:true});
-    await f.bridge.flush();await f.restart().flush();
-    assert.equal(f.sent.filter(row=>row.method==="sendMessage").length,0);
-    assert.equal(f.store.get<{busyExact:string}>(exact[0].key)?.busyExact,"cancelled");
-    assert.equal(f.calls.filter(call=>call[0]==="send" && !/Файл не приложен/.test(call[1].input?.[0]?.text ?? "")).length,1);
-  } finally {f.cleanup();}
 });
 
 test("С79: a message BB queues behind a busy turn gets no service line in the chat", async () => {
@@ -3949,13 +3646,13 @@ for (const [name, final, expectA, expectB] of [
     const start = f.input("Что на фото?");
     await f.bridge.handle(start);
     const scope = {kind:"turn", turnId:"long-turn"};
-    f.acceptTelegramTurn(scope.turnId);
+    f.acceptTelegramTurn(scope.turnId, "thr_one", {messageId: start.messageId, updateId: start.updateId});
     f.thread.status = "active";
     const question = f.input("Что спросить, если непонятно?");
     await f.bridge.handle(question);
     const send = f.calls.filter(c => c[0] === "send").at(-1)[1];
     assert.equal(send.mode, "steer-if-active");
-    const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(send.input.at(-1).text)![1];
+    const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(words(send))![1];
     f.thread.status = "idle";
     f.setEvents([
       {seq:1, type:"client/turn/requested", scope:{kind:"thread"}, data:{requestId:"owner-question", originPluginId:"telegram-projects", input:send.input}},
@@ -3978,15 +3675,16 @@ for (const [name, final, expectA, expectB] of [
   } finally { f.cleanup(); }
 });
 
-for (const addressed of [true,false]) test("С147: a message in the owner's chat during a schedule's run "+(addressed ? "with an address waits its turn" : "without one joins it as before"), async () => {
+for (const addressed of [true,false]) test("С147: a message in the owner's chat during a schedule's run "+(addressed ? "with an address is held until its end" : "without one has its own turn after it"), async () => {
   const f=fixture();
   try {
     await f.bridge.handle(f.input("start"));
     f.thread.status="active";
+    f.running("S",[],{originPluginId:"automations",initiator:"system"});
     if (addressed) f.store.put("schedule:active:"+f.thread.id,{automation:"auto_a",at:Date.now(),turn:"S"});
     await f.bridge.handle(f.input("Когда встреча?"));
     const send=f.calls.filter(c=>c[0]==="send").at(-1)![1];
-    assert.equal(send.mode,addressed ? "queue-if-active" : "steer-if-active");
+    assert.equal(send.mode,"queue-if-active");
     assert.equal(f.store.list("schedule:held:").length,addressed ? 1 : 0);
   } finally { await f.bridge.dispose(); }
 });
@@ -3997,9 +3695,9 @@ const LOST = "Ответ на это сообщение не отправилс�
 for (const [name, steps, expected] of [
   ["the final answer after the note", ["joined", "note", "Ответ на вопрос"], ["Ответ на вопрос"]],
   ["an answer written before the note, then NO_REPLY to the thread's message", ["Ответ на вопрос", "joined", "note", "NO_REPLY"], ["Ответ на вопрос"]],
-  ["a later answer replaces the earlier one", ["Ответ на вопрос", "joined", "Полный ответ"], ["Полный ответ"]],
+  ["a finished answer is not lost when the agent speaks again after something joined", ["Ответ на вопрос", "joined", "Полный ответ"], ["Ответ на вопрос\n\nПолный ответ"]],
   ["a word between steps, then work and NO_REPLY stays silent", ["Сейчас посмотрю", "tool", "joined", "note", "NO_REPLY"], []],
-  ["a text, a joined message, then work and NO_REPLY: not taken for the answer, but not silence either", ["Сейчас посмотрю", "joined", "note", "tool", "NO_REPLY"], [LOST]],
+  ["a text, a joined message, then work at once and NO_REPLY: a word between steps", ["Сейчас посмотрю", "joined", "note", "tool", "NO_REPLY"], []],
   ["the same with the real answer after the work", ["Сейчас посмотрю", "joined", "note", "tool", "Ответ на вопрос"], ["Ответ на вопрос"]],
   ["the same with the answer sent by command", ["Сейчас отправлю", "joined", "tool", "command:Ответ на вопрос", "NO_REPLY"], []],
   ["the same words with a file link are not a repeat", ["command:Готово: отчёт", "Готово: [отчёт](/nowhere/report.pdf)"], ["Готово: report.pdf"]],
@@ -4015,8 +3713,8 @@ for (const [name, steps, expected] of [
   ["an unknown input, but the answer went as a promised one", ["unknown", "[telegram-answer:LABEL]\nОтвет на вопрос\n[/telegram-answer]", "Готово"], ["Ответ на вопрос"]],
   ["an unknown input and a silent turn", ["unknown", "NO_REPLY"], []],
   ["an unknown input, the answer and then more work", ["unknown", "Ответ на вопрос", "tool"], [LOST]],
-  ["the answer, an own subthread's outcome, more work and NO_REPLY", ["Ответ на вопрос", "child", "tool", "NO_REPLY"], [LOST]],
-  ["the address lost after the text was taken for a word between steps", ["Ответ на вопрос", "joined", "tool", "NO_REPLY", "unknown"], [LOST]],
+  ["the answer, an own subthread's outcome, thought, more work and NO_REPLY", ["Ответ на вопрос", "child", "think", "tool", "NO_REPLY"], ["Ответ на вопрос"]],
+  ["the address lost, but there was nothing to say", ["Сейчас посмотрю", "joined", "tool", "NO_REPLY", "unknown"], []],
 ] as const) test(`lost answer: ${name}`, async () => {
   const f = fixture();
   try {
@@ -4047,6 +3745,7 @@ for (const [name, steps, expected] of [
           outcomes:[{threadId:"child",status:"completed",turnId:"child-turn"}]},input:[]});
       }
       else if (step === "unknown") joins("odd", {originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:"что-то ещё"}]});
+      else if (step === "think") push({type:"item/started",scope,data:{item:{type:"reasoning",id:"r1"}}});
       else if (step === "tool") push({type:"item/started",scope,data:{item:{type:"commandExecution",id:"c1",command:"true"}}});
       else if (step.startsWith("command:")) rememberOwnSend(f.store, "thr_one", {chat:question.chatId,topic:0}, step.slice(8), Date.now() - 30_000);
       else push({type:"item/completed",scope,data:{item:{type:"agentMessage",text:step.replace("LABEL", label)}}});
@@ -4058,7 +3757,7 @@ for (const [name, steps, expected] of [
     const sent = f.sent.filter(m => m.method === "sendMessage" && !m.text?.startsWith("⏳"));
     assert.deepEqual(sent.map(m => m.text), [...expected]);
     if (expected.length) assert.equal(sent[0].reply_parameters?.message_id, question.messageId);
-    assert.equal(f.store.list("chat:candidate").length, 0, "nothing left behind");
+    assert.equal(f.store.list("chat:said:").length, 0, "nothing left behind");
   } finally { f.cleanup(); }
 });
 

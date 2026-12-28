@@ -1,5 +1,6 @@
 // С138: another messenger over the same common part. The whole plugin runs here; the channel is the training one, connected
 // the way any other would be — by a setting and two calls, without a word about it in the bridge.
+import {UNSURE} from "../channels/guard";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {mkdirSync, readFileSync, rmSync, writeFileSync} from "node:fs";
@@ -415,7 +416,9 @@ test("8: a failure of the storage while cleaning stops neither the channel nor i
 
 test("3: a schedule of a closed chat or of a channel switched off does not start; the owner is told once; people's turns go on", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
-  const fire = (id: string, more: object = {}, parentThreadId: string | null = null) => b.hook({...makeMessageDispatchHookContext({thread: {id, parentThreadId, title: "Сводка"}} as any), originPluginId: "automations", ...more}) as Promise<any>;
+  const once = (id: string, more: object = {}, parentThreadId: string | null = null) => b.hook({...makeMessageDispatchHookContext({thread: {id, parentThreadId, title: "Сводка"}} as any), originPluginId: "automations", ...more}) as Promise<any>;
+  // On a busy machine the guard may be late and asks to come again: that is no answer yet.
+  const fire = async (...of: [string, object?, (string | null)?]) => { for (;;) { const r = await once(...of); if (r?.reason !== UNSURE) return r; } };
   const real = Date.now;
   try {
     await b.connect(c); await b.give(c, said("7", "42", "начни", mention(c))); await until(() => c.sent.length === 1, "ответ");
@@ -426,9 +429,12 @@ test("3: a schedule of a closed chat or of a channel switched off does not start
     assert.equal((await fire(root, {originPluginId: null})).action, "proceed");
     await until(() => c.sent.some(s => s.chat === "7"), "владелец узнал"); assert.equal(c.sent.filter(s => /Расписание в разговоре «Сводка» не запущено/.test(s.text ?? "") && s.chat === "7").length, 2, "по разу на тред");
     await b.harness.behavior.setSettings({channels: ""}); await b.connect(c).catch(() => {});
-    await until(async () => (await fire(root)).action === "wait", "канал отключён: сначала ждёт", 8000);
-    b.broken.add("thr_who"); assert.equal((await fire("thr_y", {}, "thr_who")).action, "wait");
-    Date.now = () => real() + 16 * 60_000; assert.equal((await fire(root)).action, "reject"); assert.equal((await fire("thr_y", {}, "thr_who")).action, "reject", "чей тред — неизвестно");
+    // A late guard also begins the term anew, so the wait and the refusal are looked for together.
+    const refusedLater = (why: RegExp, ...of: [string, object?, (string | null)?]) => async () => {
+      try { const now = await fire(...of); if (now.action !== "wait" || !why.test(now.reason)) return false;
+        Date.now = () => real() + 16 * 60_000; return (await fire(...of)).action === "reject"; } finally { Date.now = real; } };
+    await until(refusedLater(/не подключён/, root), "канал отключён: сначала ждёт, потом отказ", 8000);
+    b.broken.add("thr_who"); await until(refusedLater(/Выясняю/, "thr_y", {}, "thr_who"), "чей тред — неизвестно", 8000);
   } finally { Date.now = real; await b.close(); }
 });
 

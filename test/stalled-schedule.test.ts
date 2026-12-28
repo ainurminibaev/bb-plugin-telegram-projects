@@ -47,10 +47,11 @@ test("the same words from anybody else are no failure", bench(async b => {
   }
   await event(b, []); await b.pass(100);
 }));
-test("a person's message, or a run, joins: the failure gives nothing more", bench(async b => {
-  await event(b, ["auto_a"]); b.say(MIRA, "@bot что там?", {}, GROUP); await b.pass(5000);
-  assert.equal(await may(b, "auto_a", "pause"), no); assert.deepEqual(await stalled(b), [0, undefined]);
-  await event(b, ["auto_a"]); b.say(GUEST, "@bot а мне?", {}, GROUP); await b.pass(5000); assert.deepEqual(await stalled(b), [1, undefined]);
+test("a person's message does not join the turn of a failure: it stays about the failure alone", bench(async b => {
+  for (const who of [MIRA, GUEST]) {
+    await event(b, ["auto_a"]); b.say(who, "@bot что там?", {}, GROUP); await b.pass(5000);
+    assert.deepEqual(await stalled(b), [0, ["auto_a"]]); assert.equal(await may(b, "auto_a", "pause"), "yes");
+  }
 }));
 test("a trial run: three times for one failure", bench(async b => {
   await event(b, ["auto_a"]);

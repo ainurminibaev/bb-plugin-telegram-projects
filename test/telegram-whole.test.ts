@@ -84,6 +84,15 @@ const send: Record<string, Scene> = {
     b.agent = () => [{after: 1000, say: "Отправил."}]; b.press(OWNER, "Да"); await b.pass(25_000); return said; },
   "send: из группы вопрос владельцу, «нет»": async b => { const said = await command(MIRA, GROUP, "thr_group", "send", "--person", "owner", "--ask", "--text", "Разрешите отправить смету?")(b);
     b.agent = () => [{after: 1000, say: "Понял."}]; b.press(OWNER, "Нет"); await b.pass(25_000); return said; },
+  "send: из группы вопрос владельцу, отозван до ответа": async b => { const asked = await command(MIRA, GROUP, "thr_group", "send", "--person", "owner", "--ask", "--text", "Разрешите отправить смету?")(b);
+    const old = [...b.seen["чат " + OWNER] as any[]].reverse().find(m => m.reply_markup);
+    const taken = await command(MIRA, GROUP, "thr_group", "ask-outcome", "--withdraw")(b);
+    b.give({callback_query: {id: "cbold", from: {id: OWNER, first_name: "Владелец", is_bot: false}, data: old.reply_markup.inline_keyboard[0][0].callback_data,
+      message: {message_id: old.message_id ?? old.id, date: Math.floor(Date.now() / 1000), chat: {id: OWNER, type: "private"}, text: old.text}}});
+    await b.pass(25_000); return [asked, taken]; },
+  "send: из группы вопрос владельцу, отзыв после «да»": async b => { await command(MIRA, GROUP, "thr_group", "send", "--person", "owner", "--ask", "--text", "Разрешите отправить смету?")(b);
+    b.agent = () => [{after: 1000, say: "Отправил."}]; b.press(OWNER, "Да"); await b.pass(25_000);
+    return command(MIRA, GROUP, "thr_group", "ask-outcome", "--withdraw")(b); },
   "send: человек из группы — в другую группу": command(MIRA, GROUP, "thr_group", "send", "--chat", "Отчёты", "--text", "Передаю от Миры"),
   "помощник: посторонний обратился в группе — ответ, у кого доступ, и просьба владельцу": command(GUEST, GROUP, "thr_group", "send", "--chat", "Отчёты", "--text", "Передай"),
   "send: неизвестный человек": command(OWNER, OWNER, "thr_owner", "send", "--person", "Пётр", "--text", "Привет"),

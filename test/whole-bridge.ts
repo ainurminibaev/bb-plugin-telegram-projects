@@ -39,6 +39,8 @@ export type Step = {after?: number; say?: string; tool?: Record<string, unknown>
 type Thread = {id: string; projectId: string; title: string; status: string; events: any[]; seq: number; queue: any[]; turn?: string; parentThreadId?: string; repeats?: any[]; decided?: any; starting?: Promise<unknown>};
 type Failure = {code: number; description?: string; retry?: number} | "network";
 
+/** Who asks when BB sends a turn once more: BB itself, whoever asked at first. */
+const AGAIN = {initiator: "system"};
 export class Bridge {
   seen: Record<string, unknown[]> = {};
   threads = new Map<string, Thread>();
@@ -235,9 +237,9 @@ export class Bridge {
   /** BB sends a failed request once more by itself: the plugin is asked first, as for any dispatch. */
   async repeat(id: string, original: string) {
     const t = this.threads.get(id)!, first = t.events.find(e => e.data.requestId === original)?.data, input = first?.input ?? [];
-    const {requestId: _, target: __, input: ___, ...from} = first ?? {}, row = {id: "again-" + ++this.n, content: input, payload: {kind: "retry", retryOfTurnRequestId: original}};
+    const from = AGAIN, row = {id: "again-" + ++this.n, content: input, payload: {kind: "retry", retryOfTurnRequestId: original}};
     const said = await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id, projectId: t.projectId}, attempt: t.turn ? "join-turn" : "new-turn",
-      input: {blocks: input}, initiator: from.initiator, originPluginId: from.originPluginId, senderThreadId: null, queuedMessages: [row]});
+      input: {blocks: input}, initiator: from.initiator, originPluginId: null, senderThreadId: null, queuedMessages: [row]});
     if (said.action !== "proceed") return said;
     await this.turn(t, input, {...from, retryOfRequestId: original});
     return said;
@@ -285,9 +287,9 @@ export class Bridge {
     if (!row) throw Error("nothing waits in " + id);
     t.repeats = t.repeats!.filter(r => r !== row);
     const original = row.payload.retryOfTurnRequestId, first = t.events.find(e => e.data.requestId === original)?.data;
-    const {requestId: _, target: __, input: ___, ...from} = first, input = [{type: "text", text: "Please continue."}];
+    const from = AGAIN, input = first && [{type: "text", text: "Please continue."}];
     const said = await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id, projectId: t.projectId}, attempt: "new-turn",
-      input: {blocks: input}, initiator: from.initiator, originPluginId: from.originPluginId, senderThreadId: null, queuedMessages: [row]});
+      input: {blocks: input}, initiator: from.initiator, originPluginId: null, senderThreadId: null, queuedMessages: [row]});
     if (said.action !== "proceed") throw Error("the repeat is held: " + JSON.stringify(said));
     await this.turn(t, input, {...from, retryOfRequestId: original});
   }
@@ -298,15 +300,41 @@ export class Bridge {
     this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input, ...from}, t.turn);
     this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
   }
+  /** BB carries the cut-off turn on: a repeat waits in the queue for a moment and goes out like any other. */
+  async carryOn(id: string, sendAt = Date.now() + 5000) {
+    const t = this.threads.get(id)!, {requestId, retryOfRequestId} = t.events.findLast(e => e.type === "client/turn/requested")!.data;
+    const row = {id: "wait-" + ++this.n, state: "waiting", createdAt: Date.now(), sendAt, accepted: true, payload: {kind: "retry", retryOfTurnRequestId: retryOfRequestId ?? requestId, attempt: 1, reason: "restart"}};
+    (t.repeats ??= []).push(row);
+    setTimeout(() => { if (t.repeats?.includes(row) && !(row as any).waitingOn && !t.turn) void this.release(id); }, sendAt - Date.now());
+  }
+  /** BB cannot carry a cut-off turn on. */
+  noRetry = false;
   waiting(id: string) { return (this.threads.get(id)!.repeats ?? []).length; }
   /** The running turn meets the used-up limit. */
   cut(id: string) { const t = this.threads.get(id)!; if (t.turn) this.end(t, t.turn, "failed"); }
   /** The running turn is ended from outside: by a person, or by BB's own restart. BB writes the two in this order. */
-  halt(id: string, reason: "manual-stop" | "host-daemon-restarted") {
+  halt(id: string, reason: "manual-stop" | "host-daemon-restarted" | "provider-exited") {
+    if (reason === "provider-exited") return this.gone(id);
     const t = this.threads.get(id)!, turn = t.turn!, note = () => this.event(t, "system/thread/interrupted", {reason});
     if (reason === "manual-stop") note();
     this.end(t, turn, "interrupted");
     if (reason !== "manual-stop") note();
+  }
+  /** The agent's program went down before BB wrote that it is stopping. */
+  gone(id: string, told = true, stopped = false) {
+    const t = this.threads.get(id)!, turn = t.turn!, message = 'Provider "codex" exited unexpectedly with code 0';
+    if (stopped) this.event(t, "system/thread/interrupted", {reason: "manual-stop"});
+    t.status = "error"; t.turn = undefined;
+    this.event(t, "turn/completed", {status: "failed", ...(told && {error: {message}})}, turn);
+    this.event(t, "system/error", {code: "provider_process_exited", message}, turn);
+  }
+  /** The same in the words of the agent's own provider: Codex names it in the turn's end, Claude in a record before it. */
+  left(id: string, words: string) {
+    const t = this.threads.get(id)!, turn = t.turn!, claude = words.startsWith("Claude");
+    if (claude) this.event(t, "provider/error", {message: "Provider error", detail: words}, turn);
+    t.status = "error"; t.turn = undefined;
+    this.event(t, "turn/completed", {status: "failed", ...(!claude && {error: {message: words}})}, turn);
+    this.event(t, "provider/warning", {category: "general", summary: words}, turn);
   }
   private end(t: Thread, turn: string, status: string) {
     t.status = "idle"; t.turn = undefined;
@@ -364,13 +392,19 @@ export class Bridge {
           this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
           if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
           if (!t.turn) return void await this.turn(t, a.input, from);
-          if (!a.mode.startsWith("steer")) { t.queue.push({id: "queued-" + ++this.n, input: a.input, from}); return; }
+          // As BB: the plugin says whether the message may join; one that may not has a turn of its own.
+          const joins = a.mode.startsWith("steer") && (await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id: t.id, projectId: t.projectId, title: t.title}, attempt: "join-turn",
+            input: {blocks: a.input}, initiator: "user", originPluginId: "telegram-projects", senderThreadId: null, queuedMessages: []})).action === "proceed" && !!t.turn;
+          if (!t.turn) return void await this.turn(t, a.input, from);
+          if (!joins) { t.queue.push({id: "queued-" + ++this.n, input: a.input, from}); return; }
           const request = `request-${++this.n}`;
           this.overtake(t);
           this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input: a.input, ...from}, t.turn);
           const takes = () => this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
           if (t.starting) void t.starting.then(() => setTimeout(takes, 0)); else takes();
         },
+        // As BB 0.52: the thread's last turn, when it failed, goes on with its people and its words.
+        retry: async ({threadId, sendAt}: any) => { const t = find(threadId); this.note("BB", {продолжить: threadId}); if (this.noRetry || t.turn) throw Error("no_failed_turn"); if (!(sendAt > Date.now())) throw Error("without a time BB sends it past the bridge's check of whose words it carries"); await this.carryOn(threadId, sendAt); },
         queue: {list: async ({threadId}: any) => { const t = find(threadId); return structuredClone([...t.queue.map(q => ({id: q.id, state: "waiting", content: q.input, payload: {kind: "inline"}})), ...(t.repeats ?? [])]); }},
         queuedMessages: {list: async ({threadId}: any) => [...find(threadId).queue.map(q => ({id: q.id, input: q.input, content: q.input, payload: {kind: "input"}})), ...structuredClone(find(threadId).repeats ?? [])],
           delete: async ({threadId, queuedMessageId}: any) => { const t = find(threadId), had = t.repeats?.length ?? 0, at = t.queue.findIndex(q => q.id === queuedMessageId); if (at >= 0) return void t.queue.splice(at, 1); t.repeats = (t.repeats ?? []).filter(r => r.id !== queuedMessageId); if (t.repeats.length === had) throw Error("queued message not found"); }, setGroupBoundary: async () => {}},

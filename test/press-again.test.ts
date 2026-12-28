@@ -48,17 +48,6 @@ test("BB refuses an ordinary message while another is being answered: the bridge
   } finally { await b.close(); }
 });
 
-test("two messages answered with one text without a mark: the second is put to the agent once, and its silence closes it", async () => {
-  const b = await Bridge.open();
-  try {
-    b.start(); await b.pass(2000); const asked: string[] = [];
-    b.agent = words => { asked.push(words); return [{after: 20_000, say: asked.length === 1 ? "Ответ 1" : "NO_REPLY"}]; };
-    b.say(MIRA, "@bot первое", {}, GROUP); await b.pass(8000); b.say(MIRA, "@bot второе", {}, GROUP); await b.pass(30 * 60_000);
-    assert.equal(asked.length, 2); assert.match(asked[1], /второе[\s\S]*ушёл только её последний ответ[\s\S]*ровно NO_REPLY/); assert.doesNotMatch(asked[1], /передаётся повторно/);
-    assert.deepEqual((b.seen["чат " + GROUP] as any[]).map(m => m.text).filter(t => /^Ответ/.test(t ?? "")), ["Ответ 1"]);
-  } finally { await b.close(); }
-});
-
 test("the second press waits while BB is silent: the answer to the first does not close it", async () => {
   const b = await Bridge.open();
   try {

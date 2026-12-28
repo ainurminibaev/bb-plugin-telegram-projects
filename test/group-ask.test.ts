@@ -105,6 +105,16 @@ test("Codex has ended the turn before the answer: the answer is a new message of
   assert.deepEqual(told(b), ["отменён"]);
   assert.equal(chat(b, GROUP).filter(m => /Беру синий/.test(m.text ?? "")).length, 1);
 }));
+test("the owner writes while the agent works on a participant's answer: a turn of their own, the running one has nobody else", () => asks(codex, [{after: 6000, say: "Выберите цвет кнопкой ниже."}], async b => {
+  await b.pass(20_000);
+  const turns = () => b.threads.get("thr_group")!.events.filter(e => e.type === "turn/started").length, before = turns();
+  b.agent = words => /а срок/.test(words) ? [{after: 3000, say: "Срок — май."}] : [{after: 60_000, say: "Беру синий."}];
+  b.pressAs(MIRA, "Синий", GROUP); await b.pass(15_000); assert.equal(turns(), before + 1);
+  b.say(OWNER, "@bot а срок?", {}, GROUP); await b.pass(15_000); assert.equal(turns(), before + 1);
+  assert.deepEqual(b.rows("group:turn-participants:").filter(r => JSON.stringify(r).includes(String(OWNER))), []);
+  await b.pass(90_000); assert.equal(turns(), before + 2);
+  assert.deepEqual(chat(b, GROUP).filter(m => m.method === "sendMessage" && /Беру синий|Срок — май/.test(m.text)).map(m => m.text), ["Беру синий.", "Срок — май."]);
+}));
 
 test("a restart neither loses the question nor shows it twice", () => asks(colour, done, async b => {
   await b.restart(); await b.pass(10_000);

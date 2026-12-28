@@ -26,7 +26,6 @@ export function scopedStore(base: Store): Store {
     del: key => at().del(key),
     list: prefix => at().list(prefix),
     atomic: fn => at().atomic(fn),
-    atomicBusyExact: fn => { const s = at(); (s.atomicBusyExact ?? s.atomic).call(s, fn); },
   };
 }
 

@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Store, Telegram } from "./model";
-import { conversationOfThread } from "./archive-access";
+import { conversationOfThread, deletedTopicOf, movedConversationOfThread } from "./archive-access";
 import { hasAccess, installKind, type InstallKind } from "./rights";
 import { sendParticipants, turnStartedByMessage } from "./delete-command";
 
@@ -45,6 +45,8 @@ export async function findBoundRoot(
       }
       return { rootThreadId: current, kind: "group", chatId: found.chat, topicId: found.topic ?? 0 };
     }
+    // A deleted topic, or a conversation that moved to another thread: never the one above it.
+    if (deletedTopicOf(store, current) || movedConversationOfThread(store, current)) return null;
     const thread = (await threads.get({ threadId: current, signal }).catch(() => undefined)) as
       | { parentThreadId?: string | null }
       | undefined;

@@ -20,11 +20,9 @@ const given = (b: Bridge, id = thread) => ((b.seen["агент " + id] ?? []) as
 /** The clock goes far ahead while nothing but waiting happens. */
 const until = async (b: Bridge, at: number) => { if (at > Date.now()) await b.pass(at - Date.now(), 60_000); await b.pass(3000); };
 const labelled = (words: string) => [...words.matchAll(/\[telegram-answer:([a-f0-9-]+)\]/g)].map(m => m[1]);
-/** An agent that answers the turn and, in marked blocks, everything that joined it since. */
-const answering = (b: Bridge, from: number, own: string, joined: string) => () => [{after: 20_000, run: () => {
-  const text = [own, ...labelled(given(b).slice(from).join("\n")).map(l => `[telegram-answer:${l}]\n${joined}\n[/telegram-answer]`)].join("\n"), t = b.threads.get(thread)!;
-  (b as any).event(t, "item/completed", {item: {id: "said", type: "agentMessage", text}}, t.turn);
-}}, {after: 1000}];
+/** An agent that answers the request its turn began with: the guest's question, the schedule's run or the work. */
+const replying = (own: string, other = "Сдача в мае.") => (words: string) =>
+  [{after: 20_000, say: /automation due/.test(words) ? "Сводка за день." : words.slice(words.lastIndexOf("@bot")).startsWith("@bot когда сдача") ? other : own}];
 
 test("three messages of two people while the limit is closed: two answers when it opens, nothing twice", bench(async b => {
   b.limited = Date.now() + H / 4;
@@ -38,11 +36,11 @@ test("three messages of two people while the limit is closed: two answers when i
   assert.match(lines(b)[0].text, /Продолжу сам примерно 23 декабря в 12:1\d МСК, возможно раньше; повторять просьбу не нужно/);
   assert.equal(answers(b).length, 0);
   await until(b, b.limited + 1000);
-  b.agent = answering(b, 1, "Обе сметы готовы.", "Сдача в мае.");
+  b.agent = replying("Обе сметы готовы.");
   await b.release(thread); await b.pass(60_000);
   assert.deepEqual(answers(b).map(a => [a.text, a.to]).sort(), [["Обе сметы готовы.", second], ["Сдача в мае.", guest]].sort());
   assert.equal(given(b).length, 3);
-  assert.match(given(b).find(w => w.includes("по второму дому"))!, /тот же человек[\s\S]*одним итогом/);
+  assert.match(given(b).find(w => w.includes("по второму дому"))!, /ответом на последнее сообщение[\s\S]*Закрой в итоге каждое сообщение/);
   await b.pass(30 * 60_000, 30_000);
   assert.equal(answers(b).length, 2); assert.equal(given(b).length, 3);
   assert.equal(b.rows(`group:in:${BOT}:`).length, 0);
@@ -117,10 +115,7 @@ for (const behind of [true, false])
     await b.pass(20_000); const guest = b.say(GUEST, "@bot когда сдача?", {}, GROUP); await b.pass(5000);
     assert.deepEqual(lines(b).map(l => l.to), [ask, guest]);
     await until(b, b.limited! + 90_000);
-    // Behind the opening turn both are given one after the other, and the guest's joins the first one's turn; otherwise the
-    // guest's own turn begins with the lines of the topic, where the first question is quoted.
-    b.agent = words => behind ? /^@bot посчитай/.test(words) ? answering(b, 1, "Смета готова.", "Сдача в мае.")() : [{after: 2000, say: "NO_REPLY"}]
-      : [{after: 2000, say: /^Реплики/.test(words) ? "Сдача в мае." : "Смета готова."}];
+    b.agent = words => !behind || /@bot/.test(words) ? replying("Смета готова.")(words) : [{after: 2000, say: "NO_REPLY"}];
     await b.release(thread); await b.pass(40 * 60_000, 5000);
     assert.deepEqual(answers(b).map(a => [a.text, a.to]).sort(), [["Сдача в мае.", guest], ["Смета готова.", ask]]);
     assert.equal(lines(b).length, 2); assert.equal(said(b, OWNER).filter(m => /Кончился лимит/.test(m.text)).length, 1);
@@ -156,14 +151,14 @@ test("access taken away while the message taken back from BB waits: its turn has
 }));
 
 const plugin = {originPluginId: "telegram-projects", initiator: "agent"}, clock = {originPluginId: "automations", initiator: "system"};
-for (const [name, from, status] of [["waits behind the opening turn", plugin, "starting"], ["joined the opening turn", plugin, "active"], ["joined a schedule's run", clock, "active"]] as const)
+for (const [name, from, status] of [["waits behind the opening turn", plugin, "starting"], ["came during the opening turn", plugin, "active"], ["came during a schedule's run", clock, "active"]] as const)
   test("the owner's own chat, the message " + name + " the limit broke: one line about the limit, one answer", bench(async b => {
     const id = "thr_owner", t = () => b.threads.get(id)!, limit = () => said(b, OWNER).filter(m => /достигнут лимит модели/.test(m.text));
     b.agent = () => [{after: 60_000, say: "NO_REPLY"}];
     await b.begin(id, [{type: "text", text: from === clock ? "[bb automation due:auto_x]\nпора" : "Reply with NO_REPLY."}], from);
     t().status = status; await b.pass(1000);
     b.say(OWNER, "посчитай смету"); await b.pass(5000);
-    assert.equal(t().queue.length, status === "starting" ? 1 : 0);
+    assert.equal(t().queue.length, 1, "not a person's turn: the message waits for its own");
     b.limited = Date.now() + H; b.cut(id); await b.pass(20_000);
     assert.equal(limit().length, 1); assert.match(limit()[0].text, /ответа на ваше сообщение пока нет\.\nАвтоматическая повторная попытка/);
     await until(b, b.limited + 1000); assert.equal(limit().length, 1);
@@ -249,9 +244,9 @@ test("something else took the repeat's place: the message is given again, once, 
   const ask = b.say(MIRA, "@bot посчитай смету", {}, GROUP); await b.pass(8000);
   await b.begin(thread, [{type: "text", text: "из окна"}], {initiator: "user"}); await b.pass(60_000);
   assert.equal(given(b).length, 1, "the limit is closed: nothing is given");
-  b.agent = answering(b, 1, "Окно.", "Смета готова.");
+  b.agent = replying("Смета готова.");
   await until(b, b.limited + 1000); await b.release(thread); await b.pass(60_000);
-  assert.equal(given(b).length, 2); assert.match(given(b)[1], /посчитай смету[\s\S]*оборвал исчерпанный лимит[\s\S]*не делай и не отправляй/);
+  assert.equal(given(b).length, 2); assert.match(given(b)[1], /посчитай смету[\s\S]*оборвался, ответа человек не получил[\s\S]*не делай и не отправляй/);
   assert.deepEqual(answers(b), [{text: "Смета готова.", to: ask}]);
 }));
 
@@ -261,7 +256,7 @@ test("words the agent never got: BB would keep them for ever, the bridge takes t
   Object.assign(b.threads.get(thread)!.repeats![0], {accepted: false});
   await b.begin(thread, [{type: "text", text: "из окна"}], {initiator: "user"}); await b.pass(60_000);
   assert.equal(b.threads.get(thread)!.repeats!.filter(r => r.waitingOn).length, 0);
-  b.agent = answering(b, 1, "Окно.", "Смета готова.");
+  b.agent = replying("Смета готова.");
   await until(b, b.limited + 1000); await b.release(thread); await b.pass(60_000);
   assert.equal(given(b).length, 2); assert.deepEqual(answers(b), [{text: "Смета готова.", to: ask}]);
 }));
@@ -327,7 +322,7 @@ test("the limit is open and the repeat waits for its turn: a new message is answ
   assert.equal(answers(b).length, 0);
   const next = b.say(MIRA, "@bot и второй дом", {}, GROUP); await b.pass(15_000);
   assert.equal(b.waiting(thread), 0, "BB's repeat is taken off: the work is done once");
-  assert.equal(given(b).length, 2); assert.match(given(b)[1], /посчитай[\s\S]*и второй дом[\s\S]*оборвал исчерпанный лимит/);
+  assert.equal(given(b).length, 2); assert.match(given(b)[1], /посчитай[\s\S]*и второй дом[\s\S]*оборвался, ответа человек не получил/);
   assert.deepEqual(answers(b).map(a => a.to), [next]); assert.notEqual(first, next);
 }));
 
@@ -339,7 +334,7 @@ test("overloaded for a moment, not a limit: nothing is said, the answer of the r
   assert.deepEqual(answers(b).map(a => [a.text, a.to]), [["Готово.", ask]]);
 }));
 
-test("somebody without access joined the turn the limit broke: the carried-on turn has no tools", bench(async b => {
+test("somebody without access wrote during the turn the limit broke: the carried-on turn keeps its tools, the outsider's own turn has none", bench(async b => {
   const codes: unknown[] = [], check = async () => { const r = await b.cli(thread, "check-data-access"); codes.push(r.exitCode ? /tools_[a-z_]+/.exec(String(r.stderr))?.[0] : "open"); };
   for (const joined of [false, true]) {
     b.agent = () => [{after: 60_000, say: "не дойдёт"}];
@@ -349,19 +344,19 @@ test("somebody without access joined the turn the limit broke: the carried-on tu
     await until(b, b.limited + 1000); b.agent = () => [{after: 4000, run: check}, {after: 1000, say: "Готово."}];
     await b.release(thread); await b.pass(30_000); b.limited = undefined;
   }
-  assert.deepEqual(codes.slice(0, 2), ["open", "tools_asked_by_outsider"]);
+  assert.deepEqual(codes, ["open", "open", "tools_asked_by_outsider"]);
 }));
 
-test("two people were in the turn the limit broke: the carried-on turn answers each by the label they already have", bench(async b => {
+test("two people were in the turn the limit broke: each gets an answer, the outsider in a turn of their own", bench(async b => {
   b.agent = () => [{after: 60_000, say: "не дойдёт"}];
   const first = b.say(MIRA, "@bot посчитай", {}, GROUP); await b.pass(8000);
   const guest = b.say(GUEST, "@bot когда сдача?", {}, GROUP); await b.pass(8000);
   b.limited = Date.now() + H / 4; b.cut(thread); await b.pass(8000);
-  assert.equal(b.waiting(thread), 1, "the second message is not sent again over the repeat"); assert.equal(given(b).length, 2);
-  b.agent = answering(b, 1, "Смета готова.", "Сдача в мае.");
+  assert.equal(b.waiting(thread), 1, "nothing goes over the repeat");
+  b.agent = replying("Смета готова.");
   await until(b, b.limited + 1000); await b.release(thread); await b.pass(60_000);
   assert.deepEqual(answers(b).map(a => [a.text, a.to]).sort(), [["Сдача в мае.", guest], ["Смета готова.", first]]);
-  assert.equal(given(b).length, 2);
+  assert.equal(given(b).length, 3, "the question stood in BB's queue, was taken back while the limit was closed and given after it");
 }));
 
 test("a message had joined the carried-on turn, and the limit broke it again: still one answer for the person", bench(async b => {
@@ -382,13 +377,13 @@ test("a schedule's run broken by the limit: its repeat brings the result once, a
   await b.begin(thread, [{type: "text", text: "[bb automation due:auto_day]\nсводка"}], {originPluginId: "automations", initiator: "user"}); await b.pass(8000);
   const ask = b.say(MIRA, "@bot посчитай", {}, GROUP); await b.pass(8000);
   assert.equal(b.waiting(thread), 1); assert.equal(given(b).length, 0); assert.deepEqual(lines(b).map(l => l.to), [ask]);
-  b.agent = answering(b, 0, "Сводка за день.", "Смета готова.");
+  b.agent = words => /@bot/.test(words) ? replying("Смета готова.")(words) : [{after: 20_000, say: "Сводка за день."}];
   await until(b, b.limited + 1000); await b.release(thread); await b.pass(60_000);
   assert.deepEqual(answers(b).map(a => a.text).sort(), ["Сводка за день.", "Смета готова."]);
 }));
 
 test("a person's message joined a schedule's run: both the result and the answer arrive", bench(async b => {
-  b.agent = answering(b, 0, "Сводка за день.", "Смета готова.");
+  b.agent = replying("Смета готова.");
   await b.begin(thread, [{type: "text", text: "[bb automation due:auto_day]\nсводка"}], {originPluginId: "automations", initiator: "user"}); await b.pass(3000);
   b.say(MIRA, "@bot посчитай", {}, GROUP); await b.pass(60_000);
   assert.deepEqual(answers(b).map(a => a.text).sort(), ["Сводка за день.", "Смета готова."]);
@@ -442,7 +437,7 @@ test("the machine takes the repeat ninety seconds after BB asked: the words are 
   await until(b, b.limited + 1000); b.slowStart = 90_000;
   void b.release(thread); await b.pass(8000);
   const guest = b.say(GUEST, "@bot когда сдача?", {}, GROUP); await b.pass(78_000);
-  b.agent = answering(b, 1, "Смета готова.", "Сдача в мае."); await b.pass(60_000);
+  b.agent = replying("Смета готова."); await b.pass(60_000);
   assert.equal(given(b).length, 2, "the first message and the guest's, each once"); assert.equal(lines(b).length, 1);
   assert.deepEqual(answers(b).map(a => [a.text, a.to]).sort(), [["Сдача в мае.", guest], ["Смета готова.", ask]]);
 }));

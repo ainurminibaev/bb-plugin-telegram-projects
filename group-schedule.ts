@@ -3,6 +3,7 @@ import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {TelegramFailure,type Store,type Telegram} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
+import {finalOf,follow,type Said} from "./turn-entry";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
@@ -10,7 +11,7 @@ import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./sch
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
 // outcome wakes it the same way. The result goes back to the same topic or private chat. NO_REPLY stays silent.
 
-type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;text?:string;automation?:string};
+type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;said?:Said;/** Before 0.9.120: its last words. */text?:string;automation?:string};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
@@ -68,7 +69,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
     let events;
     try {
       events=await sdk.threads.events.list({threadId,afterSeq:String(cursor.seq),limit:"100",signal,
-        types:["client/turn/requested","turn/input/accepted","item/completed","turn/completed"]});
+        types:["client/turn/requested","turn/input/accepted","item/started","item/completed","turn/completed"]});
     } catch (error) { if (gone(error)) return; throw error; }
     const runs={...cursor.runs};
     const byTurn=(turnId:string)=>Object.entries(runs).find(([,r])=>r.turnId===turnId);
@@ -96,24 +97,27 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           }
         }
         const run=byTurn(turnId);
-        // Promised answers in blocks go by their labels; the text outside them is the run's own result.
-        if (run && e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
-          const {rest}=splitBusyAnswers(e.data.item.text);
-          if (rest===e.data.item.text || stripTelegramMarkers(rest).trim()) run[1].text=rest;
+        // Promised answers in blocks go by their labels; the text outside them is the run's own result, a word between steps is not.
+        if (run && e.type!=="turn/completed") {
+          const item=e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId ? e.data.item : undefined;
+          const rest=item && splitBusyAnswers(item.text).rest;
+          follow(run[1].said??={...(run[1].text!==undefined && {text:run[1].text,seq:cursor.seq})},e as never,
+            rest!==undefined && (rest===item!.text || stripTelegramMarkers(rest).trim()) ? rest : undefined);
         }
+        const words=run && e.type==="turn/completed" ? finalOf(run[1].said)?.text ?? (run[1].said ?? run[1]).text ?? "" : "";
         if (run && e.type==="turn/completed") {
           for (const [id,r] of Object.entries(runs)) if (r.turnId===turnId) delete runs[id];
           const automation=run[1].automation;
           // A result already on its way stays this turn's own: whoever writes here, or names a place, before the next attempt.
           const trying=store.get<{parts:number;ids:number[];at:number}>(partKey(threadId,turnId));
           if (delivery && automation && !trying && delivery.addressed(automation)) {
-            await delivery.finished(threadId,turnId,automation,e.data.status,run[1].text ?? "",e.createdAt);
+            await delivery.finished(threadId,turnId,automation,e.data.status,words,e.createdAt);
             cursor={seq:e.seq,runs};
             store.put(cursorKey(threadId),cursor);
             continue;
           }
           if (!policy) continue;
-          const text=stripTelegramMarkers(run[1].text ?? "").trim();
+          const text=stripTelegramMarkers(words).trim();
           // A notice that joined a turn of a Telegram task (a subthread finished while the task ran): that task's own
           // delivery sends the answer; sending it here too gave the topic two identical messages. A turn the
           // run itself began is the run's: a person's message that joined it is answered in a block of its own.

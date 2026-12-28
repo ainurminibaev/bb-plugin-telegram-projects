@@ -1,12 +1,12 @@
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
-import {hitLimit} from "./limit-notice";
 import {DECIDE_MS,cutOffNote} from "./limit-wait";
-import {blockSeenKey,carryOwed,forgetOwed,heldKey,oweJoined,owedFor,settleOwed,silentKey,stoppedByPerson,turnOver,type OwedDeps} from "./limit-owed";
+import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
+import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
-import { markPromiseDelivered, normalizePromiseWords, promisedWords, recordPromiseLabel, resolvePromiseLabel } from "./promise-labels";
+import { markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
@@ -14,7 +14,6 @@ import {maxEncodedImages,readSavedImage,type ImageAttachment} from "./group-atta
 import {albumCaption,albumKind,albumKey,albumChanged,albumChangedNotice,collectAlbum,copyAlbum,releaseAlbums,sendAlbum, type AlbumMedia} from "./media-album";
 import {sendOutcome} from "./send-outcome";
 import {sayUnsure,sendBegins,sendEnds,sendLater} from "./unsure";
-import {claimBusyExact,exactOutboxPrefix,finishBusyExact,retryBusyExact,startBusyExact,type BusyExactEvidence} from "./busy-exact-outbox";
 import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
@@ -107,10 +106,7 @@ export type ChatInput = z.infer<typeof inputSchema> & {albumKey?:string};
 // After a forwarded message the owner usually types a question about it. The
 // question takes longer than the 4 s used for ordinary consecutive messages.
 export const FORWARD_COMMENT_MS = 10_000;
-// A question or forward that still arrives after the batch was dispatched joins
-// the running turn of that batch instead of becoming a separate task.
-export const FORWARD_FOLLOWUP_MS = 30_000;
-/** П5: how long, per try, a follow-up waits for the first message's turn to start (up to four tries). */
+/** П5: how long, per try, a message waits for a turn that is only starting, to join it (up to four tries). */
 export let FOLLOWUP_START_WAIT_MS = 2_500;
 export function setFollowupStartWait(ms: number) { FOLLOWUP_START_WAIT_MS = ms; }
 const FORWARD_PREFIX = "[Пересланное сообщение]\n";
@@ -126,7 +122,6 @@ function forwardedWithQuestion(parts: ChatInput[], texts: string[]) {
   const own = texts.filter((_, i) => !parts[i].forwarded);
   return "Пересланное:\n" + forwarded.join("\n\n") + "\n\nВопрос пользователя:\n" + own.join("\n\n");
 }
-type RecentDispatch = {threadId: string; route: Extract<ReplyRoute,{kind:"telegram"}>; lastSentAt: number; forwarded: boolean};
 type Binding = {
   questionOnly?: boolean;
   topicId: number;
@@ -176,10 +171,6 @@ type PairedAlbumItem = ChatInput & {bindingRevision?:string};
 /** How long to wait before checking whether BB took a message whose hand-over was not confirmed. */
 const UNCERTAIN_CHECK_MS = 120_000;
 class ThreadReturning extends Error {}
-/** Steps after which an agent's earlier message is a word between steps. */
-const WORK_ITEMS = ["commandExecution", "mcpToolCall", "toolCall", "fileChange", "webSearch"];
-/** What is kept about a turn's answer until the turn ends. */
-const CANDIDATE_MARKS = ["", "-time", "-interim", "-joined", "-dropped"];
 const dispatchKey = (updateId: number) => "chat:in-dispatch:" + updateId;
 type PairedAlbumSource = {messageIds:number[];files:AlbumMedia[];expires:number;albumKey:string};
 type QuestionDelivery = {
@@ -189,15 +180,11 @@ type QuestionDelivery = {
   turnId?: string;
   route?: ReplyRoute;
 };
-type NativeBusyRequest = {revision:string;turnId:string;label:string};
-type NativeBusySource = {
-  revision:string;requestId:string;label:string;acceptedSeq:number;
-  saved?:{itemSeq:number;text:string};
-  ambiguous?:true;legacy?:true;closed?:true;silent?:true;
-};
-const busySourcePrefix = "reply:busy-observed-source:";
 type Outbox = {
+  /** The place, with its rights: where the turn was begun from. */
   taskRoute?: ReplyRoute;
+  /** The message it goes under, when it is not the one that began the turn. */
+  quote?: Extract<ReplyRoute, {kind: "telegram"}>;
   coversChildResults?: boolean;
   ownerId?: number;
   sourceThreadId?: string;
@@ -270,6 +257,8 @@ export class ChatBridge {
   private dirty = new Set<string>();
   private busyThreads = new Set<string>();
   private childParent = new Map<string, string>();
+  /** Since when a repeat the owner was told of is not in BB's queue. */
+  private repeatGone = new Map<string, number>();
   private lastFull = 0;
   private lastDeep = 0;
   private deepNow = true;
@@ -455,9 +444,25 @@ export class ChatBridge {
       const held = await this.pairs.admitChildNotice(ctx).catch(() => undefined);
       if (held) return held;
     }
+    // A person's message joins only the very turn it was meant for (turn-entry.ts), in every place; otherwise it has a turn of its own.
+    const joins = ctx.attempt === "join-turn" && ctx.originPluginId === "telegram-projects" && ctx.initiator === "user" && ctx.queuedMessages.length <= 1
+      ? this.routes.joins(ctx.thread.id, ctx.input.blocks) : undefined;
+    if (joins) {
+      const [last] = await this.d.sdk.threads.events.list({threadId: ctx.thread.id, order: "desc", limit: "1", types: ["turn/started", "turn/completed"],
+        signal: AbortSignal.any([this.d.signal, AbortSignal.timeout(1000)])}).catch(() => []);
+      return last?.type === "turn/started" && last.scope.kind === "turn" && last.scope.turnId === joins ? {action: "proceed"} :
+        {action: "wait", reason: "Предыдущее поручение ещё выполняется; ответ на это сообщение придёт отдельно.", sendAt: Date.now() + 1000};
+    }
+    const people = ctx.queuedMessages.length > 1 && ctx.queuedMessages.some(q => q.originPluginId === "telegram-projects");
     const managed = ctx.originPluginId === "telegram-projects" ||
       this.deliveryWatches().some(w => w.threadId === ctx.thread.id) ||
       this.bindings().some(b => b.threadId === ctx.thread.id);
+    if (people || managed && ctx.queuedMessages.length > 1) {
+      // Core has already claimed these rows when invoking this hook. Record
+      // the work; mutate the boundary only after returning wait releases them.
+      this.s.put("reply:separate-queue:" + ctx.thread.id, {threadId: ctx.thread.id});
+      return {action: "wait", reason: "Поручения из очереди выполняются отдельно, чтобы сохранить адрес каждого ответа.", sendAt: Date.now() + 1000};
+    }
     if (!managed) {
       // С48: a group or person's thread busy with a Telegram task — the agent's message joins it; tell the sender.
       if (ctx.attempt === "join-turn" && ctx.initiator === "agent" &&
@@ -465,11 +470,6 @@ export class ChatBridge {
             j.route?.threadId === ctx.thread.id && j.state === "submitted" && !j.broken)) this.acknowledgeSender(ctx);
       return {action: "proceed"};
     }
-    // Use BB's durable queue. Never inject a new human task into an existing
-    // turn whose answer already has a different request identity.
-    if (ctx.attempt === "join-turn" && ctx.queuedMessages.length <= 1 &&
-        ctx.originPluginId === "telegram-projects" && ctx.initiator === "user" &&
-        (this.routes.busyInput(ctx.thread.id, ctx.input.blocks) || this.routes.followUpInput(ctx.thread.id, ctx.input.blocks))) return {action: "proceed"};
     if (ctx.attempt === "join-turn" && ctx.initiator === "system" && ctx.queuedMessages.length === 1) {
       const notice = ctx.queuedMessages[0].systemNotice;
       const subject = notice?.subject;
@@ -481,12 +481,6 @@ export class ChatBridge {
     if (ctx.attempt === "join-turn" && await this.canJoinNativeAgent(ctx)) {
       if (this.joinedTurn && this.routes.destination(ctx.thread.id, this.joinedTurn)?.kind === "telegram") this.acknowledgeSender(ctx);
       return {action: "proceed"};
-    }
-    if (ctx.queuedMessages.length > 1) {
-      // Core has already claimed these rows when invoking this hook. Record
-      // the work; mutate the boundary only after returning wait releases them.
-      this.s.put("reply:separate-queue:" + ctx.thread.id, {threadId: ctx.thread.id});
-      return {action: "wait", reason: "Поручения из очереди выполняются отдельно, чтобы сохранить адрес каждого ответа.", sendAt: Date.now() + 1000};
     }
     if (ctx.attempt === "join-turn")
       return {action: "wait", reason: "Предыдущее поручение ещё выполняется; ответ останется в исходном интерфейсе.", sendAt: Date.now() + 1000};
@@ -543,7 +537,7 @@ export class ChatBridge {
   }
   private canDeliver(b: Binding, turnId: string | null | undefined, threadId = b.threadId) {
     if (!turnId || !threadId) return false;
-    const route = this.routes.destination(threadId, turnId);
+    const route = this.routes.outlet(threadId, turnId);
     return route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId;
   }
   explicitDeliveryStatus(deliveryId: string) {
@@ -921,6 +915,7 @@ export class ChatBridge {
     editId?: number,
     taskRoute?: ReplyRoute,
     coversChildResults?: boolean,
+    quote?: Outbox["quote"],
   ) {
     const context = this.navigation.getStore();
     if (
@@ -944,6 +939,7 @@ export class ChatBridge {
         : undefined,
       taskRoute,
       coversChildResults,
+      ...(quote && {quote}),
       retryAt: 0,
       at: Date.now(),
     } satisfies Outbox);
@@ -1226,7 +1222,7 @@ export class ChatBridge {
     ))
       if (
         ((key.startsWith("chat:in:") && (value as Inbox).state === "done") ||
-          (key.startsWith("chat:out:") && !key.startsWith(exactOutboxPrefix) && (value as Outbox).sentId) ||
+          (key.startsWith("chat:out:") && (value as Outbox).sentId) ||
           key.startsWith("chat:async-question:")) &&
         value.at &&
         value.at < Date.now() - 7 * 86400_000
@@ -1949,68 +1945,16 @@ export class ChatBridge {
       );
     return this.handleInput(input);
   }
-  private rememberDispatch(threadId: string, parts: ChatInput[], route: RecentDispatch["route"]) {
-    const sent = parts.map(p => p.sentAt).filter((x): x is number => x !== undefined);
-    const key = "chat:recent:" + parts[0].topicId;
-    const prior = this.s.get<RecentDispatch>(key);
-    const joined = prior?.threadId === threadId && this.routes.sameTask(prior.route, route);
-    this.s.put(key, {threadId, route, lastSentAt: sent.length ? Math.max(...sent) : Math.floor(Date.now()/1000),
-      forwarded: parts.some(p => p.forwarded) || Boolean(joined && prior?.forwarded)} satisfies RecentDispatch);
-  }
-  // A forward and the owner's question about it are one task. When the second
-  // half arrives after the first was dispatched, add it to that running turn
-  // under the same Telegram route. If that turn is not verifiably running,
-  // the message becomes an ordinary separate request.
-  private async forwardFollowUp(b: Binding, parts: ChatInput[]) {
-    const prior = this.s.get<RecentDispatch>("chat:recent:" + parts[0].topicId);
-    const first = parts[0].sentAt;
-    if (!prior || !b.threadId || prior.threadId !== b.threadId || first === undefined ||
-        first < prior.lastSentAt || (first - prior.lastSentAt) * 1000 > FORWARD_FOLLOWUP_MS ||
-        parts.some(p => p.ownerId !== parts[0].ownerId) || this.routes.cancelled(prior.route)) return undefined;
-    // П5: not only a forward and its question — any message of the owner that follows while that turn still runs
-    // (a text, then a screenshot) is one task with it, not a second request with its own answer.
-    // П5: the first message may still be starting its turn (the model has not taken it yet) — wait for it a little,
-    // instead of sending the follow-up as a second request with its own answer.
-    let running = await this.runningTurnOf(b.threadId, prior.route);
-    for (let i = 0; !running && i < 4 && !this.d.signal.aborted; i++) {
-      const thread = await this.d.sdk.threads.get({threadId: b.threadId, signal: this.d.signal}).catch(() => undefined) as {status?: string} | undefined;
-      if (thread?.status !== "active") break;
+  /** С105: whether this message joins the work that goes on, is given its own turn, or finds a turn only starting (turn-entry.ts). */
+  private async entry(b: Binding, parts: ChatInput[]): Promise<Entry> {
+    for (let i = 0; ; i++) {
+      const entry = await entryOf(this.askers(), this.routes, b.threadId!, {chatId: parts[0].chatId, topicId: parts[0].topicId, senderId: parts[0].ownerId, forwarded: parts.some(p => p.forwarded)});
+      if (entry.to !== "later" || i >= 4 || this.d.signal.aborted) return entry;
       await new Promise(resolve => setTimeout(resolve, FOLLOWUP_START_WAIT_MS));
-      running = await this.runningTurnOf(b.threadId, prior.route);
+      if ((await this.d.sdk.threads.get({threadId: b.threadId!, signal: this.d.signal}).catch(() => undefined) as {status?: string} | undefined)?.status !== "active") return {to: "queue"};
     }
-    if (!running) return undefined;
-    const forwards = parts.filter(p => p.forwarded).length;
-    const prefix = forwards === parts.length
-      ? "Пересланное (дополнение к сообщению пользователя выше, это одно поручение):\n"
-      : forwards ? "Дополнение к сообщению пользователя выше, это одно поручение:\n"
-        : prior.forwarded ? "Вопрос пользователя к пересланному выше (это одно поручение):\n"
-        : "Дополнение к сообщению пользователя выше (пришло следом, пока ты работал), это одно поручение:\n";
-    return {route: prior.route, prefix};
   }
-  /** The previous message already has its answer: queued or sent to the chat, or its turn is over. */
-  private async followUpAnswered(threadId: string, route: RecentDispatch["route"]) {
-    const answer = this.s.list<Outbox>("chat:out:").some(({key, value}) =>
-      !/^chat:out:(progress|question):/.test(key) && this.routes.sameTask(value.taskRoute, route));
-    return answer || !(await this.runningTurnOf(threadId, route).catch(() => false));
-  }
-  private async runningTurnOf(threadId: string, route: RecentDispatch["route"]) {
-    const events = await this.d.sdk.threads.events.list({threadId, order: "desc", limit: "40", signal: this.d.signal,
-      types: ["client/turn/requested", "turn/input/accepted", "turn/completed"]});
-    const asc = [...events].sort((a, b) => a.seq - b.seq);
-    for (const e of asc) if (e.type === "client/turn/requested") {
-      try { this.routes.requested(threadId, e.data); } catch { /* the observer reports conflicts */ }
-    }
-    const accepted = asc.filter(e => e.type === "turn/input/accepted" && e.scope.kind === "turn");
-    const last = accepted.at(-1);
-    if (!last || last.scope.kind !== "turn") return false;
-    const turnId = last.scope.turnId;
-    if (asc.some(e => e.type === "turn/completed" && e.scope.kind === "turn" && e.scope.turnId === turnId)) return false;
-    const ids = accepted.filter(e => e.scope.kind === "turn" && e.scope.turnId === turnId)
-      .map(e => (e.data as {clientRequestId: string}).clientRequestId);
-    const known = this.routes.destination(threadId, turnId);
-    if (known) return this.routes.sameTask(known, route);
-    return ids.length > 0 && ids.every(id => this.routes.sameTask(this.routes.routeOf(threadId, id), route));
-  }
+  private askers() { return {store: this.s, threads: this.d.sdk.threads, bot: this.s.get<number>("bot:id") ?? 0, owner: this.d.owner()!, signal: this.d.signal}; }
   private async resendAlbum(input:ChatInput,binding:Binding,asReply:boolean) {
     const bot=this.s.get<number>("bot:id"),owner=this.d.owner();
     if (!bot || input.ownerId!==owner || input.chatId!==owner || !input.replyTo ||
@@ -2269,8 +2213,10 @@ export class ChatBridge {
     if (!parts) text = this.withReplyContext(input,text);
     const messages=parts ?? [input];
     const forwardedOnly=messages.some(p=>p.forwarded) && !messages.some(p=>!p.forwarded && p.text?.trim());
+    // Several messages in a row are one request: its answer goes under the latest; an album is one message, under its first part.
+    const messageId=input.albumId ? input.messageId : messages.at(-1)!.messageId;
     const ownRoute={kind:"telegram" as const,chatId:input.chatId,topicId:input.topicId,updateId:input.updateId,
-      messageId:input.messageId,...(forwardedOnly && {forwardedOnly:true as const})};
+      messageId,...(forwardedOnly && {forwardedOnly:true as const})};
     // Questions to the owner from other conversations (С43): the owner's turn knows them and returns the answer.
     const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo),closedCardNote(this.s,input.chatId,input.replyTo)].filter(Boolean).join("\n") : "";
     if (ownerAsks) text=text+"\n\n"+ownerAsks;
@@ -2295,14 +2241,13 @@ export class ChatBridge {
       if (open.length) text = text + "\n\n" + openQuestionsNote(open, open.length === 1 && (open[0] as any).payload?.kind !== "approval");
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
-      let followUp = input.albumId ? undefined : await this.forwardFollowUp(b, parts ?? [input]);
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
       const planned = thread.status === "active" && addressedRunActive(this.s, b.threadId);
       if (planned) holdForSchedule(this.s, {thread: b.threadId, chat: input.chatId, topic: input.topicId, message: input.messageId});
-      const busy = thread.status === "active" && !followUp && !planned;
-      let metadata = busy ? this.routes.busyIngress(b.threadId, ownRoute) :
-        [this.routes.ingress(b.threadId, followUp?.route ?? ownRoute)];
-      if (followUp && !busy) this.routes.markFollowUp(metadata[0]);
+      const entry = thread.status === "active" && !planned ? await this.entry(b, parts ?? [input]) : undefined;
+      const joins = entry?.to === "join" ? entry.turn : undefined;
+      const marker = this.routes.ingress(b.threadId, ownRoute);
+      if (joins) this.routes.markIngress(marker, {joins});
       if (albumChanged(this.s,input.albumKey)) return;
       let rulesVersion: string | undefined;
       let rulesInput: string | undefined;
@@ -2313,42 +2258,33 @@ export class ChatBridge {
           : `Правила обновлены (версия ${inForce.version}) и действуют с этого хода. Прежние формулировки правил в этом разговоре отменены — следуй этим:\n\n${inForce.text}`;
         rulesVersion = inForce.version;
       }
-      // The answer to the previous message went out (or its turn ended) while this one was being prepared: the
-      // message is an ordinary new one, not a follow-up «пока ты работал» — else the agent answers that message twice.
-      if (followUp && await this.followUpAnswered(b.threadId, followUp.route)) {
-        followUp = undefined;
-        metadata = [this.routes.ingress(b.threadId, ownRoute)];
-      }
       // С158: BB repeats only the latest of the turns the limit broke, so the message that takes its place answers for them all.
       // Another turn may have come in between: then what is owed says so.
-      const owed = busy || followUp ? undefined : owedFor(this.s, b.threadId);
-      const cutOff = owed ?? (thread.status === "error" && !busy && !followUp && await this.cutOffByLimit(b.threadId).catch(() => false) ? {limit: true} : undefined);
-      const body = followUp ? followUp.prefix + text : await this.withCatchUp(b.threadId, text);
+      const cutOff = joins ? undefined : owedFor(this.s, b.threadId);
+      const body = await this.withCatchUp(b.threadId, text);
       // The token of this submission: if the call fails, the bridge checks later whether BB took the message after all.
-      const dispatchToken = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(String((metadata[0] as {text?: string} | undefined)?.text ?? ""))?.[1];
-      if (dispatchToken && owed) carryOwed(this.s, b.threadId, dispatchToken);
+      const dispatchToken = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(marker.text)?.[1];
+      if (dispatchToken && cutOff) carryOwed(this.s, b.threadId, dispatchToken);
       if (dispatchToken) this.s.put(dispatchKey(input.updateId), {token: dispatchToken, threadId: b.threadId, at: Date.now()});
-      const busyLabel = busy ? /\[telegram-answer:([a-f0-9-]+)\]/.exec(String((metadata[1] as {text?: string} | undefined)?.text ?? ""))?.[1] : undefined;
-      if (input.updateId > 0 && input.messageId && this.d.owner()) {
-        recordPromiseLabel(this.s, {
-          label: busyLabel, threadId: b.threadId, chatId: input.chatId, topicId: input.topicId,
-          messageId: input.messageId, updateId: input.updateId, botId: 0,
+      const answerLabel = input.updateId > 0 && input.messageId && this.d.owner() ? labelFor(this.s, {
+          threadId: b.threadId, chatId: input.chatId, topicId: input.topicId,
+          messageId, updateId: input.updateId, botId: 0,
           ownerId: this.d.owner()!, senderName: "Владелец", excerpt: text,
           afterSeq: b.cursor ?? 0, kind: "owner",
-        });
-      }
+        }) : undefined;
+      if (joins) noteJoined(this.askers(), this.routes, b.threadId, joins, input.ownerId, forwardedOnly);
       const dispatched = await this.d.sdk.threads.send({
         threadId: b.threadId,
-        mode: busy || followUp ? "steer-if-active" : "queue-if-active",
+        mode: joins ? "steer-if-active" : "queue-if-active",
         input: [{ type: "text", text: body, mentions: [] },
           ...(rulesInput ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInput,mentions:[]}] : []),
           ...(() => { try { const day = this.d.todayOf?.(input.chatId, input.topicId);
             return day ? [{type:"text" as const,visibility:"agent-only" as const,text:day,mentions:[]}] : []; } catch { return []; } })(),
           ...(cutOff ? [{type:"text" as const,visibility:"agent-only" as const,text:cutOffNote(cutOff.limit),mentions:[]}] : []),
-          ...(albumImages??[]),...metadata],
+          ...(joins ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:joinNote({messageId,name:"владелец",replyTo:input.replyTo,label:answerLabel!})}] : []),
+          ...(albumImages??[]),marker],
       });
       // С79: a queued message is shown by the «seen» reaction alone; no service line reaches the person.
-      if (!input.albumId) this.rememberDispatch(b.threadId, parts ?? [input], followUp?.route ?? ownRoute);
       if (rulesVersion) this.s.put("chat:rules-version:" + b.threadId, rulesVersion);
     } else {
       if (!b.ready) {
@@ -2389,7 +2325,6 @@ export class ChatBridge {
         ...(b.model ? { model: b.model } : {}),
       });
       this.routes.bindIngress(marker, t.id);
-      if (!input.albumId) this.rememberDispatch(t.id, parts ?? [input], ownRoute);
       b = { ...b, threadId: t.id, cursor: 0, ready: false };
       this.save(b);
       this.watchInput(b);
@@ -2706,9 +2641,10 @@ export class ChatBridge {
         await this.validThread(b, b.threadId!);
         if (a.extra !== this.s.get<string>("reply:active-turn:" + b.threadId))
           throw Error("binding_changed");
+        // The stop ends the whole turn: nothing that is in it is answered.
         const route = a.extra && this.routes.destination(b.threadId!, a.extra);
         if (route && route.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId)
-          this.routes.cancel(route);
+          for (const asked of [...this.routes.askedIn(b.threadId!, a.extra!), route]) this.routes.cancel(asked);
         await this.d.sdk.threads.stop({ threadId: b.threadId! });
         this.enqueue(
           b.topicId,
@@ -2888,7 +2824,7 @@ export class ChatBridge {
   }
   private questionRouteCurrent(delivery: QuestionDelivery) {
     return !delivery.turnId || this.routes.sameTask(delivery.route,
-      this.routes.destination(delivery.threadId, delivery.turnId));
+      this.routes.outlet(delivery.threadId, delivery.turnId));
   }
   private async observeQuestions(b: Binding, pending: PendingInteraction[], allowOther: boolean) {
     const threadId = b.threadId!;
@@ -2907,7 +2843,7 @@ export class ChatBridge {
         this.s.put("reply:watch:" + b.revision, {...b, owner:this.d.owner()});
         this.s.put("chat:thread-project:" + threadId, b.projectId);
       }
-      const route = this.routes.destination(threadId, turnId);
+      const route = this.routes.outlet(threadId, turnId);
       this.s.atomic(() => {
         if (asyncQuestions && this.s.get(asyncKey)) return;
         this.question(b, interaction, asyncQuestions ? {turnId, route} : undefined);
@@ -2976,33 +2912,14 @@ export class ChatBridge {
     } satisfies QuestionDelivery);
     this.enqueue(b.topicId, text, keys, id, false, undefined, asyncDelivery?.route);
   }
-  /** The thread's last turn ended because the model's limit is used up. */
-  private async cutOffByLimit(threadId: string) {
-    const [end] = await this.d.sdk.threads.events.list({threadId, order: "desc", limit: "1", types: ["turn/completed"], signal: this.d.signal});
-    return end?.type === "turn/completed" && end.scope.kind === "turn" && end.data.status === "failed" && await hitLimit(this.d.sdk, threadId, end.scope.turnId, this.d.signal);
-  }
   private owedDeps(b: Binding): OwedDeps {
-    return {store: this.s, sdk: this.d.sdk, routes: this.routes, signal: this.d.signal, log: line => this.d.log?.(line),
+    return {store: this.s, sdk: this.d.sdk, routes: this.routes, signal: this.d.signal,
       ours: (route): route is Extract<ReplyRoute, {kind: "telegram"}> => route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId,
       coming: () => this.lanes.has(b.topicId) || this.s.list<Inbox>("chat:in:").some(({value: r}) => r.input.topicId === b.topicId && r.state !== "done"),
-      written: route => ["chat:out:event:" + b.revision + ":", "chat:out:busy-exact:"].some(prefix => this.s.list<Outbox>(prefix).some(({value: o}) =>
-        o.taskRoute?.kind === "telegram" && o.taskRoute.chatId === route.chatId && o.taskRoute.messageId === route.messageId)),
+      written: route => this.s.list<Outbox>("chat:out:event:" + b.revision + ":").some(({value: o}) => [o.taskRoute, o.quote].some(to =>
+        to?.kind === "telegram" && to.chatId === route.chatId && to.messageId === route.messageId)),
       lost: route => this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined,
         "owed:" + b.revision + ":" + route.updateId, false, undefined, route)};
-  }
-  /** The owner's messages that joined this finished turn and for which nothing was written: the agent is asked about them. */
-  private oweJoined(b: Binding, turnId: string, event: {seq: number; createdAt: number}, delivers?: string) {
-    const thread = b.threadId!, deps = this.owedDeps(b), own = this.routes.destination(thread, turnId);
-    // Words passed on from somebody else mark the whole turn, whichever message brought them.
-    const forwarded = this.routes.hasForwardedInput(thread, turnId) && {forwardedOnly: true as const};
-    const joined = this.routes.requestIds(thread, turnId).flatMap(request => {
-      const label = this.routes.busyLabel(thread, request), route = this.routes.routeOf(thread, request);
-      if (!label || !deps.ours(route) || !route.messageId || this.routes.cancelled(route) || own && this.routes.sameTask(own, route)) return [];
-      const seen = blockSeenKey(thread, label), wrote = this.s.get<boolean>(seen);
-      if (wrote) this.s.del(seen);
-      return wrote || deps.written(route) || promisedWords(this.s, thread, route, b.turnStartedAt) ? [] : [{label, request, route: {...route, ...forwarded}}];
-    });
-    oweJoined(this.s, thread, turnId, {seq: event.seq, at: b.turnStartedAt ?? event.createdAt}, joined, delivers);
   }
   private async observeFailures(b: Binding, parent: any): Promise<void> {
     const children = await this.children(b.threadId!);
@@ -3030,7 +2947,7 @@ export class ChatBridge {
           if ((await this.pairs.childLimit(t.id).catch(() => undefined))?.state === "waiting") continue;
         }
       }
-      await this.reportFailure(b,t.id,t.title,end.scope.turnId,end.seq,category);
+      await this.reportFailure(b,t.id,t.title,end.scope.turnId,end,category);
     }
   }
   /** Automatic repeat, as the owner reads it. */
@@ -3055,7 +2972,11 @@ export class ChatBridge {
     this.enqueue(b.topicId, "⚠️ Помощник: достигнут лимит модели, поэтому ответа на ваше сообщение пока нет.\n" +
       (retry ? this.retryWords(retry) : "Автоповтор сейчас не запланирован: повторите сообщение, когда лимит откроется."), undefined, `failure:${b.revision}:${b.threadId}:${seq}:waiting`);
   }
-  private async reportFailure(b:Binding,threadId:string,threadTitle:string|null,turnId:string,seq:number,category?:string) {
+  private async reportFailure(b:Binding,threadId:string,threadTitle:string|null,turnId:string,end:{seq:number;createdAt:number;data:any},category?:string) {
+    const {seq,createdAt} = end;
+    // Stopped by a person, it is no failure. The agent's program went down with BB: the work goes on by itself, and if it cannot,
+    // that is told then.
+    if (threadId === b.threadId && await endOf(args => this.d.sdk.threads.events.list({...args, signal: this.d.signal}), threadId, end) !== "failed") return;
     const reason = category === "rate-limit" ? "достигнут лимит модели" :
       category === "unauthorized" ? "ошибка авторизации" :
       category === "overloaded" ? "модель перегружена" :
@@ -3068,13 +2989,23 @@ export class ChatBridge {
         this.routes.retryBelongsToTurn(threadId, turnId, r.payload.retryOfTurnRequestId))
         .sort((a,c) => (a.sendAt || 0)-(c.sendAt || 0))[0];
     } catch { queueKnown = false; }
+    // BB plans the repeat a moment after the failure: the next look tells, with the time of the repeat or without one.
+    if (["rate-limit", "overloaded", "connection-failed", "stream-disconnected"].includes(category ?? "") && !retry && threadId === b.threadId && Date.now() - createdAt < DECIDE_MS) return;
+    // One line about the repeat, however often BB moves it. It leaves the queue a moment before its turn begins: only a repeat
+    // that stays away was taken off.
+    const line = `failure:${b.revision}:${threadId}:${seq}:`, planned = line + "planned";
+    if (retry) this.repeatGone.delete(planned);
+    else if (this.s.get("chat:out:" + planned)) {
+      const since = this.repeatGone.get(planned) ?? Date.now(); this.repeatGone.set(planned, since);
+      if (Date.now() - since < DECIDE_MS) return;
+    }
     const retryLabel = retry ? this.retryWords(retry) :
       queueKnown ? "Автоповтор сейчас не запланирован. Перед повтором действия проверьте, успело ли оно выполниться." : "Пока не удалось проверить, запланирован ли автоповтор.";
     const route = this.routes.destination(threadId,turnId);
     if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
     const title = threadId === b.threadId ? "Помощник" : cleanAssistantText(threadTitle || "Отдельная задача").replace(/\s+/g, " ").slice(0,140);
     this.enqueue(b.topicId, `⚠️ ${title}: ${reason}. Итог поручения не подтверждён.\n${retryLabel}`, undefined,
-      `failure:${b.revision}:${threadId}:${seq}:${retry?.id || (queueKnown ? "none" : "unknown")}:${retry?.sendAt || 0}`, false, undefined, route);
+      retry ? planned : line + (queueKnown ? "none" : "unknown"), false, undefined, route, undefined, answerTo(this.s, this.routes, threadId, turnId));
   }
   private async delegatedProgress(b: Binding): Promise<string[]> {
     if (!b.threadId) return [];
@@ -3132,75 +3063,6 @@ export class ChatBridge {
       ? [...result.slice(0, 3), `Ещё задач выполняется: ${result.length - 3}`]
       : result;
   }
-  private nativeBusyBinding(b: Binding) {
-    const current = this.binding(b.topicId);
-    return this.s.get("rights:install-kind") !== "employee" && Boolean(b.threadId) &&
-      current?.threadId === b.threadId && current?.revision === b.revision;
-  }
-  private nativeBusyRequest(b: Binding, requestId: string, turnId: string) {
-    if (!this.nativeBusyBinding(b)) return;
-    const label = this.routes.busyLabel(b.threadId!,requestId);
-    const key = "reply:busy-observed-request:" + JSON.stringify([b.threadId,requestId]);
-    if (label && !this.s.get(key)) this.s.put(key,{revision:b.revision,turnId,label} satisfies NativeBusyRequest);
-  }
-  private nativeBusyAccepted(b: Binding, requestId: string, turnId: string, acceptedSeq: number) {
-    const request = this.s.get<NativeBusyRequest>("reply:busy-observed-request:" + JSON.stringify([b.threadId,requestId]));
-    if (!request || request.revision !== b.revision || request.turnId !== turnId || !this.nativeBusyBinding(b)) return;
-    const route = this.routes.busyAnswer(b.threadId!,turnId,request.label);
-    if (!route || route.chatId !== this.d.owner() || route.topicId !== b.topicId || !route.messageId) return;
-    const key = busySourcePrefix + JSON.stringify([b.threadId,turnId,request.label]);
-    if (!this.s.get(key)) this.s.put(key,{
-      revision:b.revision,requestId,label:request.label,acceptedSeq,
-    } satisfies NativeBusySource);
-  }
-  private queueNativeBusy(b: Binding, turnId: string, source: NativeBusySource,
-      text: string, producer: "observer"|"recovery", evidence: BusyExactEvidence) {
-    const route = this.routes.busyAnswer(b.threadId!,turnId,source.label);
-    if (!route || route.chatId !== this.d.owner() || route.topicId !== b.topicId || !route.messageId ||
-        this.albumIsChanged({taskRoute:route})) return;
-    claimBusyExact(this.s,{
-      ownerId:route.chatId,topicId:b.topicId,revision:source.revision,threadId:b.threadId!,
-      taskRoute:{...route,messageId:route.messageId},text,at:Date.now(),retryAt:0,busyExact:"queued",evidence,
-    },producer);
-    this.d.wake?.();
-  }
-  private observeNativeBusyResult(b: Binding, turnId: string, label: string, raw: string, seq: number, completed: boolean) {
-    const key = busySourcePrefix + JSON.stringify([b.threadId,turnId,label]);
-    const source = this.s.get<NativeBusySource>(key);
-    if (!source) return false; // Older in-flight protocol.
-    if (source.closed || source.revision !== b.revision || seq <= source.acceptedSeq ||
-        !this.nativeBusyBinding(b)) return true;
-    if (source.legacy) return false;
-    if (!hasAssistantReply(raw)) {
-      this.s.put(key,{...source,silent:true});
-      return true;
-    }
-    const text = cleanAssistantText(raw).trim();
-    if (!text || /(?:bb-telegram-|telegram-answer:)/.test(text)) return true;
-    // Normal delivery retains its existing handling of artifacts and multipart
-    // text. Recovery never opens files or tries to reconstruct a multipart send.
-    const parts = renderTelegramParts(text);
-    if (localArtifacts(raw,{relative:true}).length || parts.length !== 1) {
-      this.s.put(key,{...source,legacy:true});
-      return false;
-    }
-    if (source.ambiguous || (source.saved && source.saved.text !== parts[0])) {
-      this.s.put(key,{...source,saved:undefined,ambiguous:true});
-      return true;
-    }
-    const saved = source.saved ?? {itemSeq:seq,text:parts[0]};
-    if (!source.saved) this.s.put(key,{...source,saved});
-    // In a batch that already contains completion, send through the recovery
-    // path. For a running turn, preserve immediate addressed delivery.
-    if (!completed) this.queueNativeBusy(b,turnId,source,saved.text,"observer",{
-      requestId:source.requestId,acceptedSeq:source.acceptedSeq,itemSeq:saved.itemSeq,disposition:"saved-result",
-    });
-    return true;
-  }
-  private nativeBusySources(b: Binding, turnId: string) {
-    const prefix = busySourcePrefix + JSON.stringify([b.threadId,turnId]).slice(0,-1) + ",";
-    return this.s.list<NativeBusySource>(prefix);
-  }
   /** A turn started by a subthread's notice (no person's message in it) in which the conversation already sent
    * into this route's chat and topic by command. */
   private noticeTurnSentHere(threadId: string, turnId: string, route: ReplyRoute) {
@@ -3214,20 +3076,9 @@ export class ChatBridge {
    * A turn begun by a person's message lost its address (something the bridge does not know joined it): the answer goes
    * nowhere. The person is told so once, unless this message has been answered some other way.
    */
-  private lostAnswer(b: Binding, turnId: string, event: {type: string; seq: number; data: any}, ownText?: string) {
+  private lostAnswer(b: Binding, turnId: string, seq: number) {
     const route = b.threadId ? this.routes.lostTask(b.threadId, turnId) : undefined;
-    if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
-    const mark = (name: string) => "chat:candidate" + name + ":" + b.revision + ":" + turnId;
-    if (event.type === "item/started" && WORK_ITEMS.includes(event.data.item.type) && this.s.get(mark("")) !== undefined) this.s.put(mark("-interim"), true);
-    if (event.type === "item/completed" && event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
-      const text = ownText ?? event.data.item.text;
-      if (this.s.get(mark("-interim"))) { this.s.del(mark("")); this.s.del(mark("-interim")); }
-      if (hasAssistantReply(text)) this.s.put(mark(""), text);
-    }
-    if (event.type !== "turn/completed") return;
-    const written = this.s.get<string>(mark("")), dropped = this.s.get(mark("-dropped"));
-    for (const name of CANDIDATE_MARKS) this.s.del(mark(name));
-    if (event.data.status === "completed" && (dropped || (written && hasAssistantReply(written)))) this.sayLost(b, route, event.seq);
+    if (route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId) this.sayLost(b, route, seq);
   }
   /** One line under the question, unless it has been answered some other way in this turn. */
   private sayLost(b: Binding, route: Extract<ReplyRoute, {kind: "telegram"}>, seq: number) {
@@ -3235,39 +3086,6 @@ export class ChatBridge {
         this.s.list<Outbox>("chat:out:event:" + b.revision + ":").some(({value}) => value.taskRoute?.kind === "telegram" && value.taskRoute.messageId === route.messageId)) return;
     this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined,
       "lost:" + b.revision + ":" + seq, false, undefined, route);
-  }
-  private recoverNativeBusy(b: Binding, turnId: string, completedSeq: number) {
-    if (!this.nativeBusyBinding(b)) return;
-    for (const {key,value:source} of this.nativeBusySources(b,turnId)) {
-      if (source.closed || source.revision !== b.revision || source.acceptedSeq >= completedSeq) continue;
-      if (!source.legacy) {
-        const saved = source.saved && source.saved.itemSeq < completedSeq ? source.saved : undefined;
-        if (saved) this.queueNativeBusy(b,turnId,source,saved.text,"recovery",{
-          requestId:source.requestId,acceptedSeq:source.acceptedSeq,itemSeq:saved.itemSeq,completedSeq,disposition:"saved-result",
-        });
-        // Its block could not be used: the agent is asked, not the owner (oweJoined).
-        else if (!source.silent) this.s.del(blockSeenKey(b.threadId!,source.label));
-      }
-      this.s.put(key,{...source,saved:undefined,closed:true});
-    }
-  }
-  private async flushNativeBusy(key: string) {
-    const bot=this.s.get<number>("bot:id") ?? 0;
-    const delivery=startBusyExact(this.s,key,row=>!this.albumIsChanged(row),row=>sendBegins(this.s,bot,key,this.unsureAt(row)));
-    if (!delivery) return;
-    let sentId: number|undefined;
-    try {
-      const receipt=await this.d.tg("sendMessage",{chat_id:delivery.ownerId,text:delivery.text,parse_mode:"HTML",
-        message_thread_id:delivery.topicId||undefined,disable_notification:true,link_preview_options:{is_disabled:true},
-        reply_parameters:{message_id:delivery.taskRoute.messageId,allow_sending_without_reply:false}});
-      if (Number.isSafeInteger(receipt?.message_id) && receipt.message_id>0) sentId=receipt.message_id;
-      sendEnds(this.s,bot,key);
-    } catch (error) {
-      sendEnds(this.s,bot,key,error);
-      if (sendLater(error)) { retryBusyExact(this.s,key,delivery,Date.now()+error.retryAfter*1000); return; }
-      // It may already have reached Telegram. No second attempt: the owner is told.
-    }
-    finishBusyExact(this.s,key,sentId);
   }
   async observe() {
     let bindingFailed = false;
@@ -3331,9 +3149,6 @@ export class ChatBridge {
         if (current?.revision !== b.revision || current.threadId !== b.threadId)
           continue;
         const observingKey = "reply:observing-turn:" + b.threadId;
-        const completed = new Set(events.flatMap(event =>
-          event.type === "turn/completed" && event.scope.kind === "turn" && event.data.status === "completed" ?
-            [event.scope.turnId] : []));
         for (const event of events) {
           if (event.type === "client/turn/requested") {
             const subject = event.data.systemMessageSubject;
@@ -3347,24 +3162,19 @@ export class ChatBridge {
               if (!this.routes.inheritOutcomes(b.threadId,event.data.requestId,outcomes))
                 this.routes.unroutedNotice(b.threadId,event.data.requestId);
               this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
-            } else if (this.routes.requested(b.threadId,event.data) &&
-                event.data.originPluginId === "telegram-projects" && event.data.target?.kind === "steer" &&
-                event.data.target.expectedTurnId) {
-              this.nativeBusyRequest(b,event.data.requestId,event.data.target.expectedTurnId);
-            }
+            } else this.routes.requested(b.threadId,event.data);
             b.cursor = event.seq;
             continue;
           }
+          const saidKey = event.scope.kind === "turn" ? "chat:said:" + b.revision + ":" + event.scope.turnId : "";
+          const saying = (text?: string) => {
+            const said = this.s.get<Said>(saidKey) ?? {};
+            follow(said, event as never, text);
+            this.s.put(saidKey, said);
+          };
           if (event.type === "turn/input/accepted" && event.scope.kind === "turn") {
-            this.routes.accept(b.threadId, event.scope.turnId, event.data.clientRequestId);
-            this.nativeBusyAccepted(b,event.data.clientRequestId,event.scope.turnId,event.seq);
-            const written = b.revision + ":" + event.scope.turnId;
-            if (this.s.get("chat:candidate:" + written) !== undefined && !this.s.get("chat:candidate-interim:" + written))
-              // The person's own next message has its own answer; anything else joined to this one's.
-              this.s.put("chat:candidate-joined:" + written, this.s.get("chat:candidate-joined:" + written) === "other" ||
-                // A subthread's outcome goes to the same person, yet it is not their message.
-                this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId) ||
-                this.routes.routeOf(b.threadId, event.data.clientRequestId)?.kind !== "telegram" ? "other" : "person");
+            this.routes.accept(b.threadId, event.scope.turnId, event.data.clientRequestId, event.seq);
+            saying();
             if (this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId)) {
               // When the notice was taken into the turn: a send by command after it belongs to this turn.
               if (!this.s.get("reply:notification-turn:" + b.threadId + ":" + event.scope.turnId))
@@ -3396,60 +3206,28 @@ export class ChatBridge {
           let ownText: string | undefined;
           if (event.scope.kind === "turn" && event.type === "item/completed" &&
               event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
-            // NO_REPLY as the turn's last word: the agent has nothing to add (limit-owed.ts).
-            if (!splitBusyAnswers(event.data.item.text).answers.length && stripTelegramMarkers(event.data.item.text).trim() === "NO_REPLY") this.s.put(silentKey(b.threadId), event.scope.turnId);
-            else this.s.del(silentKey(b.threadId));
-            const interimKey = "chat:candidate-interim:" + b.revision + ":" + event.scope.turnId;
-            if (this.s.get(interimKey)) {
-              // The agent worked on after it: a word between steps, not the answer. If something joined in between, it may have
-              // been the answer after all: silence at the end is then reported.
-              const written = b.revision + ":" + event.scope.turnId;
-              if (this.s.get("chat:candidate-joined:" + written) === "other" && hasAssistantReply(this.s.get<string>("chat:candidate:" + written) ?? ""))
-                this.s.put("chat:candidate-dropped:" + written, true);
-              this.s.del("chat:candidate:" + written);
-              this.s.del("chat:candidate-joined:" + written);
-              this.s.del(interimKey);
-            }
             // Answers to messages that joined the turn and promised answers come in blocks, alone or in one message
             // with the turn's own answer: each block goes to its message, the text outside them is the turn's candidate.
             const {answers, rest} = splitBusyAnswers(event.data.item.text);
             if (rest !== event.data.item.text) {
-              const turnId = event.scope.turnId;
               const prefix = "event:" + b.revision + ":";
               for (const reply of answers) {
-                const route = this.routes.busyAnswer(b.threadId, turnId, reply.label);
-                if (route) this.s.put(blockSeenKey(b.threadId, reply.label), true);
-                const promiseEntry = !route && this.d.owner()
+                const promiseEntry = this.d.owner()
                   ? resolvePromiseLabel(this.s, b.threadId, reply.label, {
                       chatId: this.d.owner()!, topicId: b.topicId, botId: 0,
                       ownerId: this.d.owner()!, kind: "owner",
                     })
                   : undefined;
-                if (promiseEntry) {
-                  if (stripTelegramMarkers(reply.body).trim() === "NO_REPLY") this.s.put(heldKey(b.threadId, reply.label), true);
-                  if (event.seq > (promiseEntry.afterSeq ?? 0) && hasAssistantReply(reply.body) &&
-                      normalizePromiseWords(reply.body) !== promiseEntry.lastDeliveredWords) {
-                    const pRoute = {kind:"telegram" as const, chatId:promiseEntry.chatId, topicId:promiseEntry.topicId,
-                      updateId:promiseEntry.updateId, messageId:promiseEntry.messageId};
-                    if (!this.routes.cancelled(pRoute)) {
-                      markPromiseDelivered(this.s, b.threadId, reply.label, reply.body);
-                      this.enqueue(b.topicId, reply.body, undefined, prefix+"promise:"+reply.label+":"+event.seq,
-                        false, undefined, pRoute);
-                    }
+                if (promiseEntry && event.seq > (promiseEntry.afterSeq ?? 0) && hasAssistantReply(reply.body) &&
+                    normalizePromiseWords(reply.body) !== promiseEntry.lastDeliveredWords) {
+                  const pRoute = {kind:"telegram" as const, chatId:promiseEntry.chatId, topicId:promiseEntry.topicId,
+                    updateId:promiseEntry.updateId, messageId:promiseEntry.messageId};
+                  if (!this.routes.cancelled(pRoute)) {
+                    markPromiseDelivered(this.s, b.threadId, reply.label, reply.body);
+                    this.enqueue(b.topicId, reply.body, undefined, prefix+"promise:"+reply.label+":"+event.seq,
+                      false, undefined, pRoute);
                   }
-                  continue;
                 }
-                if (!route || route.chatId !== this.d.owner() || route.topicId !== b.topicId) continue;
-                if (this.observeNativeBusyResult(b,turnId,reply.label,reply.body,event.seq,completed.has(turnId))) continue;
-                if (!hasAssistantReply(reply.body)) continue;
-                const alreadyQueued=this.s.list<Outbox>("chat:out:"+prefix+"busy:").some(({value})=>{
-                  const previous=value.taskRoute;
-                  return previous?.kind==="telegram" && previous.chatId===route.chatId &&
-                    previous.topicId===route.topicId && previous.updateId===route.updateId;
-                });
-                if (!alreadyQueued)
-                  this.enqueue(b.topicId,reply.body,undefined,prefix+"busy-request:"+reply.label,
-                    false,undefined,route);
               }
               if (!stripTelegramMarkers(rest).trim()) {
                 b.cursor = event.seq;
@@ -3458,20 +3236,27 @@ export class ChatBridge {
               ownText = rest;
             }
           }
-          if (event.type === "turn/completed" && event.scope.kind === "turn")
-            await turnOver(this.owedDeps(b), b.threadId, event.scope.turnId, {seq: event.seq, createdAt: event.createdAt, status: event.data.status},
-              [this.s.get<string>("chat:candidate:" + b.revision + ":" + event.scope.turnId) ?? ""].find(text => hasAssistantReply(text) && this.canDeliver(b, event.scope.kind === "turn" ? event.scope.turnId : undefined)));
+          if (event.type === "item/started" || event.type === "item/completed") saying(ownText ?? (event.type === "item/completed" && event.data.item.type === "agentMessage" ? event.data.item.text : undefined));
+          let how: End | undefined, final: ReturnType<typeof finalOf>;
+          if (event.type === "turn/completed" && event.scope.kind === "turn") {
+            how = await endOf(args => this.d.sdk.threads.events.list({...args, signal: this.d.signal}), b.threadId, event);
+            if (how === "done") final = finalOf(this.s.get<Said>(saidKey));
+            await turnOver(this.owedDeps(b), b.threadId, event.scope.turnId, {seq: event.seq, createdAt: event.createdAt, how},
+              final && this.canDeliver(b, event.scope.turnId) ? final.text : undefined);
+          }
           if (event.scope.kind !== "turn" || !this.canDeliver(b, event.scope.turnId)) {
-            if (event.scope.kind === "turn") this.lostAnswer(b, event.scope.turnId, event, ownText);
-            if (event.type === "turn/completed" && event.scope.kind === "turn" && event.data.status === "completed")
-              {this.recoverNativeBusy(b,event.scope.turnId,event.seq); this.oweJoined(b,event.scope.turnId,event);}
+            if (final && event.scope.kind === "turn") {
+              this.lostAnswer(b, event.scope.turnId, event.seq);
+              if (this.routes.stoppedRoute(b.threadId, event.scope.turnId)) this.d.log?.(`turn ${event.scope.turnId} of ${b.threadId} is over: no message is left to answer`);
+            }
             // The stop button cancels the request's route, so the run is no longer «ours» to answer;
             // the owner who pressed it still hears that it stopped (С79).
-            if (event.type === "turn/completed" && event.scope.kind === "turn" && event.data.status === "interrupted") {
+            if (how === "stopped" && event.scope.kind === "turn") {
               const stopped = this.routes.stoppedRoute(b.threadId, event.scope.turnId);
               if (stopped?.kind === "telegram" && stopped.chatId === this.d.owner() && stopped.topicId === b.topicId)
                 this.enqueue(b.topicId, this.tr("Остановлено."), undefined, "end:" + b.revision + ":" + event.seq);
             }
+            if (how) this.s.del(saidKey);
             b.cursor = event.seq;
             continue;
           }
@@ -3479,35 +3264,27 @@ export class ChatBridge {
           if (event.type==="provider/error" && event.data.errorInfo?.category)
             this.s.put(errorKey,event.data.errorInfo.category);
           if (event.type==="turn/completed") {
-            if (event.data.status==="failed") {
+            if (how === "failed") {
               const category = this.s.get<string>(errorKey);
               // Пара тредов: лимит действующего — переключение без «⚠️».
               if (category === "rate-limit" && await this.pairs.onLimit(b, b.threadId, event.scope.turnId, event.createdAt).catch(() => false)) forgetOwed(this.s, b.threadId);
-              else await this.reportFailure(b,b.threadId,t.title,event.scope.turnId,event.seq,category);
+              else await this.reportFailure(b,b.threadId,t.title,event.scope.turnId,event,category);
             }
             this.s.del(errorKey);
           }
           if (event.type === "item/started") {
             const item = event.data.item;
-            if (WORK_ITEMS.includes(item.type)) {
+            if (isWork(item)) {
               const presentation =
                 "presentation" in item ? item.presentation : undefined;
               b.toolActivity = stepLabel(item as never) ?? ""; // "" — work without a plain-words label
-              // 0.9.77 (incoming ledger): the agent went on working after its message — if it writes again in this
-              // turn, that earlier message was interim (a note between calls), not the turn's final.
-              if (event.scope.kind === "turn" && this.s.get("chat:candidate:" + b.revision + ":" + event.scope.turnId) !== undefined)
-                this.s.put("chat:candidate-interim:" + b.revision + ":" + event.scope.turnId, true);
             }
           }
           if (event.type === "turn/completed") {
             b.activity = undefined;
             b.toolActivity = undefined;
-            if (event.data.status === "failed" && b.threadId)
+            if (how === "failed" && b.threadId)
               void this.serviceReaction(b.topicId, b.threadId, "failed").catch(() => {});
-            if (event.data.status !== "completed") {
-              const candidate = b.revision + ":" + event.scope.turnId;
-              for (const name of CANDIDATE_MARKS) this.s.del("chat:candidate" + name + ":" + candidate);
-            }
           }
           if (
             event.type === "item/completed" &&
@@ -3518,40 +3295,20 @@ export class ChatBridge {
             // agentMessage is public assistant output, never a reasoning item.
             const text = ownText ?? event.data.item.text;
             b.activity = hasAssistantReply(text) ? cleanAssistantText(splitChildResultClaims(text).body).slice(0, 600) : undefined;
-            const candidate = b.revision + ":" + event.scope.turnId;
-            // «NO_REPLY» to what joined the turn later does not take back an answer already written in it. A word between
-            // steps is not such an answer: work after it has removed it above (candidate-interim).
-            const written = !hasAssistantReply(text) && this.s.get("chat:candidate-joined:" + candidate)
-              ? this.s.get<string>("chat:candidate:" + candidate) : undefined;
-            if (!written || !hasAssistantReply(written)) this.s.atomic(() => {
-              this.s.del("chat:candidate-joined:" + candidate);
-              this.s.put("chat:candidate:" + candidate, text);
-              if (event.createdAt !== undefined)
-                this.s.put("chat:candidate-time:" + candidate, event.createdAt);
-            });
           }
           if (
             event.type === "turn/completed" &&
             event.data.status === "completed" &&
             event.scope.kind === "turn"
           ) {
-            const candidate = b.revision + ":" + event.scope.turnId;
-            const k = "chat:candidate:" + candidate;
-            const timeKey = "chat:candidate-time:" + candidate;
-            const text = this.s.get<string>(k);
-            const writtenAt = this.s.get<number>(timeKey);
-            const route = this.routes.destination(b.threadId,event.scope.turnId);
-            const told = text && hasAssistantReply(text) ? cleanAssistantText(text) : undefined;
+            const text = final?.text, writtenAt = final?.at;
+            const route = this.routes.outlet(b.threadId,event.scope.turnId);
             const legacyKey = "chat:out:event:" + b.revision + ":" + event.seq;
-            const completedTurn = event.scope.turnId;
-            const addressedBusy = route?.kind === "telegram" &&
-              this.nativeBusySources(b,completedTurn).some(({value:source}) =>
-                source.revision === b.revision &&
-                this.routes.sameTask(route,this.routes.busyAnswer(b.threadId!,completedTurn,source.label)));
-            if (text?.trim() && !addressedBusy && route?.kind === "telegram" && !this.s.get(legacyKey)) {
+            if (text?.trim() && route?.kind === "telegram" && !this.s.get(legacyKey)) {
               const {body, claims, broken} = splitChildResultClaims(text);
               const turnId = event.scope.turnId;
               const native = this.routes.nativeOutcomes(b.threadId, turnId);
+              const quote = answerTo(this.s, this.routes, b.threadId, turnId, {before: final!.seq, since: b.turnStartedAt, skip: to => this.albumIsChanged({taskRoute: to})});
               const id = "event:" + b.revision + ":turn-" + turnId;
               const outboxKey = "chat:out:" + id;
               // A turn started by a subthread's completion, not by a person: if the conversation already wrote here by
@@ -3560,7 +3317,7 @@ export class ChatBridge {
               const words = sameWords(cleanAssistantText(body));
               const given = !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
                 (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
-                  sameWords(promisedWords(this.s, b.threadId, route, b.turnStartedAt) ?? "") === words);
+                  sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
               if (given || this.noticeTurnSentHere(b.threadId, turnId, route)) {
                 this.s.atomic(() => {
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});
@@ -3571,26 +3328,19 @@ export class ChatBridge {
                   this.routes.claimFinal(b.threadId!, turnId, claims, {route, outboxKey, writtenAt});
                   this.routes.claimBroken(b.threadId!, turnId, broken, {route, outboxKey, writtenAt});
                   this.routes.claimFinal(b.threadId!, turnId, native, {route, outboxKey, native:true});
-                  this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length));
+                  this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length),quote);
                 });
-              } else if (this.s.get("chat:candidate-dropped:" + candidate)) this.sayLost(b, route, event.seq);
+              }
             }
-            for (const name of CANDIDATE_MARKS) this.s.del("chat:candidate" + name + ":" + candidate);
-            this.recoverNativeBusy(b,event.scope.turnId,event.seq);
-            this.oweJoined(b,event.scope.turnId,event,told);
           }
-          // Nobody stopped it (BB was restarted): what joined it goes back to the agent like after a finished turn.
-          if (event.type === "turn/completed" && event.data.status === "interrupted" && event.scope.kind === "turn" &&
-              !await stoppedByPerson(args => this.d.sdk.threads.events.list({...args, signal: this.d.signal}), b.threadId, event.seq))
-            this.oweJoined(b, event.scope.turnId, event);
           // A stopped run: a short line in a person's words (С79), under the request when it is known.
-          if (event.type === "turn/completed" && event.data.status === "interrupted" && event.scope.kind === "turn") {
-            const asked = this.routes.destination(b.threadId, event.scope.turnId);
-            const messageId = asked?.kind === "telegram" ? (asked as {messageId?: number}).messageId : undefined;
+          if (how === "stopped") {
+            const asked = answerTo(this.s, this.routes, b.threadId, event.scope.turnId);
             // 👌 means «agreed» here; a stop is said in two plain words under the request instead.
             this.enqueue(b.topicId, this.tr("Остановлено."), undefined, "end:" + b.revision + ":" + event.seq,
-              false, undefined, messageId ? asked : undefined);
+              false, undefined, asked);
           }
+          if (how) this.s.del(saidKey);
           b.cursor = event.seq;
         }
         // Give already visible native notifications the first claim. On stock BB
@@ -3687,6 +3437,8 @@ export class ChatBridge {
     // С72: threads no longer bound or watched do not keep the 2 s pace.
     if (full) for (const id of [...this.busyThreads]) if (!observedBindings.some(b => b.threadId === id)) this.busyThreads.delete(id);
   }
+  /** The live lines being removed now: the final's sending and the look at the thread may both come to it. */
+  private clearing = new Set<string>();
   private async clearProgress(topicId: number, revision: string) {
     for (const { key, value } of this.s.list<Outbox>("chat:out:progress:")) {
       if (value.topicId === topicId && value.revision === revision && !value.sentId)
@@ -3694,7 +3446,8 @@ export class ChatBridge {
     }
     const key = "chat:progress:" + topicId + ":" + revision;
     const id = this.s.get<number>(key);
-    if (!id) return;
+    if (!id || this.clearing.has(key)) return;
+    this.clearing.add(key);
     try {
       await this.d.tg("deleteMessage", { message_id: id });
       this.s.del(key);
@@ -3702,14 +3455,15 @@ export class ChatBridge {
       // Keep the ID on transient failure so the next idle observation retries.
       if (error instanceof TelegramFailure &&
           ["telegram_400", "message_missing"].includes(error.code)) this.s.del(key);
-    }
+    } finally { this.clearing.delete(key); }
   }
-  private albumIsChanged(o:Pick<Outbox,"taskRoute">) {
-    return o.taskRoute?.kind==="telegram" &&
-      albumChanged(this.s,this.s.get<Inbox>("chat:in:"+o.taskRoute.updateId)?.input.albumKey);
+  private albumIsChanged({quote,taskRoute}:Pick<Outbox,"taskRoute"|"quote">) {
+    const route=quote ?? taskRoute;
+    return route?.kind==="telegram" &&
+      albumChanged(this.s,this.s.get<Inbox>("chat:in:"+route.updateId)?.input.albumKey);
   }
   private replyTarget(o: Outbox) {
-    const route=o.taskRoute;
+    const route=o.quote ?? o.taskRoute;
     if (route?.kind==="telegram" && route.chatId===this.d.owner() && route.topicId===o.topicId &&
         route.messageId && Number.isSafeInteger(route.messageId) && route.messageId>0)
       return {chatId:route.chatId,topicId:route.topicId,replyTo:route.messageId};
@@ -3998,11 +3752,6 @@ export class ChatBridge {
       // A final delivered earlier in this batch may have cancelled queued progress.
       const o = this.s.get<Outbox>(key);
       if (!o || o.sentId || o.retryAt > Date.now()) continue;
-      if (key.startsWith(exactOutboxPrefix)) {
-        count++;
-        await this.flushNativeBusy(key);
-        continue;
-      }
       if (this.routes.cancelled(o.taskRoute) || (o.ownerId !== undefined && o.ownerId !== this.d.owner())) {
         this.s.put(key, {...o, sentId: -1, text: "", keys: undefined});
         continue;

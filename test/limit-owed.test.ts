@@ -52,9 +52,9 @@ test("BB's own repeat answers: nothing is given besides", bench(async b => {
   assert.deepEqual(answers(b), [{text: "196", to: id}]); assert.equal(given(b).length, 1); assert.equal(owed(b), 0);
 }));
 
-test("a message that joined the broken turn is owed as well: one answer, under the request it adds to", bench(async b => {
+test("a message that joined the broken turn is owed as well: one answer, under the last of them", bench(async b => {
   b.agent = () => [{after: 60_000, say: "не дойдёт"}];
-  const id = b.say(OWNER, "начни отчёт"); await b.pass(8000); b.say(OWNER, "14 умножить на 14"); await b.pass(8000);
+  b.say(OWNER, "начни отчёт"); await b.pass(8000); const id = b.say(OWNER, "14 умножить на 14"); await b.pass(8000);
   b.limited = Date.now() + H / 4; b.cut(thread); await b.pass(8000); assert.equal(owed(b), 1);
   open(b); await b.begin(thread, ...others["a schedule"]()); await b.pass(5 * 60_000, 5000);
   assert.equal(again(b).length, 1); assert.deepEqual(answers(b), [{text: "196", to: id}]); assert.equal(owed(b), 0);
@@ -190,12 +190,24 @@ test("any message of the broken turn was stopped, or the thread is no longer the
 }));
 
 for (const reason of ["Rate limited", "Overloaded"])
-  test("the owner was told too early that no repeat is planned, BB planned it, another turn took it off: still answered, once (" + reason + ")", bench(async b => {
+  test("BB planned the repeat, the owner heard of it once, another turn took it off: still answered, once (" + reason + ")", bench(async b => {
     b.reason = reason; const id = await ask(b);
     const told = said(b).filter(m => /⚠️/.test(m.text)).map(m => /Автоповтор сейчас не запланирован/.test(m.text) ? "none" : /Автоматическая повторная попытка/.test(m.text) ? "planned" : m.text);
-    assert.deepEqual(told, ["none", "planned"], "the early line was really sent"); assert.equal(b.waiting(thread), 1); assert.equal(owed(b), 1);
+    assert.deepEqual(told, ["planned"], "never «no repeat» before BB has decided"); assert.equal(b.waiting(thread), 1); assert.equal(owed(b), 1);
     open(b); await b.begin(thread, ...others["a schedule"]()); await b.pass(60_000);
     assert.equal(b.waiting(thread), 0); assert.equal(again(b).length, 1); assert.deepEqual(answers(b), [{text: "196", to: id}]); assert.equal(owed(b), 0);
+  }));
+
+for (const gone of [3000, 90_000])
+  test(`BB moves the repeat and it is out of the queue for ${gone / 1000} s: ` + (gone < 60_000 ? "one line in all" : "it was taken off, and the owner is told once"), bench(async b => {
+    const id = await ask(b), t = b.threads.get(thread)!, warned = () => said(b).filter(m => /⚠️/.test(m.text)).map(m => /Автоповтор сейчас не запланирован/.test(m.text) ? "none" : "planned");
+    assert.deepEqual(warned(), ["planned"]); await b.pass(90_000, 5000);
+    t.repeats![0].sendAt = Date.now() + 40 * 60_000; await b.pass(20_000); t.repeats![0].sendAt = null; await b.pass(20_000);
+    assert.deepEqual(warned(), ["planned"], "moved, not told again");
+    const row = t.repeats!.shift(); await b.pass(gone);
+    assert.deepEqual(warned(), gone < 60_000 ? ["planned"] : ["planned", "none"]);
+    t.repeats!.push(row); open(b); await b.release(thread); await b.pass(60_000);
+    assert.deepEqual(answers(b), [{text: "196", to: id}]); assert.equal(warned().length, gone < 60_000 ? 1 : 2);
   }));
 
 test("another turn begins before BB has decided about the repeat: answered, once", bench(async b => {
@@ -253,12 +265,13 @@ for (const place of ["the owner's chat", "a group"]) for (const bound of [false,
     assert.deepEqual(got, [["196", id], ...(group || bound ? [["Сводка за день.", undefined]] : [])]); assert.equal(owed(b), 0); assert.equal(b.rows("group:in:").length, 0);
   }));
 
-for (const last of ["a guest's message", "a service notice after it"])
+for (const last of ["another person's message", "a service notice after it"])
   test("everybody of the broken turn is known in its repeat, whichever request BB names: " + last, bench(async b => {
     const at = "thr_group", people = () => sendParticipants(store(b), at, b.threads.get(at)!.turn!)?.slice().sort();
+    const LENA = 104; b.put(`rights:${BOT}:access`, [{id: MIRA, name: "Мира"}, {id: LENA, name: "Лена"}]);
     b.agent = () => [{after: H, say: "не дойдёт"}];
-    b.say(MIRA, "@bot 14 умножить на 14", {}, GROUP); await b.pass(8000); b.say(GUEST, "@bot когда сдача?", {}, GROUP); await b.pass(8000);
+    b.say(MIRA, "@bot 14 умножить на 14", {}, GROUP); await b.pass(8000); b.say(LENA, "@bot когда сдача?", {}, GROUP); await b.pass(8000);
     if (last.startsWith("a service")) { b.join(at, ...others["a service notice"]()); await b.pass(3000); }
-    const before = people(); assert.deepEqual(before, [MIRA, GUEST].sort());
+    const before = people(); assert.deepEqual(before, [MIRA, LENA].sort());
     for (let i = 0; i < 2; i++) { b.limited = Date.now() + H / 4; b.cut(at); await b.pass(15_000); b.limited = Date.now(); forgetUsage(); await b.release(at); await b.pass(8000); assert.deepEqual(people(), before); }
   }));

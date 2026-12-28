@@ -139,11 +139,8 @@ const scenarios: Record<string, (b: Bench) => Promise<void>> = {
     b.fail = m => m === "sendMessage" && n++ === 0 ? new TelegramFailure("telegram_network", 30, true) : undefined; await b.work(3); },
   "два сообщения подряд — два ответа по порядку": async b => { b.bind(); b.say(PERSON, "@bot первое"); b.say(PERSON, "@bot второе");
     b.agent = words => words.includes("второе") ? "Ответ два." : "Ответ раз."; await b.work(3); },
-  "сообщение в идущий ход — свой ответ в метке": async b => { b.bind(); b.status = "active"; b.say(PERSON, "@bot срочно");
-    const send = b.sdk.threads.send;
-    b.sdk.threads.send = async (q: any) => { const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(JSON.stringify(q.input))?.[1];
-      b.agent = () => label ? `Общий итог.\n[telegram-answer:${label}]\nОтвет на срочное.\n[/telegram-answer]` : "Общий итог."; return send(q); };
-    await b.work(3); },
+  "идёт ход, о котором ничего не известно: сообщение ждёт своего": async b => { b.bind(); b.status = "active"; b.say(PERSON, "@bot срочно");
+    b.agent = () => "Ответ на срочное."; await b.work(3); b.status = "idle"; await b.work(3); },
   "пересланное и комментарий — один ход": async b => { b.bind(); saveGroupSettings(b.store, BOT, GROUP, {who: "all", reply: "auto"});
     b.say(PERSON, "переслано", {forward_origin: {type: "hidden_user", sender_user_name: "Подрядчик"}}); await b.work(1); },
   "правка сообщения попадает в контекст": async b => { b.bind(); const id = b.say(PERSON, "встреча в три");

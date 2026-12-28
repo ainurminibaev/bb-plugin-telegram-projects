@@ -253,25 +253,23 @@ test("a schedule the owner asks for in his turn reports into this group, also be
   });
 });
 
-test("the owner's word in the turn is still seen after the agent has answered it and goes on working; a press is not a word", async () => {
-  for (const first of ["colleague", "owner"] as const) for (const answered of [false, true]) for (const press of [false, true]) {
-    if (press && first === "owner") continue;
+test("the owner and a colleague agent have turns of their own; the owner's word is seen in his also when its record is closed; a press is not a word", async () => {
+  for (const first of ["colleague", "owner"] as const) for (const closed of [false, true]) for (const press of [false, true]) {
     const rows = new Map<string, any>(), rights = "rights:5:group:-1001";
     const store: any = { get: (k: string) => rows.get(k), put: (k: string, v: unknown) => { rows.set(k, v); }, del: (k: string) => { rows.delete(k); },
       list: (p: string) => [...rows].filter(([k]) => k.startsWith(p)).map(([key, value]) => ({ key, value })), atomic: (fn: () => void) => fn() };
     store.put("group:project:p", true); store.put("group:thread:t", "group:policy:-1001:3"); store.put("rights:agent-bots", [COLLEAGUE]);
     store.put("group:policy:-1001:3", { chatId: -1001, topicId: 3, threadId: "t", botId: 5, botUsername: "bot", requireMention: false, ownerOnly: true, agentBots: [COLLEAGUE] });
-    const events: any[] = []; let status = "idle", n = 0;
+    const events: any[] = [], modes: string[] = []; let status = "idle", n = 0;
     const ev = (type: string, data: any, turnId?: string) => events.push({ type, data, seq: events.length + 1, createdAt: Date.now(), scope: turnId ? { kind: "turn", turnId } : { kind: "thread" } });
     const threads: any = { get: async () => ({ id: "t", projectId: "p", visibility: "visible", status }),
       events: { list: async (q: any) => events.filter(e => e.seq > Number(q.afterSeq ?? 0) && e.seq < Number(q.beforeSeq ?? Infinity) && (!q.types || q.types.includes(e.type)))
         .sort((a, b) => q.order === "desc" ? b.seq - a.seq : a.seq - b.seq).slice(0, Number(q.limit ?? 100)) },
       send: async (q: any) => {
-        const id = "r" + ++n; ev("client/turn/requested", { requestId: id, originPluginId: "telegram-projects", initiator: "user", input: q.input });
-        if (n === 1) { ev("turn/started", {}, "T"); status = "active"; }
+        if (++n > 1) { modes.push(q.mode); return; }   // BB keeps it until the turn is over
+        const id = "r" + n; ev("client/turn/requested", { requestId: id, originPluginId: "telegram-projects", initiator: "user", input: q.input });
+        ev("turn/started", {}, "T"); status = "active";
         ev("turn/input/accepted", { clientRequestId: id }, "T");
-        const label = /\[telegram-answer:([a-f0-9-]+)\]/.exec(q.input.map((b: any) => b.text ?? "").join("\n"))?.[1];
-        if (n === 2 && answered && label) ev("item/completed", { item: { type: "agentMessage", text: `[telegram-answer:${label}]\nПринял, отправляю\n[/telegram-answer]` } }, "T");
       } };
     const said: string[] = [], signal = new AbortController().signal;
     const tick = () => processGroupInputs(store, { threads } as any, 7, 5, () => async (method: string, p: any) => {
@@ -280,12 +278,14 @@ test("the owner's word in the turn is still seen after the agent has answered it
       from: who === "owner" ? { id: 7 } : { id: COLLEAGUE, is_bot: true }, is_topic_message: true, message_thread_id: 3, text: "слово" } } as any, 7, 5));
     say(8, first); await tick();
     say(9, first === "owner" ? "colleague" : "owner");
-    if (press) { const job = store.get("group:in:5:9"); store.put("group:in:5:9", { ...job, route: { ...job.route, click: true } }); }
     store.put(rights, { version: 1, who: "all", workingTools: true, data: "internal", reply: "mention", members: "propose", zones: [], note: "" });
     for (let i = 0; i < 5; i++) await tick();
-    const name = `${first} first, answered ${answered}, press ${press}`;
-    assert.equal(!!store.get("group:receipt:5:9"), answered, name + ": the record itself is gone once answered");
+    const name = `${first} first, closed ${closed}, press ${press}`;
+    assert.deepEqual(modes, ["queue-if-active"], name + ": the second one waits for a turn of its own");
+    const job = store.get("group:in:5:8"), route = { ...job.route, ...(press && { click: true }) };
+    if (closed) { store.del("group:in:5:8"); store.put("group:receipt:5:8", { state: "done", senderId: route.senderId, messageId: route.messageId, ...(press && { click: true }) }); }
+    else store.put("group:in:5:8", { ...job, route });
     const turn = await activeTurn(threads.events, "t", signal);
-    assert.equal(await ownerAmongColleagues({ store, bot: 5, owner: 7, threads, signal } as any, "t", -1001, await requestsOfTurn(threads.events, "t", turn!, signal) as any), !press, name);
+    assert.equal(await ownerAmongColleagues({ store, bot: 5, owner: 7, threads, signal } as any, "t", -1001, await requestsOfTurn(threads.events, "t", turn!, signal) as any), first === "owner" && !press, name);
   }
 });

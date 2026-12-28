@@ -45,7 +45,7 @@ const WATCH_MS=60*60_000, DAY_MS=24*60*60_000;
 const KEEP_RUNS=20, KEEP_MS=30*24*60*60_000, KEEP_ADDRESS_MS=90*24*60*60_000, JOINED_SENDS=3, SHOW_RUNS=10, TEXT_HEAD=300, UNSENT_LIMIT=4000;
 
 const addressPrefix=(bot:number)=>`schedule:to:${bot}:`;
-const addressKey=(bot:number,automation:string)=>addressPrefix(bot)+automation;
+export const addressKey=(bot:number,automation:string)=>addressPrefix(bot)+automation;
 const runPrefix=(bot:number)=>`schedule:run:${bot}:`;
 const runKey=(bot:number,thread:string,turn:string)=>`${runPrefix(bot)}${thread}:${turn}`;
 // Only unfinished runs are looked at on every pass.

@@ -85,12 +85,6 @@ export function splitBusyAnswers(text: string): {answers: BusyAnswer[]; rest: st
   const rest = outside.replace(strayBusyMarker, "").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
   return {answers, rest};
 }
-/** The answer enclosed for one message that arrived while work was running, wherever it stands, or undefined. */
-export function busyAnswerText(text: string, label: string) {
-  const bodies = splitBusyAnswers(text).answers.filter(a => a.label === label).map(a => a.body);
-  return bodies.length ? bodies.join("\n\n") : undefined;
-}
-
 /** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
 /** The agreed word for «say nothing» with only invisible characters around it (seen 23.12: `NO_REPLY&ZeroWidthSpace;`).
  *  The alternatives must not overlap (`\s` already holds U+FEFF): a character that matches twice doubles the time. */
@@ -124,7 +118,10 @@ export function routeMarker(id:string, owner = false) {
       text: "[bb-telegram-reply-route:" + id + "]\nTransport metadata only; do not quote this marker in the answer." +
         (owner ? ownerResultInstructions() : "")};
 }
-type TurnRoutes = { requestIds: string[]; ambiguous: boolean };
+type TurnRoutes = { requestIds: string[]; ambiguous: boolean; /** Where in the thread's events each was accepted. */ at?: Record<string, number> };
+type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true};
+const personIn = ({route, delegatedBy, reportKey}: Ingress) =>
+  route.kind === "telegram" && route.updateId > 0 && route.messageId && !delegatedBy && !reportKey ? route : undefined;
 type FinalClaim = { route: ReplyRoute; outboxKey: string; writtenAt?: number; native?: boolean };
 type Outcome = {status: string; route?: ReplyRoute; consumedBy: string | null; completedAt?: number; parent?: string};
 type Report = ChildResult & {
@@ -159,36 +156,10 @@ export class ReplyRoutes {
     this.store.put("reply:ingress:" + id, {threadId, route, delegatedBy, reportKey,...(originalDigest && {originalDigest})});
     return routeMarker(id, !delegatedBy && !reportKey);
   }
-  // The reply label is public in the native timeline and carries no permission
-  // to delegate. The separate hidden ingress token proves the native request.
-  labelledIngress(threadId: string, route: Extract<ReplyRoute, {kind: "telegram"}>, digest?: string) {
-    const token = randomUUID();
-    this.ingress(threadId, route, undefined, undefined, digest, token);
-    const uuid = randomUUID();
-    const short = uuid.slice(0, 8);
-    const reserved = "reply:busy-selector:" + short;
-    // Reserve before BB accepts the request, so concurrent pending inputs
-    // cannot receive the same selector. Retain UUIDs as the collision fallback.
-    let label: string = uuid;
-    this.store.atomic(() => {
-      if (!this.store.get(reserved)) {
-        this.store.put(reserved, true);
-        label = short;
-      }
-      this.store.put("reply:busy-ingress:" + token, label);
-    });
-    return {token,label};
-  }
-  busyIngress(threadId: string, route: Extract<ReplyRoute, {kind: "telegram"}>, digest?: string, sender?: string) {
-    const {token,label}=this.labelledIngress(threadId,route,digest);
-    return [routeMarker(token,true), {type: "text" as const, visibility: "agent-only" as const, mentions: [],
-      text: (sender ? "This " + messengerName() + " message from " + sender + " in the group arrived while work was running. Answer it promptly. "
-        : "This private " + messengerName() + " message arrived while work was running. Answer the owner's message promptly. ") +
-        "Enclose the answer intended for this message in a block: a line exactly [telegram-answer:" + label + "], then the answer, " +
-        "then [/telegram-answer] on a line of its own. The block may stand in a message of its own, or at the start or end of your " +
-        "other answer: the bridge sends the enclosed text as the reply to this message, and everything outside the block as the answer " +
-        "to the ongoing task. The enclosed answer goes only if the selector matches exactly. " +
-        "Copy only the selector shown for this message. Never guess or reuse another message's selector."}];
+  /** `joins` — the turn this message is meant to join; `by` — who wrote it; `aside` — it was not said to the agent. */
+  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true}) {
+    const key = "reply:ingress:" + this.markerId([{type: "text", visibility: "agent-only", ...marker}]);
+    this.store.put(key, {...this.store.get<object>(key)!, ...more});
   }
   private markerId(input: readonly {type: string; text?: string; visibility?: string}[]) {
     const ids = input.flatMap(block => {
@@ -198,38 +169,21 @@ export class ReplyRoutes {
     });
     return ids.length === 1 ? ids[0] : undefined;
   }
-  /** П5: a follow-up of the same task, made by the bridge itself, may join the running turn. */
-  markFollowUp(marker: {text?: string}) {
-    const id = /^\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(marker.text ?? "")?.[1];
-    if (id) this.store.put("reply:followup-ingress:" + id, true);
-  }
-  followUpInput(threadId: string, input: readonly {type: string; text?: string; visibility?: string}[]) {
+  /** The turn this message was given to join; undefined — none, or it is not the bridge's message. */
+  joins(threadId: string, input: readonly {type: string; text?: string; visibility?: string}[]) {
     const token = this.markerId(input);
-    if (!token || !this.store.get<boolean>("reply:followup-ingress:" + token)) return false;
-    const ingress = this.store.get<{threadId: string; route: ReplyRoute}>("reply:ingress:" + token);
-    return ingress?.threadId === threadId && !this.cancelled(ingress.route);
+    const ingress = token ? this.store.get<{threadId: string; route: ReplyRoute; joins?: string}>("reply:ingress:" + token) : undefined;
+    return ingress?.threadId === threadId && !this.cancelled(ingress.route) ? ingress.joins : undefined;
   }
-  busyInput(threadId: string, input: readonly {type: string; text?: string; visibility?: string}[]) {
-    const token = this.markerId(input);
-    if (!token || !this.store.get<string>("reply:busy-ingress:" + token)) return false;
-    const ingress = this.store.get<{threadId: string; route: ReplyRoute; requestId?: string}>("reply:ingress:" + token);
-    return ingress?.threadId === threadId && !ingress.requestId && !this.cancelled(ingress.route);
+  /** Where the message of a person that made this request came from; undefined — no person's message made it. */
+  personRoute(threadId: string, data: {requestId: string; input?: readonly {type: string; text?: string; visibility?: string}[]}) {
+    const token = this.markerId(data.input ?? []);
+    const ingress = token ? this.store.get<Ingress>("reply:ingress:" + token) : undefined;
+    if (ingress) return ingress.threadId === threadId ? personIn(ingress) : undefined;
+    const kept = this.store.get<{person?: true}>(this.givenKey(threadId, data.requestId))?.person && this.routeOf(threadId, data.requestId);
+    return kept && kept.kind === "telegram" ? kept : undefined;
   }
-  busyAnswer(threadId: string, turnId: string, label: string) {
-    const requestId = this.store.get<string>("reply:busy-answer:" + label);
-    if (!requestId) return;
-    const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId));
-    const carriedBy = this.store.get<string>(this.carriedKey(threadId, requestId));
-    if (!turn?.requestIds.some(id => id === requestId || (carriedBy && this.repeatOf(threadId, id) === carriedBy) ||
-      // Its turn broke, and this one is the repeat: the label the agent was given stays good.
-      (!!this.repeatOf(threadId, id) && this.workOf(threadId, id) === this.workOf(threadId, requestId)))) return;
-    const route = this.routeOf(threadId, requestId);
-    return route?.kind === "telegram" && !this.cancelled(route) ? route : undefined;
-  }
-  busyLabel(threadId: string, requestId: string) {
-    const label = this.store.get<string>("reply:busy-source-label:" + this.requestKey(threadId,requestId));
-    return label && this.store.get("reply:busy-answer:"+label) === requestId ? label : undefined;
-  }
+  private givenKey(threadId: string, requestId: string) { return "reply:given:" + JSON.stringify([threadId, requestId]); }
   delegatedIngress(parentThreadId: string, token: string, childThreadId: string | null) {
     if (!/^[a-f0-9-]{36}$/.test(token)) throw Error("invalid_parent_route_token");
     const parent = this.store.get<{threadId: string; route: ReplyRoute; requestId?: string}>("reply:ingress:" + token);
@@ -478,17 +432,12 @@ export class ReplyRoutes {
         this.unroutedNotice(threadId, data.requestId);
       return false;
     }
-    const ingress = this.store.get<{threadId: string; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string}>("reply:ingress:" + token);
+    const ingress = this.store.get<Ingress>("reply:ingress:" + token);
     if (!ingress || ingress.threadId !== threadId ||
         (ingress.requestId && ingress.requestId !== data.requestId)) return false;
     this.record(threadId, data.requestId, ingress.route);
     this.store.put("reply:ingress:" + token, {...ingress, requestId: data.requestId});
-    const label = this.store.get<string>("reply:busy-ingress:" + token);
-    if (label) {
-      this.store.put("reply:busy-answer:" + label, data.requestId);
-      this.store.put("reply:busy-source-label:" + this.requestKey(threadId,data.requestId),label);
-      this.store.put(this.auxiliaryKey(threadId, data.requestId), {kind: "busy-reply"});
-    }
+    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true})});
     // A persisted native request proves BB accepted the submission even if the
     // original SDK response was lost. Replaying this event is idempotent.
     if (ingress.reportKey) this.store.del(ingress.reportKey);
@@ -551,10 +500,14 @@ export class ReplyRoutes {
     return (route?.kind==="telegram" && route.forwardedOnly===true) ||
       this.store.get<boolean>("reply:turn-forwarded:"+JSON.stringify([threadId,turnId]))===true;
   }
-  accept(threadId: string, turnId: string, requestId: string) {
+  accept(threadId: string, turnId: string, requestId: string, seq?: number) {
     const key = this.turnKey(threadId, turnId);
     const turn = this.store.get<TurnRoutes>(key) ?? {requestIds: [], ambiguous: false};
     if (!turn.requestIds.includes(requestId)) turn.requestIds.push(requestId);
+    if (seq !== undefined) turn.at = {...turn.at, [requestId]: seq};
+    // In the very turn it was given to: a message that found the turn over begins its own.
+    if (this.store.get<{joins?: string}>(this.givenKey(threadId, requestId))?.joins === turnId)
+      this.store.put(this.auxiliaryKey(threadId, requestId), {kind: "joined"});
     if (turn.requestIds[0] !== requestId) this.joined(threadId, requestId, turn.requestIds[0]);
     const accepted=this.routeOf(threadId,requestId);
     if (accepted?.kind==="telegram" && accepted.forwardedOnly) this.markForwardedTurn(threadId,turnId);
@@ -565,7 +518,7 @@ export class ReplyRoutes {
     const broken=original ? this.store.get<string>(this.takenKey(threadId,original)) : undefined;
     if (broken && this.hasForwardedInput(threadId,broken)) this.markForwardedTurn(threadId,turnId);
     // The only request of a turn that repeats nothing says it with its own address.
-    if (original || turn.requestIds[0] !== requestId) this.store.put(this.takenKey(threadId,requestId),turnId);
+    if (original || turn.requestIds[0] !== requestId) for (const id of [turn.requestIds[0],requestId]) this.store.put(this.takenKey(threadId,id),turnId);
     if (original && joinRepeat(this.store,threadId,turnId,original,accepted?.kind==="telegram" && "updateId" in accepted ?
       this.store.get<number>(turnAuthorKey(threadId,Number(accepted.updateId))) : undefined)?.forwarded) this.markForwardedTurn(threadId,turnId);
     const owners = this.owningRequests(threadId, turn);
@@ -596,11 +549,11 @@ export class ReplyRoutes {
     return turn.requestIds.filter((id, i) => {
       if (i === 0) return true;
       const aux = this.store.get<{kind: string; senderThreadId?: string}>(this.auxiliaryKey(threadId, id));
-      if (aux?.kind === "busy-reply") {
+      // "busy-reply" — how a message that joined was kept before the one common way (turn-entry.ts).
+      if (aux?.kind === "joined" || aux?.kind === "busy-reply") {
         const primary = this.routeOf(threadId, turn.requestIds[0]);
         const incoming = this.routeOf(threadId, id);
-        // Only the addressed message is delivered to the owner. The original
-        // turn keeps its own destination, including BB-only background work.
+        // The turn keeps the place it was begun from, and with it its rights.
         if (primary?.kind === "bb" || (primary?.kind === "telegram" && incoming?.kind === "telegram" &&
             primary.chatId === incoming.chatId && primary.topicId === incoming.topicId)) return false;
       }
@@ -664,10 +617,23 @@ export class ReplyRoutes {
   requestIds(threadId: string, turnId: string) {
     return this.store.get<TurnRoutes>(this.turnKey(threadId, turnId))?.requestIds ?? [];
   }
-  /** Independent submissions, excluding busy replies and service inputs that joined the task. */
-  taskRequestIds(threadId:string,turnId:string) {
-    const turn=this.store.get<TurnRoutes>(this.turnKey(threadId,turnId));
-    return turn ? this.owningRequests(threadId,turn) : [];
+  /**
+   * The messages a turn answers, in the order they came into it: from the place it was begun in, not withdrawn, said to the
+   * agent (a remark counts only from the one who began the turn). `before` — only those that were in it by then. A repeat goes on with the
+   * messages of the turn that broke.
+   */
+  askedIn(threadId: string, turnId: string, before?: number): Extract<ReplyRoute, {kind: "telegram"}>[] {
+    const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId)), first = turn?.requestIds[0];
+    const place = first && this.routeOf(threadId, first);
+    if (!turn || turn.ambiguous || !place || place.kind !== "telegram") return [];
+    const original = this.repeatOf(threadId, first), broken = original && this.store.get<string>(this.takenKey(threadId, original));
+    const given = (id: string) => this.store.get<{by?: number; aside?: true}>(this.givenKey(threadId, id));
+    return turn.requestIds.flatMap((id, i) => {
+      if (i === 0 && broken && broken !== turnId) return this.askedIn(threadId, broken);
+      const route = this.routeOf(threadId, id), mark = given(id);
+      return route?.kind !== "telegram" || !route.messageId || this.cancelled(route) || route.chatId !== place.chatId || route.topicId !== place.topicId ||
+        i > 0 && (before !== undefined && (turn.at?.[id] ?? 0) > before || mark?.aside && mark.by !== given(first)?.by) ? [] : [route];
+    });
   }
   routeOf(threadId: string, requestId: string) {
     return this.store.get<ReplyRoute>(this.requestKey(threadId, requestId));
@@ -698,5 +664,12 @@ export class ReplyRoutes {
     if (!turn || turn.ambiguous || !turn.requestIds.length) return undefined;
     const route = this.store.get<ReplyRoute>(this.requestKey(threadId, turn.requestIds[0]));
     return this.cancelled(route) ? undefined : route;
+  }
+  /**
+   * Where the turn's words go: its destination, or, when the message that began it was withdrawn, the latest of those left in it.
+   * Only for what the agent says; the rights of the turn stay with `destination`.
+   */
+  outlet(threadId: string, turnId: string): ReplyRoute | undefined {
+    return this.destination(threadId, turnId) ?? (this.stoppedRoute(threadId, turnId) && this.askedIn(threadId, turnId).at(-1));
   }
 }

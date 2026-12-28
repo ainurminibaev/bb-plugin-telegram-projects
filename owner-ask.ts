@@ -1,6 +1,6 @@
 import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
-import {LATE_ANSWER_DAYS, ownerForumPolicy, type Ask} from "./send-command";
+import {closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask} from "./send-command";
 import {authorStatus} from "./rights";
 
 /**
@@ -74,7 +74,11 @@ export function askOfMessage(store: Store, bot: number, messageId: number | unde
 }
 
 type OwnerRelay = {turn: string; message?: number};
-type OwnerCard = {owner: number; ask: string; message: number; at: number; acceptedUpdate?: number; tryingUpdate?: number; said?: string};
+type OwnerCard = {owner: number; ask: string; message: number; at: number; acceptedUpdate?: number; tryingUpdate?: number; said?: string;
+  /** The conversation that asked. */
+  thread?: string;
+  /** С168: it took the question back; `shown` — the buttons are gone from the card. */
+  withdrawn?: number; shown?: true};
 const OWNER_CARD_MS = 7 * 86400_000;
 const ownerRelayKey = (bot: number, thread: string) => `ask:owner-relay:${bot}:${thread}`;
 const ownerCardKey = (bot: number, chat: number, topic: number, message: number) => `ask:owner-card:${bot}:${chat}:${topic}:${message}`;
@@ -103,7 +107,8 @@ export function rememberOwnerCard(store: Store, bot: number, owner: number, card
   store.atomic(() => {
     for (const {key, value} of store.list<OwnerCard>(`ask:owner-card:${bot}:`))
       if (now - value.at >= OWNER_CARD_MS) store.del(key);
-    const ref: OwnerCard = {owner, ask, message: card.message, at: now};
+    const asked = store.get<Ask>(`send:ask:${bot}:${ask}`), thread = asked && askerNow(store, asked);
+    const ref: OwnerCard = {owner, ask, message: card.message, at: now, ...(thread && {thread})};
     store.put(ownerCardKey(bot, card.chat, card.topic, card.message), ref);
     if (relay && ownerRelayForTurn(store, bot, relay.thread, relay.turn) === relay.message) {
       store.put(ownerCardKey(bot, card.chat, card.topic, relay.message), ref);
@@ -141,6 +146,12 @@ export async function acceptOwnerAskReply(d: {store: Store; bot: number; owner: 
   const tg = d.tgFor(chat);
   if (!ask || ask.target !== d.owner || now - ask.at >= OWNER_CARD_MS) {
     const answered = d.store.get<AnswerCard>(cardKey(d.bot, id))?.answer ?? card?.said;
+    // С168: a bare word under a question taken back is an answer to nothing; as an ordinary turn it would read as a permission.
+    if (card?.withdrawn && ["да", "нет"].includes(plainWord(text))) {
+      d.store.put(key, {...card, acceptedUpdate: update.update_id} satisfies OwnerCard);
+      await replyUnder(tg, {chat, topic, message: m.message_id}, "Вопрос отозван, ответ больше не нужен.").catch(() => {});
+      return true;
+    }
     if (!answered || plainWord(text) !== answered) return false;
     await replyUnder(tg, {chat, topic, message: m.message_id}, `Ответ «${answered}» уже принят.`).catch(() => {});
     return true;
@@ -167,6 +178,8 @@ export function closedCardNote(store: Store, owner: number, replyTo: number | un
   if (!row) return "";
   const bot = Number(row.key.split(":")[2]);
   if (store.get<Ask>(`send:ask:${bot}:${row.value.ask}`)) return "";
+  if (row.value.withdrawn) return "Владелец пишет под вопросом другого разговора, который тот отозвал: ответ там больше не нужен и никуда не передан. " +
+    `Согласием на то, о чём был вопрос, это не считай. Если в сообщении есть своя просьба — выполни её один раз${row.value.thread ? `; если слова нужны той работе, передай их дословно в её разговор ${row.value.thread}` : ""}.`;
   const answered = store.get<AnswerCard>(cardKey(bot, row.value.ask));
   // Closed without his answer under it: another conversation gave it (`send --answer`). His words are not an answer given twice.
   const own = answered || row.value.acceptedUpdate !== undefined;
@@ -219,6 +232,11 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
   if (!cq || !m) return false;
   const ask = d.store.get<Ask>(`send:ask:${d.bot}:${m[2]}`);
   const chat = cq.message?.chat?.id;
+  if (!ask && cq.from?.id === d.owner && cardsOf(d.store, d.bot, m[2]).some(({value}) => value.withdrawn)) {
+    await d.tg("answerCallbackQuery", {callback_query_id: cq.id, text: `${NOT_NEEDED}: вопрос отозван.`}).catch(() => {});
+    await showWithdrawn(d.store, d.bot, m[2], d.tgFor ?? (() => d.tg));
+    return true;
+  }
   // С83: a question posted into the topic the work came from is answered there, by the owner himself.
   const here = ask?.postedChat !== undefined
     ? chat === ask.postedChat && (ask.postedTopic === undefined || (cq.message?.message_thread_id ?? 0) === ask.postedTopic)
@@ -244,6 +262,53 @@ export async function acceptOwnerAskCallback(d: {store: Store; bot: number; owne
   if (ok) await tgHere("editMessageReplyMarkup", {chat_id: chat, message_id: cq.message.message_id,
     reply_markup: {inline_keyboard: [[{text: `Ответ: ${answer}`, callback_data: "oa:done"}]]}}).catch(() => {});
   return true;
+}
+
+const NOT_NEEDED = "Ответ больше не нужен";
+const cardsOf = (store: Store, bot: number, ask: string) => store.list<OwnerCard>(`ask:owner-card:${bot}:`).filter(({value}) => value.ask === ask);
+/** The question's buttons give way to one line that starts nothing. False — Telegram did not take it now; undefined — no record of the card. */
+async function showWithdrawn(store: Store, bot: number, ask: string, tgFor: (chat: number) => Telegram) {
+  const cards = cardsOf(store, bot, ask);
+  let all = cards.length ? true : undefined;
+  for (const {key, value} of cards) {
+    if (value.shown) continue;
+    const [chat, , message] = key.split(":").slice(-3).map(Number);
+    // The notice the question replies to points to the same card.
+    const done = message !== value.message || await tgFor(chat)("editMessageReplyMarkup", {chat_id: chat, message_id: message,
+      reply_markup: {inline_keyboard: [[{text: NOT_NEEDED, callback_data: "oa:done"}]]}}).then(() => true,
+      error => error instanceof TelegramFailure && error.code === "telegram_400");   // deleted, or shown already
+    if (done) store.put(key, {...store.get<OwnerCard>(key) ?? value, shown: true} satisfies OwnerCard); else all = false;
+  }
+  return all;
+}
+
+/**
+ * С168: the conversation takes its own question to the owner back. It is closed before anything is sent, so a button pressed
+ * meanwhile starts nothing. A question that has its answer is not taken back: the answer is named instead.
+ */
+export async function withdrawAsk(d: {store: Store; bot: number; owner: number; tgFor: (chat: number) => Telegram; arriving: (ask: string) => boolean},
+  thread: string, id?: string, now = Date.now()): Promise<{ask: string; already?: true; shown: boolean | undefined} | {error: string}> {
+  const {store, bot} = d;
+  const own = store.list<Ask>(`send:ask:${bot}:`).map(r => r.value).filter(a => a.target === d.owner && askerNow(store, a) === thread);
+  if (!id && own.length > 1) return {error: "which_question: открытых вопросов владельцу несколько, назови один через --ask — " +
+    own.map(a => `${a.id}: «${a.question.slice(0, 120)}»`).join("; ")};
+  const ask = id ? own.find(a => a.id === id) : own[0];
+  if (ask) {
+    if (d.arriving(ask.id)) return {error: "answer_arriving: владелец уже ответил, ответ сейчас придёт сюда — действуй по нему"};
+    store.atomic(() => {
+      closeAsk(store, bot, ask.id);
+      for (const {key, value} of cardsOf(store, bot, ask.id)) store.put(key, {...value, thread, withdrawn: now} satisfies OwnerCard);
+    });
+    if (!own.some(a => a.id !== ask.id && a.origin.chat === ask.origin.chat && a.origin.topic === ask.origin.topic)) store.waiting?.clear(ask.origin.chat, ask.origin.topic);
+    return {ask: ask.id, shown: await showWithdrawn(store, bot, ask.id, d.tgFor)};
+  }
+  if (id && store.get<Ask>(`send:ask:${bot}:${id}`)) return {error: "not_your_question: отозвать можно только вопрос владельцу, который задал этот разговор"};
+  const closed = [...store.list<OwnerCard>(`ask:owner-card:${bot}:`), ...store.list<AnswerCard>(`ask:card:${bot}:`)].map(r => r.value as OwnerCard & AnswerCard)
+    .filter(c => c.thread === thread && (!id || c.ask === id)).sort((a, b) => b.at - a.at)[0];
+  if (!closed) return {error: "no_open_question: у этого разговора нет такого открытого вопроса владельцу"};
+  if (cardsOf(store, bot, closed.ask).some(({value}) => value.withdrawn)) return {ask: closed.ask, already: true, shown: await showWithdrawn(store, bot, closed.ask, d.tgFor)};
+  const answer = store.get<AnswerCard>(cardKey(bot, closed.ask))?.answer ?? cardsOf(store, bot, closed.ask).find(({value}) => value.said)?.value.said;
+  return {error: answer ? `already_answered: владелец уже ответил: «${answer}» — отзывать нечего, действуй по ответу` : "question_closed: вопрос уже закрыт: ответ владельца передан из другого разговора"};
 }
 
 /** С137: what the agent does with the outcome of a button answer (none for a text answer). */
@@ -362,6 +427,19 @@ export const OUTCOME = {done: "Готово", failed: "Не вышло", next: "
 export const NO_OUTCOME = "Не вышло: агент не сообщил итог. Спросите его там, где просили.";
 export const WAITED_OUT = "Прошло две недели, итога нет. Спросите агента там, где просили.";
 
+/** С168: the thread of the conversation that asked, also after that conversation got a new one. */
+const askerNow = (store: Store, ask: Ask) => ask.asker ?? askingThread(store, ask);
+/**
+ * The owner's chat or topic got another thread: the questions asked there until then are that conversation's still, and the new
+ * thread may take them back. Where the answer goes does not change. For the owner's own places only: elsewhere the thread
+ * may have asked while it led his chat, and other people read its place now.
+ */
+export function moveAsks(store: Store, previous: string, current: string, since: number) {
+  for (const {key, value} of store.list<Ask>("send:ask:"))
+    if (value.originThread && (value.asker ?? value.originThread) === previous && value.at <= since) store.put(key, {...value, asker: current} satisfies Ask);
+  for (const {key, value} of store.list<OwnerCard>("ask:owner-card:"))
+    if (value.thread === previous && value.at <= since) store.put(key, {...value, thread: current} satisfies OwnerCard);
+}
 /** The conversation that asked and gets the answer as a turn. */
 export function askingThread(store: Store, ask: Ask) {
   return ask.originThread ?? store.get<{threadId?: string}>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
@@ -385,7 +463,12 @@ function replyUnder(tg: Telegram, card: {chat: number; message: number; topic?: 
 }
 
 export type OutcomeKind = keyof typeof OUTCOME | "waiting";
-export const OUTCOME_USAGE = "usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]";
+export const OUTCOME_USAGE = "usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM | --withdraw) [--ask ID]";
+/** `ask-outcome --withdraw [--ask ID]`; undefined — not these words. */
+export function parseWithdraw(words: string[]): {ask?: string} | undefined {
+  const [first, flag, id, more] = words.flatMap(word => word.startsWith("--ask=") ? ["--ask", word.slice(6)] : [word]);
+  return first !== "--withdraw" || more !== undefined ? undefined : flag === undefined ? {} : flag === "--ask" && id && !id.startsWith("--") ? {ask: id} : undefined;
+}
 /** The words of `ask-outcome`: one outcome with its text and the question's id; anything else is not guessed at. */
 export function parseOutcome(words: string[]): {kind: OutcomeKind; text: string; ask?: string} | undefined {
   const kinds: Record<string, OutcomeKind> = {"--done": "done", "--failed": "failed", "--next": "next", "--waiting": "waiting"};

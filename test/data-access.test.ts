@@ -4,6 +4,7 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { backfillDataAccess, DATA_ACCESS_LABEL, groupSettings, rulesNote, senderRole, saveDataAccess, saveGroupSettings } from "../rights";
 import { dataAccessOfCode } from "../setup-screens";
+import { scheduleRequesterKey } from "../send-command";
 import type { Store } from "../model";
 
 function memoryStore(): Store {
@@ -123,6 +124,84 @@ test("check-data-access lets a turn use data only when everyone writing in it ha
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test("scheduleRights: a program has the rights of the conversation that set it, at the time it runs", async () => {
+  const bot = 201, owner = 101, friend = 102, here = 103, stranger = 104, colleague = 105, other = 106, chat = -902;
+  const parents: Record<string, string> = { thr_sub: "thr_group" };
+  const { bb, harness } = createFakePluginHost({ pluginId: "telegram-projects", settings: { enabled: false },
+    sdk: { threads: { get: async ({ threadId }: any) => ({ id: threadId, projectId: "p", parentThreadId: parents[threadId] ?? null }), events: { list: async () => [] } } } } as any);
+  try {
+    await plugin(bb);
+    const db = bb.storage.database(), write = db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)");
+    const put = (key: string, value: unknown) => write.run(key, JSON.stringify(value));
+    const set = (automation: string, by: number) => put(scheduleRequesterKey(bot, "script", automation), by);
+    const ask = (automationId: string, threadId = "thr_group", pluginId = "personal-assistant") =>
+      harness.behavior.callRpc("scheduleRights", { automationId, threadId }, { experimental_caller: { kind: "plugin", pluginId } } as any) as Promise<any>;
+    const group = (rights: object) => put(`rights:${bot}:group:${chat}`, { version: 8, who: "all", ...rights });
+    assert.equal((await ask("auto_friend")).reason, "unknown_conversation", "the bridge is not set up yet");
+    put("bot:id", bot); put("owner:id", owner); put("rights:agent-bots", [colleague]); put("chat:binding:0", { threadId: "thr_owner" });
+    put(`rights:${bot}:access`, [{ id: friend, name: "A" }, { id: other, name: "C" }]);
+    put("group:thread:thr_group", `group:policy:${chat}:0`); put(`group:policy:${chat}:0`, { threadId: "thr_group", chatId: chat, topicId: 0, botId: bot });
+    for (const [thread, person] of [["thr_friend", friend], ["thr_stranger", stranger]] as const) {
+      put("group:thread:" + thread, `group:policy:${person}:0`); put(`group:policy:${person}:0`, { threadId: thread, chatId: person, topicId: 0, botId: bot, privateChat: true });
+    }
+    set("auto_owner", owner); set("auto_other", other); set("auto_friend", friend); set("auto_here", here); set("auto_stranger", stranger); set("auto_colleague", colleague);
+    const got = async (automation: string, thread?: string) => { const said = await ask(automation, thread); return said.ok ? "ok" : said.reason; };
+    group({ data: "insiders", toolsFor: [{ id: here, name: "B" }] });
+    assert.deepEqual(await Promise.all(["auto_owner", "auto_friend", "auto_here", "auto_stranger", "auto_colleague", "auto_nobody"].map(a => got(a))),
+      ["ok", "ok", "no_access", "no_access", "no_access", "author_unknown"]);
+    assert.equal(await got("auto_friend", "thr_sub"), "ok", "a subthread is its conversation");
+    group({ data: "internal" }); assert.equal(await got("auto_colleague"), "ok"); assert.equal(await got("auto_stranger"), "no_access");
+    group({ data: "chat", workingTools: true }); assert.equal(await got("auto_owner"), "no_access", "only the chat's own context");
+    group({ workingTools: false }); assert.equal(await got("auto_friend"), "no_access"); group({ workingTools: true }); assert.equal(await got("auto_friend"), "ok");
+    assert.equal(await got("auto_friend", "thr_friend"), "ok"); assert.equal(await got("auto_stranger", "thr_stranger"), "no_access"); 
+    // A private chat without a record: its one person's access decides; records that differ are not «no record».
+    parents.thr_friend_sub = "thr_friend"; put(scheduleRequesterKey(bot, "a", "auto_two"), friend); put(scheduleRequesterKey(bot, "b", "auto_two"), stranger);
+    for (const thread of ["thr_friend", "thr_friend_sub"]) {
+      assert.deepEqual(await Promise.all(["auto_nobody", "auto_two", "auto_other", "auto_stranger"].map(a => got(a, thread))), ["ok", "author_unknown", "ok", "no_access"], thread);
+    }
+    assert.equal(await got("auto_nobody", "thr_stranger"), "no_access"); assert.equal(await got("auto_nobody"), "author_unknown", "a group has many people");
+    put(`rights:${bot}:access`, [{ id: friend, name: "A" }]); assert.equal(await got("auto_other", "thr_friend"), "no_access", "the one who set it lost access");
+    put(`rights:${bot}:access`, []); assert.equal(await got("auto_nobody", "thr_friend"), "no_access");
+    assert.equal(await got("auto_friend"), "no_access", "access was taken away since"); assert.equal(await got("auto_friend", "thr_friend"), "no_access");
+    // The owner's conversation and an ordinary thread: a program set for another person has that person's rights, not the owner's.
+    const full = async (automation: string, thread: string) => { const said = await ask(automation, thread); return said.ok ? said.author : said.reason; };
+    for (const [n, mark] of [{ ownerTopic: true }, { ownerSharedProject: "p" }].entries()) {
+      put("group:thread:thr_topic" + n, `group:policy:-903:${n + 5}`); put(`group:policy:-903:${n + 5}`, { threadId: "thr_topic" + n, chatId: -903, topicId: n + 5, botId: bot, ...mark });
+    }
+    for (const people of [[{ id: other, name: "C" }], []]) for (const thread of ["thr_owner", "thr_plain", "thr_owner_sub", "thr_topic0", "thr_topic1"]) {
+      parents.thr_owner_sub = "thr_owner"; put(`rights:${bot}:access`, people);
+      assert.deepEqual(await Promise.all(["auto_nobody", "auto_owner", "auto_other", "auto_stranger", "auto_two"].map(a => full(a, thread))),
+        ["none", "owner", people.length ? "other" : "no_access", "no_access", "author_unknown"], thread);
+    }
+    put("channel:thread:thr_training", "training"); parents.thr_training_sub = "thr_training"; put("group:thread:thr_former", "group:policy:-1:0");
+    for (const thread of ["thr_training", "thr_training_sub", "thr_former"]) assert.equal(await full("auto_nobody", thread), "unknown_conversation", thread);
+    group({ data: "insiders" }); assert.equal(await full("auto_owner", "thr_group"), "owner");
+    // /new: the schedule keeps the thread it was set in, the same chat goes on in another; that one decides, with access as it is now.
+    put(`rights:${bot}:access`, [{ id: friend, name: "A" }]); group({ data: "insiders" }); parents.thr_old_sub = "thr_group";
+    put("group:thread:thr_new", `group:policy:${chat}:0`); put(`group:policy:${chat}:0`, { threadId: "thr_new", chatId: chat, topicId: 0, botId: bot });
+    put("group:thread:thr_friend_new", `group:policy:${friend}:0`); put(`group:policy:${friend}:0`, { threadId: "thr_friend_new", chatId: friend, topicId: 0, botId: bot, privateChat: true });
+    for (const thread of ["thr_group", "thr_old_sub", "thr_new"]) assert.deepEqual(await Promise.all(["auto_friend", "auto_nobody", "auto_stranger"].map(a => full(a, thread))), ["other", "author_unknown", "no_access"], thread);
+    for (const thread of ["thr_friend", "thr_friend_sub"]) assert.equal(await full("auto_nobody", thread), "none", thread);
+    group({ data: "chat" }); assert.equal(await full("auto_friend", "thr_group"), "no_access"); group({ data: "insiders" });
+    put(`rights:${bot}:access`, []); for (const thread of ["thr_friend", "thr_friend_sub"]) assert.equal(await full("auto_nobody", thread), "no_access"); assert.equal(await full("auto_friend", "thr_group"), "no_access");
+    // An ordinary topic may have become the owner's since: without a record its former thread has nobody's rights.
+    parents.thr_topic_sub = "thr_topic0"; const topic = (more: object = {}) => put("group:policy:-903:5", { threadId: "thr_topic_new", chatId: -903, topicId: 5, botId: bot, ownerTopic: true, ...more });
+    const both = async (automation: string) => [await full(automation, "thr_topic0"), await full(automation, "thr_topic_sub")], gone = ["unknown_conversation", "unknown_conversation"];
+    topic(); assert.deepEqual(await both("auto_owner"), gone, "the new thread is not bound there");
+    put("group:thread:thr_topic_new", "group:policy:-903:6"); assert.deepEqual(await both("auto_owner"), gone, "it is another topic's");
+    put("group:thread:thr_topic_new", "group:policy:-903:5"); assert.deepEqual([await both("auto_nobody"), await both("auto_owner")], [["author_unknown", "author_unknown"], ["owner", "owner"]]);
+    assert.equal(await full("auto_nobody", "thr_topic_new"), "none", "the present thread as before");
+    put("channel:thread:thr_topic0", "training"); assert.deepEqual(await both("auto_owner"), gone, "another channel's first"); db.prepare("DELETE FROM state WHERE key=?").run("channel:thread:thr_topic0");
+    put("conversation:closed:thr_topic_new", 1); assert.deepEqual(await both("auto_owner"), gone, "closed"); db.prepare("DELETE FROM state WHERE key=?").run("conversation:closed:thr_topic_new");
+    topic({ threadId: undefined }); assert.deepEqual(await both("auto_owner"), gone, "no thread there now");
+    topic({ chatId: -904 }); assert.deepEqual(await both("auto_owner"), gone, "the group has another number");
+    db.prepare("DELETE FROM state WHERE key=?").run("group:policy:-903:5"); assert.deepEqual(await both("auto_owner"), gone, "no such topic any more");
+    put("group:thread:thr_group", `group:deleted:${chat}:0`); assert.equal(await got("auto_owner"), "unknown_conversation", "the topic is deleted");
+    await assert.rejects(ask("auto_owner", "thr_group", "automations"), /personal_assistant_plugin_required/);
+    await assert.rejects(ask("не номер"));
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test("a served group with no data access value gets one card with the three values in the owner's private chat", async () => {
   const { askMissingDataAccess } = await import("../setup-screens");
   const rows = new Map<string, any>(), BOT = 5, OWNER = 7;
@@ -194,5 +273,5 @@ test("the platform sets a group's data access on the owner's word: the log names
     // The owner's button later replaces «as before» with the value.
     await harness.behavior.callRpc("rightsGroupSet", { chatId: other, data: "internal" });
     assert.deepEqual([read(`rights:${bot}:group:${other}`).data, read(`rights:${bot}:group:${other}`).dataAsBefore], ["internal", undefined]);
-  } finally { await harness.dispose?.(); }
+  } finally { await harness.lifecycle.dispose(); }
 });

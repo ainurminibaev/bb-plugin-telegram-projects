@@ -25,6 +25,8 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   replyTo?:number;
   /** Exact asking thread when the owner receives the question in another Telegram conversation. */
   originThread?:string;
+  /** The thread that leads the asking conversation of the owner now, when it is another one (moveAsks). */
+  asker?:string;
   postedChat?:number;
   postedTopic?:number;
   /** The question's own message in the target chat: the record of where it was asked. */
@@ -250,7 +252,7 @@ export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarg
   // The same question to the same person from the same place stays one open question: one answer comes back once.
   const same=openAsks(store,bot,target).find(a=>a.origin.chat===origin.chat && a.origin.topic===origin.topic &&
     a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic);
-  if (same) { store.put(askPrefix(bot)+same.id,{...same,at:Date.now()}); return same; }
+  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,at:Date.now()}); return same; }
   const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};
   store.put(askPrefix(bot)+ask.id,ask);
   return ask;

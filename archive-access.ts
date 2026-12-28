@@ -149,7 +149,7 @@ export function conversationOfThread(store:Store,threadId:string):Conversation|u
 }
 
 /** A thread of a deleted topic, and its subthreads, keep that topic's rights: never those of a thread above it. */
-function deletedTopicOf(store:Store,threadId:string):Conversation|undefined {
+export function deletedTopicOf(store:Store,threadId:string):Conversation|undefined {
   const m=/^group:deleted:(-\d+):(\d+)$/.exec(String(store.get("group:thread:"+threadId) ?? ""));
   return m ? {kind:"group",chat:currentGroup(store,Number(m[1])),topic:Number(m[2]),deleted:true} : undefined;
 }
@@ -162,6 +162,8 @@ export async function conversationOf(store:Store,threads:Pick<BbPluginApi["sdk"]
     passed.add(current);
     const found=conversationOfThread(store,current) ?? deletedTopicOf(store,current);
     if (found) return found;
+    // Its conversation moved to another thread: what stands above it is not its place.
+    if (movedConversationOfThread(store,current)) return undefined;
     const thread=await threads.get({threadId:current,signal}) as {parentThreadId?:string|null};
     current=thread.parentThreadId ?? undefined;
   }

@@ -180,6 +180,10 @@ test("the repeat of a schedule keeps the rights of the one who set it, and a str
   const run = w.accept(T, w.request(T, schedule("auto_a"))); w.end(); await w.repeat(run);
   has(await w.rights(), {tools: undefined, author: undefined, send: [], people: []}); w.join(STRANGER); w.end();
   await w.repeat(run); has(await w.rights(), {tools: "person", people: [STRANGER]});
+  const lost = world(); lost.store.put(scheduleRequesterKey(BOT, T, "auto_a"), FRIEND);
+  const theirs = lost.accept(T, lost.request(T, schedule("auto_a"))); has(await lost.rights(), {tools: undefined}); lost.end();
+  lost.store.put(`rights:${BOT}:access`, []);
+  await lost.repeat(theirs); has(await lost.rights(), {tools: "schedule"});
 });
 
 test("what cannot be told in full is nobody's word", async () => {
@@ -192,6 +196,14 @@ test("what cannot be told in full is nobody's word", async () => {
   // A repeat sent before this version, or with no word from the hook.
   const old = world(), one = old.say(FRIEND); old.end(); old.accept(T, old.request(T, {originPluginId: "telegram-projects", retryOfRequestId: one}));
   has(await old.rights(), {author: undefined, send: [], people: undefined});
+});
+
+test("a repeat pressed in BB's own window goes past the hook: the working tools read the row themselves", async () => {
+  const pressed = async (by: number, joined?: number) => {
+    const w = world(), first = w.say(by); if (joined) w.join(joined); w.end();
+    w.accept(T, w.request(T, {originPluginId: "telegram-projects", retryOfRequestId: first})); return (await w.rights()).tools;
+  };
+  assert.deepEqual([await pressed(OWNER), await pressed(FRIEND), await pressed(STRANGER), await pressed(FRIEND, STRANGER)], [undefined, undefined, "person", "person"]);
 });
 
 test("a repeat in which nobody wrote and nobody is named is recorded as unknown, not as empty", async () => {

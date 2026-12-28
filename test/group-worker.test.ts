@@ -474,12 +474,13 @@ test("a group message that arrives while the thread works joins the running turn
  store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
  const events:any[]=[]; const sends:any[]=[];
  let status="idle", enclose=true;
- const event=(type:string,data:any,turnId:string)=>events.push({type,data,seq:events.length+1,scope:{kind:"turn",turnId}});
+ const event=(type:string,data:any,turnId:string)=>events.push({type,data,seq:events.length+1,createdAt:Date.now(),scope:{kind:"turn",turnId}});
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible",status}),
    events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) && (!q.types || q.types.includes(e.type))).sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq).slice(0,Number(q.limit??100))},
    send:async(q:any)=>{sends.push(q);
      const id="r"+sends.length;
      event("client/turn/requested",{requestId:id,originPluginId:"telegram-projects",input:q.input},sends.length===1||q.mode!=="steer-if-active"?id:"r1");
+     if (q.mode!=="steer-if-active") event("turn/started",{},id);
      if (q.mode==="steer-if-active") {
        event("turn/input/accepted",{clientRequestId:id},"r1");
        const label=/\[telegram-answer:([a-f0-9-]+)\]/.exec(q.input.map((b:any)=>b.text??"").join("\n"))![1];
@@ -488,7 +489,7 @@ test("a group message that arrives while the thread works joins the running turn
        event("turn/completed",{status:"completed"},"r1");
      } else {
        event("turn/input/accepted",{clientRequestId:id},id);
-       if (sends.length===1) return; // the first turn keeps working
+       if (sends.length===1 && starter==="person") return; // the first turn keeps working
        event("item/completed",{item:{type:"agentMessage",text:"ответ по очереди"}},id);
        event("turn/completed",{status:"completed"},id);
      }
@@ -499,17 +500,20 @@ test("a group message that arrives while the thread works joins the running turn
    assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"долгая задача"}},7,5));
    await tick();
  }
- event("client/turn/requested",{requestId:"B",initiator:"agent",senderThreadId:"thr_sender"},"r1");
- event("turn/input/accepted",{clientRequestId:"B"},"r1");
+ if (starter==="thread") event("turn/started",{},"r1");
+ if (starter==="thread") {
+   event("client/turn/requested",{requestId:"B",initiator:"agent",senderThreadId:"thr_sender"},"r1");
+   event("turn/input/accepted",{clientRequestId:"B"},"r1");
+ }
  status="active";
  assert.ok(acceptGroupUpdate(store,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:7},is_topic_message:true,message_thread_id:3,text:"а сколько времени?"}},7,5));
  await tick(); await tick(); await tick();
- assert.equal(sends.at(-1).mode,"steer-if-active");
- assert.deepEqual(sent.sort(),starter==="person" ? [[10,"долгий ответ"],[11,"быстрый ответ"]] : [[11,"быстрый ответ"]]);
+ assert.equal(sends.at(-1).mode,starter==="person" ? "steer-if-active" : "queue-if-active","a turn another thread began is not joined");
+ assert.deepEqual(sent.sort(),starter==="person" ? [[10,"долгий ответ"],[11,"быстрый ответ"]] : [[11,"ответ по очереди"]]);
  }
 });
 
-test("independent group inputs share a final only for the same author and topic",async()=>{
+test("two requests nobody can tell apart in one turn: neither gets the other's answer, each is told",async()=>{
  for (const secondSender of [7,9]) {
    const rows=new Map<string,any>();
    const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
@@ -543,8 +547,8 @@ test("independent group inputs share a final only for the same author and topic"
      await tick();
    }
    await tick();
-   assert.deepEqual(sent,secondSender===7 ? [[11,"Общий итог"]] : []);
-   if (secondSender===7) assert.equal(store.list("group:in:5:").length,0,"both requests are settled");
+   assert.deepEqual(sent.map(([to])=>to).sort(),[10,11]); assert.ok(sent.every(([,text])=>/не отправился из-за сбоя/.test(text)));
+   assert.equal(store.list("group:in:5:").length,0,"both requests are settled");
    assert.equal(submits,2);
  }
 });
@@ -664,7 +668,7 @@ test("the rules in force come with the turn: in full once per version, then one 
  const say=(id:number)=>acceptGroupUpdate(store,{update_id:id,message:{message_id:id,chat:{type:"supergroup",id:-1001},from:{id:7,is_bot:false},is_topic_message:true,message_thread_id:3,text:"Q"+id}},7,5);
  const ruleText=(i:number)=>inputs[i].map((x:any)=>x.text??"").join("\n");
  say(10); await tick();
- const routingRule=/Итог хода в этом разговоре уходит человеку, чьё сообщение начало ход; ответ другому треду отправляй командой bb thread tell, не итогом/;
+ const routingRule=/Итог хода уходит в чат ответом на последнее сообщение;[\s\S]*Ответ другому треду отправляй командой bb thread tell, не итогом/;
  assert.match(ruleText(0),routingRule);
  assert.match(ruleText(0),/Правила обновлены \(версия v1aaaaaaaaaa\)[\s\S]*делай там, где просят/);
  say(11); await tick();
@@ -819,129 +823,6 @@ test("0.9.76: a voice gets 👀 at once and its reaction by meaning from the tra
  assert.equal(reactions.at(-1),"🔥");
 });
 
-test("a plugin veto requests only the finished result once and settles the original message",async()=>{
- for (const labelled of [false,true]) {
- for (const outcome of ["result","plugin again","wrong label","no receipt"] as const) {
-   const rows=new Map<string,any>();
-   const store={get:<T>(k:string)=>structuredClone(rows.get(k)) as T,put:(k:string,v:unknown)=>{rows.set(k,structuredClone(v))},
-     del:(k:string)=>{rows.delete(k)},list:<T>(p:string)=>[...rows].filter(([k])=>k.startsWith(p)).map(([key,value])=>({key,value:structuredClone(value) as T})),atomic:(fn:()=>void)=>fn()};
-   store.put("group:project:project",true);
-   store.put("group:thread:t","group:policy:-1001:3");
-   store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",ownerOnly:true,requireMention:false});
-   const events:any[]=[], delivered:any[]=[], submissions:any[]=[];
-   const event=(type:string,data:any,turn:string)=>events.push({seq:events.length+1,type,data,scope:{kind:"turn",turnId:turn}});
-   const say=(body:string,turn:string)=>event("item/completed",{item:{type:"agentMessage",text:body}},turn);
-   event("client/turn/requested",{requestId:"guard",originPluginId:"limit-guard",initiator:"system"},"one");
-   const sdk={threads:{get:async()=>({id:"t",projectId:"project",visibility:"visible",status:labelled ? "active" : "idle"}),
-     events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) &&
-       (!q.types || q.types.includes(e.type))).sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq).slice(0,Number(q.limit??100))},
-     send:async(q:any)=>{
-       submissions.push([q.mode,q.input[0].text]);
-       const turn=submissions.length===1 ? "one" : "two";
-       if (turn==="two" && outcome==="no receipt") return;
-       event("client/turn/requested",{requestId:turn,originPluginId:"telegram-projects",input:q.input},turn);
-       event("turn/input/accepted",{clientRequestId:turn},turn);
-       if (turn==="one") {
-         if (labelled) {
-           const label=q.input.map((b:any)=>b.text).join("\n").match(/\[telegram-answer:([a-f0-9-]+)\]/)[1];
-           say(`[telegram-answer:${label}]\nПроверяю\n[/telegram-answer]`,turn);
-         }
-         event("turn/input/accepted",{clientRequestId:"guard"},turn);
-         say("Принял, работаю короткими шагами",turn);
-       } else {
-         assert.equal(q.input.length,2);
-         assert.equal(q.input[1].visibility,"agent-only");
-         assert.doesNotMatch(q.input.map((block:any)=>block.text).join("\n"),/Как дела\?/);
-         const label=q.input[0].text.match(/\[telegram-answer:([a-f0-9-]+)\]/)[1];
-         if (outcome==="plugin again") {
-           event("client/turn/requested",{requestId:"guard-2",originPluginId:"limit-guard"},turn);
-           event("turn/input/accepted",{clientRequestId:"guard-2"},turn);
-           say("Принял, работаю короткими шагами",turn);
-         } else {
-           const selector=outcome==="wrong label" ? "wrong" : label;
-           say(`[telegram-answer:${selector}]\nРабота закончена\n[/telegram-answer]`,turn);
-         }
-       }
-       event("turn/completed",{status:"completed"},turn);
-     }}};
-   const tick=()=>processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{
-     if (m==="sendMessage") delivered.push([p.reply_parameters.message_id,p.text]);
-     return {message_id:20} as T;
-   },new AbortController().signal,undefined,undefined,undefined,false,undefined,undefined,undefined,undefined,undefined,undefined,
-     ()=>delivered.map(()=>({message:20,replyTo:10})));
-   assert.ok(acceptGroupUpdate(store,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},
-     from:{id:7},is_topic_message:true,message_thread_id:3,text:"Как дела?"}},7,5));
-   await tick();
-   assert.deepEqual(delivered,labelled ? [[10,"Проверяю"]] : []);
-   await tick();
-   await tick();
-   if (outcome==="no receipt") {
-     const key="group:in:5:8";
-     store.put(key,{...store.get<any>(key),submittedAt:0});
-     // Behind a schedule's run the request is still in BB's queue: nobody is told that it failed.
-     const before=delivered.length, waiting=[{content:[{text:"route:"+store.get<any>(key).token}]}];
-     (sdk.threads as any).queuedMessages={list:async()=>waiting};
-     await tick(); assert.equal(delivered.length,before); assert.equal(store.get<any>(key).state,"submitted");
-     waiting.length=0; store.put(key,{...store.get<any>(key),submittedAt:0});
-   }
-   await tick();
-   await tick();
-   assert.equal(submissions.length,2);
-   assert.equal(submissions.filter(([,text])=>text.includes("Как дела?")).length,1);
-   assert.equal(submissions[1][0],"queue-if-active");
-   assert.match(submissions[1][1],/Итог по сообщению №10.*Работу не повторяй/);
-   const final=outcome==="result" ? "Работа закончена" : "Не удалось получить итог по вашему сообщению.";
-   assert.deepEqual(delivered,[...(labelled ? [[10,"Проверяю"]] : []),[10,final]]);
-   assert.equal(store.list("group:in:5:").length,0);
- }
- }
-});
-
-test("a labelled reply leaves the final with the proven starter of the turn",async()=>{
- for (const starter of ["own","another person","BB","unknown"] as const) {
- for (const joined of ["none","agent","child","queued plugin","command result","duplicate send","previous turn send","next turn send"] as const) {
- const rows=new Map<string,any>();
- const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
-   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
- store.put("group:project:group-project",true);
- store.put("group:thread:t","group:policy:-1001:3");
- store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- const route={kind:"group",chatId:-1001,topicId:3,senderId:7,threadId:"t",messageId:10,updateId:8,text:"посчитай файлы"};
- store.put("group:turn-watch:5:t:T1",{threadId:"t",turn:"T1",afterSeq:5,route,ownerId:7,at:Date.now(),labelAt:1000});
- const routes=new ReplyRoutes(store as any);
- if (starter!=="unknown") {
-   routes.record("t","first",starter==="BB" ? {kind:"bb"} :
-     {kind:"telegram",chatId:-1001,topicId:3,updateId:starter==="own" ? 8 : 4,messageId:starter==="own" ? 10 : 9});
-   routes.accept("t","T1","first");
- }
- if (joined==="command result" || joined==="duplicate send" || joined==="previous turn send" || joined==="next turn send") {
-   store.put(sentInTurnKey("t"),{chat:-1001,topic:3,sent:[{at:joined==="previous turn send" ? 999 : joined==="next turn send" ? 2001 : 1500,t:sameWords(
-     joined==="duplicate send" ? "Нашёл 8 файлов .md." : "Итог уже передан.")}]});
- }
- const ev=(seq:number,type:string,data:any,turn?:string)=>({seq,type,data,scope:turn ? {kind:"turn",turnId:turn} : {kind:"thread"}});
- const events=[
-   ev(2,"turn/input/accepted",{clientRequestId:"first"},"T1"),
-   ...(joined==="queued plugin" ? [ev(6,"client/turn/requested",{requestId:"queued",originPluginId:"codex-watch"})] : []),
-   ...((joined!=="agent" && joined!=="child") ? [] : [ev(6,"client/turn/requested",joined==="agent" ?
-     {requestId:"join",initiator:"agent",senderThreadId:"thr_sender"} :
-     {requestId:"join",initiator:"system",originPluginId:"provider-codex",systemMessageKind:"child-completed"}),
-     ev(7,"turn/input/accepted",{clientRequestId:"join"},"T1")]),
-   ev(8,"item/completed",{item:{type:"agentMessage",text:joined==="command result" ? "Отправил выше" : "Нашёл 8 файлов .md.\n<!-- bb-telegram-child-result:thr_c:T9 -->"}},"T1"),
-   {...ev(9,"turn/completed",{status:"completed"},"T1"),createdAt:2000}];
- const sdk={threads:{get:async()=>({id:"t",projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0) && (!q.types || q.types.includes(e.type)))},send:async()=>{}}};
- const sent:any[]=[];
- await processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{if(m==="sendMessage") sent.push(p); return {message_id:1} as T},new AbortController().signal);
- if (starter==="own" && joined!=="duplicate send" && joined!=="command result") {
-   assert.equal(sent.length,1,"the result is posted");
-   assert.match(String(sent[0].text),/Нашёл 8 файлов/);
-   assert.doesNotMatch(String(sent[0].text),/bb-telegram-child-result/);
-   assert.equal(sent[0].reply_parameters?.message_id,10,"as a reply to the same message");
- } else assert.equal(sent.length,0,"only the proven starter receives the final");
- assert.equal(rows.has("group:turn-watch:5:t:T1"),false,"the watch ends with the turn");
- }
- }
-});
-
 test("0.9.77: a message the agent wrote before working on is interim — not the answer when it writes again",async()=>{
  for (const [then,expected] of [["Готово: 8 файлов.","Готово: 8 файлов."],["[telegram-answer:abcdef12]\nОтвет другому.\n[/telegram-answer]",null],[null,"Посчитаю файлы."]] as const) {
  const rows=new Map<string,any>();
@@ -978,8 +859,8 @@ for (const privateChat of [false,true]) for (const [name,steps,expected] of [
  ["NO_REPLY with nothing joined",["Здесь отвечать нечего","NO_REPLY"],[]],
  ["the same words already sent by command",["command:Ответ на вопрос","joined","note","Ответ на вопрос."],[]],
  ["the answer before another plugin's notice goes as it is",["Ответ на вопрос","plugin","NO_REPLY"],["Ответ на вопрос"]],
- // The final is asked for once more; when that brings nothing either, the person sees the failure, never the remark.
- ["a remark to a plugin's notice is not the answer",["plugin","Принял лимит, жду","joined","NO_REPLY"],["Не удалось получить итог по вашему сообщению."]],
+ ["a subthread's result came in and the agent worked on",["Поручил, жду","tool","child","tool","Готово: 8 файлов."],["Готово: 8 файлов."]],
+ ["an answer, then thought and work on what joined",["Ответ на вопрос","child","think","tool","NO_REPLY"],["Ответ на вопрос"]],
 ] as const) test(`lost answer in ${privateChat ? "a person's private chat" : "a group"}: ${name}`,async()=>{
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
@@ -1001,6 +882,8 @@ for (const privateChat of [false,true]) for (const [name,steps,expected] of [
      if (step==="joined") joins("agent",{initiator:"agent",senderThreadId:"other",input:[{type:"text",text:"от другого треда"}]});
      else if (step==="plugin") joins("plugin",{originPluginId:"limit-guard",initiator:"user",input:[{type:"text",text:"лимит"}]});
      else if (step==="note") joins("note",{originPluginId:"telegram-projects",initiator:"user",input:[{type:"text",text:PROMISE_NOTE_MARKER+"\nНедавние обращения"}]});
+     else if (step==="child") joins("child",{initiator:"system",originPluginId:"provider-codex",systemMessageKind:"child-completed",input:[]});
+     else if (step==="think") event("item/started",{item:{type:"reasoning"}});
      else if (step==="tool") event("item/started",{item:{type:"commandExecution",command:"true"}});
      else if (step.startsWith("command:")) rememberOwnSend(store as any,"t",{chat,topic},step.slice(8),Date.now()+1000);
      else event("item/completed",{item:{type:"agentMessage",text:step}});
@@ -1137,16 +1020,19 @@ test("С112: a forward gives no cross-group or deletion authority; a typed comme
    if (comment) assert.ok(post(11,"Мой комментарий",{}));
    now+=60_000;
    const routes=new ReplyRoutes(store);
-   const initial={kind:"telegram" as const,chatId:-1001,topicId:0,updateId:3};
+   const initial={kind:"telegram" as const,chatId:-1001,topicId:0,updateId:3,messageId:3}, input:object[]=[];
    if (busy) {
-     routes.record("t","own",initial);
-     routes.accept("t","turn","own");
      store.put("group:turn-author:t:3",sender);
+     input.push({type:"text",visibility:"agent-only",text:routes.ingress("t",initial).text});
+     routes.requested("t",{requestId:"own",initiator:"user",originPluginId:"telegram-projects",input} as any);
+     routes.accept("t","turn","own");
      assert.equal(turnStartedByMessage(store,"t","turn"),true);
    }
    const prompts:string[]=[];
    const sdk={threads:{get:async()=>({id:"t",projectId:"project",visibility:"visible",status:busy ? "active" : "idle"}),
-     events:{list:async(q:any)=>busy && q.types?.includes("turn/started") ? [{scope:{kind:"turn",turnId:"turn"}}] : []},
+     events:{list:async(q:any)=>!busy ? [] : [{seq:1,type:"client/turn/requested",data:{requestId:"own",initiator:"user",originPluginId:"telegram-projects",input},scope:{kind:"thread"},createdAt:now},
+       ...["turn/started","turn/input/accepted"].map((type,i)=>({seq:i+2,type,data:{clientRequestId:"own"},scope:{kind:"turn",turnId:"turn"},createdAt:now}))]
+       .filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) && (!q.types || q.types.includes(e.type))).sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq)},
      send:async(q:any)=>{
        prompts.push(q.input[0].text);
        if (busy) assert.equal(turnStartedByMessage(store,"t","turn"),comment);
@@ -1277,7 +1163,7 @@ test("С113 review: the once-a-day line is marked only when it reached someone; 
  assert.equal(got.length,1,"once a day");
 });
 
-test("0.9.77 review: a person's message joining the owner's running turn marks that turn with its author before it is sent",async()=>{
+test("a person's message does not join the owner's running turn: it waits for its own and leaves the owner's rights alone",async()=>{
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
    list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
@@ -1287,50 +1173,21 @@ test("0.9.77 review: a person's message joining the owner's running turn marks t
  store.put("rights:5:access",[{id:9,name:"Анна"}]);
  assert.ok(acceptGroupUpdate(store as any,{update_id:8,message:{message_id:10,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},is_topic_message:true,message_thread_id:3,
    text:"@bot напиши в группу Склад",entities:[{type:"mention",offset:0,length:4}]}},7,5));
- const events:any[]=[{type:"turn/started",data:{},seq:1,scope:{kind:"turn",turnId:"T-owner"}}];
- let markedBeforeSend:unknown;
+ const routes=new ReplyRoutes(store as any); const input=[{type:"text",visibility:"agent-only",text:routes.ingress("t",{kind:"telegram",chatId:-1001,topicId:3,updateId:3,messageId:3}).text}]; store.put("group:turn-author:t:3",7);
+ const events:any[]=[{type:"client/turn/requested",data:{requestId:"own",initiator:"user",originPluginId:"telegram-projects",input},seq:1,scope:{kind:"thread"}},
+   {type:"turn/started",data:{},seq:2,scope:{kind:"turn",turnId:"T-owner"}},{type:"turn/input/accepted",data:{clientRequestId:"own"},seq:3,scope:{kind:"turn",turnId:"T-owner"}}].map(e=>({...e,createdAt:Date.now()}));
+ let markedBeforeSend:unknown, mode="";
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible",status:"active"}),
    events:{list:async(q:any)=>events.filter(e=>(!q.types || q.types.includes(e.type)) && e.seq>Number(q.afterSeq??0)).sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq).slice(0,Number(q.limit ?? 100))},
-   send:async()=>{markedBeforeSend=rows.get("group:turn-mixed:t:T-owner");}}};
+   send:async(q:any)=>{mode=q.mode; markedBeforeSend=rows.get("group:turn-mixed:t:T-owner");}}};
  await processGroupInputs(store as any,sdk as any,7,5,()=>async <T>()=>({message_id:1} as T),new AbortController().signal);
- assert.equal(markedBeforeSend,9);
+ assert.equal(mode,"queue-if-active"); assert.equal(markedBeforeSend,undefined);
  // A person with access joining after a stranger does not raise the turn back.
  rows.set("group:turn-mixed:t:T-owner",31);
  assert.ok(acceptGroupUpdate(store as any,{update_id:9,message:{message_id:11,chat:{type:"supergroup",id:-1001},from:{id:9,first_name:"Анна"},is_topic_message:true,message_thread_id:3,
    text:"@bot и ещё",entities:[{type:"mention",offset:0,length:4}]}},7,5));
  await processGroupInputs(store as any,sdk as any,7,5,()=>async <T>()=>({message_id:1} as T),new AbortController().signal);
  assert.equal(rows.get("group:turn-mixed:t:T-owner"),31,"the least trusted stays");
-});
-
-test("0.9.79: two answers with the same label in one turn — «прочитаю и пришлю», then the result — both reach the person, in order; a word-for-word repeat does not",async()=>{
- const rows=new Map<string,any>();
- const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
-   list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
- store.put("group:project:group-project",true);
- store.put("group:thread:t","group:policy:-1001:3");
- store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
- const route={kind:"group",chatId:-1001,topicId:3,senderId:7,threadId:"t",messageId:10,updateId:8,text:"пришли список разделов"};
- // The turn is this message's own: its unlabelled final goes to it too.
- { const routes=new ReplyRoutes(store as any); routes.record("t","req",{kind:"telegram",chatId:-1001,topicId:3,updateId:8,messageId:10} as any); routes.accept("t","T1","req"); }
- store.put("group:turn-watch:5:t:T1",{threadId:"t",turn:"T1",afterSeq:5,route,ownerId:7,at:Date.now(),label:"b317b4ed",labelled:"Прочитаю план и пришлю список разделов."});
- const ev=(seq:number,type:string,data:any)=>({seq,type,data,scope:{kind:"turn",turnId:"T1"}});
- const events=[
-   {seq:1,type:"client/turn/requested",data:{requestId:"req",originPluginId:"telegram-projects"},scope:{kind:"thread"}},
-   ev(2,"turn/input/accepted",{clientRequestId:"req"}),
-   ev(6,"item/completed",{item:{type:"agentMessage",text:"[telegram-answer:b317b4ed]\nПрочитаю план и пришлю список разделов.\n[/telegram-answer]"}}),
-   ev(7,"item/completed",{item:{type:"agentMessage",text:"[telegram-answer:b317b4ed]\n- «План стенда» — единственный раздел.\n[/telegram-answer]"}}),
-   ev(8,"item/completed",{item:{type:"agentMessage",text:"[telegram-answer:b317b4ed]\nЕщё: подразделов нет.\n[/telegram-answer]"}}),
-   ev(9,"item/completed",{item:{type:"agentMessage",text:"Итог: список выше."}}),
-   ev(10,"turn/completed",{status:"completed"})];
- const sdk={threads:{get:async()=>({id:"t",projectId:"group-project",visibility:"visible"}),events:{list:async(q:any)=>{
-   const r=events.filter(e=>e.seq>Number(q.afterSeq??0) && (q.beforeSeq===undefined || e.seq<Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
-   return q.order==="desc" ? r.reverse() : r;}},send:async()=>{}}};
- const sent:any[]=[];
- const tick=()=>processGroupInputs(store as any,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{if(m==="sendMessage") sent.push(p); return {message_id:1} as T},new AbortController().signal);
- for (let i=0;i<5;i++) await tick();
- assert.deepEqual(sent.map(x=>String(x.text).replace(/\s+/g," ").trim()),["• «План стенда» — единственный раздел.","Ещё: подразделов нет.","Итог: список выше."],
-   "the repeat of the first is dropped; the rest in the order written, from one batch of events");
- assert.equal(sent[0].reply_parameters?.message_id,10,"as a reply to the same message");
 });
 
 test("each message that joined a turn gets its own result: the answer to a later one does not end the waiting for it",async()=>{

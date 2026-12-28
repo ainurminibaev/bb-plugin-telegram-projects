@@ -1,10 +1,9 @@
-// A group message whose own turn ended while the final went elsewhere (another request joined the turn and the turn
-// became ambiguous) used to stay «submitted» for good: three weeks in a live installation, with its folder named as
-// the current task's. It is now closed once the thread has been quiet a while; a day-old one silently.
+// A request the bridge does not know joined a person's turn: whom the final answers is not known any more. The message is
+// closed at once — silently when the bot has replied to it by another path, otherwise with a line to the person.
 import test from "node:test";
 import assert from "node:assert/strict";
 import {acceptGroupUpdate} from "../ingress";
-import {LOST_OLD_MS,LOST_SUBMIT_MS,processGroupInputs,RESEND_LOST_NOTE} from "../group-worker";
+import {LOST_OLD_MS,LOST_SUBMIT_MS,processGroupInputs} from "../group-worker";
 
 const memory=()=>{
   const rows=new Map<string,any>();
@@ -58,32 +57,21 @@ async function orphanTurn(replies:{message:number;replyTo?:number}[],shift:(ms:n
   event("item/completed",{item:{type:"agentMessage",text:"Закрыл задачу, остальные сверил."}});
   event("turn/completed",{status:"completed"});
   status="idle";
+  visible=replies;   // the reply by another path is in the chat
   for (let i=0;i<3;i++) await tick();
-  const before=structuredClone(rows.get("group:in:5:8"));
-  visible=replies;   // the reply by another path is in the chat after the turn
   shift(LOST_SUBMIT_MS+60_000);
   for (let i=0;i<3;i++) await tick();
-  return {rows,sent,submissions,before};
+  return {rows,sent,submissions};
 }
 
-test("a message whose turn ended with the final given elsewhere is closed silently once the bot has replied to it",async()=>{
+for (const replied of [true,false]) test("something unknown joined the turn, the bot has "+(replied ? "replied by another path: nothing more is said" : "not replied: the person is told once"),async()=>{
   await withClock(async shift=>{
-    // The bot's reply to message 10 (it came by another path) — not the job's own «⏳» line.
-    const {rows,sent,submissions,before}=await orphanTurn([{message:150,replyTo:10}],shift);
-    assert.equal(before?.state,"submitted","before the fix it stays here for good");
+    const {rows,sent,submissions}=await orphanTurn(replied ? [{message:150,replyTo:10}] : [],shift);
     assert.equal(rows.get("group:in:5:8"),undefined,"closed");
     assert.equal(rows.get("group:receipt:5:8")?.state,"done");
-    assert.equal(submissions.length,1,"not given to the thread again");
-    assert.deepEqual(sent.filter(([m])=>m==="sendMessage"),[],"nothing more is written to the people");
-  });
-});
-
-test("a fresh message left without any reply is given once more, honestly marked as lost",async()=>{
-  await withClock(async shift=>{
-    const {rows,submissions}=await orphanTurn([],shift);
-    assert.equal(submissions.length,2,"given to the thread once more");
-    assert.ok(submissions[1].input.some((b:any)=>b.text===RESEND_LOST_NOTE));
-    assert.notEqual(rows.get("group:in:5:8")?.turnId,"T","the old turn is not taken for the new one");
+    assert.equal(submissions.length,1,"the work is not done twice");
+    assert.deepEqual(sent.filter(([m,,text])=>m==="sendMessage" && !/^⏳/.test(text)).map(([,to,text])=>[to,text]),
+      replied ? [] : [[10,"Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."]]);
   });
 });
 

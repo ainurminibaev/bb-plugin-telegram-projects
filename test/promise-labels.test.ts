@@ -151,7 +151,7 @@ test("0.9.81: extractPromiseAnswer rejects nested markers", () => {
 test("the note tells the truth about the turn it joins", () => {
   const label = {label:"abc",threadId:"t",chatId:1,topicId:0,messageId:7,updateId:7,botId:0,ownerId:1,excerpt:"вопрос",afterSeq:0,createdAt:1,expiresAt:2,kind:"owner" as const};
   const person = formatRecentLabelsNote([label], "chat"), other = formatRecentLabelsNote([label], "nowhere"), unknown = formatRecentLabelsNote([label]);
-  assert.match(person, /Обычный итог этого хода, как всегда, уйдёт в чат ответом на сообщение, с которого началась работа/);
+  assert.match(person, /Обычный итог этого хода, как всегда, уйдёт в чат ответом на последнее сообщение, без метки/);
   assert.doesNotMatch(person, /не уходит|не из Telegram/);
   assert.match(other, /начат не из Telegram, поэтому его обычный итог в чат не уходит/);
   assert.match(unknown, /^\[bb-telegram-promise-note\]\nОбычный итог этого хода идёт туда же, куда и без этой отметки/);

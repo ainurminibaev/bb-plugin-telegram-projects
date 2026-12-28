@@ -33,10 +33,10 @@ import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
-import {allowSchedule,allowScheduleUsage,checkTools,messageWaits,noteRepeat,turnAskers,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
+import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {askedFor,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
+import {askedFor,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -784,9 +784,6 @@ export default async function plugin(rawBb: BbPluginApi) {
     atomic(fn) {
       db.transaction(fn)();
     },
-    atomicBusyExact(fn) {
-      db.transaction(fn).immediate();
-    },
   };
   const store = scopedStore(telegramStore);
   let archive:Archive|undefined;
@@ -910,6 +907,11 @@ export default async function plugin(rawBb: BbPluginApi) {
   // Owner and bot are learned at runtime: pairing sets the owner, the first getMe the bot.
   const ownerId = () => store.get<number>("owner:id");
   const botId = () => store.get<number>("bot:id");
+  /** The conversation a thread belongs to; none for a deleted topic and a group on moderation: nothing is served there. */
+  const servedPlace = async (threadId: string, signal: AbortSignal) => {
+    const place = await conversationOf(store, bb.sdk.threads, threadId, signal);
+    return place?.kind === "group" && (place.deleted || groupOnModeration(store, botId()!, place.chat)) ? undefined : place;
+  };
   let waitingConfig:WaitingConfig|undefined;
   const waiting=new WaitingMarks(store,()=>lifetime.signal.aborted ? undefined : waitingConfig,()=>({bot:botId(),owner:ownerId()}),
     undefined,(bot,chat,topic,before)=>archive?.recentTopicText(bot,chat,topic,before));
@@ -2707,6 +2709,11 @@ export default async function plugin(rawBb: BbPluginApi) {
       input:z.object({thread:z.string().min(1).max(160),text:z.string().max(100_000)}).strict(),
       output:z.union([z.object({ok:z.literal(true)}),z.object({ok:z.literal(false),reason:z.string(),count:z.number().optional()})]),
     },
+    /** Whether a program run by this schedule may use its conversation's tools now (turn-askers.ts, scheduleRights). */
+    scheduleRights: {
+      input:z.object({automationId:z.string().regex(automationIdPattern),threadId:z.string().min(1).max(160)}).strict(),
+      output:z.union([z.object({ok:z.literal(true),author:z.enum(["none","owner","other"])}),z.object({ok:z.literal(false),reason:z.enum(["author_unknown","no_access","unknown_conversation"])})]),
+    },
     turnPeople: {
       input:z.object({threadId:z.string().min(1)}).strict(),
       output:z.object({conversation:z.boolean(),people:z.array(z.number()),owner:z.boolean()}).nullable(),
@@ -2725,6 +2732,13 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (store.channel || !bot || !archive) return {ok:false as const,reason:"not_a_reader"};
       const kept=archive;
       return readerVerdict(store,thread,text,(chat,message)=>{const m=kept.message(bot,chat,message); return m && [m.text,m.transcript].filter(Boolean).join("\n");});
+    },
+    scheduleRights: async ({automationId,threadId},ctx) => {
+      if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
+        throw Error("personal_assistant_plugin_required");
+      const owner=ownerId(),bot=botId(),signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)]);
+      if (store.channel || stateTransferBusy || !owner || !bot) return {ok:false as const,reason:"unknown_conversation" as const};
+      return scheduleRights({store,bot,owner,threads:bb.sdk.threads,signal},automationId,threadId);
     },
     turnPeople: async ({threadId},ctx) => {
       if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
@@ -3012,12 +3026,15 @@ export default async function plugin(rawBb: BbPluginApi) {
     conversationOf: async ({threadId})=>{
       // The answer has no room for a channel, and its numbers would be read as Telegram's: a channel's place is not named.
       if (store.channel) return null;
-      const owner=ownerId();
-      const found=await conversationOf(store,bb.sdk.threads,threadId).catch(()=>undefined);
+      // Null says «a thread without a chat» and nothing else: when BB does not tell whose subthread it is, the caller hears of the failure.
+      const found=await conversationOf(store,bb.sdk.threads,threadId);
+      if (!found && await movedConversationOf(store,bb.sdk.threads,threadId)) throw Error("conversation_moved");
       if (!found) return null;
       if (found.kind==="group") return {kind:"group" as const,chatId:found.chat as number,topicId:(found.topic ?? 0) as number};
       if (found.kind==="person") return {kind:"person" as const,chatId:found.subject as number,topicId:0};
-      return owner ? {kind:"owner" as const,chatId:owner,topicId:0} : null;
+      const owner=ownerId();
+      if (!owner) throw Error("owner_not_known");
+      return {kind:"owner" as const,chatId:owner,topicId:0};
     },
     readIntegrationAttachment: async (args) => {
       const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(30_000)]);
@@ -3475,8 +3492,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         usage:bindUsage.replace("usage: ","bb telegram-projects ")},
       {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
         usage:"bb telegram-projects intro"},
-      {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next), after «нет» what next, or whom the work waits for (the outcome comes later)",
-        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM) [--ask ID]"},
+      {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next), after «нет» what next, or whom the work waits for (the outcome comes later); --withdraw takes back your own question to the owner that needs no answer any more",
+        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM | --withdraw) [--ask ID]"},
       {name:"check-data-access", summary:"Check whether the working tools serve this turn of a group: people with access asked for it",
         usage:"bb telegram-projects check-data-access"},
       {name:"allow-schedule", summary:"The owner's word for one schedule set before the bridge recorded who sets them: it works with the owner's rights",
@@ -3750,6 +3767,17 @@ export default async function plugin(rawBb: BbPluginApi) {
       }
       if (argv[0]==="ask-outcome") {
         // С137: the outcome of the work the owner allowed (or refused) with a button, under his question.
+        const taken=parseWithdraw(argv.slice(1));
+        if (taken) {
+          const bot=botId(),owner=ownerId();
+          if (stateTransferBusy || !bot || !owner || !ctx.threadId) return {exitCode:1,stderr:"ask_outcome_unavailable"};
+          const result=await withdrawAsk({store,bot,owner,tgFor:chat=>telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot),
+            arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`)},ctx.threadId,taken.ask);
+          if ("error" in result) return {exitCode:1,stderr:result.error};
+          return {exitCode:0,stdout:JSON.stringify({withdrawn:result.ask,...(result.already && {already:true}),note:result.shown ? "Кнопок под вопросом больше нет, ответа не жди."
+            : result.shown===undefined ? "Вопрос закрыт; кнопки могли остаться, нажатие ничего не запустит."
+            : "Вопрос закрыт, нажатие ничего не запустит, но убрать кнопки Telegram сейчас не дал: повтори команду позже."})};
+        }
         const bot=botId(),said=parseOutcome(argv.slice(1));
         if (!said || said.kind==="waiting" && !waitedFor(said.text)) return {exitCode:2,stderr:OUTCOME_USAGE};
         const {kind,text}=said;
@@ -3773,10 +3801,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         const owner=ownerId(),bot=botId(),{threadId}=ctx,signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)]);
         if (stateTransferBusy || !threadId || !owner || !bot || argv.length!==1) return {exitCode:1,stderr:"tools_asker_unknown"};
         return await checkTools({store,bot,owner,threads:bb.sdk.threads,signal,
-          conversation:async()=>{
-            const place=await conversationOf(store,bb.sdk.threads,threadId,signal);
-            return place?.kind==="group" && (place.deleted || groupOnModeration(store,bot,place.chat)) ? undefined : place;
-          },
+          conversation:()=>servedPlace(threadId,signal),
           scheduleName:async(id,thread)=>(await schedulesOfThread(thread)).find(s=>s.id===id)?.name as string|undefined,
           chatTitle:movedTitle,
           // In a private chat its one person's access decides whatever the turn is: one that cannot be read only opens no programs.
@@ -4285,6 +4310,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           const note=mismatches.length ? mismatches.map(m=>m.note).join(". ")+". Не повторяй отправку автоматически."
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
           return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(note && {note}),...(remembered && {ask:remembered}),
+            ...(remembered && (ownerAsk || topicAsk) && {notNeeded:`Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask ${remembered}`}),
             ...(waits && {hint:"Похоже на вопрос, а отправлен он без --ask: ответ человека сюда не вернётся. Этот вопрос не повторяй; следующий, на который ждёшь ответа, отправляй с --ask (срок — --until 24h)."}),
             ...(command && {schedule:"Это сообщение и есть итог запуска для этого места: последнее сообщение хода сюда не уйдёт. Есть что добавить — отправь этой же командой."}),
             ...(day && {firstToday:day.firstToday,localTime:day.localTime,todayNote:`До этой отправки: ${todayLine(day)}`})})};

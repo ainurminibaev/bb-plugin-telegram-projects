@@ -3,8 +3,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {acceptGroupUpdate} from "../ingress";
-import {processGroupInputs,UNANSWERED_NOTE} from "../group-worker";
-import {busyAnswerText,splitBusyAnswers} from "../reply-routing";
+import {processGroupInputs} from "../group-worker";
+import {splitBusyAnswers} from "../reply-routing";
 import {extractPromiseAnswer,extractPromiseAnswers,promiseLabelKey,promiseWatchKey,recordPromiseLabel} from "../promise-labels";
 import {deliverScheduledResults} from "../group-schedule";
 import {ScheduleDelivery,recordAddress} from "../schedule-delivery";
@@ -20,8 +20,6 @@ test("splitBusyAnswers: every closed block anywhere, the rest without markers, b
     {answers:[{label:L,body:"B"},{label:M,body:"C"}],rest:"среди\n\nконец"});
   assert.deepEqual(splitBusyAnswers(`[telegram-answer:${L}]\nответ B\n\nответ A`),{answers:[],rest:"ответ B\n\nответ A"});
   assert.deepEqual(splitBusyAnswers(`[telegram-answer:${L}]\n[telegram-answer:${M}]\n[/telegram-answer]`),{answers:[],rest:""});
-  assert.equal(busyAnswerText(`ответ A\n[telegram-answer:${L}]\nответ B\n[/telegram-answer]`,L),"ответ B");
-  assert.equal(busyAnswerText(`ответ A\n[telegram-answer:${L}]\nответ B\n[/telegram-answer]`,M),undefined);
   assert.deepEqual(extractPromiseAnswers(`[telegram-answer:${L}]\nB\n[/telegram-answer]\nA`),[{label:L,body:"B"}]);
   assert.equal(extractPromiseAnswer(`[telegram-answer:${L}]\nB\n[/telegram-answer]\nA`),undefined,"one block alone, as before");
 });
@@ -43,7 +41,7 @@ async function groupTurn(final:Final,joined=1,interim=true) {
   store.put("group:policy:-1001:3",{chatId:-1001,topicId:3,threadId:"t",botId:5,botUsername:"bot",requireMention:false,ownerOnly:true});
   const events:any[]=[], submissions:any[]=[], labels:string[]=[];
   let status="idle";
-  const event=(type:string,data:any,turnId="T")=>events.push({type,data,seq:events.length+1,scope:{kind:"turn",turnId}});
+  const event=(type:string,data:any,turnId="T")=>events.push({type,data,createdAt:Date.now(),seq:events.length+1,scope:{kind:"turn",turnId}});
   const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"p",visibility:"visible",status}),
     events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq??0) && e.seq<Number(q.beforeSeq??Infinity) &&
       (!q.types || q.types.includes(e.type))).sort((a,b)=>q.order==="desc" ? b.seq-a.seq : a.seq-b.seq).slice(0,Number(q.limit??100))},
@@ -52,6 +50,7 @@ async function groupTurn(final:Final,joined=1,interim=true) {
       const id="r"+submissions.length;
       if (submissions.length===1 || q.mode==="steer-if-active") {
         event("client/turn/requested",{requestId:id,originPluginId:"telegram-projects",input:q.input});
+        if (submissions.length===1) event("turn/started",{});
         event("turn/input/accepted",{clientRequestId:id});
         const label=/\[telegram-answer:([a-f0-9-]+)\]/.exec(q.input.map((b:any)=>b.text??"").join("\n"))?.[1];
         if (label) labels.push(label);
@@ -109,11 +108,10 @@ test("5.1.4 group: a block and NO_REPLY — only B's answer goes, A stays silent
   assert.equal(resent(submissions).length,0);
 });
 
-test("5.1.5 group: an unclosed block — the whole text without markers goes once to A, nothing is lost",async()=>{
+test("5.1.5 group: an unclosed block — the whole text without markers goes once, as the turn's final, nothing is lost",async()=>{
   const {sent,submissions}=await groupTurn(([L])=>`[telegram-answer:${L}]\nответ B\n\nответ A`);
-  assert.deepEqual(sent,[[10,"ответ B\n\nответ A"]]);
-  assert.equal(resent(submissions).length,1,"B, whose block was not found, goes again: only the agent knows whether the text above answers it");
-  assert.ok(resent(submissions)[0].input.some((b:any)=>b.text===UNANSWERED_NOTE));
+  assert.deepEqual(sent,[[11,"ответ B\n\nответ A"]]);
+  assert.equal(resent(submissions).length,0);
 });
 
 test("5.1.6 group regression: a message of the block only, and a turn without any text for A, stay as in 0.9.92",async()=>{
@@ -122,16 +120,6 @@ test("5.1.6 group regression: a message of the block only, and a turn without an
   assert.equal(resent(only.submissions).length,0);
   const nothing=await groupTurn(()=>null,1,false);
   assert.deepEqual(nothing.sent,[],"the agent wrote nothing: NO_REPLY");
-});
-
-test("5.1.7 group: a message sent again because its labelled answer was not found says what did not arrive",async()=>{
-  const {sent,submissions}=await groupTurn(()=>"ответ A");
-  assert.deepEqual(sent,[[10,"ответ A"]]);
-  const again=resent(submissions);
-  assert.equal(again.length,1);
-  assert.match(again[0].input[0].text,/Что спросить, если непонятно\?/);
-  assert.ok(again[0].input.some((b:any)=>b.visibility==="agent-only" && b.text===UNANSWERED_NOTE));
-  assert.ok(!submissions[0].input.some((b:any)=>b.text===UNANSWERED_NOTE),"a first submission has no such note");
 });
 
 // A scheduled run answers a promised message in a block and posts its own result in the same message.

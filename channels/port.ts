@@ -67,7 +67,6 @@ export function channelStore(base: Store, channel: Pick<Channel, "name" | "title
     del: key => { if (at(key) === key) throw Error("channel_setting_read_only"); base.del(prefix + key); },
     list: <T>(p: string) => p.startsWith(OWNER_CHAT) ? base.list<T>(p) : base.list<T>(prefix + p).map(r => ({key: r.key.slice(prefix.length), value: r.value})).filter(r => !hidden(r.key)),
     atomic: fn => base.atomic(fn),
-    ...(base.atomicBusyExact && {atomicBusyExact: (fn: () => void) => base.atomicBusyExact!(fn)}),
   };
 }
 
