@@ -10,6 +10,7 @@ import {channelThreadKey} from "./scope";
 import {answerStranger, tidyStrangers, type AccessOutcome} from "../strangers";
 import {refusedCall} from "../access-ask";
 import {type Guard, UNSURE} from "./guard";
+import {MeetingResults, type ResultsDeps} from "./results";
 import {accessList, installKind} from "../rights";
 
 /** The bridge's setting «channels»: which plugins may be channels and what of each is open. Empty — no other channel. */
@@ -41,12 +42,14 @@ export type ChannelSetting = z.infer<typeof channelSetting> & {
    */
   ask?: true;
   /** The bridge's setting «channelSeekMentions»: with «mention», the agent is found also where the messenger tells it nothing of its mention (С174). */
-  seek?: true};
+  seek?: true;
+  /** The bridge's setting «channelMeetingResults»: with «mention», the agent writes once about the results the messenger has made of a meeting (С173). */
+  results?: true};
 /** How the search for mentions goes: how many places wait for it, and whether it rests now. */
 export type Seeking = {waiting: number; resting: boolean};
 /** `broken` — plugins whose entry cannot be read, «*» when it is not clear whose: they go on as they were, and `error` is shown. */
 export type ChannelSettings = {list: ChannelSetting[]; broken: string[]; error?: string};
-export function readChannelSettings(raw: unknown, ask = false, seek = false): ChannelSettings {
+export function readChannelSettings(raw: unknown, ask = false, seek = false, results = false): ChannelSettings {
   const text = String(raw ?? "").trim();
   if (!text) return {list: [], broken: []};
   let rows: unknown;
@@ -55,7 +58,7 @@ export function readChannelSettings(raw: unknown, ask = false, seek = false): Ch
   const out: ChannelSettings = {list: [], broken: []}, wrong: string[] = [];
   for (const row of rows) {
     const read = channelSetting.safeParse(row), plugin = typeof row?.plugin === "string" && row.plugin ? row.plugin : "*";
-    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push({...read.data, ...(ask && {ask: true as const}), ...(seek && read.data.open === "mention" && {seek: true as const})}); continue; }
+    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push({...read.data, ...(ask && {ask: true as const}), ...(seek && read.data.open === "mention" && {seek: true as const}), ...(results && read.data.open === "mention" && {results: true as const})}); continue; }
     if (!read.success) out.broken.push(plugin);
     wrong.push(`${plugin}: ${read.success ? "указан дважды, действует первая запись" : read.error.issues.map(i => `${i.path.join(".") || "запись"} — ${i.message}`).join("; ")}`);
   }
@@ -103,13 +106,15 @@ export type HostDeps = {
   erase?: (bot: number, chat: number, message: number) => void;
   /** The owner in Telegram, to be asked about access; nothing — not connected now. */
   telegram?: AccessDeps["telegram"];
+  /** What the results of meetings are read with; nothing — they are not. */
+  results?: ResultsDeps;
   log: (line: string) => void;
   /** How often a channel without news looks at its running work. */
   idleMs?: number;
 };
 /** What a group's people were found to be for one message; nothing yet — the messenger is still asked. waited — the message waits for it. */
 type Look = {there?: boolean; error?: unknown; waited?: boolean};
-type Live = {looks: Map<string, Look>; /** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; access?: ChannelAccess; /** Is in Telegram's list of access now. */ listed: (account: string) => boolean; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
+type Live = {looks: Map<string, Look>; /** What of the setting has no effect, though the channel works. */ note: () => string | undefined; port: ChannelPort; access?: ChannelAccess; results?: MeetingResults; /** Is in Telegram's list of access now. */ listed: (account: string) => boolean; setting: ChannelSetting; channel: Channel; self: Person; key: string; wake: () => void; stop: AbortController; done: Promise<void>; error?: string; wrong?: string;
   /** Nothing new can be begun until the setting is corrected; looked at now and then. */ trouble?: string; looked?: number;
   /** The channel stands still, the made conversations too: their messages wait. null — not looked at yet. */ unguarded: string | null | undefined; looking?: Promise<void>};
 /** What has not gone in yet and when it is tried again. */
@@ -213,7 +218,7 @@ export class ChannelHost {
       return [linked.wrong.length && `связь людей не действует: ${linked.wrong.join("; ").slice(0, 300)}`,
         asks() && accounts.trouble, guests.length && `связаны, но канал считает их гостями: ${guests.join(", ").slice(0, 100)}`].filter(Boolean).join(" | ") || undefined;
     };
-    const live: Live = {looks: new Map(), ...(asks() && {access: accounts}), listed, note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
+    const live: Live = {looks: new Map(), ...(asks() && {access: accounts}), ...(setting.results && this.d.results && {results: new MeetingResults(port, channel, {...this.d.results, still: () => this.live.get(channel.name) === live, log: said => this.tell(`${channel.name}: ${said}`)})}), listed, note, wrong, unguarded: null, port, setting, channel, self, key, wake: () => {}, stop: new AbortController(), done: Promise.resolve()};
     this.live.set(channel.name, live);
     // The former loop ends its pass first: two at once could send one answer twice.
     live.done = (now?.done ?? this.ending.get(channel.name) ?? Promise.resolve()).then(() => this.loop(live));
@@ -244,7 +249,10 @@ export class ChannelHost {
     if (!l) throw Error("channel_not_connected");
     if (typeof l.unguarded === "string") throw Error("channel_not_ready: " + l.unguarded);
     const strangers = events.filter(e => e.type === "stranger");
-    l.port.run(() => l.port.receive(events.filter(e => e.type !== "stranger")));
+    l.port.run(() => {
+      l.port.receive(events.filter(e => e.type !== "stranger" && e.type !== "results"));
+      for (const e of events) if (e.type === "results") l.results?.accept(e); else if (e.type === "delete") l.results?.gone(e.place, e.id);
+    });
     l.wake();
     for (const e of strangers) if (e.place.direct ? l.setting.strangers || l.access : l.setting.open === "mention") void this.stranger(l, e);
   }
@@ -329,6 +337,7 @@ export class ChannelHost {
       try {
         await this.look(l);
         if (l.unguarded === undefined) {
+          void l.port.run(() => l.results?.step());
           void l.access?.step();   // beside the pass: a slow answer about people holds nobody's messages
           await l.port.run(() => this.pass(l.port, signal, l.trouble));
         }
@@ -340,7 +349,7 @@ export class ChannelHost {
         l.error = said;
       }
       // Cleaning may wait an hour more; the channel may not stop for it.
-      if (Date.now() - tidied > 3600_000) try { tidied = Date.now(); l.port.tidy(); tidyStrangers(l.port.store, tidied); tidyAside(l.port.store, tidied); }
+      if (Date.now() - tidied > 3600_000) try { tidied = Date.now(); l.port.tidy(); l.results?.tidy(); tidyStrangers(l.port.store, tidied); tidyAside(l.port.store, tidied); }
       catch (error) { this.tell(`${l.port.name}: cleaning: ${String((error as Error)?.message ?? error).slice(0, 200)}`); }
       if (woken) continue;
       const timer = setTimeout(l.wake, this.d.idleMs ?? 2000);

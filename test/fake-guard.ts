@@ -14,6 +14,8 @@ export function fakeGuard(dir: string) {
     closes, script, home, codexHome, claudeHome, codex: join(bin, "codex"),
     /** Knows other channels, or is from before them: then it says nothing to the question. */
     knows: (yes: boolean) => writeFileSync(script, yes ? "print('guest')\n" : ""),
+    /** Refuses every tool of these threads, as the platform's one does while the bridge keeps them as reading turns. */
+    refuses: (yes = true) => writeFileSync(script, `import json, os, sys\nif sys.argv[1:] == ["--channels"]: print("guest")\nelif ${yes ? "True" : "False"} and json.load(sys.stdin)["tool_name"] and os.environ["BB_THREAD_ID"]: sys.exit(2)\n`),
     /** Answers right, but late. */
     slow: (seconds: number) => writeFileSync(script, `import time\ntime.sleep(${seconds})\nprint('guest')\n`),
     codexFile: (value: object = hooks()) => writeFileSync(join(codexHome, "hooks.json"), JSON.stringify(value)),

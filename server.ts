@@ -600,6 +600,11 @@ export default async function plugin(rawBb: BbPluginApi) {
       label: "Другие каналы: искать отметки агента в задачах, где он не участник (раз в три минуты, программой без модели; нужен «open»:«mention»; первый ответ делает агента наблюдателем задачи)",
       default: false,
     },
+    channelMeetingResults: {
+      type: "boolean",
+      label: "Другие каналы: после встречи, где агент приглашён, одно сообщение по итогам, которые мессенджер сам записал в её чат (коротко итоги и предложения по задачам; без инструментов, не в чатах с внешними; нужен «open»:«mention»)",
+      default: false,
+    },
     enabled: {
       type: "boolean",
       label: "Синхронизация с Telegram",
@@ -4778,6 +4783,21 @@ export default async function plugin(rawBb: BbPluginApi) {
         await handleConsentCallback(channelConsents(port,signal),update as never);
     },
     unguarded:channelGuard,
+    results:{threads:bb.sdk.threads,closes:channelGuard.closes,
+      agent:async()=>{ const cfg=await settings.get(); return {name:String(cfg.employeeName ?? "").trim(),role:String(cfg.employeeRole ?? "").trim().slice(0,300)}; },
+      // One folder for all of them, without the role's rules: it is no conversation's, so there is nothing of anybody's in it.
+      async open(port,title) {
+        const cfg=await channelReady(), dm=ownerBinding();
+        if (!cfg || !dm?.projectId) return undefined;
+        const source=dm.threadId ? await bb.sdk.threads.get({threadId:dm.threadId}) : undefined;
+        const projectId=await ownFolderProject({root:port.o.folders || String(cfg.conversationFoldersRoot ?? "").trim(),rulesFile:"",home:homedir(),codexHome:process.env.CODEX_HOME,
+          store,projects:bb.sdk.projects as any,ownerProjectId:dm.projectId},{chatId:0,title:`${port.title}: ${title}`});
+        if (!projectId) return undefined;
+        const thread=await bb.sdk.threads.spawn({projectId,title:`${port.title}: ${title}`,visibility:"hidden",permissionMode:"accept-edits",
+          input:[{type:"text",visibility:"agent-only",mentions:[],text:"Wait for a request. Reply with NO_REPLY, without using tools."}],
+          environment:await newThreadEnvironment(bb.sdk.projects,projectId,false),...(source?.providerId && {providerId:source.providerId})});
+        return thread.id || undefined;
+      }},
     // Without folders of their own the conversations of a channel would live among the owner's in Telegram: none is made.
     trouble:async folders=>{
       const root=folders || String((await settings.get()).conversationFoldersRoot ?? "").trim();
@@ -4824,7 +4844,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelCaller=async(ctx:{experimental_caller?:{kind:string;pluginId?:string}})=>{
     const plugin=ctx?.experimental_caller?.kind==="plugin" ? ctx.experimental_caller.pluginId : undefined;
     if (!plugin) throw Error("channel_not_allowed");
-    const cfg=await settings.get(), read=readChannelSettings(cfg.channels,cfg.channelAccessAsk,cfg.channelSeekMentions), broken=read.broken.some(p=>p==="*" || p===plugin);
+    const cfg=await settings.get(), read=readChannelSettings(cfg.channels,cfg.channelAccessAsk,cfg.channelSeekMentions,cfg.channelMeetingResults), broken=read.broken.some(p=>p==="*" || p===plugin);
     // A setting that cannot be read is a mistake, not a refusal: the adapter keeps what it has and asks again.
     const setting=read.list.find(s=>s.plugin===plugin) ?? (broken ? channels!.settingOf(plugin) : undefined);
     if (!setting) throw Error(broken ? "channel_setting_invalid: "+read.error : "channel_not_allowed");
@@ -4833,7 +4853,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   bb.rpc.register(defineRpcContract({
     // An adapter introduces itself and learns what is open, so that the rest never leaves it.
     channelConnect:{input:z.object({hello:channelHello,self:z.object({id:z.string().min(1).max(200),name:z.string().max(200).optional()}).strict()}).strict(),
-      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean(),people:z.array(z.string()).optional(),mention:z.literal(true).optional(),seek:z.literal(true).optional(),opened:z.array(z.string()).optional()})},
+      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean(),people:z.array(z.string()).optional(),mention:z.literal(true).optional(),seek:z.literal(true).optional(),results:z.literal(true).optional(),opened:z.array(z.string()).optional()})},
     channelEvents:{input:z.object({name:z.string(),events:z.array(channelEvent).max(200)}).strict(),output:z.object({taken:z.literal(true)})},
   }),{
     channelConnect:async({hello,self},ctx)=>{
@@ -4851,7 +4871,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       const unready=await channels!.unready(hello.name);
       if (unready) throw Error("channel_not_ready: "+unready);
       const asks=!!setting.ask && installKind(telegramStore)==="employee";
-      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers || asks,...(setting.seek && {seek:true as const}),...(setting.open==="mention" && {mention:true as const,opened:port.openedChats() ?? []}),
+      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers || asks,...(setting.seek && {seek:true as const}),...(setting.results && {results:true as const}),...(setting.open==="mention" && {mention:true as const,opened:port.openedChats() ?? []}),
         // With those the channel calls guests now: only their next words show that they are colleagues again.
         ...((setting.people!==undefined || asks) && {people:installKind(telegramStore)==="employee" ? port.linked().map(p=>p.id) : []})};
     },
@@ -4866,7 +4886,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     async start(signal) {
       while (!signal.aborted) {
         const cfg=await settings.get();
-        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels,cfg.channelAccessAsk,cfg.channelSeekMentions) : {list:[],broken:[]});
+        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels,cfg.channelAccessAsk,cfg.channelSeekMentions,cfg.channelMeetingResults) : {list:[],broken:[]});
         await new Promise<void>(resolve=>{ const t=setTimeout(done,5000); function done(){ clearTimeout(t); signal.removeEventListener("abort",done); resolve(); }
           signal.addEventListener("abort",done,{once:true}); });
       }

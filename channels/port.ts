@@ -280,6 +280,13 @@ export class ChannelPort implements ChannelScope {
   /** The channel's own account of a person the common part knows by a number. */
   account(person: number) { return this.id("person", person); }
   messageId(message: number) { return this.id("message", message); }
+  /** Seen for the first time. */
+  first(key: string) { return this.once(key); }
+  /** Sent past the port by the bridge's own work; kept like any message of the agent where the chat is served. */
+  wrote(place: Place, id: string, text: string, replyTo?: string) {
+    if (!this.o.open(place)) return;
+    this.message(this.address(place).chat, this.number("message", id), {text, ...(replyTo && {reply_parameters: {message_id: this.number("message", replyTo)}})});
+  }
   private once(key: string) {
     if (this.store.get("seen:" + key)) return false;
     this.store.put("seen:" + key, Date.now());

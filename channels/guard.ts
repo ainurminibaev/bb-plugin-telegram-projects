@@ -183,7 +183,20 @@ export function guardWatch(places: GuardPlaces = {}) {
       return UNSURE;
     })().finally(() => { own.asking = undefined; });
   }
+  /**
+   * Whether the guard of both agents, asked as they ask it, refuses this very thread a tool that is nothing to it: only a
+   * thread whose tools are closed gets that answer. An older guard lets it through.
+   */
+  async function closes(thread: string) {
+    const scripts = scriptsOf([await registered(codexFile), await registered(claudeFile)]);
+    if (!scripts.length || scripts.some(s => !s)) return false;
+    return (await Promise.all(scripts.map(script => new Promise<boolean>(resolve => {
+      const child = execFile("python3", [script!], {timeout: places.answerMs ?? 10_000, env: {...process.env, BB_THREAD_ID: thread}}, error => resolve(!!error && !error.killed && error.code === 2));
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(JSON.stringify({hook_event_name: "PreToolUse", tool_name: "closed_thread_check", tool_input: {}, cwd: home}));
+    })))).every(Boolean);
+  }
   /** Why conversations must not be made in this folder. */
   const folders = async (root: string) => await inClosed(root) ? INSIDE : undefined;
-  return Object.assign(check, {folders});
+  return Object.assign(check, {folders, closes});
 }
