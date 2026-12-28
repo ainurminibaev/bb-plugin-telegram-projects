@@ -7,7 +7,7 @@ import {accountOf, Portal, PortalError} from "./portal";
 const {channelCallInput} = wire(z);
 
 /** The Bitrix24 channel: an adapter only. Who may ask and what may be shown is decided by the bridge. */
-export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetch; idleMs?: number; gapMs?: number; connectMs?: number; refusedMs?: number} = {}) {
+export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetch; idleMs?: number; gapMs?: number; connectMs?: number; refusedMs?: number; seekMs?: number; now?: () => number} = {}) {
   const settings = bb.settings.define({
     receive: {type: "boolean", label: "Получать сообщения портала (включает накопление событий у учётной записи агента)", default: false},
     webhook: {type: "string", secret: true, label: "Входящий вебхук учётной записи агента (права: im, user, disk)"},
@@ -16,7 +16,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
   const webhook = async () => String((await settings.get()).webhook ?? "").trim();
   const warn = (line: string) => bb.log.warn("Bitrix24: " + line);
   const portal = new Portal({webhook, fetch: test.fetch, gapMs: test.gapMs});
-  const channel = new BitrixChannel(portal, {get: key => bb.storage.kv.get(key), set: (key, value) => bb.storage.kv.set(key, value), delete: key => bb.storage.kv.delete(key), list: prefix => bb.storage.kv.list(prefix)}, warn);
+  const channel = new BitrixChannel(portal, {get: key => bb.storage.kv.get(key), set: (key, value) => bb.storage.kv.set(key, value), delete: key => bb.storage.kv.delete(key), list: prefix => bb.storage.kv.list(prefix)}, warn, {now: test.now});
   const serve = serveChannel(channel);
   bb.rpc.register(defineRpcContract({channelCall: {input: channelCallInput, output: z.unknown()}}), {
     channelCall: async (request, ctx) => {
@@ -50,6 +50,19 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
         await channel.forget(); await kv.set("account", now);
         return true;
       };
+      /** Beside the taking of events and never instead of it: thousands of changed tasks hold no message and no answer. */
+      const seek = async () => {
+        for (let said = ""; !signal.aborted; await pause(test.seekMs ?? 2000)) {
+          const now = open;
+          if (!now) continue;
+          try { await channel.seek(now, events => ask("channelEvents", {name: channel.name, events}, z.object({taken: z.literal(true)}))); if (!channel.seeking().resting) said = ""; }
+          catch (error) {
+            const code = error instanceof PortalError ? error.code : "bridge_error";
+            if (!signal.aborted && code !== said) { said = code; warn("looking for mentions in tasks: " + code); }
+          }
+        }
+      };
+      const seeking = seek();
       while (!signal.aborted) {
         let more = false;
         try {
@@ -64,8 +77,8 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           // Often enough for a chat opened now not to lose its messages: events of places that are not open are gone.
           if (!open || Date.now() - connected > (test.connectMs ?? 10_000)) {
             const self = await channel.self();
-            const allowed = await ask("channelConnect", {hello: {name: channel.name, title: channel.title, capabilities: channel.capabilities}, self: {id: self.id, name: self.name}},
-              z.object({owner: z.string(), chats: z.array(z.string()), people: z.array(z.string()).optional(), strangers: z.boolean().optional(), mention: z.literal(true).optional(), opened: z.array(z.string()).optional()})) as Open & {opened?: string[]};
+            const allowed = await ask("channelConnect", {hello: {name: channel.name, title: channel.title, capabilities: channel.capabilities, ...(open?.seek && {seek: channel.seeking()})}, self: {id: self.id, name: self.name}},
+              z.object({owner: z.string(), chats: z.array(z.string()), people: z.array(z.string()).optional(), strangers: z.boolean().optional(), mention: z.literal(true).optional(), seek: z.literal(true).optional(), opened: z.array(z.string()).optional()})) as Open & {opened?: string[]};
             // Only when the bridge has let this channel in: events are not collected for nobody. Marked before it is asked, so
             // that switching off undoes it even if the answer was lost; repeated, for the portal may have dropped it.
             if (!open) { await kv.set("subscribed", true); await channel.subscribe(); }
@@ -75,7 +88,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
           if (Date.now() - tidied > 3600_000) { tidied = Date.now(); open = undefined; await channel.tidy(); }
           failures = 0; told = "";
         } catch (error) {
-          if (signal.aborted) return;
+          if (signal.aborted) break;
           open = undefined; failures++;
           // Codes only: the words of another's error may hold the words of a message.
           // BB puts words of its own before what the bridge has answered.
@@ -89,6 +102,7 @@ export default async function plugin(bb: BbPluginApi, test: {fetch?: typeof fetc
         }
         if (!more) await pause(Math.min((test.idleMs ?? 2000) * 2 ** Math.min(failures, 5), 60_000));
       }
+      await seeking;
     },
   });
 }

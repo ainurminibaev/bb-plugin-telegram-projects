@@ -7,17 +7,20 @@ import {z} from "zod";
 import {wire} from "../channels/wire";
 import {fromBb, MESSAGE_MAX, ownWords, plain, toBb} from "./bbcode";
 import {Portal, PortalError} from "./portal";
+import {type Found, Seeker} from "./seek";
 
 const {channelEvent} = wire(z);
 
 /** What the adapter keeps between restarts. */
 export type Kept = {get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void>; list(prefix?: string): Promise<string[]>};
-/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote; mention — whether a mention opens one more chat. */
-export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean; mention?: true};
+/** What is open, as the bridge answered: the private chats of the owner and of people with access, and the named chats; strangers — whether to say that one wrote; mention — whether a mention opens one more chat; seek — whether mentions are looked for in the tasks the agent is not in. */
+export type Open = {owner: string; chats: string[]; people?: string[]; strangers?: boolean; mention?: true; seek?: true};
+/** The chat of a task the agent was called in and is not in yet. */
+type Away = {task: string; at: number};
 type Pressable = {chat: string; message?: string; options: Record<string, string>; at: number};
 
 const REFUSED: Record<string, Refusal> = {ACCESS_DENIED: "rights", ACCESS_ERROR: "rights", insufficient_scope: "rights", NO_AUTH_FOUND: "rights", INVALID_CREDENTIALS: "rights",
-  CHAT_NOT_FOUND: "missing", CHAT_ID: "missing", CHAT_ID_EMPTY: "missing", USER_NOT_FOUND: "missing", CANCELED: "rights", message_too_long: "format", buttons_with_file: "unsupported", no_local_file: "missing", MESSAGE_EMPTY: "format", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
+  CHAT_NOT_FOUND: "missing", CHAT_ID: "missing", CHAT_ID_EMPTY: "missing", USER_NOT_FOUND: "missing", CANCELED: "rights", message_too_long: "format", buttons_with_file: "unsupported", no_local_file: "missing", MESSAGE_EMPTY: "format", BITRIX_REST_V3_EXCEPTION_ACCESSDENIEDEXCEPTION: "rights", DIALOG_NOT_FOUND: "missing", MESSAGE_NOT_FOUND: "missing", MESSAGE_ID_ERROR: "missing", CANT_EDIT_MESSAGE: "forbidden", CANT_DELETE_MESSAGE: "forbidden",
   FILE_TOO_LARGE: "too_large", QUERY_LIMIT_EXCEEDED: "rate", OPERATION_TIME_LIMIT: "rate", webhook_not_set: "unavailable", webhook_changed: "unavailable", settings_failed: "unavailable", storage_failed: "unavailable", stopped: "unavailable", network: "unavailable", timeout: "unavailable"};
 /** What the portal makes chats for, in people's words; of any other kind the agent hears the portal's own name. */
 const KINDS: Record<string, string> = {TASKS_TASK: "задача", TASKS: "задача", SONET_GROUP: "проект", CALENDAR: "встреча", CRM: "карточка CRM", MAIL: "письмо"};
@@ -29,6 +32,8 @@ const TRANSIENT = new Set(["network", "timeout", "QUERY_LIMIT_EXCEEDED", "OPERAT
 const passing = (error: PortalError) => error.left || TRANSIENT.has(error.code) || /^http_5/.test(error.code);
 /** How many times a portion of events is taken anew for the sake of its files' names. */
 const FILE_WAITS = 3;
+/** A chat the agent was called in and did not enter is forgotten after so long. */
+const AWAY_MS = 30 * 86400_000;
 /** The portal gives people and departments by so many, whatever is asked. */
 const PAGE = 50;
 
@@ -42,10 +47,12 @@ export class BitrixChannel implements Channel {
   readonly capabilities: Capabilities = {buttons: true, edit: true, remove: true, reactions: true, cleanRemove: false, maxTextLength: 18_000, maxFileBytes: 50_000_000, numericIds: false};
   private me?: Person;
   private kept: Kept;
-  constructor(private portal: Portal, kept: Kept, private log: (line: string) => void = () => {}) {
+  private seeker: Seeker; private open?: Open;
+  constructor(private portal: Portal, kept: Kept, private log: (line: string) => void = () => {}, private test: {now?: () => number; waitMs?: number} = {}) {
     // A failure of the storage must not look like an event that cannot be read: that one is skipped, this one is waited out.
     const sure = <A extends unknown[], R>(run: (...a: A) => Promise<R>) => async (...a: A) => { try { return await run(...a); } catch { throw new PortalError("storage_failed", true); } };
     this.kept = {get: sure(kept.get) as Kept["get"], set: sure(kept.set), delete: sure(kept.delete), list: sure(kept.list)};
+    this.seeker = new Seeker(portal, this.kept, {me: async () => (await this.self()).id, log, now: test.now, called: found => this.found(found)});
   }
 
   async self(): Promise<Person> {
@@ -78,7 +85,7 @@ export class BitrixChannel implements Channel {
   /** Safe to repeat: what was collected stays. */
   subscribe = () => this.portal.call("im.v2.Event.subscribe", {}, "write");
   /** Another account or portal: nothing known of the former one is true for it. A foreign number would delete its events unread. */
-  async forget() { this.me = undefined; for (const key of ["offset", ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
+  async forget() { this.me = undefined; await this.seeker.forget(); for (const key of ["offset", ...await this.kept.list("away:"), ...await this.kept.list("opened:"), ...await this.kept.list("buttons:"), ...await this.kept.list("keys-of:"), ...await this.kept.list("taken-away:")]) await this.kept.delete(key); }
   /** Of the chats the bridge calls opened by a mention — those opened under this account: on another portal the same number is another chat. */
   async stillOpen(chats: string[]) {
     const mine = new Set((await this.kept.list("opened:")).map(key => key.slice("opened:".length)));
@@ -139,6 +146,60 @@ export class BitrixChannel implements Channel {
     if (user.bot || user.connector || !["user", "extranet"].includes(user.type)) return undefined;
     return {type: "stranger", place: {chat: id, topic: NO_TOPIC, direct: true}, id: String(message.id), at: Date.parse(message.date ?? raw.date) || Date.now(), from: {id}};
   }
+  // ---- mentions in the tasks the agent is not in ----
+  /** One small step of the search; without the bridge's word it stops and forgets where it was. */
+  async seek(open: Open, give: (events: ChannelEvent[]) => Promise<void>) {
+    if (!open.seek || !open.mention) return this.seeker.off();
+    this.open = open;
+    await this.seeker.step(give);
+  }
+  seeking = () => this.seeker.state();
+  /** The same rules as for an event: a colleague with access opens the chat, of anyone else only the number is told. */
+  private async found({task, chat: number, id}: Found): Promise<ChannelEvent | undefined> {
+    const chat = "chat" + number, place: Place = {chat, topic: NO_TOPIC}, me = (await this.self()).id, open = this.open!;
+    if (await this.inside(chat)) return undefined;   // its events come by themselves
+    const {task: about} = await this.portal.call<{task?: any}>("tasks.task.get", {taskId: Number(task), select: ["ID", "TITLE"]});
+    const event = await this.read({place, id}, {type: "TASKS_TASK", id: task, ...(about?.title && {title: String(about.title)})}).catch(error => {
+      if (error instanceof PortalError && !passing(error)) return undefined;
+      throw error;
+    });
+    if (!event || event.onlyQuoted || event.forwardedFrom !== undefined || !event.mentions?.includes(me) || !event.from.name || event.from.bot || event.from.id === me) return undefined;
+    await this.kept.set("away:" + chat, {task, at: Date.now()} satisfies Away);
+    if (event.from.external || event.from.id !== open.owner && !open.people?.includes(event.from.id)) return {type: "stranger", place, id, at: event.at, from: {id: event.from.id}};
+    await this.kept.set("opened:" + chat, true);
+    if (!open.chats.includes(chat)) open.chats = [...open.chats, chat];
+    return event;
+  }
+  private async inside(chat: string) {
+    const me = (await this.self()).id;
+    for await (const users of this.users(chat)) if (users.some(u => String(u.id) === me)) return true;
+    return false;
+  }
+  /** Which task it is, while the agent is still not in its chat. */
+  private async awayFrom(chat: string): Promise<Away | undefined> {
+    const away = await this.kept.get<Away>("away:" + chat);
+    if (!away || !await this.inside(chat)) return away;
+    await this.kept.delete("away:" + chat);
+    return undefined;
+  }
+  /**
+   * The first words in such a task: the portal's other call writes them and makes the agent an observer, but does not tell
+   * the message's number. Not found afterwards — it is sent all the same, so never «not done».
+   */
+  private async enter(chat: string, task: string, text: string): Promise<string> {
+    const me = (await this.before(() => this.self())).id, latest = () => this.portal.call<{messages?: any[]}>("im.dialog.messages.search", {CHAT_ID: Number(chat.slice(4)), ORDER: {ID: "DESC"}, LIMIT: 20});
+    const last = Math.max(0, ...((await this.before(latest)).messages ?? []).map(m => Number(m.id)));
+    await this.portal.call("tasks.task.chat.message.send", {fields: {taskId: Number(task), text}}, "write", 3);
+    const start = (said: unknown) => fromBb(String(said ?? "")).text.trim().slice(0, 50);
+    for (let n = 0; n < 4; n++) {
+      if (n) await new Promise(resolve => setTimeout(resolve, this.test.waitMs ?? 1000));
+      const own = ((await latest().catch(() => undefined))?.messages ?? []).filter(m => Number(m.id) > last && !m.isSystem && String(m.authorId ?? m.author_id) === me);
+      const sent = own.find(m => start(m.text) === start(text)) ?? own[0];
+      if (sent) return String(sent.id);
+    }
+    throw new PortalError("number_not_told", true);
+  }
+
   /** Counted for the whole portion, not for a message: many files in it must not hold the queue longer than one. */
   private waits = 0; private nameless = false;
   /** An event has only the numbers of its files; their names and kinds come with the message itself. */
@@ -235,6 +296,7 @@ export class BitrixChannel implements Channel {
       const known = await this.kept.get<Pressable>(key);
       if (now - (known?.at ?? 0) > BUTTONS_MS) await this.drop(key.slice("buttons:".length));
     }
+    for (const key of await this.kept.list("away:")) if (now - ((await this.kept.get<Away>(key))?.at ?? 0) > AWAY_MS) await this.kept.delete(key);
   }
 
   // ---- out ----
@@ -268,7 +330,16 @@ export class BitrixChannel implements Channel {
     throw error;
   }
   send: Channel["send"] = o => this.done(async () => {
-    const words = this.words(o.body);
+    const words = this.words(o.body), away = o.place.direct ? undefined : await this.before(() => this.awayFrom(o.place.chat));
+    if (away) {
+      if (o.file && o.buttons?.length) throw new PortalError("buttons_with_file", false);
+      const id = await this.enter(o.place.chat, away.task, o.file ? "Отправляю файл." : words);
+      if (o.buttons?.length) {   // that call knows no buttons: they are put on the message that is there now
+        const put = await this.edit({place: o.place, id, body: o.body, buttons: o.buttons});
+        if (!put.ok) this.log("buttons were not put on the first message in a task: " + put.reason);
+      }
+      if (!o.file) return id;
+    }
     if (o.file) return this.upload(o, words);
     const keys = o.buttons?.length ? await this.before(() => this.keyboard(o.place.chat, o.buttons!)) : undefined;
     const add = (reply: boolean) => this.portal.call<number>("im.message.add", {DIALOG_ID: o.place.chat, MESSAGE: words, ...(reply && {REPLY_ID: Number(o.replyTo)}), ...(keys && {KEYBOARD: {BUTTONS: keys.BUTTONS}})}, "write");
@@ -346,8 +417,19 @@ export class BitrixChannel implements Channel {
     }
     // The chat of a task can be read by one who is not in it.
     const me = (await this.self()).id;
-    return people.some(p => p.id === me) ? {people} : {gone: true};
+    if (people.some(p => p.id === me)) return {people};
+    const away = await this.kept.get<Away>("away:" + o.place.chat);
+    if (!away) return {gone: true};
+    await this.onlyColleagues(away.task, people);
+    return {people};
   };
+  /** Called into a task from outside: whoever else can see it than its chat shows makes its people «not learnt». */
+  private async onlyColleagues(task: string, people: Person[]) {
+    const {task: t} = await this.portal.call<{task?: any}>("tasks.task.get", {taskId: Number(task), select: ["ID", "GROUP_ID", "CREATED_BY", "RESPONSIBLE_ID", "ACCOMPLICES", "AUDITORS"]});
+    const roles = [t?.createdBy, t?.responsibleId, ...[t?.accomplices ?? []].flat(), ...[t?.auditors ?? []].flat()].map(String), group = Number(t?.groupId ?? NaN);
+    if (!Number.isFinite(group) || roles.some(id => !people.some(p => p.id === id))) throw new PortalError("task_people_unknown", false);
+    if (group > 0 && (await this.portal.call<any[]>("sonet_group.get", {FILTER: {ID: group}})).find(g => Number(g.ID) === group)?.IS_EXTRANET !== "N") throw new PortalError("task_people_unknown", false);
+  }
   /** Departments change rarely: asked for again after five minutes. */
   private tree?: {at: number; of: Map<string, {name: string; parent?: string}>};
   private async departments() {
@@ -390,22 +472,28 @@ export class BitrixChannel implements Channel {
   /** Read by its number for one who was let in after writing it. A mention in it opens the chat, as its event would have. */
   message: Channel["message"] = async o => {
     try {
-      const got = await this.portal.call<{messages?: any[]; users?: any[]; files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: o.place.chat, FIRST_ID: Number(o.id) - 1, LIMIT: 1});
-      const m = got.messages?.find(x => String(x.id) === o.id), by = m && got.users?.find(u => String(u.id) === String(m.author_id)), me = (await this.self()).id;
-      if (!m || !by || !(Number(m.author_id) > 0) || m.params?.IS_DELETED === "Y") return {refused: "missing"};
-      const said = fromBb(String(m.text ?? "")), calls = callsMe({text: m.text ?? ""}, me), files = [m.params?.FILE_ID ?? []].flat().map(String), replied = m.params?.REPLY_ID && String(m.params.REPLY_ID);
-      const chat = o.place.direct ? undefined : await this.portal.call<any>("im.dialog.get", {DIALOG_ID: o.place.chat});
-      const type = String(chat?.entity_type ?? "").slice(0, 200), of = String(chat?.entity_id ?? "").slice(0, 200);
-      if (!o.place.direct && calls) await this.kept.set("opened:" + o.place.chat, true);
-      return {event: {type: "message", place: o.place, ...(chat?.name && {title: String(chat.name).slice(0, 255)}), ...(type && of && {about: {type, id: of, ...(KINDS[type] && {kind: KINDS[type]})}}),
-        id: o.id, at: Date.parse(m.date) || Date.now(), from: person(by), text: said.text, ...(files.length && {attachments: this.attached(o.place.chat, files, got.files)}),
-        ...(replied && {replyTo: {id: replied}}), ...((m.forward || m.params?.FORWARD_ID) && {forwardedFrom: ""}), ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)}),
-        ...(!o.place.direct && said.mentions.includes(me) && !calls && {onlyQuoted: true as const})}};
+      const event = await this.read(o);
+      if (!event) return {refused: "missing"};
+      if (!o.place.direct && event.mentions?.includes((await this.self()).id) && !event.onlyQuoted) await this.kept.set("opened:" + o.place.chat, true);
+      return {event};
     } catch (error) {
       if (error instanceof PortalError && !passing(error)) { this.log("a waiting request was not given: " + error.code); return {refused: "missing"}; }
       throw error;
     }
   };
+  /** known — what the chat is about, when it is known already. */
+  private async read(o: {place: Place; id: string}, known?: {type: string; id: string; title?: string}): Promise<Extract<ChannelEvent, {type: "message"}> | undefined> {
+    const got = await this.portal.call<{messages?: any[]; users?: any[]; files?: any[]}>("im.dialog.messages.get", {DIALOG_ID: o.place.chat, FIRST_ID: Number(o.id) - 1, LIMIT: 1});
+    const m = got.messages?.find(x => String(x.id) === o.id), by = m && got.users?.find(u => String(u.id) === String(m.author_id)), me = (await this.self()).id;
+    if (!m || !by || !(Number(m.author_id) > 0) || m.params?.IS_DELETED === "Y") return undefined;
+    const said = fromBb(String(m.text ?? "")), calls = callsMe({text: m.text ?? ""}, me), files = [m.params?.FILE_ID ?? []].flat().map(String), replied = m.params?.REPLY_ID && String(m.params.REPLY_ID);
+    const chat = o.place.direct ? undefined : known ? {name: known.title, entity_type: known.type, entity_id: known.id} : await this.portal.call<any>("im.dialog.get", {DIALOG_ID: o.place.chat});
+    const type = String(chat?.entity_type ?? "").slice(0, 200), of = String(chat?.entity_id ?? "").slice(0, 200);
+    return {type: "message", place: o.place, ...(chat?.name && {title: String(chat.name).slice(0, 255)}), ...(type && of && {about: {type, id: of, ...(KINDS[type] && {kind: KINDS[type]})}}),
+      id: o.id, at: Date.parse(m.date) || Date.now(), from: person(by), text: said.text, ...(files.length && {attachments: this.attached(o.place.chat, files, got.files)}),
+      ...(replied && {replyTo: {id: replied}}), ...((m.forward || m.params?.FORWARD_ID) && {forwardedFrom: ""}), ...(said.mentions.length && {mentions: said.mentions.slice(0, 200)}),
+      ...(!o.place.direct && said.mentions.includes(me) && !calls && {onlyQuoted: true as const})};
+  }
   /** Always before a message named: without it the portal begins with what this account has not read, however old. */
   history: Channel["history"] = async o => {
     if (!o.before) return {refused: "unsupported"};

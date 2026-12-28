@@ -11,6 +11,8 @@ export function wire(z: typeof Zod) {
     name: z.string().regex(/^[a-z][a-z0-9]{1,15}$/).refine(n => !["telegram", "thread", "registry", "plugin", "own", "operation"].includes(n), "a name of the bridge itself"), title: z.string().min(1).max(40),
     capabilities: z.object({buttons: z.boolean(), edit: z.boolean(), remove: z.boolean(), reactions: z.boolean(),
       cleanRemove: z.boolean(), numericIds: z.boolean(), maxTextLength: z.number().int().min(100), maxFileBytes: z.number().int().min(0)}).strict(),
+    /** How the search for mentions goes; said only to a bridge that has asked for it. */
+    seek: z.object({waiting: z.number().int().min(0), resting: z.boolean()}).strict().optional(),
   }).strict();
 
   /** Milliseconds: a time in seconds would put the message into 1970. */

@@ -39,10 +39,14 @@ export type ChannelSetting = z.infer<typeof channelSetting> & {
    * The bridge's setting «channelAccessAsk»: of a colleague without access the owner is asked with a card in Telegram, and what
    * they decide opens the channel's own accounts, departments or all staff (access.ts). Off — nothing opened so is in force.
    */
-  ask?: true};
+  ask?: true;
+  /** The bridge's setting «channelSeekMentions»: with «mention», the agent is found also where the messenger tells it nothing of its mention (С174). */
+  seek?: true};
+/** How the search for mentions goes: how many places wait for it, and whether it rests now. */
+export type Seeking = {waiting: number; resting: boolean};
 /** `broken` — plugins whose entry cannot be read, «*» when it is not clear whose: they go on as they were, and `error` is shown. */
 export type ChannelSettings = {list: ChannelSetting[]; broken: string[]; error?: string};
-export function readChannelSettings(raw: unknown, ask = false): ChannelSettings {
+export function readChannelSettings(raw: unknown, ask = false, seek = false): ChannelSettings {
   const text = String(raw ?? "").trim();
   if (!text) return {list: [], broken: []};
   let rows: unknown;
@@ -51,7 +55,7 @@ export function readChannelSettings(raw: unknown, ask = false): ChannelSettings 
   const out: ChannelSettings = {list: [], broken: []}, wrong: string[] = [];
   for (const row of rows) {
     const read = channelSetting.safeParse(row), plugin = typeof row?.plugin === "string" && row.plugin ? row.plugin : "*";
-    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push({...read.data, ...(ask && {ask: true as const})}); continue; }
+    if (read.success && !out.list.some(s => s.plugin === plugin)) { out.list.push({...read.data, ...(ask && {ask: true as const}), ...(seek && read.data.open === "mention" && {seek: true as const})}); continue; }
     if (!read.success) out.broken.push(plugin);
     wrong.push(`${plugin}: ${read.success ? "указан дважды, действует первая запись" : read.error.issues.map(i => `${i.path.join(".") || "запись"} — ${i.message}`).join("; ")}`);
   }
@@ -128,11 +132,11 @@ export class ChannelHost {
   ports() { return [...this.live.values()].map(l => l.port); }
   /** For people: what is connected, what is wrong now, and which messages could not be handled. */
   list() {
-    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, error: l.wrong ?? l.unguarded ?? l.trouble ?? [...this.spoiled.values()].find(s => s.name === l.port.name)?.why ?? l.error ?? l.note() ?? null, aside: asideNow(l.port.store)}));
-    const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, error: r.error as string | null, aside: []}));
+    const live = [...this.live.values()].map(l => ({name: l.port.name, title: l.port.title, seek: l.setting.seek && this.sought.get(l.port.name), error: l.wrong ?? l.unguarded ?? l.trouble ?? [...this.spoiled.values()].find(s => s.name === l.port.name)?.why ?? l.error ?? l.note() ?? null, aside: asideNow(l.port.store)}));
+    const refused = [...this.refused].filter(([name]) => !this.live.has(name)).map(([name, r]) => ({name, title: name, seek: undefined, error: r.error as string | null, aside: []}));
     const shown = [...live, ...refused];
     // A mistake in the entry of a channel that is not connected has no other line to be seen in.
-    return this.settingError && !shown.some(l => l.error === this.settingError) ? [...shown, {name: "", title: "", error: this.settingError, aside: []}] : shown;
+    return this.settingError && !shown.some(l => l.error === this.settingError) ? [...shown, {name: "", title: "", seek: undefined, error: this.settingError, aside: []}] : shown;
   }
   /** The setting a plugin works by now; it stays in force while its new one cannot be read. */
   settingOf(plugin: string) { return [...this.live.values()].find(l => l.setting.plugin === plugin)?.setting; }
@@ -143,6 +147,9 @@ export class ChannelHost {
     if (this.spoiled.get(folder)?.why !== why) this.d.log(`${name}: ${why}`);
     this.spoiled.set(folder, {name, why});
   }
+  /** What the adapter said last of its search. */
+  private sought = new Map<string, Seeking>();
+  seeking(name: string, now?: Seeking) { if (now) this.sought.set(name, now); else this.sought.delete(name); }
   private refused = new Map<string, {plugin: string; error: string}>();
   private settingError?: string;
   /** Loops that were told to stop and may still be ending their last pass. */

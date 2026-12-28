@@ -588,6 +588,11 @@ export default async function plugin(rawBb: BbPluginApi) {
       label: "Другие каналы: о сотруднике без доступа спрашивать владельца карточкой в Telegram (доступ хранится по учётной записи канала; только у цифрового сотрудника)",
       default: false,
     },
+    channelSeekMentions: {
+      type: "boolean",
+      label: "Другие каналы: искать отметки агента в задачах, где он не участник (раз в три минуты, программой без модели; нужен «open»:«mention»; первый ответ делает агента наблюдателем задачи)",
+      default: false,
+    },
     enabled: {
       type: "boolean",
       label: "Синхронизация с Telegram",
@@ -2119,7 +2124,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             "выключите приватность у BotFather (/setprivacy → Disable) или сделайте бота администратором там." : "")};
       })(),
       ingressError,
-      channels:(channels?.list() ?? []).map(({name,title,error,aside})=>({name,title,error,aside:aside.length,...(aside.length && {asideWhy:aside.at(-1)!.reason})})),
+      channels:(channels?.list() ?? []).map(({name,title,seek,error,aside})=>({name,title,...(seek && {seek}),error,aside:aside.length,...(aside.length && {asideWhy:aside.at(-1)!.reason})})),
       owner: ownerId() ?? null,
       menu:
         store.get<{ command: string; description: string }[]>("menu:served") ??
@@ -4803,7 +4808,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   const channelCaller=async(ctx:{experimental_caller?:{kind:string;pluginId?:string}})=>{
     const plugin=ctx?.experimental_caller?.kind==="plugin" ? ctx.experimental_caller.pluginId : undefined;
     if (!plugin) throw Error("channel_not_allowed");
-    const cfg=await settings.get(), read=readChannelSettings(cfg.channels,cfg.channelAccessAsk), broken=read.broken.some(p=>p==="*" || p===plugin);
+    const cfg=await settings.get(), read=readChannelSettings(cfg.channels,cfg.channelAccessAsk,cfg.channelSeekMentions), broken=read.broken.some(p=>p==="*" || p===plugin);
     // A setting that cannot be read is a mistake, not a refusal: the adapter keeps what it has and asks again.
     const setting=read.list.find(s=>s.plugin===plugin) ?? (broken ? channels!.settingOf(plugin) : undefined);
     if (!setting) throw Error(broken ? "channel_setting_invalid: "+read.error : "channel_not_allowed");
@@ -4812,7 +4817,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   bb.rpc.register(defineRpcContract({
     // An adapter introduces itself and learns what is open, so that the rest never leaves it.
     channelConnect:{input:z.object({hello:channelHello,self:z.object({id:z.string().min(1).max(200),name:z.string().max(200).optional()}).strict()}).strict(),
-      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean(),people:z.array(z.string()).optional(),mention:z.literal(true).optional(),opened:z.array(z.string()).optional()})},
+      output:z.object({owner:z.string(),chats:z.array(z.string()),strangers:z.boolean(),people:z.array(z.string()).optional(),mention:z.literal(true).optional(),seek:z.literal(true).optional(),opened:z.array(z.string()).optional()})},
     channelEvents:{input:z.object({name:z.string(),events:z.array(channelEvent).max(200)}).strict(),output:z.object({taken:z.literal(true)})},
   }),{
     channelConnect:async({hello,self},ctx)=>{
@@ -4825,11 +4830,12 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (holder!==plugin) telegramStore.put(nameKey,plugin);
       channelPlugins.set(hello.name,plugin);
       const port=channels!.connect(setting,remoteChannel(rawBb.sdk.plugins,plugin,hello),self);
+      channels!.seeking(hello.name,setting.seek && hello.seek);
       // Shown in the state, but not let in: the adapter must not begin collecting what nobody may read yet.
       const unready=await channels!.unready(hello.name);
       if (unready) throw Error("channel_not_ready: "+unready);
       const asks=!!setting.ask && installKind(telegramStore)==="employee";
-      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers || asks,...(setting.open==="mention" && {mention:true as const,opened:port.openedChats() ?? []}),
+      return {owner:setting.owner,chats:setting.chats,strangers:setting.strangers || asks,...(setting.seek && {seek:true as const}),...(setting.open==="mention" && {mention:true as const,opened:port.openedChats() ?? []}),
         // With those the channel calls guests now: only their next words show that they are colleagues again.
         ...((setting.people!==undefined || asks) && {people:installKind(telegramStore)==="employee" ? port.linked().map(p=>p.id) : []})};
     },
@@ -4844,7 +4850,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     async start(signal) {
       while (!signal.aborted) {
         const cfg=await settings.get();
-        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels,cfg.channelAccessAsk) : {list:[],broken:[]});
+        channels!.keep(cfg.enabled && cfg.chatEnabled ? readChannelSettings(cfg.channels,cfg.channelAccessAsk,cfg.channelSeekMentions) : {list:[],broken:[]});
         await new Promise<void>(resolve=>{ const t=setTimeout(done,5000); function done(){ clearTimeout(t); signal.removeEventListener("abort",done); resolve(); }
           signal.addEventListener("abort",done,{once:true}); });
       }

@@ -41,7 +41,8 @@ export type ChannelEvent =
  * agent from the owner or one of `people`: the adapter gives that message whole and whatever comes there after it; whether
  * the chat is open the bridge decides. `opened` are the chats opened so far; the
  * adapter serves those of them it has seen opened by the same account of the same portal. Everything else is still dropped
- * unread. An event is confirmed to the messenger only after channelEvents took it;
+ * unread. With `seek` in the answer the adapter also looks itself for mentions of the agent in the tasks the agent is not
+ * in, and gives them like any other event. An event is confirmed to the messenger only after channelEvents took it;
  * «channel_not_connected» means: connect and give the same events again. A repeated event does no harm.
  */
 

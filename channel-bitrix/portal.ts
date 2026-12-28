@@ -40,14 +40,14 @@ export class Portal {
     setTimeout(done, this.o.gapMs ?? 500);
   }
   /** A read is repeated once after a break; a write never: it may have been done. */
-  async call<T>(method: string, params: Record<string, unknown> = {}, kind: "read" | "write" | "upload" = "read"): Promise<T> {
-    try { return await this.once<T>(method, params, kind); }
+  async call<T>(method: string, params: Record<string, unknown> = {}, kind: "read" | "write" | "upload" = "read", version?: 3): Promise<T> {
+    try { return await this.once<T>(method, params, kind, version); }
     catch (error) {
       if (kind !== "read" || !(error instanceof PortalError) || !["network", "timeout"].includes(error.code) || this.signal?.aborted) throw error;
-      return this.once<T>(method, params, kind);
+      return this.once<T>(method, params, kind, version);
     }
   }
-  private async once<T>(method: string, params: Record<string, unknown>, kind: "read" | "write" | "upload"): Promise<T> {
+  private async once<T>(method: string, params: Record<string, unknown>, kind: "read" | "write" | "upload", version?: 3): Promise<T> {
     const base = await this.address();
     if (accountOf(base) !== (this.account ?? accountOf(base))) throw new PortalError("webhook_changed", false);
     await this.pace();
@@ -55,7 +55,7 @@ export class Portal {
     const timeout = AbortSignal.timeout(kind === "read" ? this.o.readMs ?? 10_000 : kind === "upload" ? 300_000 : this.o.writeMs ?? 30_000);
     let response: Response, body: any;
     try {
-      response = await (this.o.fetch ?? fetch)(base.replace(/\/?$/, "/") + method, {method: "POST", redirect: "error", headers: {"content-type": "application/json"},
+      response = await (this.o.fetch ?? fetch)((version ? base.replace("/rest/", "/rest/api/") : base).replace(/\/?$/, "/") + method, {method: "POST", redirect: "error", headers: {"content-type": "application/json"},
         body: JSON.stringify(params), signal: this.signal ? AbortSignal.any([this.signal, timeout]) : timeout});
       body = await response.json().catch(() => undefined);
     } catch (error) {
@@ -63,7 +63,7 @@ export class Portal {
       throw new PortalError(timeout.aborted ? "timeout" : "network", !NOT_CONNECTED.has(cause));
     }
     if (body?.error) {
-      const code = String(body.error);
+      const code = String(body.error.code ?? body.error);   // the third version of the portal's calls gives an object
       // The portal says so before it does anything.
       if (code === "QUERY_LIMIT_EXCEEDED" || code === "OPERATION_TIME_LIMIT") throw new PortalError(code, false, code === "QUERY_LIMIT_EXCEEDED" ? 2 : 300);
       throw new PortalError(/^[A-Za-z0-9_ .-]{1,80}$/.test(code) ? code : "portal_error", response.status >= 500);   // a failure of the portal itself may come after the work was done
