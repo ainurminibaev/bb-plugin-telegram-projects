@@ -25,6 +25,7 @@ import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} fro
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
+import {acceptChainCallback,chainPass} from "./agent-chain";
 import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
@@ -4865,6 +4866,8 @@ export default async function plugin(rawBb: BbPluginApi) {
     await deliverGroupResults(store,bb.sdk,o=>o.owner===ownerId() && o.bot===botId() && !stateTransferBusy,
       p.transport,signal,verifyOwnerForum);
     reactionsFrom(cfg);
+    await chainPass({store,bot,owner,tg:p.transport,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
+      accept:(update,note)=>acceptGroupUpdate(store,update,owner,bot,true,undefined,note)});
     await processGroupInputs(store,bb.sdk,owner,bot,
       p.transport,signal,
       p.transcribe,cfg.telegramFileHostId,
@@ -5470,6 +5473,12 @@ export default async function plugin(rawBb: BbPluginApi) {
                   await bridge!.handle({ownerId:privateOwner,chatId,topicId,messageId,updateId,text,sentAt:Math.floor(Date.now()/1000)});
                 },
                 wake:()=>wake?.()},u)) {
+              store.put("ingress:offset",u.update_id+1);
+              continue;
+            }
+            // С74: «Продолжить» or «Не нужно» under the line about a stopped exchange of agents.
+            if (privateOwner && privateBot && cfg.chatEnabled && await acceptChainCallback({store,bot:privateBot,owner:privateOwner,
+                tgFor:chat=>telegram(botToken,signal,15000,()=>chat,apiRoot),wake:()=>chatWake?.()},u)) {
               store.put("ingress:offset",u.update_id+1);
               continue;
             }

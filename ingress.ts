@@ -12,6 +12,7 @@ import { agentBots, effectiveGroupPolicy } from "./rights";
 import type { ChatInput } from "./chat";
 import {forwardLabel} from "./forward-label";
 import {forgetSaid} from "./waiting-request";
+import {colleagueEdited,colleagueWrote,personWrote,withPersonsTurn} from "./agent-chain";
 
 /** Groups: how long a forward from someone the agent answers without a mention waits for what follows (as in the
  * owner's chat, 10 s), so several forwards and a comment become one turn (0.9.75). */
@@ -448,7 +449,8 @@ export function clearWaitingOnUpdate(store:Store,update:any,owner:number|undefin
 }
 
 export function acceptGroupUpdate(store: Store, update: any, owner: number | undefined, botId: number | undefined,
-  waitingHandled=false, /** When a message passed over earlier was written: it is given now on purpose, its number is behind the offset. */ late?: number): boolean {
+  waitingHandled=false, /** When a message passed over earlier was written: it is given now on purpose, its number is behind the offset. */ late?: number,
+  /** A colleague agent's message that waited for a person's decision (agent-chain.ts): given now, with this note. */ heldNote?: string): boolean {
   if (!waitingHandled) clearWaitingOnUpdate(store,update,owner);
   const guest=update?.guest_message;
   if (guest) {
@@ -516,20 +518,17 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       ? albumKey(`group:album:${botId}:${owner}:`,[chatId,topicId,message.from.id],albumId) : undefined;
     const position={messageId:message.message_id as number,updateId:update.update_id as number};
     if ((sourceAlbumKey && albumHasPosition(store,sourceAlbumKey,position)) ||
-        (late===undefined && update.update_id < (store.get<number>("ingress:offset") ?? 0) &&
+        (late===undefined && heldNote===undefined && update.update_id < (store.get<number>("ingress:offset") ?? 0) &&
           (!sourceAlbumKey || !albumKnown(store,sourceAlbumKey)))) {
       accepted = true;
       return;
     }
     const route = routeUpdate(update, owner, undefined, policy);
-    // С74: a chain of agent bots' messages without a person in between is limited; any person's message resets it.
-    const chainKey=`group:agent-chain:${chatId}:${topicId}`;
-    if (!edit && message.from && !message.from.is_bot && !message.sender_chat) {
-      store.del(chainKey);
-      // Who started the matter: the person the agents ask whether to go on when the chain reaches its limit.
-      const who=[message.from.first_name,message.from.last_name].filter(Boolean).join(" ").slice(0,64);
-      store.put(chainKey+":person",{id:message.from.id,name:who,username:message.from.username});
-    }
+    // С74: a chain of agent bots' messages without a person in between is limited; a person's message resets it.
+    const place={bot:botId,owner,chat:chatId,topic:topicId};
+    const byPerson=!edit && !!message.from && !message.from.is_bot && !message.sender_chat;
+    if (byPerson) personWrote(store,place,message);
+    else if (edit && message.from?.is_bot) colleagueEdited(store,place,message);
     if (guest && (!policy.requireMention || route.kind!=="group" ||
         !message.entities?.some((e:any)=>e.type==="mention" &&
           message.text.slice(e.offset,e.offset+e.length).toLowerCase()==="@"+policy.botUsername.toLowerCase()))) return;
@@ -710,21 +709,16 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
           ". Сверь SHA-256 исходника перед правками и сохрани новую версию отдельным файлом.";
     }
     store.del(senderFiles);
-    if (route.kind==="group" && message.from?.is_bot && policy.agentBots?.includes(message.from.id)) {
-      const limit=store.get<number>("rights:agent-chain-limit") ?? 12;
-      const n=(store.get<number>(chainKey) ?? 0)+1;
-      store.put(chainKey,n);
-      if (n>limit) {
+    if (heldNote!==undefined) addToText(route,heldNote);
+    else if (byPerson) addToText(route,withPersonsTurn(store,place,message));
+    if (heldNote===undefined && message.from?.is_bot && policy.agentBots?.includes(message.from.id)) {
+      const {take,note}=colleagueWrote(store,place,update);
+      if (!take) {
         store.put("ingress:offset",Math.max(store.get<number>("ingress:offset")??0,update.update_id+1));
         accepted=true;
         return;
       }
-      // Soft limit: at the limit the agent does not answer the colleague but asks the person who started the matter.
-      if (n===limit) {
-        const person=store.get<{id:number;name?:string;username?:string}>(chainKey+":person");
-        const whom=person ? (person.username ? "@"+person.username : `[${person.name || "человек"}](tg://user?id=${person.id})`) : "человека, которому решать";
-        route.text=`[Мост ${messengerName()}] Это ${n}-я реплика агентов подряд без человека. Коллеге не отвечай: одной строкой спроси ${whom}, продолжать ли, и жди его ответа.\n`+route.text;
-      }
+      addToText(route,note);
     }
     const key = `group:in:${botId}:${route.updateId}`;
     // Telegram can publish the same source through ordinary and guest updates.
@@ -737,7 +731,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       }
       store.put(sourceKey,true);
     }
-    if (!store.get(key) && !store.get(`group:receipt:${botId}:${route.updateId}`)) store.put(key, { route, ownerId: owner, revision: policy.revision, state: "pending", ...(late!==undefined && {late}) });
+    if (!store.get(key) && !store.get(`group:receipt:${botId}:${route.updateId}`)) store.put(key, { route, ownerId: owner, revision: policy.revision, state: "pending", ...(late!==undefined && {late}), ...(heldNote!==undefined && {held:true}) });
     if (late===undefined && addressesAgent(message,policy)) forgetSaid(store,botId,message.from.id,chatId);
     const nextOffset = Math.max(store.get<number>("ingress:offset") ?? 0, route.updateId + 1);
     store.put("ingress:offset", nextOffset);

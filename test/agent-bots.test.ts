@@ -36,11 +36,11 @@ test("a chain of agent messages without a person stops at the limit; a person re
   const before = jobs().length;
   for (const id of [11, 12, 13, 14]) acceptGroupUpdate(store as never, msg(id, {id: COLLEAGUE_BOT, is_bot: true}), OWNER, BOT);
   assert.equal(jobs().length - before, 3, "the fourth reply in a row is not taken");
-  assert.match(jobs().at(-1)!, /3-я реплика агентов подряд без человека/);
-  assert.match(jobs().at(-1)!, /спроси @starter, продолжать ли/, "soft limit: the agent asks the person who started the matter");
-  acceptGroupUpdate(store as never, msg(15, {id: PERSON}, "обычная реплика человека"), OWNER, BOT);
+  assert.doesNotMatch(jobs().at(-1)!, /реплика агентов подряд/, "the last one within the limit is an ordinary message");
+  assert.deepEqual(store.list<any>("group:chain-held:").map(r => r.value.kept.map((k: any) => k.message)), [[14]], "it waits for a person");
+  acceptGroupUpdate(store as never, msg(15, {id: OWNER}, "обычная реплика владельца"), OWNER, BOT);
   acceptGroupUpdate(store as never, msg(16, {id: COLLEAGUE_BOT, is_bot: true}), OWNER, BOT);
-  assert.equal(jobs().length - before, 4, "after a person the agent is heard again");
+  assert.equal(jobs().length - before, 4, "after a person who may decide the agent is heard again");
 });
 
 test("with the setting empty (the default) no bot is taken: the agent path is not used", () => {
