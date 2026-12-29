@@ -445,7 +445,7 @@ export function clearWaitingOnUpdate(store:Store,update:any,owner:number|undefin
 }
 
 export function acceptGroupUpdate(store: Store, update: any, owner: number | undefined, botId: number | undefined,
-  waitingHandled=false): boolean {
+  waitingHandled=false, /** An update passed over earlier, given now on purpose: its number is behind the offset. */ late=false): boolean {
   if (!waitingHandled) clearWaitingOnUpdate(store,update,owner);
   const guest=update?.guest_message;
   if (guest) {
@@ -513,7 +513,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       ? albumKey(`group:album:${botId}:${owner}:`,[chatId,topicId,message.from.id],albumId) : undefined;
     const position={messageId:message.message_id as number,updateId:update.update_id as number};
     if ((sourceAlbumKey && albumHasPosition(store,sourceAlbumKey,position)) ||
-        (update.update_id < (store.get<number>("ingress:offset") ?? 0) &&
+        (!late && update.update_id < (store.get<number>("ingress:offset") ?? 0) &&
           (!sourceAlbumKey || !albumKnown(store,sourceAlbumKey)))) {
       accepted = true;
       return;
@@ -733,7 +733,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       }
       store.put(sourceKey,true);
     }
-    if (!store.get(key) && !store.get(`group:receipt:${botId}:${route.updateId}`)) store.put(key, { route, ownerId: owner, revision: policy.revision, state: "pending" });
+    if (!store.get(key) && !store.get(`group:receipt:${botId}:${route.updateId}`)) store.put(key, { route, ownerId: owner, revision: policy.revision, state: "pending", ...(late && {late}) });
     const nextOffset = Math.max(store.get<number>("ingress:offset") ?? 0, route.updateId + 1);
     store.put("ingress:offset", nextOffset);
     accepted = true;

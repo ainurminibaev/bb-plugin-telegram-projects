@@ -1,4 +1,4 @@
-import {addressesAgent, canInvokeGroup, messageTopic, type GroupTopicPolicy} from "./ingress";
+import {acceptGroupUpdate, addressesAgent, canInvokeGroup, messageTopic, type GroupTopicPolicy} from "./ingress";
 import {currentGroup} from "./group-migration";
 import type {Store} from "./model";
 import {accessList, activeGroupSettings, defaultGroupSettings, effectiveGroupPolicy, groupOnModeration, hasAccess, hasToolsIn,
@@ -9,7 +9,8 @@ import {answerStranger, type AccessOutcome} from "./strangers";
 
 /**
  * С136: a person without access who addresses the agent in its group is not left in silence. They hear in one line what
- * came of it, and the one who decides gets a card with buttons. What the person wrote is neither kept nor passed on.
+ * came of it, and the one who decides gets a card with buttons. What the person wrote is not shown to them; it waits beside the
+ * request and goes to the agent once the access is opened, so nobody has to ask twice.
  * Decides: who added the agent, if they may set up this group; otherwise the owner. Who writes in private without access is in the
  * same list; about them the owner decides.
  */
@@ -38,6 +39,60 @@ export function refusedCall(store: Store, bot: number, owner: number, update: an
     ...(m.from.username && {username: clean(m.from.username)})};
 }
 
+/** What a person without access asked in groups, as Telegram sent it: until the decision, a week at most. */
+type Said = {updates: {update_id: number; message: any}[]};
+const SAID = 5, SAID_KEPT = 7 * DAY;
+const saidKey = (bot: number, person: number) => `access-said:${bot}:${person}`;
+const fresh = (updates: Said["updates"], now: number) => updates.filter(u => now - Number(u.message.date) * 1000 < SAID_KEPT);
+function keepSaid(store: Store, bot: number, {update_id, message}: any, now: number) {
+  const key = saidKey(bot, message.from.id), updates = fresh(store.get<Said>(key)?.updates ?? [], now);
+  if (Number.isSafeInteger(update_id) && updates.length < SAID && !updates.some(u => u.update_id === update_id)) updates.push({update_id, message});
+  store.put(key, {updates} satisfies Said);
+}
+/** The author has corrected a request that still waits. */
+export function correctSaid(store: Store, bot: number, update: any) {
+  const m = update?.edited_message, key = saidKey(bot, m?.from?.id), said = m ? store.get<Said>(key) : undefined;
+  if (said?.updates.some(u => u.message.message_id === m.message_id && u.message.chat.id === m.chat?.id))
+    store.put(key, {updates: said.updates.map(u => u.message.message_id === m.message_id && u.message.chat.id === m.chat.id ? {...u, message: m} : u)} satisfies Said);
+}
+/** Several messages of one person in one place are one request: the words together, under the last of them or the one with a file. */
+function together(updates: Said["updates"]) {
+  if (updates.length === 1) return updates[0];
+  const own = (m: any) => ({text: String(m.text ?? m.caption ?? ""), entities: m.entities ?? m.caption_entities ?? []});
+  const base = updates.filter(u => u.message.text === undefined).at(-1) ?? updates.at(-1)!;
+  let text = ""; const entities: any[] = [];
+  for (const u of updates) {
+    const one = own(u.message);
+    if (!one.text) continue;
+    if (text) text += "\n";
+    entities.push(...one.entities.map((e: any) => ({...e, offset: e.offset + text.length})));
+    text += one.text;
+  }
+  const {text: _t, entities: _e, caption: _c, caption_entities: _ce, ...rest} = base.message;
+  const reply = base.message.reply_to_message ?? updates.find(u => u.message.reply_to_message)?.message.reply_to_message;
+  return {update_id: base.update_id, message: {...rest, ...(reply && {reply_to_message: reply}),
+    ...(base.message.text === undefined ? text && {caption: text, caption_entities: entities} : {text, entities})}};
+}
+/** Gives the waiting requests of a person let in to the agent by the common intake, which checks the right again. Returns the groups where it took one. */
+function giveSaid(ctx: SetupContext, person: number, only: number | undefined, now: number) {
+  const {store, bot, owner} = ctx, key = saidKey(bot, person), given = new Set<number>(), places = new Map<string, Said["updates"]>();
+  for (const u of fresh(store.get<Said>(key)?.updates ?? [], now)) {
+    const chat = currentGroup(store, u.message.chat.id), place = `${chat}:${messageTopic(u.message)}`;
+    if (only !== undefined && chat !== only) continue;
+    // Of an album only the part with the words came here; the agent finds the others in the archive.
+    const {media_group_id: _, ...message} = chat === u.message.chat.id ? u.message : {...u.message, chat: {...u.message.chat, id: chat, type: "supergroup"}};
+    places.set(place, [...places.get(place) ?? [], {...u, message}]);
+  }
+  store.del(key);
+  for (const updates of places.values()) {
+    const one = together(updates);
+    if (!acceptGroupUpdate(store, one, owner, bot, true, true)) continue;
+    const job = store.get<{route?: {messageId?: number}}>(`group:in:${bot}:${one.update_id}`);
+    if (job?.route?.messageId === one.message.message_id) given.add(one.message.chat.id);
+  }
+  return given;
+}
+
 async function deciderOf(ctx: SetupContext, chat: number) {
   const by = ctx.store.get<{addedBy?: number}>(`visibility:${ctx.bot}:group:${chat}`)?.addedBy;
   return by && by !== ctx.owner && await canManageGroup(ctx, by, chat) ? by : ctx.owner;
@@ -48,7 +103,10 @@ const titleOf = (ctx: SetupContext, chat: number) =>
 /** Answers a refused call. True when a line was said or a card sent. */
 export async function askForAccess(ctx: SetupContext, update: any, now = Date.now()): Promise<boolean> {
   const {store, bot, owner} = ctx, call = refusedCall(store, bot, owner, update, now);
-  return !!call && ask(ctx, call, Number(update.message.date) * 1000, now);
+  if (!call) return false;
+  const before = store.get<Ask>(prefix(bot) + call.person);
+  if (before?.state !== "denied" || currentGroup(store, before.chat) !== call.chat) keepSaid(store, bot, update, now);
+  return ask(ctx, call, Number(update.message.date) * 1000, now);
 }
 /** Someone without access wrote to the employee in private; the caller has made sure of both. */
 export function askInPrivate(ctx: SetupContext, message: any, now = Date.now()) {
@@ -123,18 +181,24 @@ function telegramCards(ctx: SetupContext): CardSource<Ask> {
         changeAsk({store, asks: prefix(bot)}, a.id, {state: "opened"});
         return true;
       });
+      // Together with the decision: a restart between them must not lose the request.
+      const given = new Map([...new Set(opened.map(a => a.person))].map(person =>
+        [person, giveSaid(ctx, person, act === "c" ? where(opened.find(a => a.person === person)!) : undefined, Date.now())]));
       if (!opened.length) return {said: "В этом чате уже 50 своих, больше не добавить."};
       const people = [...new Map(opened.map(a => [a.person, a])).values()], others = new Set(opened.flatMap(a => a.decider !== undefined && a.decider !== from.id ? [a.decider] : []));
       const titles = new Set(opened.map(a => titleOf(ctx, where(a)))), can = people.length > 1 ? "теперь могут" : "теперь может";
       const done = act === "e" ? `${names(people)} ${can} поручать мне везде.` : titles.size === 1 ? `${names(people)} ${can} поручать мне в группе «${[...titles][0]}».` : `${names(people)} ${can} поручать мне, каждый в своей группе.`;
       return {said: opened.length < all.length ? "Открыто не всем: в чате уже 50 своих." : "Открыто", done, then: async () => {
+        if ([...given.values()].some(chats => chats.size)) ctx.wakeGroups?.();
         if (from.id !== owner) await ctx.tg(owner)("sendMessage", {chat_id: owner,
           text: `${done} Кто открыл: ${clean([from.first_name, from.last_name].filter(Boolean).join(" ")) || from.id}.`}).catch(() => {});
         for (const other of others) await redrawCard(telegramCards(ctx), other).catch(() => {});
-        await Promise.allSettled(opened.map(a => a.chat > 0 ? ctx.letIn?.(a.person, a.name) : reply(ctx, a, `${a.name}, доступ открыт. Повторите, пожалуйста, просьбу.`)));
+        await Promise.allSettled(opened.map(a => a.chat > 0 ? ctx.letIn?.(a.person, a.name) :
+          // The agent's answer to the request is the news. Nothing to answer any more: they are told.
+          given.get(a.person)!.has(where(a)) ? undefined : reply(ctx, a, `${a.name}, доступ открыт. Повторите, пожалуйста, просьбу.`)));
       }};
     },
-    refuse: asks => ({said: "Не открываю", done: `${asks.length === 1 ? `${asks[0].name}, ${place(asks[0])}: доступ не открыт` : `Доступ не открыт: ${names(asks)}`}. ${later(asks)}`,
+    refuse: asks => (asks.forEach(a => a.chat < 0 && store.del(saidKey(bot, a.person))), {said: "Не открываю", done: `${asks.length === 1 ? `${asks[0].name}, ${place(asks[0])}: доступ не открыт` : `Доступ не открыт: ${names(asks)}`}. ${later(asks)}`,
       // In private they are told at once; in a group — when they call the agent again.
       then: async () => { const now = Date.now(); await Promise.allSettled(asks.filter(a => a.chat > 0).map(a => answerStranger(store, {person: String(a.person), place: String(a.chat), at: now, now, outcome: "denied"},
         text => reply(ctx, a, text).then(ok => ({ok, unknown: !ok}))))); }}),
@@ -173,6 +237,10 @@ export async function handleAccessAnswer(ctx: SetupContext, update: any, others:
 
 export function tidyAccessAsks(store: Store, bot: number, now: number) {
   for (const {key, value} of store.list<Ask>(prefix(bot))) if (now - value.at >= KEEP) store.del(key);
+  for (const {key, value} of store.list<Said>(`access-said:${bot}:`)) {
+    const updates = fresh(value.updates, now);
+    if (!updates.length) store.del(key); else if (updates.length < value.updates.length) store.put(key, {updates} satisfies Said);
+  }
 }
 /** Now and then: cards that could not be shown, or whose new people nobody was told of. */
 export async function remindAccessCards(ctx: SetupContext, now = Date.now()) {

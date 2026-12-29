@@ -94,7 +94,7 @@ import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForS
 import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
-import {askForAccess, askInPrivate, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
+import {askForAccess, askInPrivate, correctSaid, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
 import {tidyStrangers} from "./strangers";
 import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -1038,6 +1038,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     const cfg = await settings.get();
     return {
       wakeChannels: () => channels?.wake(),
+      wakeGroups: () => wake?.(),
       letIn: (person: number, name: string) => letPersonIn(privateAccess(ownerId()!, botId()!, signal), person, name),
       store, sdk: bb.sdk, bot: botId()!, owner: ownerId()!, botUsername: username || store.get<string>("bot:username") || "",
       tg: (chat: number) => telegram(botToken, signal, 15_000, () => chat, apiRoot),
@@ -1927,7 +1928,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             `Расписания прежнего треда этого разговора${former} теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; чтобы изменить такое расписание, указывай в bb automation проект из скобок, а новое создавай без него, в своём проекте.`)}).catch(()=>undefined);
           // A thread whose session is lost takes no message.
           if (successor(store,from)===from) void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
-            `Разговор ведёт тред ${to}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
+            `Разговор ведёт ${conversationOfThread(store,to)?.kind==="owner" ? "тред "+to : "другой тред"}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
         }
         if (left.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
           `Расписания ${scheduleNames(left)} прежнего треда${former} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.`)}).catch(()=>undefined);
@@ -5478,6 +5479,7 @@ export default async function plugin(rawBb: BbPluginApi) {
               void checkChatAgents(u,signal).catch(()=>{});   // in the background: no message waits
             }
             // С136: a person without access who addresses the agent hears whom to ask; the message itself goes no further.
+            if (privateBot && u.edited_message) correctSaid(store,privateBot,u);
             if (cfg.chatEnabled && !legacyOperations && privateOwner && privateBot && refusedCall(store,privateBot,privateOwner,u,Date.now()))
               await askForAccess(await setupContext(signal),u).catch(()=>false);
             if (cfg.chatEnabled && acceptGroupUpdate(store, u, ownerId(), botId(),true)) continue;

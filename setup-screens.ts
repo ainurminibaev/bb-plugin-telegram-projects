@@ -49,6 +49,8 @@ export type SetupContext = {
   letIn?: (person: number, name: string) => Promise<unknown>;
   /** The owner has changed the access of people of other channels: requests that waited for it go on at once. */
   wakeChannels?: () => void;
+  /** A request that waited for the access has been given to the agent. */
+  wakeGroups?: () => void;
   /** When somebody last wrote in the group, ms (0 — never); undefined — the archive cannot be read. */
   lastMessage?: (chat: number) => number | undefined;
 };

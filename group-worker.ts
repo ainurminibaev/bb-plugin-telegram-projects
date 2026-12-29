@@ -178,7 +178,9 @@ type Job = {
   /** The turn read last and when it took its first request: what was sent before it is another turn's. */
   turnSeen?:{turn:string;at:number};
   /** BB never took this message, so the bot's own «⏳» line under it is not an answer. */ untaken?:true;
-  /** For a press: the last reply under the question before the press was given to the agent. */ repliedBefore?:number;
+  /** For a press: the last reply under the question before the press was given to the agent. For a request that waited for
+   * its author's access: the last of the bridge's own lines under it. */ repliedBefore?:number;
+  /** Asked before its author had access (access-ask.ts). */ late?:true;
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   /** The answer certainly did not leave: when to send it again, and since when it is being tried. */
@@ -437,7 +439,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   const replies=(r:Asked)=>botMessagesAfter!(r.chatId,r.topicId,r.messageId).filter(m=>m.replyTo===r.messageId);
   // A press carries the number of the question, and what stood under the question before the press is no answer to it.
   const own=(r:Asked,job:Job|undefined)=>{
-    const all=(r.click ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r)).filter(m=>!job?.oldProgress?.includes(m.message));
+    const all=(r.click || job?.late ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r)).filter(m=>!job?.oldProgress?.includes(m.message));
     if (job?.limitLine===undefined) return all;
     const line=job.limitLine || Math.min(...all.map(m=>m.message));
     return all.filter(m=>m.message!==line);
@@ -871,6 +873,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         owner===job.ownerId && (p.isolated===true || p.ownerTopic || p.ownerSharedProject ? canInvokeGroup(p,owner,r.senderId) : senderRole(store,botId,owner,r.chatId,r.senderId)!=="none");
     };
     if (!allowed()) {finish("revoked");continue;}
+    if (job.late && job.repliedBefore===undefined && botMessagesAfter) {
+      // «No access yet» is no answer, and nothing else stands under it: the request comes to the agent only now.
+      try {job.repliedBefore=Math.max(0,...replies(r).map(m=>m.message)); store.put(key,job);} catch {/* the archive is not needed to give it */}
+    }
     const topicKey = `group:policy:${r.chatId}:${r.topicId}`;
     const policy=store.get<GroupTopicPolicy>(topicKey)!;
     if (job.state==="pending" && !policy.isolated) {

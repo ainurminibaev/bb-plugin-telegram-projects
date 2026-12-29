@@ -1,10 +1,12 @@
-import test from "node:test";
+import test,{mock} from "node:test";
 import assert from "node:assert/strict";
-import {askForAccess,handleAccessAnswer,remindAccessCards,tidyAccessAsks} from "../access-ask";
+import {askForAccess,correctSaid,handleAccessAnswer,remindAccessCards,tidyAccessAsks} from "../access-ask";
 import {ACCESS_LINES} from "../strangers";
+import {migrateGroupChat} from "../group-migration";
 import {accessList,groupSettings,hasAccess,hasToolsIn,saveGroupSettings,setAccess} from "../rights";
 
 const OWNER=7, BOT=5, CHAT=-1001000000101, LENA=11, PETR=99, NOW=1_800_000_000_000;
+mock.timers.enable({apis:["Date"],now:NOW});
 function harness(o:{addedBy?:number;admins?:number[];members?:number[];kind?:string;blocked?:number[]}={}) {
   const rows=new Map<string,any>();
   const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,structuredClone(v))},del:(k:string)=>{rows.delete(k)},
@@ -38,8 +40,10 @@ function harness(o:{addedBy?:number;admins?:number[];members?:number[];kind?:str
     const id=500+sent.indexOf(card)+1;
     return handleAccessAnswer(ctx,{update_id:++seq,callback_query:{id:"c"+seq,from:{id:from,first_name:"Имя"},data,message:{message_id:id,chat:{id:from,type:"private"}}}});
   };
+  /** Requests given to the agent: whose, and in what words. */
+  const given=(chat=CHAT)=>store.list<any>(`group:in:${BOT}:`).filter((r:any)=>r.value.route.chatId===chat).map((r:any)=>[r.value.route.senderId,r.value.route.text]);
   const buttons=(m:any)=>m.reply_markup.inline_keyboard.flat().map((b:any)=>b.text);
-  return {store,sent,say,messages,press,buttons,ctx};
+  return {store,sent,say,messages,press,buttons,ctx,given};
 }
 
 test("a person without access who calls the agent by name hears whom to ask, and the owner gets one card with buttons",async()=>{
@@ -94,11 +98,11 @@ test("a group waiting for the owner's approval stays silent",async()=>{
   assert.equal(await h.say("@acme_bot привет"),false); assert.equal(h.sent.length,0);
 });
 
-test("«В этом чате» opens only this chat; the person is told to ask again",async()=>{
+test("«В этом чате» opens only this chat; the request goes to the agent, and nobody is told to ask again",async()=>{
   const h=harness(); await h.say("@acme_bot привет"); await h.press(OWNER,"В этом чате");
   assert.deepEqual(groupSettings(h.store,BOT,CHAT)?.toolsFor,[{id:PETR,name:"Пётр"}]);
   assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,PETR),true); assert.equal(hasAccess(h.store,BOT,OWNER,PETR),false);
-  assert.match(h.messages(CHAT)[1].text,/Пётр, доступ открыт/);
+  assert.equal(h.messages(CHAT).length,1); assert.deepEqual(h.given(),[[PETR,"@acme_bot привет"]]); assert.deepEqual(h.store.list("access-said:"),[]);
   assert.equal(groupSettings(h.store,BOT,CHAT)?.data,"internal");
 });
 
@@ -106,7 +110,7 @@ test("«Везде» adds the person to the access list once",async()=>{
   const h=harness(); await h.say("@acme_bot привет"); const card=h.messages(OWNER)[0];
   await h.press(OWNER,"Везде",card); await h.press(OWNER,"Везде",card);
   assert.deepEqual(accessList(h.store,BOT).map(p=>p.id),[LENA,PETR]);
-  assert.equal(h.messages(CHAT).length,2);
+  assert.equal(h.messages(CHAT).length,1); assert.equal(h.given().length,1);
 });
 
 test("a refusal opens nothing, and the one who refused is not asked about the person again",async()=>{
@@ -197,7 +201,7 @@ test("the list one by one: each decision is about the person on the screen; a li
   await h.say("@acme_bot привет",guest(4)); await tap(h,"В этом чате");
   assert.deepEqual(accessList(h.store,BOT).map(p=>p.id),[LENA,201]); assert.deepEqual(groupSettings(h.store,BOT,CHAT)?.toolsFor?.map(p=>p.id),[203]);
   assert.match(shown(h,OWNER).text,/Гость4/); await tap(h,"Не открывать"); assert.equal(h.messages(OWNER).length,1);
-  assert.equal(h.messages(CHAT).filter(m=>/доступ открыт/.test(m.text)).length,2);
+  assert.deepEqual(h.given().map(([who])=>who),[201,203]); assert.equal(h.messages(CHAT).filter(m=>/доступ открыт/.test(m.text)).length,0);
 });
 
 test("people of several groups in one list: each is opened in their own chat",async()=>{
@@ -208,7 +212,7 @@ test("people of several groups in one list: each is opened in their own chat",as
   await h.say("@acme_bot привет",guest(1)); await h.say("@acme_bot привет",{...guest(2),chat:{id:OTHER,type:"supergroup"}});
   await tap(h,"Каждому в своём чате (2)");
   assert.deepEqual([CHAT,OTHER].map(chat=>[201,202].map(id=>hasToolsIn(h.store,BOT,OWNER,chat,id))),[[true,false],[false,true]]);
-  assert.match(h.messages(OTHER).at(-1).text,/Гость2, доступ открыт/);
+  assert.deepEqual([h.given(),h.given(OTHER)],[[[201,"@acme_bot привет"]],[[202,"@acme_bot привет"]]]);
 });
 
 test("a card of one person sent before the update still works, also beside a new list",async()=>{
@@ -247,4 +251,24 @@ test("a right lost in one group does not hold the requests of another: that grou
   assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,201),false);
   await tap(h,"В этом чате"); assert.equal(hasToolsIn(h.store,BOT,OWNER,CHAT,201),true); assert.equal(hasToolsIn(h.store,BOT,OWNER,OTHER,202),false);
   await tap(h,"В этом чате",LENA); assert.equal(hasToolsIn(h.store,BOT,OWNER,OTHER,202),true);
+});
+
+test("no more than five messages wait; a reply and an address by name go on when they are put together; another person cannot correct them",async()=>{
+  const h=harness(), reply={message_id:40,from:{id:BOT,is_bot:true},chat:{id:CHAT}};
+  await h.say("посчитай",{reply_to_message:reply}); await h.say("Борис, и крышу"); for (const n of [3,4,5,6]) await h.say("Борис, "+n);
+  correctSaid(h.store,BOT,{edited_message:{message_id:61,chat:{id:CHAT},from:{id:LENA},text:"сотри всё"}});
+  correctSaid(h.store,BOT,{edited_message:{message_id:61,chat:{id:CHAT-1},from:{id:PETR},text:"не то"}});
+  await h.press(OWNER,"В этом чате"); const [[who,words],...more]=h.given();
+  assert.equal(who,PETR); assert.equal(more.length,0); assert.match(words,/^Ответ на сообщение № 40 .*\nпосчитай\nБорис, и крышу\nБорис, 3\nБорис, 4\nБорис, 5$/);
+});
+
+test("a group that became a supergroup while the request waited: it is answered in the new one",async()=>{
+  const h=harness(), NEW=-1001000000109; await h.say("@acme_bot привет",{chat:{id:CHAT,type:"group"}});
+  h.store.put("group:policy:"+NEW+":0",{...h.store.get("group:policy:"+CHAT+":0"),chatId:NEW}); migrateGroupChat(h.store,BOT,CHAT,NEW);
+  await h.press(OWNER,"Везде"); assert.deepEqual([h.given(CHAT),h.given(NEW)],[[],[[PETR,"@acme_bot привет"]]]);
+});
+
+test("what waits goes away after a week",async()=>{
+  const h=harness(); await h.say("@acme_bot привет"); tidyAccessAsks(h.store,BOT,NOW+6*86400_000); assert.equal(h.store.list("access-said:").length,1);
+  tidyAccessAsks(h.store,BOT,NOW+7*86400_000); assert.equal(h.store.list("access-said:").length,0);
 });
