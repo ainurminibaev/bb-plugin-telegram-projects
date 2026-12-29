@@ -97,7 +97,7 @@ import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
 import {askForAccess, askInPrivate, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
 import {correctSaid} from "./waiting-request";
-import {claimOwner, expectedOwner, expectOwner, NOT_YOURS, othersTried, ownerPairing, readExpected, refusedOwners, releaseOwner} from "./owner-binding";
+import {claimOwner, expectedOwner, expectOwner, forgetRefused, NOT_YOURS, othersTried, ownerPairing, readExpected, refusedOwners, releaseOwner} from "./owner-binding";
 import {tidyStrangers} from "./strangers";
 import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -5592,7 +5592,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                   organization:String(cfg.organizationName ?? "").trim(),name:String(cfg.employeeName ?? "").trim()})});
               }
               const tried = refusedOwners(store);
-              if (tried) await tg("sendMessage", {text: othersTried(tried)});
+              if (tried) { await tg("sendMessage", {text: othersTried(tried)}); forgetRefused(store); }
               wake?.();
             } else if (route.kind === "chat" && cfg.chatEnabled && bridge) {
               bridge.accept(route.input);

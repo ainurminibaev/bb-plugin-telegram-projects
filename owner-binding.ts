@@ -8,8 +8,7 @@ export type OwnerPairing = "bound" | "ready" | "owner_not_set" | "profile_differ
 export type ProfileOwner = number | null | undefined;
 export type Refused = {count: number; lastAt: number};
 
-const OWNER = "owner:id", CODE = "pair:code", EXPECTED = "owner:expected", REFUSED = "owner:refused", HAD = "owner:had";
-const toldKey = (person: number) => "owner:refused-told:" + person;
+const OWNER = "owner:id", CODE = "pair:code", EXPECTED = "owner:expected", REFUSED = "owner:refused:", HAD = "owner:had";
 
 export function expectedOwner(store: Store, profile?: ProfileOwner): ExpectedOwner | undefined {
   return store.get<ExpectedOwner>(EXPECTED) ?? (typeof profile === "number" ? {mode: "id", id: profile} : undefined);
@@ -20,7 +19,14 @@ export function ownerPairing(store: Store, profile?: ProfileOwner): OwnerPairing
   if (profile !== undefined && !(expected?.mode === "id" && expected.id === profile)) return "profile_differs";
   return expected ? "ready" : "owner_not_set";
 }
-export const refusedOwners = (store: Store) => store.get<Refused>(REFUSED);
+/** Everybody who sent the right code and is not the owner, together. Kept by person: the owner may have been one of them,
+ *  when their own ID was first written with a mistake. */
+export function refusedOwners(store: Store): Refused | undefined {
+  const tries = store.list<Refused>(REFUSED).map(row => row.value);
+  return tries.length ? {count: tries.reduce((n, t) => n + t.count, 0), lastAt: Math.max(...tries.map(t => t.lastAt))} : undefined;
+}
+/** The owner has been told. */
+export const forgetRefused = (store: Store) => store.atomic(() => { for (const {key} of store.list(REFUSED)) store.del(key); });
 
 /** The bridge has had an owner: also one bound by a version that kept no mark of it. */
 const hadOwner = (store: Store) => Boolean(store.get(OWNER) || store.get(HAD) ||
@@ -48,16 +54,13 @@ export function claimOwner(store: Store, person: number, profile?: ProfileOwner,
       store.put(OWNER, person); store.put(HAD, true); store.del(CODE);
       // «Whoever comes first» was chosen for this binding only.
       if (expected.mode === "first") store.del(EXPECTED);
-      for (const {key} of store.list(toldKey(0).slice(0, -1))) store.del(key);
+      store.del(REFUSED + person);
     });
     return {bound: true};
   }
-  const tell = !store.get(toldKey(person));
-  store.atomic(() => {
-    store.put(REFUSED, {count: (refusedOwners(store)?.count ?? 0) + 1, lastAt: now} satisfies Refused);
-    store.put(toldKey(person), now);
-  });
-  return {bound: false, tell};
+  const before = store.get<Refused>(REFUSED + person);
+  store.put(REFUSED + person, {count: (before?.count ?? 0) + 1, lastAt: now} satisfies Refused);
+  return {bound: false, tell: !before};
 }
 /** The owner is taken off in BB's settings. Who is expected stays: a new code is again for that person alone. */
 export function releaseOwner(store: Store) {

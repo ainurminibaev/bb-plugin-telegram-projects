@@ -1,7 +1,7 @@
 // С180: the owner is named before a code exists, and only this person can become the owner.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {claimOwner, expectedOwner, expectOwner, ownerPairing, readExpected, refusedOwners, releaseOwner} from "../owner-binding";
+import {claimOwner, expectedOwner, expectOwner, forgetRefused, ownerPairing, readExpected, refusedOwners, releaseOwner} from "../owner-binding";
 import {Bridge, GROUP, GUEST, MIRA, OWNER} from "./whole-bridge";
 
 const memory = () => {
@@ -21,6 +21,13 @@ test("no owner named: no pairing; named: only this person; the attempt of anothe
   assert.deepEqual(claimOwner(s, GUEST, undefined, 6), {bound: false, tell: false});
   assert.equal(s.get("owner:id"), undefined); assert.deepEqual(refusedOwners(s), {count: 2, lastAt: 6});
   assert.deepEqual(claimOwner(s, OWNER), {bound: true}); assert.equal(s.get("owner:id"), OWNER); assert.equal(refusedOwners(s)!.count, 2);
+});
+
+test("the owner's own attempt under a mistyped ID is not another person's", () => {
+  const s = memory(); expectOwner(s, id(999), outside); claimOwner(s, OWNER, undefined, 5); expectOwner(s, id(OWNER), outside);
+  assert.deepEqual(claimOwner(s, OWNER), {bound: true}); assert.equal(refusedOwners(s), undefined);
+  releaseOwner(s); expectOwner(s, id(999), outside); claimOwner(s, GUEST, undefined, 6); claimOwner(s, OWNER, undefined, 7); expectOwner(s, id(OWNER), outside); claimOwner(s, OWNER);
+  assert.deepEqual(refusedOwners(s), {count: 1, lastAt: 6}); forgetRefused(s); assert.equal(refusedOwners(s), undefined);
 });
 
 test("after the binding nothing said here changes the owner", () => {
@@ -88,6 +95,16 @@ test("a stranger with the right code does not become the owner, the owner does a
   b.say(OWNER, "/start 123456"); await b.pass(3000);
   assert.equal(row(b, "owner:id"), 1); assert.match(texts(b, OWNER).join("\n"), /другой человек \(раз: 2\)/);
   assert.doesNotMatch(texts(b, OWNER).join("\n"), new RegExp(String(GUEST)));
+  // Taken off and bound again: what was told once is not told again.
+  b.del("owner:id"); b.put("pair:code", "654321"); b.say(OWNER, "/start 654321"); await b.pass(3000);
+  assert.equal(row(b, "owner:id"), 1); assert.equal(texts(b, OWNER).filter(t => /другой человек/.test(t)).length, 1);
+}));
+
+test("the owner who corrected their ID is told of no attempt", bench(async b => {
+  b.del("owner:id"); b.put("owner:expected", id(999)); b.put("pair:code", "123456"); b.start(); await b.pass(2000);
+  b.say(OWNER, "/start 123456"); await b.pass(3000); assert.equal(row(b, "owner:id"), 0);
+  b.put("owner:expected", id(OWNER)); b.say(OWNER, "/start 123456"); await b.pass(3000);
+  assert.equal(row(b, "owner:id"), 1); assert.doesNotMatch(texts(b, OWNER).join("\n"), /другой человек/);
 }));
 
 test("a code given by an older version is not accepted until the owner is named", bench(async b => {
