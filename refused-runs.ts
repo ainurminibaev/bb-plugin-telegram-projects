@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { conversationOfThread } from "./archive-access";
 import type { Store } from "./model";
-import { mayBeginAnew, noteRefusal, refusal, sessionLost, successor, whyWords } from "./lost-session";
+import { keptWhy, mayBeginAnew, noteRefusal, refusal, sessionLost, successor, whyWords } from "./lost-session";
 import { answerOfRequest } from "./owner-ask";
 import { startRefused } from "./schedule-delivery";
 import { automationOfRequest } from "./schedule-requester";
@@ -33,15 +33,18 @@ export function threadFailed(store: Store, threadId: string, at = Date.now()) {
 }
 
 const schedule = z.object({ id: z.string(), projectId: z.string(), name: z.string().optional(), enabled: z.boolean().optional(),
-  lastRunAt: z.number().nullish(), lastRunStatus: z.string().nullish(), execution: z.object({ targetThreadId: z.string().nullish() }).passthrough().optional(),
+  lastRunAt: z.number().nullish(), nextRunAt: z.number().nullish(), lastRunStatus: z.string().nullish(), execution: z.object({ targetThreadId: z.string().nullish() }).passthrough().optional(),
   trigger: z.object({ triggerType: z.string() }).passthrough().optional() }).passthrough();
 type Schedule = z.infer<typeof schedule>;
 
 export type RefusedDeps = {
   store: Store; sdk: Pick<BbPluginApi["sdk"], "threads" | "plugins">; signal: AbortSignal;
   /** The conversation of a lost session goes on. False: not now. */ recover: (threadId: string, at: number) => Promise<boolean>;
-  /** The owner, or a group's curator; only the owner is given BB's own words. False: nobody got it. */
-  tell: (threadId: string, text: (owner: boolean) => string) => Promise<boolean>;
+  /**
+   * Who keeps the place: the owner, or a group's curator; only the owner is given BB's own words. Of another person's
+   * private chat the owner learns the number of a schedule and no more, its name goes to that person. False: nobody got it.
+   */
+  tell: (threadId: string, text: (to: { owner: boolean; foreign?: boolean }) => string) => Promise<boolean>;
   log: (line: string) => void; now?: () => number;
 };
 
@@ -88,7 +91,7 @@ async function read(d: RefusedDeps, thread: string, failed: Failed, now: number)
     if (e.type !== "client/turn/rejected" || e.seq <= (seen?.seq ?? 0) || now - e.createdAt > HOUR) continue;
     const asked = (await d.sdk.threads.events.list({ threadId: thread, order: "desc", limit: "50", beforeSeq: String(e.seq), types: ["client/turn/requested"], signal: d.signal }))
       .find(one => one.type === "client/turn/requested" && one.data.requestId === e.data.requestId);
-    if (asked?.type === "client/turn/requested") note(d, thread, asked, { requestId: e.data.requestId, at: e.createdAt, why: e.data.message });
+    if (asked?.type === "client/turn/requested") note(d, thread, asked, { requestId: e.data.requestId, at: e.createdAt, why: keptWhy(e.data.message) });
     store.put(seenKey(thread), { seq: e.seq, at: now } satisfies Seen);
   }
   const last = events[0];
@@ -129,10 +132,12 @@ async function repeatRun(d: RefusedDeps, key: string, row: Run, now: number) {
   if (!found) { if (late) store.del(key); return; }   // deleted, or still on its way to the new thread
   const once = found.trigger?.triggerType === "once";
   if (!once && found.enabled === false) return void store.del(key);   // paused meanwhile
+  // BB switches a one-off schedule off as it fires: one that is on was set anew, for another time.
+  if (once && (found.enabled || (found.nextRunAt ?? 0) > now)) return void store.del(key);
   const over = curing || !!row.again || !once && !sessionLost(row.why) && row.tries >= BB_TRIES;
   if (over) {
-    const next = once ? " Оно разовое и само больше не запустится: если это ещё нужно, попросите меня сделать сейчас." : " Следующий запуск — в своё время.";
-    const told = await d.tell(thread, owner => `Расписание${found.name ? ` «${found.name}»` : ""} не запустилось: ${whyWords(row.why, owner)}.${next}`);
+    const told = await d.tell(thread, ({ owner, foreign }) => `Расписание ${foreign || !found.name ? id : `«${found.name}»`} не запустилось: ${whyWords(row.why, owner)}.` +
+      (!once ? " Следующий запуск — в своё время." : " Оно разовое и само больше не запустится" + (foreign ? "." : ": если это ещё нужно, попросите меня сделать сейчас.")));
     if (told || now - row.at > DAY) store.put(key, { ...row, told: now } satisfies Run);
     return;
   }

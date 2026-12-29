@@ -1464,6 +1464,27 @@ test("0.9.80: transient verifyOwnerForum error on part 2 of a multipart message 
   assert.equal(store.get<any>("group:receipt:5:105")?.state, "done");
 });
 
+test("BB has a voice message and no turn begins: what was heard and the «⏳» line are no answer, it is given once more and then closed honestly",async()=>{
+ const rows=new Map<string,any>(), calls:any[]=[], events:any[]=[];
+ const store={get:<T>(k:string)=>structuredClone(rows.get(k)) as T,put:(k:string,v:unknown)=>{rows.set(k,structuredClone(v));},
+   del:(k:string)=>{rows.delete(k);},list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:structuredClone(v) as T})),atomic:(fn:()=>void)=>fn()};
+ bindGroupTopic(store,{chatId:-1001,topicId:0,threadId:'t',botId:5,botUsername:'bot',ownerId:7,requireMention:true,ownerOnly:false,revision:'rev'},'project');
+ const key='group:in:5:31';
+ store.put(key,{state:'pending',revision:'rev',ownerId:7,route:{kind:'group',chatId:-1001,topicId:0,threadId:'t',senderId:7,messageId:16,updateId:31,text:'',voice:{fileId:'fixture',size:10,duration:4,mime:'audio/ogg'}}});
+ let given=0;
+ const sdk={threads:{get:async()=>({id:'t',projectId:'project',visibility:'visible',status:'idle'}),queuedMessages:{list:async()=>[]},events:{list:async(q:any)=>{
+   const some=events.filter(e=>e.seq>Number(q.afterSeq??0) && (!q.types || q.types.includes(e.type))); return q.order==='desc' ? some.reverse() : some;}},send:async(q:any)=>{
+   given++; events.push({type:'client/turn/requested',data:{requestId:'v'+given,originPluginId:'telegram-projects',input:q.input},seq:events.length+1,createdAt:Date.now(),scope:{kind:'thread'}});}}};
+ const tick=()=>processGroupInputs(store,sdk as never,7,5,()=>async <T>(method:string,p:any)=>{calls.push({method,p}); return {message_id:100+calls.length} as T;},new AbortController().signal,
+   async()=>'Слова проверки',undefined,undefined,true,async()=>true,undefined,undefined,undefined,undefined,undefined,
+   ()=>calls.flatMap(({method,p},i)=>method==='sendMessage' ? [{message:101+i,replyTo:p.reply_parameters?.message_id}] : []));
+ const later=async()=>{ const job=store.get<any>(key); if (job) store.put(key,{...job,submittedAt:Date.now()-20*60_000,queuedAt:undefined}); for (let i=0;i<4;i++) await tick(); };
+ for (let i=0;i<4;i++) await tick();
+ assert.equal(given,1); assert.ok(calls.some(c=>/Распознано/.test(c.p.text ?? ''))); assert.ok(store.get<any>(key).voiceEchoId);
+ await later(); assert.equal(given,2,'the transcript under the message does not close it');
+ await later(); assert.equal(given,2); assert.ok(calls.some(c=>/Не смог ответить/.test(c.p.text ?? '')),JSON.stringify(calls.map(c=>c.p.text)));
+});
+
 for (const [topic,shared,privateChat] of [[22,true,false],[0,false,false],[0,false,true]] as const) test(`voice echo and status stay in the group route (${topic},${shared},${privateChat})`,async()=>{
  const storeRows=new Map<string,any>(), calls:{method:string;p:any}[]=[], events:any[]=[];
  const store={get:<T>(k:string)=>structuredClone(storeRows.get(k)) as T,put:(k:string,v:unknown)=>{storeRows.set(k,structuredClone(v));},

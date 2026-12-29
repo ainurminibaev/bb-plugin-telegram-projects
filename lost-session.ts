@@ -131,7 +131,7 @@ export function noteRefusal(store: Store, threadId: string, why: string, sure = 
   // Several messages are refused in one moment: that is one try.
   if (was && !was.probe && was.next > now) return was;
   const tries = Math.max((was?.tries ?? 0) + 1, sure ? 2 : 1);
-  const row: Refusal = { since: was?.since ?? now, tries, next: now + PAUSES[Math.min(tries, PAUSES.length) - 1], why, told: was?.told ?? [], ...(was?.ownerAt && { ownerAt: was.ownerAt }) };
+  const row: Refusal = { since: was?.since ?? now, tries, next: now + PAUSES[Math.min(tries, PAUSES.length) - 1], why: keptWhy(why), told: was?.told ?? [], ...(was?.ownerAt && { ownerAt: was.ownerAt }) };
   store.put(refusalKey(threadId), row);
   return row;
 }
@@ -148,8 +148,10 @@ export const ownerDue = (row: Refusal, now = Date.now()) => worthTelling(row) &&
 /** For a curator, when only BB's own words name the reason. */
 export const UNNAMED = "сбой на моей стороне, подробности у владельца";
 export const LATER = "Пока не получается за это взяться: сбой на моей стороне. Сообщение сохранил и отвечу на него позже сам, повторять не нужно.";
+/** A refusal may carry a whole output of a program: no more of it than this is kept or looked through. */
+export const keptWhy = (why: string) => why.slice(0, 2000);
 /** BB's own words without paths, keys and anything long enough to be one: for the owner and for the bridge's log. */
-export const cleanWhy = (why: string) => why
+export const cleanWhy = (why: string) => keptWhy(why)
   .replace(/\bbearer\s+\S+/gi, "Bearer …").replace(/\bsk-\S+/gi, "…")
   .replace(/([\w-]*(?:token|key|secret|passw(?:or)?d|authorization)[\w-]*)(["']?\s*(?:[:=]\s*)?)(?:"[^"]*"|'[^']*'|\S+)/gi, "$1 …")
   .replace(/[^\s"'«»()]*[\\/][^\s"'«»()]*/g, "…").replace(/[\w+=.-]{24,}/g, "…").replace(/\s+/g, " ").trim().slice(0, 200);

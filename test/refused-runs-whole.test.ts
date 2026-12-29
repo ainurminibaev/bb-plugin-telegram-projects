@@ -81,6 +81,22 @@ test("a schedule paused, or deleted, after its refusal is not run", bench(async 
   await b.pass(15 * MIN, 500); assert.deepEqual(b.ranByHand, []); assert.deepEqual(texts(b, OWNER), []); assert.deepEqual(left(b), []);
 }));
 
+test("a one-off schedule set anew for a later time is not run at once", bench(async b => {
+  plan(b, true); let full = true; b.reject = () => full ? "spawn failed" : undefined; await b.due("thr_group", "auto_1"); await b.pass(5000);
+  Object.assign(b.schedules[0], {enabled: true, nextRunAt: Date.now() + 5 * HOUR}); full = false; await b.pass(15 * MIN, 500);
+  assert.deepEqual(b.ranByHand, []); assert.equal(asked(b, "thr_group", "auto_1").length, 1); assert.deepEqual(texts(b, OWNER), []); assert.deepEqual(left(b), []);
+}));
+
+test("a schedule of a person's private chat: the person reads its name, the owner only its number", bench(async b => {
+  b.thread("thr_mira"); b.put("group:thread:thr_mira", `group:policy:${MIRA}:0`);
+  b.put(`group:policy:${MIRA}:0`, {...policy(b), threadId: "thr_mira", chatId: MIRA, topicId: 0, privateChat: true, requireMention: false, revision: "r-m"});
+  b.put(`schedule:req:${BOT}:thr_mira:auto_1`, MIRA); plan(b, true, "thr_mira"); b.schedules[0].name = "Напомнить про врача"; b.reject = () => SPAWN;
+  assert.equal(await b.due("thr_mira", "auto_1"), "proceed"); await b.pass(5 * MIN, 500);
+  assert.deepEqual(texts(b, MIRA), ["Расписание «Напомнить про врача» не запустилось: сбой на моей стороне, подробности у владельца. Оно разовое и само больше не запустится: если это ещё нужно, попросите меня сделать сейчас."]);
+  assert.deepEqual(texts(b, OWNER), ["Личный чат, Мира: Расписание auto_1 не запустилось: BB отвечает «spawn failed: token … at …». Оно разовое и само больше не запустится."]);
+  assert.doesNotMatch(JSON.stringify(b.seen["чат " + OWNER]), /врача/);
+}));
+
 test("a failed turn that had begun is not a refusal", bench(async b => {
   plan(b); await b.due("thr_group", "auto_1"); await b.pass(500); (b as any).failed(b.threads.get("thr_group"), {}, []); await b.pass(3 * MIN);
   assert.equal(cleared(b), 0); assert.equal(asked(b, "thr_group", "auto_1").length, 1); assert.deepEqual(left(b), []);
@@ -125,5 +141,6 @@ test("BB has the request and never says what became of it: given twice at most, 
 test("the owner reads no keys and no paths, a curator reads only known reasons", () => {
   for (const [why, says] of [[SPAWN, "spawn failed: token … at …"], ["ANTHROPIC_API_KEY=abc missing", "ANTHROPIC_API_KEY … missing"], ['{"password": "a b", "x": 1}', '{"password …, "x": 1}'],
     ["Authorization: Bearer abc.def", "Authorization … …"], ["secret: 'q w' in ~/x and C:\\Users\\me\\k", "secret … in … and …"], ["bad sk-1 /a", "bad … …"], ["exit code 1", "exit code 1"]]) assert.equal(cleanWhy(why), says);
+  const long = "a".repeat(200_000), at = performance.now(); cleanWhy(long); assert.ok(performance.now() - at < 500, "BB does not stand while a long refusal is read");
   assert.equal(whyWords(SPAWN, false), "сбой на моей стороне, подробности у владельца"); assert.equal(whyWords(FULL, false), "на сервере кончилось место");
 });

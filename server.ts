@@ -4782,9 +4782,12 @@ export default async function plugin(rawBb: BbPluginApi) {
         const policy=policyOfThread(threadId);
         return policy ? leaveLost({store,sdk:bb.sdk,signal,logLine:line=>bb.log.warn("Telegram Projects: "+line),moved:movedOn},policy,at) : await bridge?.recoverLost(threadId,at) ?? false;
       },
-      tell:(threadId,text)=>{
-        const policy=policyOfThread(threadId), name=policy?.privateChat ? personName(store,bot,policy.chatId) : undefined;
-        return tellKeepers(store,owner,policy?.chatId ?? owner,own=>(policy ? `В ${placeWords(store,bot,{chatId:policy.chatId,senderName:name})}: ` : "")+text(own),p.transport);
+      tell:async (threadId,text)=>{
+        const policy=policyOfThread(threadId), chat=policy?.chatId ?? owner;
+        if (!policy?.privateChat || chat===owner)
+          return tellKeepers(store,owner,chat,own=>(policy ? `В ${placeWords(store,bot,{chatId:chat})}: ` : "")+text({owner:own}),p.transport);
+        const person=hasAccess(store,bot,owner,chat) && await p.transport(chat)("sendMessage",{chat_id:chat,text:text({owner:false})}).then(()=>true,()=>false);
+        return await tellKeepers(store,owner,chat,()=>`Личный чат, ${personName(store,bot,chat)}: `+text({owner:true,foreign:true}),p.transport) || person;
       }}).catch(error=>{if (!signal.aborted) bb.log.warn("Refused runs: "+String(error?.name ?? "failed"));});
   }
   // ---- other channels (С138): the same common part, each in its own scope and loop ----

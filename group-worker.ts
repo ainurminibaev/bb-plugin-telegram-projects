@@ -455,7 +455,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   const answeredBeyond=(r:Asked,progressId?:number|null)=>{
     try {
       if (!(r.updateId>0) || !(r.messageId>0) || !botMessagesAfter) return false;
-      return own(r,store.get<Job>(`group:in:${botId}:${r.updateId}`)).some(m=>m.message!==progressId);
+      const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
+      if (r.click && job?.untaken && !job.turnId) return false;
+      // Nor is what the bridge heard in a voice message.
+      return own(r,job).some(m=>m.message!==progressId && m.message!==job?.voiceEchoId);
     } catch {return false;}
   };
   const routes=new ReplyRoutes(store);
