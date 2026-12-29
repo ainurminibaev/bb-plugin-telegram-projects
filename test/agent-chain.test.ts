@@ -99,6 +99,16 @@ test("the turn with the kept words breaks off and is repeated: still the colleag
   assert.equal(sent(b).filter(one => one.text === "Сделано.").length, 4, "answered once");
 }));
 
+test("refused, then half an hour of silence: the colleague's new message comes with the refusal", () => open(async b => {
+  ask(b, "третья"); await b.pass(8000);
+  b.pressAs(OWNER, "Не нужно", GROUP); await b.pass(5000);
+  const before = turns(b).length;
+  await b.pass(31 * MIN, 5000);
+  ask(b, "ещё одна"); await b.pass(12_000);
+  assert.equal(turns(b).length, before + 1);
+  assert.match(turns(b).at(-1)!, /До этого продолжать отказались: Хозяин\.[\s\S]*ещё одна/);
+}));
+
 test("a word that is not for the agent gives one turn with what waited", () => open(async b => {
   ask(b, "третья"); await b.pass(8000);
   const before = turns(b).length;

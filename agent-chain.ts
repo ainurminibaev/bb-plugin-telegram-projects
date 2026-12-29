@@ -119,7 +119,7 @@ export function colleagueWrote(store: Store, p: Place, update: any): {take: bool
     end(store, p.bot, row, row.going ? "✓ Продолжаем" : "✓ Продолжаем после перерыва");
     const cause = row.going?.cause ?? "Никто не решил, продолжать ли; после перерыва агенты написали снова.", kept = row.kept.filter(one => one.from !== m.from.id);
     if (kept.length) store.put(heldKey(p), {...row, kept, lines: [], going: {cause}} satisfies Stopped); else store.del(heldKey(p));
-    return {take: true, note: row.kept.length > kept.length || row.over ? keptNote(row, m.from.id, cause) : ""};
+    return {take: true, note: row.kept.length > kept.length || row.over || row.refused ? keptNote(row, m.from.id, cause) : ""};
   }
   store.put(key, count); store.put(key + ":state", state);
   const to = m.from.id as number, name = nameOf(m.from) || "агент";
