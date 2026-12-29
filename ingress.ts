@@ -13,7 +13,7 @@ import type { ChatInput } from "./chat";
 import {forwardLabel} from "./forward-label";
 import {forgetSaid} from "./waiting-request";
 import {repliedTo,type Replied} from "./replied";
-import {colleagueEdited,colleagueWrote,personWrote,withPersonsTurn} from "./agent-chain";
+import {colleagueEdited,colleagueWrote,personWrote,waitsApart} from "./agent-chain";
 
 /** Groups: how long a forward from someone the agent answers without a mention waits for what follows (as in the
  * owner's chat, 10 s), so several forwards and a comment become one turn (0.9.75). */
@@ -712,7 +712,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
     }
     store.del(senderFiles);
     if (heldNote!==undefined) addToText(route,heldNote);
-    else if (byPerson) addToText(route,withPersonsTurn(store,place,message));
+    else if (byPerson) addToText(route,waitsApart(store,place));
     if (heldNote===undefined && message.from?.is_bot && policy.agentBots?.includes(message.from.id)) {
       const {take,note}=colleagueWrote(store,place,update);
       if (!take) {

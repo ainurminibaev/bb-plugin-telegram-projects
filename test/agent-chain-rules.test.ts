@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {colleagueEdited, colleagueWrote, personWrote, withPersonsTurn} from "../agent-chain";
+import {colleagueEdited, colleagueWrote, personWrote, waitsApart} from "../agent-chain";
 import {agentBotsKey, agentChainLimitKey} from "../rights";
 
 /** С74: when a colleague agent's message is taken and when it waits. Two agents alone never talk in circles. */
@@ -64,16 +64,23 @@ test("a person without the right changes nothing while it stands; before the sto
   assert.match(lines(s)[0].text, /user\?id=7"/, "who may not decide is not asked: the owner is");
 });
 
-test("the word of a person who may decide: into their own turn, or a turn of its own", () => {
+test("the word of a person who may decide lets it go on; their own turn has none of the colleague's words", () => {
   const s = store();
   for (const at of [0, 1, 2, 3, 4]) wrote(s, at, "просьба " + at);
-  const words = {message_id: ++id, from: from(OWNER), text: "хватит"};
-  personWrote(s, place, words);
+  assert.equal(waitsApart(s, place), "");
+  person(s, OWNER, "хватит");
   assert.match(held(s).going.cause, /"хватит"[\s\S]*просит остановиться/);
-  const note = withPersonsTurn(s, place, words);
-  assert.match(note, /просьба 3[\s\S]*просьба 4/);
-  assert.equal(held(s), undefined);
-  assert.equal(withPersonsTurn(s, place, words), "");
+  assert.match(waitsApart(s, place), /отдельным ходом/);
+  assert.doesNotMatch(waitsApart(s, place), /просьба/);
+});
+
+test("two colleagues waited: the one that writes again gets its own words only, the other's wait for a turn of its own", () => {
+  const s = store(1);
+  wrote(s, 0); wrote(s, 1, "просьба первого"); wrote(s, 2, "просьба второго", SECOND);
+  const next = wrote(s, 2 + 30 * 60, "ну что?");
+  assert.match(next.note, /просьба первого/); assert.doesNotMatch(next.note, /просьба второго/);
+  assert.deepEqual(held(s).kept.map((k: any) => k.from), [SECOND]);
+  assert.ok(held(s).going);
 });
 
 test("twenty wait; the next ones are named, not dropped in silence", () => {
@@ -83,8 +90,7 @@ test("twenty wait; the next ones are named, not dropped in silence", () => {
   assert.equal(held(s).over, ids[20]);
   assert.match(lines(s)[1].text, /Отложил уже 20 сообщений/);
   assert.equal(lines(s).length, 2, "said once");
-  person(s, OWNER);
-  assert.match(withPersonsTurn(s, place, {from: from(OWNER)}), new RegExp(`начиная с № ${ids[20]} `));
+  assert.match(wrote(s, 3600).note, new RegExp(`начиная с № ${ids[20]} `));
 });
 
 test("another colleague hears that its message waits too; an edited message waits as it reads now", () => {

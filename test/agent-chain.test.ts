@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {Bridge, BOT, GROUP, GUEST, OWNER} from "./whole-bridge";
+import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER} from "./whole-bridge";
 
 /** С74 on the whole bridge: what a colleague agent writes beyond the limit waits, and a person decides. */
 const COLLEAGUE = 777, MIN = 60_000;
@@ -60,18 +60,59 @@ test("«Не нужно»: nothing is given, and what comes after waits without 
   assert.equal(stops(b).length, 1);
 }));
 
-test("a word of the owner in the topic: their own turn takes what waited; not addressed to the agent, it gives one turn", () => open(async b => {
+/** The turns whose request is the colleague's kept words; the topic's quotes around any message are something else. */
+const carries = (t: string) => t.includes("был предел сообщений без человека");
+for (const [who, name] of [[OWNER, "the owner"], [MIRA, "a person with access"]] as const) {
+  test(`${name} says «go on» to the agent: the colleague's words come in the colleague's own turn`, () => open(async b => {
+    ask(b, "третья"); await b.pass(8000);
+    const before = turns(b).length;
+    b.say(who, "@bot продолжайте", {}, GROUP); await b.pass(25_000);
+    const fresh = turns(b).slice(before), kept = fresh.filter(carries), own = fresh.filter(t => !carries(t));
+    assert.deepEqual([kept.length, own.length], [1, 1]);
+    assert.match(kept[0], /Текущее обращение от пользователя 777/); assert.match(kept[0], /коллега-агент/);
+    assert.match(own[0], new RegExp(`Текущее обращение от пользователя ${who}`)); assert.match(own[0], /отдельным ходом/);
+  }));
+
+  test(`${name} says it while the colleague's turn runs: their own turn comes after it`, () => open(async b => {
+    b.agent = () => [{after: 30_000, say: "Сделано."}];
+    ask(b, "третья"); await b.pass(8000);
+    b.say(who, "@bot продолжайте", {}, GROUP); await b.pass(15_000);
+    assert.equal(turns(b).filter(carries).length, 1);
+    const started = b.threads.get("thr_group")!.events.filter(e => e.type === "turn/started").length;
+    await b.pass(60_000);
+    assert.equal(b.threads.get("thr_group")!.events.filter(e => e.type === "turn/started").length, started + 1, "one after the other");
+    assert.ok(!carries(turns(b).at(-1)!)); assert.match(turns(b).at(-1)!, new RegExp(`Текущее обращение от пользователя ${who}`));
+  }));
+}
+
+test("the turn with the kept words breaks off and is repeated: still the colleague's", () => open(async b => {
   ask(b, "третья"); await b.pass(8000);
-  let before = turns(b).length;
-  b.say(OWNER, "@bot продолжайте", {}, GROUP); await b.pass(12_000);
-  assert.equal(turns(b).length, before + 1);
-  assert.match(turns(b).at(-1)!, /третья[\s\S]*продолжайте/);
-  for (const text of ["пятая", "шестая", "седьмая"]) { ask(b, text); await b.pass(8000); }
-  assert.equal(stops(b).length, 2);
-  before = turns(b).length;
+  b.limited = Date.now() + 40_000;
+  b.pressAs(OWNER, "Продолжить", GROUP); await b.pass(8000);
+  b.cut("thr_group"); await b.pass(3000);
+  assert.equal(b.waiting("thr_group"), 1);
+  b.limited = Date.now(); await b.release("thr_group"); await b.pass(60_000);
+  const t = b.threads.get("thr_group")!.events.filter(e => e.type === "client/turn/requested");
+  const kept = t.filter(e => carries(JSON.stringify(e.data)));
+  assert.equal(kept.length, 1); assert.match(JSON.stringify(kept[0].data), /Текущее обращение от пользователя 777/);
+  assert.equal(t.filter(e => (e.data as any).retryOfRequestId === (kept[0].data as any).requestId).length, 1, "BB repeats the colleague's own request");
+  assert.equal(sent(b).filter(one => one.text === "Сделано.").length, 4, "answered once");
+}));
+
+test("a word that is not for the agent gives one turn with what waited", () => open(async b => {
+  ask(b, "третья"); await b.pass(8000);
+  const before = turns(b).length;
   b.say(OWNER, "ну и дела", {}, GROUP); await b.pass(12_000);
   assert.equal(turns(b).length, before + 1);
-  assert.match(turns(b).at(-1)!, /ну и дела[\s\S]*седьмая/);
+  assert.match(turns(b).at(-1)!, /ну и дела[\s\S]*третья/);
+}));
+
+test("the colleague is taken off the list while its words wait: nobody carries them out", () => open(async b => {
+  ask(b, "третья"); await b.pass(8000);
+  await (b as any).host.harness.behavior.setSettings({agentBots: ""}); await b.pass(3000);
+  b.say(OWNER, "@bot продолжайте", {}, GROUP); await b.pass(25_000);
+  assert.ok(!turns(b).some(carries));
+  assert.match(turns(b).at(-1)!, /продолжайте/);
 }));
 
 test("a week without an answer: said to the colleague, and nothing is given later", () => open(async b => {

@@ -1143,7 +1143,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     telegram(botToken,signal,5_000,()=>chat,apiRoot)<{status:string;is_member?:boolean}>("getChatMember",{chat_id:chat,user_id:person});
   type ArchivedFile={file_id:string;file_name:string|null;file_kind:string|null;file_size:number|null};
   /** Fetches a file of a kept message into the folder of the conversation. The caller has checked that it may see it. */
-  async function archivedFile(threadId:string,at:{chat:number;message:number},f:ArchivedFile,cfg:Awaited<ReturnType<typeof settings.get>>,signal:AbortSignal) {
+  async function archivedFile(threadId:string,at:{chat:number;message:number},f:ArchivedFile,cfg:Awaited<ReturnType<typeof settings.get>>,signal:AbortSignal,maxBytes?:number) {
     const inboxRoot=await inboxOf(threadId,cfg);
     if (!inboxRoot) throw Error("inbox_not_configured");
     const info=await telegram(botToken,signal,60_000,undefined,apiRoot)<{file_path?:string}>("getFile",{file_id:f.file_id});
@@ -1154,14 +1154,14 @@ export default async function plugin(rawBb: BbPluginApi) {
     const path=join(dir,name);
     if (store.channel) {
       const saved=await fromChannelSpool(info.file_path,sourcePath=>saveLocalTelegramFile({sourcePath,localRoot:channelSpool,inboxRoot:dir,inboxBase:inboxRoot,
-        threadId,updateId:at.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,signal}));
+        threadId,updateId:at.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,maxBytes,signal}));
       return {path:saved.path,name,kind:f.file_kind,size:f.file_size};
     }
     if (checkedApiRoot(await apiRoot())!=="https://api.telegram.org") {
       // A local Telegram server keeps the file on disk and returns its absolute path: copy it with the usual checks.
       if (!cfg.telegramLocalRoot) throw Error("attachment_local_api_required");
       const saved=await saveLocalTelegramFile({sourcePath:info.file_path,localRoot:cfg.telegramLocalRoot,inboxRoot:dir,inboxBase:inboxRoot,
-        threadId,updateId:at.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,signal});
+        threadId,updateId:at.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,maxBytes,signal});
       return {path:saved.path,name,kind:f.file_kind,size:f.file_size};
     }
     const res=await fetch(`${checkedApiRoot(await apiRoot())}/file/bot${await botToken()}/${info.file_path}`,{signal});
@@ -1183,7 +1183,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         else if (row.file_removed) files.push({...at,missing:FILE_REMOVED});
         else if (!row.file_id) continue;
         else if ((row.file_size ?? 0)>REPLIED_FILE_MAX) files.push({...at,missing:`не скачан, большой (${Math.round(row.file_size!/1048576)} МБ); скачать: bb telegram-projects search-history --file ${chat}:${row.message}`});
-        else files.push({...at,...await archivedFile(threadId,{chat,message:row.message},row as ArchivedFile,cfg,limit).then(f=>({path:f.path}),
+        else files.push({...at,...await archivedFile(threadId,{chat,message:row.message},row as ArchivedFile,cfg,limit,REPLIED_FILE_MAX).then(f=>({path:f.path}),
           ()=>({missing:"не скачался; попробовать ещё раз: bb telegram-projects search-history --file "+chat+":"+row.message}))});
       }
     } catch { /* what it was is said anyway */ }
