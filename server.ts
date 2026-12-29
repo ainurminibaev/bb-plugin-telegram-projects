@@ -1921,15 +1921,16 @@ export default async function plugin(rawBb: BbPluginApi) {
         bb.log.info(`Telegram Projects: schedules followed the conversation ${from} → ${to}: moved ${scheduleNames(moved) || "—"}`+
           (left.length ? `; not moved ${scheduleNames(left)}` : ""));
         const service=(text:string)=>[{type:"text" as const,mentions:[],text:`[Мост ${messengerName()}] `+text+" Отвечать на это не нужно."}];
+        const former=conversationOfThread(store,to)?.kind==="owner" ? ` (${from})` : "";   // thread numbers are for the owner only
         if (moved.length) {
           void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
-            `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; чтобы изменить такое расписание, указывай в bb automation проект из скобок, а новое создавай без него, в своём проекте.`)}).catch(()=>undefined);
+            `Расписания прежнего треда этого разговора${former} теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; чтобы изменить такое расписание, указывай в bb automation проект из скобок, а новое создавай без него, в своём проекте.`)}).catch(()=>undefined);
           // A thread whose session is lost takes no message.
           if (successor(store,from)===from) void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
             `Разговор ведёт тред ${to}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
         }
         if (left.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
-          `Расписания ${scheduleNames(left)} прежнего треда ${from} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.`)}).catch(()=>undefined);
+          `Расписания ${scheduleNames(left)} прежнего треда${former} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.`)}).catch(()=>undefined);
       },
     }).catch(()=>undefined).finally(()=>{following=undefined;});
   }
