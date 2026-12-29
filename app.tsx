@@ -1109,7 +1109,17 @@ function Owner(props: {
     owner: number | null;
     code: string | null;
     link: string | null;
+    ownerExpected: { mode: "id"; id: number; name?: string } | { mode: "first" } | null;
+    ownerRefused: { count: number; lastAt: number } | null;
+    ownerPairing: "bound" | "ready" | "owner_not_set" | "profile_differs";
   } | null>(null);
+  const [expected, setExpected] = useState("");
+  const expect = (next: { id: number } | { first: true }) =>
+    void props.action(async () => {
+      await rpc.call("expectOwner", next);
+      setExpected("");
+      await load();
+    });
   const load = () =>
     rpc
       .call("pairing", null)
@@ -1159,7 +1169,57 @@ function Owner(props: {
           </button>
         </>
       ) : (
-        <ol className="list-decimal pl-5 space-y-1 text-sm">
+        <>
+        <p className="text-sm">
+          {pair.ownerPairing === "profile_differs"
+            ? t(
+                "Владелец в профиле сотрудника и здесь – разные люди, или профиль не читается. Код не выдаётся, пока они не совпадут.",
+                "The employee's profile names another owner or cannot be read. No code until they agree.",
+              )
+            : pair.ownerExpected?.mode === "id"
+              ? t("Бот ждёт владельца", "The bot waits for its owner") +
+                ": " + [pair.ownerExpected.name, pair.ownerExpected.id].filter(Boolean).join(", ")
+              : pair.ownerExpected
+                ? t(
+                    "Владельцем станет первый, кто пришлёт код.",
+                    "Whoever sends the code first becomes the owner.",
+                  )
+                : t(
+                    "Укажите, чей это бот: код примется только от этого человека.",
+                    "Say whose bot this is: only this person's code is accepted.",
+                  )}
+        </p>
+        {pair.ownerRefused && (
+          <p className="text-sm">
+            {t("Верный код присылал другой человек, раз", "Another person sent the right code, times")}
+            : {pair.ownerRefused.count}
+          </p>
+        )}
+        <label className="block font-medium">
+          {t("Telegram ID владельца", "The owner's Telegram ID")}
+          <input
+            className="tg-input block w-full mt-2"
+            inputMode="numeric"
+            value={expected}
+            placeholder={t("Число, не имя", "A number, not a username")}
+            onChange={(e) => setExpected(e.target.value.replace(/\D/g, "").slice(0, 15))}
+          />
+        </label>
+        <div className="flex flex-wrap gap-2 my-2">
+          <button
+            className="tg-btn"
+            disabled={props.busy || !Number(expected)}
+            onClick={() => expect({ id: Number(expected) })}
+          >
+            {t("Сохранить ID", "Save the ID")}
+          </button>
+          {pair.ownerPairing === "owner_not_set" && (
+            <button className="tg-btn" disabled={props.busy} onClick={() => expect({ first: true })}>
+              {t("ID не знаю: привязать первого с кодом", "No ID: link whoever sends the code first")}
+            </button>
+          )}
+        </div>
+        {pair.code && <ol className="list-decimal pl-5 space-y-1 text-sm">
           <li>
             {t(
               "Сохраните токен бота выше и включите «Синхронизацию проектов» на вкладке «Общие».",
@@ -1200,7 +1260,8 @@ function Owner(props: {
               "The bot replies that it is linked to BB, and this page updates by itself.",
             )}
           </li>
-        </ol>
+        </ol>}
+        </>
       )}
     </Section>
   );

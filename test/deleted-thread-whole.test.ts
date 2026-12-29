@@ -92,3 +92,13 @@ test("a colleague's private chat goes on in the same folder, next to the owner's
   for (const person of [MIRA, GUEST]) { b.remove("thr_dm" + person); b.say(person, "личное дело"); await b.pass(30_000); assert.deepEqual(texts(b, person), ["Готово."]); }
   assert.deepEqual(b.spawned.map(t => t.environment), [{type: "reuse", environmentId: "env"}, {type: "project-default"}]);
 }));
+
+test("a private chat's schedule nobody has recorded yet is recorded for the new thread, not for the deleted one", bench(async b => {
+  const thread = "thr_dm"; b.thread(thread); b.put("group:thread:" + thread, `group:policy:${GUEST}:0`);
+  b.put(`group:policy:${GUEST}:0`, {...policy(b), inOwnerProject: undefined, threadId: thread, chatId: GUEST, privateChat: true, requireMention: false, revision: "r-dm", ownFolder: true});
+  b.put(`rights:${BOT}:access`, [{id: GUEST, name: "Гость"}]);
+  schedule(b, "auto_dm", {thread, createdByThreadId: thread}); b.remove(thread); await b.pass(3 * MIN);
+  assert.equal(b.spawned.length, 1); assert.equal(b.schedules[0].thread, b.spawned[0].id);
+  const keys = (b.host.bb.storage.database().prepare("SELECT key FROM state WHERE key LIKE 'schedule:req:%auto_dm'").all() as {key: string}[]).map(r => r.key);
+  assert.equal(keys.length, 1, keys.join()); assert.ok(keys[0].includes(b.spawned[0].id), keys[0]);
+}));

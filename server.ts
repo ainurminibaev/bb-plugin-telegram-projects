@@ -97,6 +97,7 @@ import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
 import {askForAccess, askInPrivate, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
 import {correctSaid} from "./waiting-request";
+import {claimOwner, expectedOwner, expectOwner, NOT_YOURS, othersTried, ownerPairing, readExpected, refusedOwners, releaseOwner} from "./owner-binding";
 import {tidyStrangers} from "./strangers";
 import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";
@@ -163,6 +164,12 @@ import {
   type Tracker,
   PartlySent,
 } from "./model";
+/** С180: whom the bot waits for, who tried in their place, and whether a code can be given. */
+const ownerFields = {
+  ownerExpected: z.union([z.object({mode: z.literal("id"), id: z.number(), name: z.string().optional()}), z.object({mode: z.literal("first")})]).nullable(),
+  ownerRefused: z.object({count: z.number(), lastAt: z.number()}).nullable(),
+  ownerPairing: z.enum(["bound", "ready", "owner_not_set", "profile_differs"]),
+};
 const statusSchema = z.object({
   chatEnabled: z.boolean(),
   chatBindings: z.array(
@@ -190,6 +197,7 @@ const statusSchema = z.object({
   /** Other channels: what is connected, what is wrong with each, how many messages could not be handled. */
   channels: z.array(z.object({name: z.string(), title: z.string(), error: z.string().nullable(), aside: z.number(), asideWhy: z.string().optional()})).optional(),
   owner: z.number().nullable(),
+  ...ownerFields,
   menu: z.array(z.object({ command: z.string(), description: z.string() })),
   topics: z.array(
     z.object({
@@ -500,8 +508,13 @@ export const rpcContract = defineRpcContract({
       owner: z.number().nullable(),
       code: z.string().nullable(),
       link: z.string().nullable(),
+      /** Why there is no code. */
+      reason: ownerFields.ownerPairing.nullable(),
+      ...ownerFields,
     }),
   },
+  /** BB's settings only: whose bot this is. */
+  expectOwner: {input: z.union([z.object({id: z.number().int().positive()}), z.object({first: z.literal(true)})]), output: z.string()},
   unpair: { input: z.null(), output: z.boolean() },
   status: { input: z.null(), output: statusSchema },
   sync: { input: z.null(), output: statusSchema },
@@ -984,6 +997,13 @@ export default async function plugin(rawBb: BbPluginApi) {
   }
   // The former catalog of operations and adapters runs only when explicitly re-enabled.
   const legacyOperations = process.env.BB_TELEGRAM_LEGACY_OPERATIONS === "1";
+  const profileOwner = () => {
+    const path = legacyOperations ? process.env.BB_TELEGRAM_EMPLOYEE_PROFILE : undefined;
+    if (path === undefined) return undefined;
+    try { return readEmployeeProfile(path).owner; } catch { return null; }
+  };
+  const ownerState = () => ({ownerExpected: expectedOwner(store, profileOwner()) ?? null, ownerRefused: refusedOwners(store) ?? null,
+    ownerPairing: ownerPairing(store, profileOwner())});
   const profilePeople = () => {
     const path = process.env.BB_TELEGRAM_EMPLOYEE_PROFILE;
     if (!path) return [];
@@ -1986,7 +2006,9 @@ export default async function plugin(rawBb: BbPluginApi) {
       const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(50_000)]);
       const look=()=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_overview",input:null,outputSchema:overview,signal});
       let read:Awaited<ReturnType<typeof look>>|undefined=await look();
-      await replaceForSchedules(threadsGone(read),owner,bot,signal);
+      const gone=threadsGone(read);
+      // The list was read before the schedules moved to the new thread.
+      if (gone.length) {await replaceForSchedules(gone,owner,bot,signal); read=undefined;}
       await noteAuthors({store,bot,owner,threads:bb.sdk.threads,signal,later:authorsLater,current:()=>botId()===bot && ownerId()===owner && !stateTransferBusy,
         schedules:async()=>{const list=read ?? await look(); read=undefined; return scheduleList.parse(list);}});
     } catch { /* BB did not answer: the next look */ } finally {noting=false;}
@@ -2205,6 +2227,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       ingressError,
       channels:(channels?.list() ?? []).map(({name,title,seek,error,aside})=>({name,title,...(seek && {seek}),error,aside:aside.length,...(aside.length && {asideWhy:aside.at(-1)!.reason})})),
       owner: ownerId() ?? null,
+      ...ownerState(),
       menu:
         store.get<{ command: string; description: string }[]>("menu:served") ??
         [],
@@ -3486,19 +3509,21 @@ export default async function plugin(rawBb: BbPluginApi) {
       envToken.at = 0;
       return (await tokenSource()) === "env";
     },
-    // The owner is whoever sends "/start <code>" to the bot from a private chat.
+    // The owner is the expected person who sends "/start <code>" to the bot from a private chat.
     pairing: async () => {
       const owner = ownerId() ?? null;
-      if (owner) return { owner, code: null, link: null };
+      const known = ownerState();
+      if (known.ownerPairing !== "ready") return { owner, code: null, link: null, reason: known.ownerPairing, ...known };
       const code = pairCode();
       return {
-        owner,
+        owner, reason: null, ...known,
         code,
         link: username ? `https://t.me/${username}?start=${code}` : null,
       };
     },
+    expectOwner: async (next) => expectOwner(store, "id" in next ? {mode: "id", id: next.id} : {mode: "first"}, {thread: false, profile: profileOwner()}).state,
     unpair: async () => {
-      store.del("owner:id");
+      releaseOwner(store);
       store.del("commandsLanguage");
       return true;
     },
@@ -3618,6 +3643,11 @@ export default async function plugin(rawBb: BbPluginApi) {
       },
       {
         name:"waiting",summary:"Read or update owner forum waiting marks",usage:"bb telegram-projects waiting --json | clear|exclude|include --topic <id|name>",
+      },
+      {
+        name: "expect-owner",
+        summary: "Say whose bot this is before the owner gets the code: only this person can become the owner",
+        usage: 'bb telegram-projects expect-owner --id <Telegram ID> [--name "<name>"] | --first-to-send',
       },
       {
         name: "bind-owner-chat",
@@ -4685,6 +4715,13 @@ export default async function plugin(rawBb: BbPluginApi) {
           }),
         };
       }
+      if (cmd === "expect-owner") {
+        const next = readExpected(argv.slice(1).filter(x => x !== "--json"));
+        if (!next) return {exitCode: 2, stderr: 'usage: expect-owner --id <Telegram ID> [--name "<name>"] | --first-to-send'};
+        const said = expectOwner(store, next, {thread: Boolean(ctx.threadId), profile: profileOwner()});
+        return {exitCode: said.exitCode, stdout: JSON.stringify({state: said.state}),
+          ...(said.state === "not_from_here" && {stderr: "expect_owner_only_in_bb_settings_or_in_a_terminal_of_the_server"})};
+      }
       if (cmd === "bind-owner-chat") {
         // Only the owner's own conversation or a local call without a thread (the installer).
         if (ctx.threadId && !store.list<{threadId?:string|null}>("chat:binding:").some(row => row.value.threadId === ctx.threadId))
@@ -5524,11 +5561,15 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (cfg.chatEnabled && !legacyOperations && privateOwner && privateBot && refusedCall(store,privateBot,privateOwner,u,Date.now()))
               await askForAccess(await setupContext(signal),u).catch(()=>false);
             if (cfg.chatEnabled && acceptGroupUpdate(store, u, ownerId(), botId(),true)) continue;
-            const route = routeUpdate(u, ownerId(), store.get("pair:code"));
+            const route = routeUpdate(u, ownerId(), ownerPairing(store, profileOwner()) === "ready" ? store.get("pair:code") : undefined);
             if (route.kind === "pair") {
-              if (profilePath!==undefined && route.userId!==readEmployeeProfile(profilePath).owner) {store.put("ingress:offset",u.update_id+1);continue;}
-              store.put("owner:id", route.userId);
-              store.del("pair:code");
+              const claimed = claimOwner(store, route.userId, profileOwner());
+              if (!claimed.bound) {
+                store.put("ingress:offset", u.update_id + 1);
+                bb.log.warn("Telegram Projects: another person sent the right owner code; the bot waits for its own owner");
+                if (claimed.tell) await telegram(botToken, signal, 15_000, () => route.userId, apiRoot)("sendMessage", {chat_id: route.userId, text: NOT_YOURS}).catch(() => {});
+                continue;
+              }
               // An employee's install names its project: the owner's chat goes there once the chat bridge runs (С102).
               if (String(cfg.employeeProject ?? "").trim()) store.put("owner-chat:bind-employee-project",true);
               // С102: an employee's owner hears the organization and the employee's name, not the setup's details.
@@ -5550,6 +5591,8 @@ export default async function plugin(rawBb: BbPluginApi) {
                   privacy:store.get<boolean>(privacyKey(botId()!)),employee:employeeInstall,
                   organization:String(cfg.organizationName ?? "").trim(),name:String(cfg.employeeName ?? "").trim()})});
               }
+              const tried = refusedOwners(store);
+              if (tried) await tg("sendMessage", {text: othersTried(tried)});
               wake?.();
             } else if (route.kind === "chat" && cfg.chatEnabled && bridge) {
               bridge.accept(route.input);

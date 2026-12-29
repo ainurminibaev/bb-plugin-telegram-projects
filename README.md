@@ -37,7 +37,7 @@ Work with your BB agents from Telegram. Every BB project gets its own topic in a
 2. Install the plugin and open **Telegram** in the BB sidebar.
 3. **Connection** tab: paste the bot token and press *Check and save token*. Alternatively store the token in Env Catalog under `TELEGRAM_BOT_TOKEN` (the name is a setting).
 4. **General** tab: turn on *Project sync* and save.
-5. **Connection** tab → *Owner*: open the shown link or send `/start <code>` to the bot. The bot answers only this Telegram account from then on.
+5. **Connection** tab → *Owner*: enter your numeric Telegram ID, then open the shown link or send `/start <code>` to the bot. The code works only for this account; without an ID there is no code, unless you choose to link whoever sends it first. An installer does the same with `bb telegram-projects expect-owner --id <ID> [--name "<name>"]`. The bot answers only this Telegram account from then on.
 6. **Overview** tab: press *Create topics*. One topic per BB project appears in the bot chat, plus a navigation topic.
 
 ## Bot commands
@@ -108,7 +108,7 @@ npm run build   # bb plugin build
 2. Установите плагин и откройте **Telegram** в боковом меню BB.
 3. Вкладка **Подключение**: вставьте токен и нажмите «Проверить и сохранить токен» или положите его в Env Catalog под именем `TELEGRAM_BOT_TOKEN`.
 4. Вкладка **Общие**: включите «Синхронизацию проектов».
-5. Вкладка **Подключение** → «Владелец»: откройте ссылку или отправьте боту `/start <код>`. Дальше бот отвечает только этому аккаунту.
+5. Вкладка **Подключение** → «Владелец»: укажите свой числовой Telegram ID, затем откройте ссылку или отправьте боту `/start <код>`. Код действует только для этого аккаунта; без ID кода нет, если не выбрать «привязать первого с кодом». Установщик делает то же командой `bb telegram-projects expect-owner --id <ID> [--name "<имя>"]`. Дальше бот отвечает только этому аккаунту.
 6. Вкладка **Обзор**: нажмите «Создать темы».
 
 Требования, стоимость и ограничения — в английском разделе выше: свой бот, исходящий доступ сервера BB к Telegram, необязательные плагины Tasks, Projects & Sections, CLI Agents и Env Catalog. В личном чате с ботом Telegram умеет только удалять темы, поэтому скрытие проекта удаляет его тему вместе с историей.
