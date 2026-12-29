@@ -85,7 +85,7 @@ import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import {checkMove,forgetMoveLimit} from "./schedule-moves";
-import {backAt,callRefusal,colleagueRequests,forgetStop,nameCall,noteCall,endedPlace,noteStop,placeMessage,scheduleStops,scheduleTerms,threadOfPlace,troubleOf} from "./assignment-ends";
+import {askedBy,backAt,callRefusal,colleagueRequests,forgetStop,nameCall,noteCall,endedPlace,noteStop,placeMessage,scheduleStops,scheduleTerms,threadOfPlace,troubleOf} from "./assignment-ends";
 import {mayAsBefore,noteAuthors,overview,scheduleList,threadsGone} from "./schedule-authors";
 import {bindSchedule,bindUsage,parseBindArgs,ownerTopicOf} from "./schedule-bind";
 import {sendHelp} from "./send-help";
@@ -2915,7 +2915,8 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
     turnPeople: {
       input:z.object({threadId:z.string().min(1)}).strict(),
-      output:z.object({conversation:z.boolean(),people:z.array(z.number()),owner:z.boolean()}).nullable(),
+      /** С181, asked: everybody the turn works for, by its messages, its schedule or the platform's mark; null — somebody is not known. */
+      output:z.object({conversation:z.boolean(),people:z.array(z.number()),owner:z.boolean(),asked:z.array(z.number()).nullable()}).nullable(),
     },
   }), {
     readerStart: async ({thread,conversation},ctx) => {
@@ -2945,13 +2946,14 @@ export default async function plugin(rawBb: BbPluginApi) {
       const owner=ownerId(),bot=botId();
       if (store.channel || stateTransferBusy || !owner || !bot) return null;
       const caller=conversationOfThread(store,threadId);
-      if (!caller) return {conversation:false,people:[],owner:false};
       const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
+      const asked=started ? await askedBy({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)])},threadId,started.id) : null;
+      if (!caller) return {conversation:false,people:[],owner:false,asked};
       if (!started) return null;
       const requests=await requestsOfTurn(bb.sdk.threads.events,threadId,started,lifetime.signal);
       const people=turnPeople(store,threadId,started.id,requests,caller.kind==="owner" ? owner : undefined);
       if (!people || ownerId()!==owner || botId()!==bot || stateTransferBusy) return null;
-      return {conversation:true,people,owner:people.includes(owner)};
+      return {conversation:true,people,owner:people.includes(owner),asked};
     },
     turnAuthor: async ({threadId},ctx) => {
       if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")

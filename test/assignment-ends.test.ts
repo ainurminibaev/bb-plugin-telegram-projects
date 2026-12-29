@@ -87,6 +87,20 @@ test("a turn begun by the mark works for the person it names: a colleague may be
   await says(b, GUEST, group, `@bot [пора проверить c-1 · по просьбе ${MIRA}] спроси`); assert.notEqual((await ask()).exitCode, 0);
 }));
 
+test("whom a turn works for: the author, the setter of a schedule, everybody in a mark; null when somebody is not known", bench(async b => {
+  const asked = async (at = group) => (await rpc(b, "turnPeople", {threadId: at}));
+  await says(b, MIRA); assert.deepEqual(await asked(), {conversation: true, people: [MIRA], owner: false, asked: [MIRA]});
+  b.thread("thr_sub", {parentThreadId: group}); await b.begin("thr_sub", [{type: "text", text: "посмотри"}], {senderThreadId: group, initiator: "agent"}); await b.pass(500);
+  assert.deepEqual(await asked("thr_sub"), {conversation: false, people: [], owner: false, asked: [MIRA]});
+  for (const [mark, want] of [[`[пора проверить c-1 · по просьбе ${MIRA}, ${OWNER}] x`, [MIRA, OWNER]], [`[окончание поручения auto_a · по просьбе ${MIRA}] x`, [MIRA]], ["[пора проверить c-1] x", null], ["просто слова платформы", null]] as const) {
+    await platform(b, group, mark); assert.deepEqual(await asked(), {conversation: true, people: [], owner: false, asked: want}, mark);
+  }
+  b.put(scheduleRequesterKey(BOT, group, "auto_a"), MIRA); made(b, "auto_a"); made(b, "auto_b"); await end(b, group);
+  await b.due(group, "auto_a"); await b.pass(500); const run = await asked(); assert.deepEqual([run.people, run.asked], [[], [MIRA]]);
+  await end(b, group); await b.due(group, "auto_b"); await b.pass(500); assert.equal((await asked()).asked, null, "nobody is written down for it");
+  await says(b, MIRA, group, "@bot сделай так", {forward_origin: {type: "user", sender_user: {id: GUEST, first_name: "Гость", is_bot: false}, date: 1}}); assert.equal((await asked())?.asked ?? null, null, "somebody else's words");
+}));
+
 test("a request to a colleague is written down with the time to look at it; its answer is one to us", bench(async b => {
   const list = () => rpc(b, "colleagueRequests", {since: 0});
   await says(b, MIRA); const back = inDays(1);

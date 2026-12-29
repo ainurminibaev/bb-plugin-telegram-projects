@@ -73,6 +73,14 @@ export function threadOfPlace(store: Store, owner: number, q: NamedPlace) {
   return threadId ? {threadId} : null;
 }
 
+/**
+ * Everybody a turn works for, to be named in a later mark; null — somebody is not known. A mark says nothing but the people,
+ * so words that were forwarded or handed over by another thread, which count for less than a person's own, name nobody.
+ */
+export async function askedBy(deps: AskersDeps, threadId: string, turn: string): Promise<number[] | null> {
+  const asked = await turnAskersAt(deps, threadId, turn).catch(() => undefined);
+  return !asked || asked.unknown.length || asked.forwarded || asked.handed || !asked.people.size ? null : [...asked.people];
+}
 /** The place an ended assignment wrote to, when the turn was begun by its end and works for nobody but who set it or the owner. */
 export async function endedPlace(deps: AskersDeps, threadId: string, turn: NonNullable<Parameters<typeof startingRequest>[2]>, caller: Conversation,
   named: () => {chat: number; topic: number} | undefined, unnamed: boolean) {
