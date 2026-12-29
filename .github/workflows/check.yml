@@ -11,13 +11,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            companion/aivech/package-lock.json
+          cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run check
       - run: npm test
-      - run: npm ci
-        working-directory: companion/aivech
-      - run: npm test
-        working-directory: companion/aivech

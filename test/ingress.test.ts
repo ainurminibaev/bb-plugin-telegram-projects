@@ -62,7 +62,7 @@ test("/tasks is answered by the plugin; bb: callbacks and new topics reach the b
         chat,
         from,
         message_thread_id: 5,
-        text: "/tasks@aivech_bot",
+        text: "/tasks@example_bot",
       },
     }),
     { kind: "tasks", topicId: 5 },

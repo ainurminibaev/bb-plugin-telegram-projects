@@ -72,7 +72,7 @@ The bot token is stored as a secret plugin setting or read from Env Catalog; it 
 ## Advanced
 
 - **Time zone** (General tab): times in cards use the BB server's zone unless you set one, for example `Europe/London`.
-- **Companion service** (General → Advanced): a folder where the plugin writes its topic list and reads incoming messages of a companion process, plus an optional SMS topic. Not needed for normal use. The [companion example](companion/aivech/README.md) forwards SMS from a local inbox.
+- **Companion service** (General → Advanced): a folder where the plugin writes its topic list and reads incoming messages of a companion process, plus an optional SMS topic. Not needed for normal use.
 - CLI: `bb telegram-projects status|sync|test <project-id>|bind <project-id|navigation|sms> <topic-id>|chat-status|chat-forget <topic-id>`.
 
 ## Development
