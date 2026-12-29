@@ -3143,6 +3143,7 @@
   {
    "итог": {
     "код": 1,
+    "вывод": "{\"sent\":false,\"place\":\"gone\"}",
     "ошибка": "partial_send: messageIds=[], part=1, Error: telegram_403. Повтори только оставшееся, начиная с части 1."
    }
   }
@@ -3203,6 +3204,7 @@
   {
    "итог": {
     "код": 1,
+    "вывод": "{\"sent\":false,\"place\":\"unknown\"}",
     "ошибка": "partial_send: messageIds=[], part=1, Error: telegram_network. Не повторяй: часть 1 могла дойти. Проверь сообщения в чате."
    }
   }
