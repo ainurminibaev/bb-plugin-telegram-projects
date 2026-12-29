@@ -24,8 +24,10 @@ export const sessionLost = (why: string) => /\bno conversation found with sessio
  */
 const CLEARABLE = new Set(["claude-code", "codex"]);
 const leftKey = (threadId: string) => "thread:left-as-is:" + threadId;
+/** For so long the thread's provider is not asked again: the thread may have passed to another one since. */
+const LEFT_MS = 3600_000;
 /** The session is lost and the thread cannot be begun again here: the refusal is waited out like any other. */
-export const leftAsIs = (store: Store, threadId: string) => !!store.get(leftKey(threadId));
+export const leftAsIs = (store: Store, threadId: string) => Date.now() - (store.get<number>(leftKey(threadId)) ?? 0) < LEFT_MS;
 export const lostIn = (store: Store, threadId: string, why: string) => sessionLost(why) && !leftAsIs(store, threadId);
 
 // ---- the same thread with a new session
@@ -44,7 +46,7 @@ export function clearLost(store: Store, threads: Threads, threadId: string, at: 
 }
 const clearing = new Map<string, Promise<"cleared" | "later" | "useless" | "left">>();
 async function clearOnce(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless" | "left"> {
-  if (!CLEARABLE.has((await threads.get({ threadId })).providerId)) { store.put(leftKey(threadId), true); return "left"; }
+  if (!CLEARABLE.has((await threads.get({ threadId })).providerId)) { store.put(leftKey(threadId), Date.now()); return "left"; }
   const before = store.get<number>(clearedKey(threadId));
   if (before && at <= before) return "cleared";   // another message refused by the same lost session
   if (before && Date.now() - before < DAY) return "useless";
@@ -170,7 +172,8 @@ export const cleanWhy = (why: string) => keptWhy(why)
 /** The reason: a known one in plain words, else BB's own for the owner alone — anybody else learns only whom to ask. */
 export function whyWords(why: string, owner = true, left = false) {
   if (/ENOSPC|no space left/i.test(why)) return "на сервере кончилось место";
-  if (sessionLost(why) && left) return "программа агента не нашла запись этого разговора; заново я его не начинаю, запись может быть цела в другом месте";
+  if (sessionLost(why) && left) return "программа агента не нашла запись этого разговора; заново я его не начинаю, запись может быть цела в другом месте" +
+    (owner ? ". Если она не вернётся, дайте этому чату новый тред: ждущие сообщения и расписания перейдут туда" : "");
   if (sessionLost(why)) return "программа агента потеряла запись разговора, а начать новый пока не вышло";
   if (!owner) return UNNAMED;
   const said = cleanWhy(why);

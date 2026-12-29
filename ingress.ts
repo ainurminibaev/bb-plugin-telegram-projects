@@ -87,6 +87,17 @@ export function canInvokeGroup(policy: GroupTopicPolicy, owner: number, sender: 
     policy.agentBots?.includes(sender) === true;
 }
 
+/** Puts before the person's words what this binding of the place gives the agent, and keeps it: another binding may give less. */
+export function addToText(route:Extract<Ingress,{kind:"group"}>, words:string) {
+  if (!words) return;
+  route.text=words+route.text; route.added=[...route.added ?? [],words];
+}
+/** The words alone, as they came: for a new binding of the place, which remembers nothing of the former one. */
+export function withoutAdded(route:Extract<Ingress,{kind:"group"}>) {
+  for (const words of route.added ?? []) route.text=route.text.replace(words,()=>"");
+  delete route.added; delete route.windowUpTo; delete route.precedingExamples;
+}
+
 type TopicLine = {id:number; sender:number; name:string; date:number; replyTo?:number; text:string};
 
 type TelegramPhoto = {file_id: string; width: number; height: number; file_size?: number};
@@ -186,7 +197,7 @@ export function messageTopic(m: any): number {
 }
 
 export type Ingress =
-  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number}
+  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number; /** What the bridge put into the text besides the person's words, for this binding of the place. */ added?:string[]}
   | { kind: "chat"; input: ChatInput; callbackId?: string }
   | { kind: "tasks"; topicId: number }
   | { kind: "pair"; userId: number }
@@ -596,12 +607,10 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
           const recent=policy.includeTopicContext ? (store.get<TopicLine[]>(`group:context:${chatId}:${topicId}`)??[])
             .filter(line=>line.id<message.message_id) : [];
           const shown=turnWindow(store,route.threadId,message.message_id,recent,{isolated:policy.isolated});
-          addressed={...route,waitUntil:undefined,ownText:route.ownText ?? route.text,
-            ...(shown.upTo!==undefined && {windowUpTo:shown.upTo}),text:[
-            topicName && `Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName),
-            (shown.lines.length || shown.omitted) && windowHeading(shown)+"\n"+JSON.stringify(shown.lines),
-            route.text || `Передан альбом ${messengerName()}.`,
-          ].filter(Boolean).join("\n")};
+          const added=[topicName && `Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName),
+            (shown.lines.length || shown.omitted) && windowHeading(shown)+"\n"+JSON.stringify(shown.lines)].flatMap(line=>line ? [line+"\n"] : []);
+          addressed={...route,waitUntil:undefined,ownText:route.ownText ?? route.text,...(added.length && {added}),
+            ...(shown.upTo!==undefined && {windowUpTo:shown.upTo}),text:added.join("")+(route.text || `Передан альбом ${messengerName()}.`)};
         }
         const key=sourceAlbumKey;
         const late=collectAlbum(store,key,{
@@ -671,13 +680,13 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
         if (policy.searchableHistory) {
           const before=recent[0]?.id ?? message.message_id;
           if (route.voice) route.searchBefore=before;
-          else route.text=topicPassages(store.findTopicHistory?.(archive,message.text ?? message.caption ?? "",before)??[],chatId)+route.text;
+          else addToText(route,topicPassages(store.findTopicHistory?.(archive,message.text ?? message.caption ?? "",before)??[],chatId));
         }
         // 0.9.74: with the setting on, only the lines the thread has not seen yet, within a budget (turn-window.ts).
         const shown=turnWindow(store,route.threadId,message.message_id,recent,{isolated:policy.isolated});
         if (shown.upTo!==undefined) route.windowUpTo=shown.upTo;
-        if (shown.lines.length || shown.omitted) route.text = windowHeading(shown) + "\n" +
-          JSON.stringify(shown.lines) + "\nТекущее обращение от пользователя " + sender.id + ":\n" + route.text;
+        if (shown.lines.length || shown.omitted) addToText(route, windowHeading(shown) + "\n" +
+          JSON.stringify(shown.lines) + "\nТекущее обращение от пользователя " + sender.id + ":\n");
       } else {
         store.put("ingress:offset",Math.max(store.get<number>("ingress:offset")??0,update.update_id+1));
         accepted = true;
@@ -687,7 +696,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
     if (route.kind !== "group") return;
     const topicName=forumName(store,botId,chatId,topicId);
     if (topicName) route.ownText ??= route.text;
-    if (topicName) route.text=`Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName)+"\n"+route.text;
+    if (topicName) addToText(route,`Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName)+"\n");
     const reply=message.reply_to_message;
     if (reply?.from?.id===botId && reply.chat?.id===chatId && messageTopic(reply)===topicId) {
       const pdf=store.get<{owner:number;threadId:string;path:string;sha256:string;fileId:string}>(

@@ -35,12 +35,12 @@ import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, prom
 import {voiceTranscripts} from "./archive";
 import {askNotes} from "./send-command";
 import {turnAuthorKey} from "./delete-command";
-import {canInvokeGroup, contextMediaPrefix, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
+import {addToText, canInvokeGroup, contextMediaPrefix, withoutAdded, releaseGroupAlbums, type GroupAlbumScope, type GroupTopicPolicy, type Ingress} from "./ingress";
 import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
 import {withoutDeleted} from "./deleted";
 import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
-import {DISCLOSURE,accessModeKey,agentBots,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,senderRole,type PermissionMode} from "./rights";
+import {DISCLOSURE,accessModeKey,agentBots,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,effectiveGroupPolicy,senderRole,type PermissionMode} from "./rights";
 import {aboutNote,dataByPeople} from "./channels/about";
 import {forumName} from "./forum-defaults";
 import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideChooser} from "./fast-decide";
@@ -580,6 +580,23 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     r.threadId=to;
     store.atomic(()=>{if (origin) store.put(originKey,{...origin,threadId:to}); store.put(key,job);});
   }
+  /**
+   * Somebody chose the place another thread by hand while the former one refused: what the agent never saw goes there. Who may
+   * call is asked anew, as for a new message; whoever may not any more, their message is closed as for any new binding.
+   */
+  function followBinding(key:string) {
+    const job=store.get<Job>(key);
+    if (!job || job.state!=="pending" || job.turnId || job.submittedAt || job.resume || job.executionToken) return;
+    const r=job.route, p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
+    if (!p || p.revision===job.revision || p.isolated || p.botId!==botId || !(job.untaken || refusal(store,r.threadId))) return;
+    if (!canInvokeGroup(effectiveGroupPolicy(store,p,owner),owner,r.senderId)) return;
+    logLine(`group message not taken by ${r.threadId} goes to ${p.threadId}: chat=${r.chatId} topic=${r.topicId} message=${r.messageId}`);
+    withoutAdded(r); r.threadId=p.threadId; job.revision=p.revision;
+    store.atomic(()=>{
+      if (job.taskId) {store.del("group:origin:"+job.taskId); store.del("selection:await-proposal:"+job.taskId); delete job.taskId;}   // of the former thread, which never saw it
+      store.put(key,job);
+    });
+  }
   /** BB refused the message before any turn: the agent never saw it, and it goes again — in a new thread when this one is lost, else later. */
   async function notTaken(key:string,job:Job,policy:GroupTopicPolicy,why:string,sure=false,at=Date.now()) {
     const r=job.route;
@@ -803,6 +820,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     store.put(key,w);
   }
+  for (const {key} of pending) followBinding(key);
   const passAt=Date.now();   // one time for the pass: a chat's later message never gets ahead of the one that waits
   await tellUnsure(store,botId,owner,transport);
   jobs: for (const {key} of pending) {
@@ -1012,7 +1030,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (!allowed()) {finish("revoked");continue;}
         if (r.searchBefore!==undefined) {
           const matches=store.findTopicHistory?.(historyPrefix(r.chatId,r.topicId),transcript,r.searchBefore)??[];
-          r.text=topicPassages(matches,r.chatId)+r.text;
+          addToText(r,topicPassages(matches,r.chatId));
         }
         r.text += "\n" + voiceHeader(r.voice.duration,"Голосовое обращение") + transcript;
         r.voiceText = voiceHeader(r.voice.duration,"Голосовое обращение") + transcript;

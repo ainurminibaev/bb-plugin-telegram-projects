@@ -248,3 +248,34 @@ test("the same in the owner's own chat", bench(async b => {
   r.step = "second"; await b.pass(20 * MIN);
   assert.equal(texts(b, OWNER).filter(t => t === "Готово.").length, 1); assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0); assert.equal(r.sessions.second, "whole"); noAsking(b);
 }));
+/** The place is given another thread by hand, as a new binding of the same place is written. */
+const byHand = (b: Bench, extra: Record<string, unknown> = {}) => { b.thread("thr_fresh"); b.put("group:thread:thr_fresh", `group:policy:${GROUP}:0`); b.put(`group:policy:${GROUP}:0`, {...policy(b), threadId: "thr_fresh", revision: "by-hand", ...extra}); };
+test("the owner gives the group a new thread by hand while messages wait: each is answered there once", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(MIRA, "@bot дело", {}, GROUP); await b.pass(3 * MIN); b.say(GUEST, "@bot и моё", {}, GROUP); await b.pass(5000);
+  assert.match(texts(b, OWNER)[0], /дайте этому чату новый тред: ждущие сообщения и расписания перейдут туда/);
+  byHand(b); await b.pass(40 * MIN, 1000);
+  const given = asked(b, "thr_fresh").join("\n"); assert.equal(given.match(/@bot дело/g)?.length, 1); assert.equal(given.match(/@bot и моё/g)?.length, 1);
+  assert.doesNotMatch(given, /Реплики участников/, "what the former binding gave the agent stays with it");
+  assert.ok(texts(b, GROUP).filter(t => t === "Готово.").length >= 1); assert.equal(texts(b, GROUP).at(-1), "Готово.");
+  assert.deepEqual(b.rows(`group:in:${BOT}:`), []); assert.ok(b.rows(`group:receipt:${BOT}:`).every(r => r.value.state === "done")); assert.equal(cleared(b), 0); noAsking(b);
+}));
+test("the same thread is bound anew while it refuses (a setting was changed): the message goes on waiting and is answered", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(MIRA, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
+  b.put(`group:policy:${GROUP}:0`, {...policy(b), revision: "by-hand"}); await b.pass(5 * MIN); b.lost.clear(); await b.pass(40 * MIN, 1000);
+  assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 1); assert.deepEqual(b.rows(`group:in:${BOT}:`), []); noAsking(b);
+}));
+test("whoever may not call any more is given to nobody, though the message waited", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(GUEST, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
+  b.access(GROUP, {who: "access"}); byHand(b); await b.pass(40 * MIN, 1000);
+  assert.deepEqual(asked(b, "thr_fresh"), []); assert.deepEqual(b.rows(`group:in:${BOT}:`), []); assert.deepEqual(b.rows(`group:receipt:${BOT}:`).map(r => r.value.state), ["revoked"]); assert.equal(texts(b, GROUP).length, 1);
+}));
+test("a new thread by hand in the owner's own chat: the waiting message is answered there", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_owner"); b.say(OWNER, "дело"); await b.pass(3 * MIN);
+  b.thread("thr_fresh"); b.put("chat:binding:0", {...b.rows("chat:binding:0")[0].value, threadId: "thr_fresh", revision: "by-hand", cursor: 0}); await b.pass(40 * MIN, 1000);
+  assert.equal(asked(b, "thr_fresh").filter(t => /дело/.test(t)).length, 1); assert.equal(texts(b, OWNER).filter(t => t === "Готово.").length, 1); assert.deepEqual(b.rows("chat:refused:"), []); noAsking(b);
+}));
+test("the thread passed to a provider BB does clear: the mark of the former one holds it for an hour at most", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(MIRA, "@bot дело", {}, GROUP); await b.pass(3 * MIN); assert.equal(cleared(b), 0);
+  b.provider = "claude-code"; helps(b); await b.pass(100 * MIN, 1000);
+  assert.equal(cleared(b), 1); assert.equal(texts(b, GROUP).at(-1), "Готово."); assert.deepEqual(b.rows("thread:left-as-is:"), []);
+}));
