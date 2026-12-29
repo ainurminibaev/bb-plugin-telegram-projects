@@ -142,6 +142,8 @@ export const english: Record<string, string> = {
     "⚠️ The run failed. See details in BB.",
   "⏹ Запуск остановлен.": "⏹ Run stopped.",
   "Остановлено.": "Stopped.",
+  "Пока не могу взяться за это:": "I cannot start on this yet:",
+  "Сообщение сохранил, пробую снова сам и отвечу, когда получится.": "The message is kept; I keep trying and will answer when it works.",
   "нужен ответ": "answer needed",
   "Чат BB": "BB chat",
   Управление: "Controls",

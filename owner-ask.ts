@@ -1,3 +1,4 @@
+import {successor} from "./successor";
 import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
 import {closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask, type AskLabels} from "./send-command";
@@ -421,6 +422,11 @@ export function recordAnswer(store: Store, thread: string, by: number, ask: stri
     if (!(now - value.at < ANSWER_DAYS * 86400_000)) store.del(key);
   store.put(answerKey(thread, id), {by, ask, at: now} satisfies AnswerAuthor);
 }
+/** Another thread goes on with this one's conversation: whose word an answer carries is known there too. */
+export function moveAnswers(store: Store, previous: string, current: string) {
+  const prefix = answerKey(previous, "");
+  for (const {key, value} of store.list<AnswerAuthor>(prefix)) store.put(answerKey(current, key.slice(prefix.length)), value);
+}
 export function answerOfUpdate(store: Store, thread: string, updateId: number) {
   return updateId < 0 ? fresh(store.get<AnswerAuthor>(answerKey(thread, answerUpdate(updateId)))) : undefined;
 }
@@ -488,7 +494,7 @@ export function moveAsks(store: Store, previous: string, current: string, since:
 }
 /** The conversation that asked and gets the answer as a turn. */
 export function askingThread(store: Store, ask: Ask) {
-  return ask.originThread ?? store.get<{threadId?: string}>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
+  return ask.originThread ? successor(store, ask.originThread) : store.get<{threadId?: string}>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
 }
 
 async function acknowledgeAnswer(store: Store, bot: number, ask: Ask, answer: string, message: any, tg: Telegram) {

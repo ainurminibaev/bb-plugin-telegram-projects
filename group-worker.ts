@@ -6,6 +6,8 @@ import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillA
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
+import {LATER,beginAnew,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,sessionLost,succeed,successor,whyWords,worthTelling,type Refusal} from "./lost-session";
+import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {markHanded} from "./turn-window";
 import {albumCaption,albumChanged,albumKind,deliverAlbumWarnings,sendAlbum,type AlbumMedia} from "./media-album";
@@ -66,6 +68,16 @@ export async function tellCannotAnswer(store:Store,bot:number,owner:number,r:{ch
     // Marked only once it reached someone: a line nobody got is tried again with the next refusal.
     try { await transport(to)("sendMessage",{chat_id:to,text}); store.put(key,now); return; } catch { /* the next one */ }
   }
+}
+
+/** The owner, or a group's curator, hears why messages of a place are not answered. False: nobody got it. */
+async function tellWhy(store:Store,bot:number,owner:number,r:{chatId:number;senderName?:string},what:string,transport:(chat:number)=>Telegram) {
+  const title=store.get<{title?:string}>(`visibility:${bot}:group:${r.chatId}`)?.title ?? String(r.chatId);
+  const place=r.chatId>0 ? `личном чате${r.senderName ? " с "+r.senderName : ""}` : `«${title}»`;
+  for (const to of [...(r.chatId<0 ? curators(store).filter(id=>id!==owner) : []),owner]) {
+    try { await transport(to)("sendMessage",{chat_id:to,text:`Не могу ответить в ${place}: ${what}`}); return true; } catch { /* the next one */ }
+  }
+  return false;
 }
 
 /** The message to reply to was deleted. */
@@ -284,6 +296,25 @@ export function bindGroupTopic(store: Store, policy: GroupTopicPolicy, projectId
   });
 }
 
+/**
+ * The same conversation led by another thread, because the former one's session is lost. Only the thread changes: the
+ * people, their rights, the settings, the remembered context and the waiting messages are what they were, so the
+ * revision stays too. bindGroupTopic is for a binding somebody chose anew.
+ */
+export function handTopicTo(store:Store,policy:GroupTopicPolicy,threadId:string) {
+  const key=`group:policy:${policy.chatId}:${policy.topicId}`, next={...policy,threadId};
+  store.atomic(()=>{
+    validateGroupTopicBinding(store,next,policy.projectId!);
+    conversationMoved(store,{channel:"telegram",chat:policy.chatId,topic:policy.topicId},policy.threadId,threadId);
+    if (policy.ownerSharedProject) store.put(sharedGroupThreadKey(threadId),true);
+    store.put("group:thread:"+threadId,key);
+    store.put(key,next);
+    const own=`employee:conversation:thread:${policy.botId}:${policy.chatId}:${policy.topicId}`, made=store.get<{threadId?:string}>(own);
+    if (made?.threadId===policy.threadId) store.put(own,{...made,threadId});
+    succeed(store,policy.threadId,threadId);
+  });
+}
+
 // The owner manages the bridge from the private thread or an administrator
 // terminal. Group workers, including children in a group project, only need
 // the search command; its handler separately checks the bound topic.
@@ -307,7 +338,7 @@ export function groupTyping(store:Store, owner:()=>number|undefined, bot:()=>num
       if (job.state!=="pending" && job.state!=="submitted") continue;
       // "Typing" only while the message is fresh: a lost submission never shows it for hours.
       if (job.state==="submitted" && Date.now()-(job.submittedAt ?? 0)>TYPING_MAX_MS) continue;
-      if (job.state==="pending" && threadAway(store,job.route.threadId)) continue;
+      if (job.state==="pending" && (threadAway(store,job.route.threadId) || refusal(store,job.route.threadId))) continue;
       if (job.broken || (job.state==="pending" && job.waited)) continue;   // nobody works on it now
       const r=job.route;
       if (r.waitUntil && !r.voice && Date.now()<r.waitUntil) continue;
@@ -315,7 +346,7 @@ export function groupTyping(store:Store, owner:()=>number|undefined, bot:()=>num
       const key=`group:policy:${r.chatId}:${r.topicId}`;
       const policy=store.get<GroupTopicPolicy>(key);
       if (policy?.botId===botId && job.ownerId===ownerId && (policy.ownerId===undefined || policy.ownerId===ownerId) &&
-          policy.revision===job.revision && policy.threadId===r.threadId && (policy.isolated===true ? canInvokeGroup(policy,ownerId,r.senderId) : senderRole(store,botId,ownerId,r.chatId,r.senderId)!=="none"))
+          policy.revision===job.revision && policy.threadId===successor(store,r.threadId) && (policy.isolated===true ? canInvokeGroup(policy,ownerId,r.senderId) : senderRole(store,botId,ownerId,r.chatId,r.senderId)!=="none"))
         topics.set(key,r);
     }
     if (!topics.size) return;
@@ -365,7 +396,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   /** A line for the plugin's log (bb.log in the service); the console when none is given. */
   logLine:(line:string)=>void=line=>console.warn(line),
   /** С158: the organization's time zone, and when the platform lets this thread's broken turn go on (null — not known). */
-  carryOn:{zone?:()=>string;returnAt?:(threadId:string)=>Promise<number|null>}={}) {
+  carryOn:{zone?:()=>string;returnAt?:(threadId:string)=>Promise<number|null>;
+    /** What stands in the chat before a message, the agent's own among it. */ tail?:(chatId:number,topicId:number,before:number)=>TailLine[];
+    /** Another thread leads this conversation now. */ moved?:(chatId:number)=>void}={}) {
   // С105 (narrow, until the incoming ledger): answered — the bot replied to this very message. Any other later message
   // of the bot proves nothing: several messages may wait, and an answer to one is not an answer to another.
   type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
@@ -505,6 +538,79 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     if (job.progressId!==null) delete job.progressId;
     delete job.progressText; delete job.progressAt;
+  }
+  /** Its thread's session was lost and another thread leads the conversation: what was not begun goes there. */
+  function rehome(key:string,job:Job) {
+    const r=job.route, to=successor(store,r.threadId);
+    if (to===r.threadId) return;
+    const originKey="group:origin:"+job.taskId, origin=job.taskId ? store.get<Record<string,unknown>>(originKey) : undefined;
+    r.threadId=to;
+    store.atomic(()=>{if (origin) store.put(originKey,{...origin,threadId:to}); store.put(key,job);});
+  }
+  /** BB refused the message before any turn: the agent never saw it, and it goes again — in a new thread when this one is lost, else later. */
+  async function notTaken(key:string,job:Job,policy:GroupTopicPolicy,why:string,sure=false,at=Date.now()) {
+    const r=job.route;
+    if (job.broken) again(job);
+    else {
+      for (const field of ["token","submittedAt","turnSeen","turnId","answer","joined","entryAt","started","queuedAt","checkAt"] as const) delete job[field];
+      job.state="pending"; job.untaken=true;
+    }
+    store.put(key,job);
+    logLine(`group message not taken: chat=${r.chatId} topic=${r.topicId} message=${r.messageId} thread=${r.threadId}: ${why.slice(0,300)}`);
+    if (sessionLost(why)) try {
+      if (await leaveLost(policy,at)) {rehome(key,job); return;}
+    } catch (error) {
+      if (signal.aborted) return;
+      logLine(`no new thread in place of ${r.threadId}: ${String((error as Error)?.message ?? error).slice(0,300)}`);
+    }
+    const row=noteRefusal(store,r.threadId,why,sure || sessionLost(why) && !mayBeginAnew(store,r.threadId));
+    dropProgress(job); store.put(key,job);
+    await tellLater(key,job,row);
+  }
+  /** The conversation of a lost session goes on: in the same thread with a new session, else in a new thread. False: not now. */
+  async function leaveLost(policy:GroupTopicPolicy,at:number) {
+    const from=policy.threadId, topicKey=`group:policy:${policy.chatId}:${policy.topicId}`;
+    if (successor(store,from)!==from) return true;
+    if (policy.isolated || !policy.projectId) return false;
+    const cleared=await clearLost(store,sdk.threads,from,at);
+    if (cleared==="cleared") {logLine(`the session of ${from} is lost: the thread goes on with a new one`); return true;}
+    if (cleared==="later") return false;
+    const thread=await sdk.threads.get({threadId:from,signal});
+    if (thread.deletedAt || !groupThreadMatches(store,policy,thread.projectId)) return false;
+    if (!mayBeginAnew(store,from)) return false;
+    const to=await beginAnew(store,sdk.threads,thread,"accept-edits",signal);
+    const now=store.get<GroupTopicPolicy>(topicKey);
+    if (!to || signal.aborted || now?.threadId!==from || now.revision!==policy.revision || now.projectId!==policy.projectId) return false;
+    handTopicTo(store,now,to);
+    logLine(`the session of ${from} is lost: the conversation of chat=${policy.chatId} topic=${policy.topicId} goes on in ${to}`);
+    carryOn.moved?.(policy.chatId);
+    return true;
+  }
+  /** While the thread refuses: one line to each person who waits, and the reason to the owner or the curator. */
+  async function tellLater(key:string,job:Job,row:Refusal) {
+    const r=job.route, now=Date.now();
+    if (!worthTelling(row)) return;
+    if (ownerDue(row,now)) {
+      const waiting=store.list<Job>(`group:in:${botId}:`).filter(({value:j})=>j.state==="pending" && j.route.threadId===r.threadId).length;
+      if (await tellWhy(store,botId,owner,r,`${whyWords(row.why)}. Сообщения храню (сейчас ждёт: ${waiting}) и пробую снова сам, отвечу, когда получится.`,transport)) {
+        row={...row,ownerAt:now}; keepRefusal(store,r.threadId,row);
+      }
+    }
+    if (!spokenTo(r) || row.told.includes(r.senderId)) return;
+    // Before the call: a line Telegram lost must not come twice.
+    row={...row,told:[...row.told,r.senderId]}; keepRefusal(store,r.threadId,row);
+    try {
+      const end=beginTopicSend(store,botId,r.chatId,r.topicId);
+      try {
+        const sent=await transport(r.chatId)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,reply_parameters:{message_id:r.messageId},text:LATER});
+        // No answer to the message.
+        if (Number.isSafeInteger(sent?.message_id)) job.oldProgress=[...job.oldProgress ?? [],sent.message_id];
+      } finally {end();}
+    } catch (error) {
+      if (error instanceof TelegramFailure && (error.notSent || !error.ambiguous)) keepRefusal(store,r.threadId,{...row,told:row.told.filter(id=>id!==r.senderId)});
+      else job.limitLine??=0;   // it may stand there, its number is not known
+    }
+    store.put(key,job);
   }
   /** Its turn failed and will be repeated: the message waits for that, with no sign of work under it. */
   async function keepBroken(key:string,job:Job,turn:string,e:{seq:number;createdAt?:number},next:{original:string;limit:boolean;at?:number}) {
@@ -717,12 +823,17 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     const allowed=()=>{
       const p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
       sourceDenied=!sourcesVisible(p?.deliverySources,botId,r.chatId,r.topicId);
-      return !isTopicPaused(store,botId,r.chatId,r.topicId) && !albumChanged(store,r.albumKey) && !sourceDenied && p?.botId===botId && p.revision===job.revision && (p.ownerId===undefined || p.ownerId===owner) && p.chatId===r.chatId && p.topicId===r.topicId && p.threadId===r.threadId &&
+      return !isTopicPaused(store,botId,r.chatId,r.topicId) && !albumChanged(store,r.albumKey) && !sourceDenied && p?.botId===botId && p.revision===job.revision && (p.ownerId===undefined || p.ownerId===owner) && p.chatId===r.chatId && p.topicId===r.topicId && p.threadId===successor(store,r.threadId) &&
         owner===job.ownerId && (p.isolated===true || p.ownerTopic || p.ownerSharedProject ? canInvokeGroup(p,owner,r.senderId) : senderRole(store,botId,owner,r.chatId,r.senderId)!=="none");
     };
     if (!allowed()) {finish("revoked");continue;}
     const topicKey = `group:policy:${r.chatId}:${r.topicId}`;
     const policy=store.get<GroupTopicPolicy>(topicKey)!;
+    if (job.state==="pending" && !policy.isolated) {
+      rehome(key,job);
+      const held=refusal(store,r.threadId);
+      if (held && held.next>Date.now()) {await tellLater(key,job,held); continue;}
+    }
     const checkSafeToSend=async():Promise<"ok"|"revoked"|"retry">=>{
       if (!allowed()) return "revoked";
       if (!policy.ownerSharedProject) return "ok";
@@ -1126,6 +1237,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         inForce ? `Правила организации без изменений (версия ${inForce.version}).` : "";
       const permissionMode=permissionModeFor(role,provider,store.get<PermissionMode>(accessModeKey));
       const latest=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",signal});
+      const before=handoverNote(store,r.threadId,{tail:carryOn.tail?.(r.chatId,r.topicId,r.messageId>0 ? r.messageId : Number.MAX_SAFE_INTEGER),people:!!policy.includeTopicContext || !!policy.privateChat,
+        named:!!policy.ownerSharedProject || !!policy.ownerTopic,known:r.text});
       {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
       // Deleted by its author while this was being prepared: the question is dropped, a line of it goes out of the question.
       if (store.channel?.deleted) {
@@ -1146,14 +1259,16 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         messageId:r.messageId,updateId:r.updateId,botId,ownerId:owner,revision:job.revision,
         senderName,excerpt:String(r.ownText ?? r.text ?? ""),afterSeq:job.cursor,kind:"group",
       }) : undefined;
-      delete r.examples;
+      // The attachments stay until the turn begins: a message BB does not take goes again with them.
       job.state="submitted"; job.submittedAt=Date.now();
       store.put(key,job);
+      probing(store,r.threadId);
       // The mode persists for later messages of the thread, so every group message sets it.
       await sdk.threads.send({threadId:r.threadId,mode:joins ? "steer-if-active" : "queue-if-active",permissionMode,
         input:[{type:"text",text:r.text,mentions:[]},...localInputs,marker,{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
           ...(rulesInForce ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInForce,mentions:[]}] : []),
           ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : []),
+          ...(before ? [{type:"text" as const,visibility:"agent-only" as const,text:before,mentions:[]}] : []),
           ...(joins && label ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:joinNote({messageId:r.messageId,name:senderName,label})}] : []),
           ...(job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:RESEND_LOST_NOTE,mentions:[]}] : []),
           ...(job.resume || job.waited ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],
@@ -1164,7 +1279,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     if (job.state==="submitted") {
       const events=await sdk.threads.events.list({threadId:r.threadId,afterSeq:String(job.cursor??0),limit:"100",signal,
-        types:["client/turn/requested","turn/input/accepted","item/started","item/completed","turn/completed"]});
+        types:["client/turn/requested","client/turn/rejected","turn/input/accepted","item/started","item/completed","turn/completed"]});
       const seen=(seq:number)=>{if (seq>(store.get<number>("group:last-seq:"+r.threadId) ?? 0)) store.put("group:last-seq:"+r.threadId,seq);};
       for (const e of events) {
         if (e.type==="client/turn/requested") {
@@ -1173,6 +1288,15 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             if ((e.data as {retryOfRequestId?:string}).retryOfRequestId===job.carried) job.broken.begins=e.createdAt ?? Date.now();
             else job.broken.newer=true;
           }
+        }
+        if (e.type==="client/turn/rejected") {
+          const its=e.data.requestId;
+          job.cursor=e.seq; seen(e.seq);
+          if (job.broken ? routes.repeatOf(r.threadId,its)===job.carried && sessionLost(e.data.message) : !job.turnId && !!job.token && routes.requestOf(job.token)===its) {
+            await notTaken(key,job,policy,e.data.message,false,e.createdAt);
+            continue jobs;
+          }
+          continue;
         }
         if (e.scope.kind==="turn") {
           const turn=e.scope.turnId;
@@ -1187,6 +1311,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           const chain=new Map(routes.requestIds(r.threadId,turn).map(id=>[id,routes.repeatOf(r.threadId,id) ?? id]));
           const here=(request=job.token && routes.requestOf(job.token))=>!!request && chain.has(request) || !!job.carried && [...chain.values()].includes(job.carried);
           if (!here()) {job.cursor=e.seq; seen(e.seq); continue;}
+          if (!job.started) {delete r.examples; refusalOver(store,r.threadId); handoverRead(store,r.threadId);}
           job.turnId=turn; job.started=true;
           // Read once for the turn, whichever of its messages comes first.
           const saidKey=turnSaidKey(r.threadId,turn), said=store.get<TurnSaid>(saidKey) ?? {upTo:0,at0:Date.now()};
@@ -1305,7 +1430,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             job.resubmitted=true; job.resendLost=true; delete job.joined; delete job.submittedAt;
             delete job.turnId; delete job.answer; delete job.started; job.state="pending";
           }
-          else {job.answer="Это сообщение у меня потерялось и осталось без ответа — повторите его, пожалуйста."; job.stage="failed"; job.state="ready";}
+          else if (job.turnId) {
+            // Work on it began twice and twice went without an end: a third time could do the same thing again.
+            const told=await tellWhy(store,botId,owner,r,"работа над сообщением дважды обрывалась без ответа. Сам больше не повторяю, чтобы не сделать одно и то же дважды.",transport);
+            job.answer="Не смог ответить: работа над этим сообщением дважды оборвалась."+(told && r.senderId!==owner ? " Владельцу сообщил." : "");
+            job.stage="failed"; job.state="ready";
+          }
+          else {await notTaken(key,job,policy,"ход так и не начался",true); continue;}
         }
       }
       store.put(key,job);

@@ -74,6 +74,7 @@ const reactionsFrom=(c:{reactionChoice?:boolean;reactionSet?:string;decideComman
   (currentIconChooser=c.topicIcons===false ? undefined : decideChoice(c.decideCommand || "vallis-decide"),
   currentReactions={options:parseReactionOptions(c.reactionSet),
     ...(c.reactionChoice!==false ? {chooser:decideChooser(c.decideCommand || "vallis-decide")} : {})});
+import { successor, TAIL_LINES } from "./lost-session";
 import { applyThreadTitles, rememberGroupTitle, threadTitlesPass } from "./thread-titles";
 import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
@@ -1644,7 +1645,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     if (ask.originThread) {
       const marker=crypto.randomUUID();
       // A person's answer whose asking thread is gone goes to the thread that leads the owner's chat now, not nowhere.
-      const threadId=ask.target===owner ? ask.originThread : (await askingThreadNow(owner,ask))!;
+      const threadId=ask.target===owner ? successor(store,ask.originThread) : (await askingThreadNow(owner,ask))!;
       recordAnswer(store,threadId,ask.target,ask.id,marker);
       const topic=ask.postedChat && ask.postedChat<0 && ask.postedTopic!==undefined
         ? `Ответ пришёл из темы Telegram ${ask.postedTopic} в группе ${ask.postedChat}. Если нужен ответ или итог владельцу, отправь его в эту тему.` : "";
@@ -1675,9 +1676,10 @@ export default async function plugin(rawBb: BbPluginApi) {
   /** The thread that asked; when it is gone, the one that leads the owner's chat now. */
   async function askingThreadNow(owner:number,ask:import("./send-command").Ask) {
     if (!ask.originThread) return store.get<GroupTopicPolicy>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
-    const asker=await bb.sdk.threads.get({threadId:ask.originThread}).catch(()=>null) as {archivedAt?:unknown;deletedAt?:unknown}|null;
+    const origin=successor(store,ask.originThread);
+    const asker=await bb.sdk.threads.get({threadId:origin}).catch(()=>null) as {archivedAt?:unknown;deletedAt?:unknown}|null;
     const gone=!asker || !!asker.archivedAt || !!asker.deletedAt;
-    return gone && ask.origin.chat===owner && ownerBinding()?.threadId || ask.originThread;
+    return gone && ask.origin.chat===owner && ownerBinding()?.threadId || origin;
   }
   async function deliverLate(bot:number,owner:number,ask:import("./send-command").Ask) {
     const threadId=await askingThreadNow(owner,ask);
@@ -1918,7 +1920,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (moved.length) {
           void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
             `Расписания прежнего треда этого разговора (${from}) теперь запускаются здесь: ${scheduleNames(moved)}. Права на них, если были, перешли вместе с разговором; чтобы изменить такое расписание, указывай в bb automation проект из скобок, а новое создавай без него, в своём проекте.`)}).catch(()=>undefined);
-          void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
+          // A thread whose session is lost takes no message.
+          if (successor(store,from)===from) void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
             `Разговор ведёт тред ${to}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
         }
         if (left.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
@@ -4762,7 +4765,9 @@ export default async function plugin(rawBb: BbPluginApi) {
         anyAgentWroteAfter:(chatId,topicId,messageId)=>archive && botId() ? archive.anySenderWroteAfter(botId()!,chatId,topicId,messageId,[botId()!,...agentBots(store)]) : false,
       },
       line=>bb.log.warn("Telegram Projects: "+line),
-      {zone:()=>safeTimeZone(String(cfg.timeZone ?? "").trim()) || "Europe/Moscow",returnAt:limitReturnOf});
+      {zone:()=>safeTimeZone(String(cfg.timeZone ?? "").trim()) || "Europe/Moscow",returnAt:limitReturnOf,
+        tail:(chat,topic,before)=>archive && botId() ? archive.tail(botId()!,chat,topic,before,TAIL_LINES) : [],
+        moved:chat=>{followSoon(); void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});}});
   }
   // ---- other channels (С138): the same common part, each in its own scope and loop ----
   const channelPlugins=new Map<string,string>();
@@ -5010,6 +5015,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                 employeeProject: () => employeeProjectSetting || undefined,
                 newThreadsInCheckout: () => newThreadsInCheckout,
                 conversationMoved: () => followSoon(),
+                tail: (chat, topic, before) => archive && botId() ? archive.tail(botId()!, chat, topic, before, TAIL_LINES) : [],
                 ownerNoticeSources: () => ownerNoticeSources,
                 log: line => bb.log.info("Telegram Projects: " + line),
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),

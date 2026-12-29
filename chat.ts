@@ -1,9 +1,11 @@
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
-import {DECIDE_MS,cutOffNote} from "./limit-wait";
+import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
+import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, ownerDue, probing, refusal, refusalOver, sessionLost, succeed, successor, whyWords } from "./lost-session";
+import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
 import { markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel } from "./promise-labels";
@@ -28,7 +30,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
-import { closedCardNote, takeChatLines } from "./owner-ask";
+import { answerOfRequest, closedCardNote, takeChatLines } from "./owner-ask";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
@@ -171,6 +173,14 @@ type PairedAlbumItem = ChatInput & {bindingRevision?:string};
 /** How long to wait before checking whether BB took a message whose hand-over was not confirmed. */
 const UNCERTAIN_CHECK_MS = 120_000;
 class ThreadReturning extends Error {}
+/** A message BB refused before any turn. Its words stay in BB: the refused request is read again when the message is given anew. */
+type Refused = {topicId: number; threadId: string; requestId: string; seq: number;
+  /** None: an answer to a question of the agent, given to it by the bridge. */ route?: Extract<ReplyRoute, {kind: "telegram"}>;
+  at: number; /** Its turn had begun before and broke; what was refused is BB's repeat of it. */ again?: true;
+  /** Being given anew: with this mark, to that thread. */ given?: {token: string; threadId: string}};
+/** This refusal is dealt with: read once more after a pass that did not finish, it must not give the message again. */
+const refusalSeenKey = (threadId: string, requestId: string) => "reply:refused-request:" + threadId + ":" + requestId;
+const refusedKey = (updateId: number | string) => "chat:refused:" + updateId;
 const dispatchKey = (updateId: number) => "chat:in-dispatch:" + updateId;
 type PairedAlbumSource = {messageIds:number[];files:AlbumMedia[];expires:number;albumKey:string};
 type QuestionDelivery = {
@@ -342,6 +352,8 @@ export class ChatBridge {
       log?: (line: string) => void;
       /** С141: a conversation is led by another thread now; its former thread's schedules are to follow. */
       conversationMoved?: () => void;
+      /** What stands in the chat before a message, the agent's own among it. */
+      tail?: (chatId: number, topicId: number, before: number) => TailLine[];
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
@@ -1051,6 +1063,112 @@ export class ChatBridge {
         undefined, "error:" + r.input.updateId);
       this.s.put(key, {input: wiped, state: "done", at: Date.now()});
       this.s.del(dispatchKey(r.input.updateId));
+    }
+  }
+  /** Did BB take the submission with this mark? Undefined — not known now. */
+  private async taken(token: string, threadId: string, r: Refused): Promise<boolean | undefined> {
+    if (this.s.get<{requestId?: string}>("reply:ingress:" + token)?.requestId) return true;
+    const asked = await this.d.sdk.threads.events.list({threadId, order: "desc", limit: "50", types: ["client/turn/requested"], signal: this.d.signal}).catch(() => undefined);
+    if (!asked) return undefined;
+    // An answer goes again under the mark it had: the requests refused before are not its taking.
+    if (asked.some(e => e.type === "client/turn/requested" && JSON.stringify(e.data).includes(token) && !(!r.route && this.s.get(refusalSeenKey(threadId, e.data.requestId))))) return true;
+    const queue = await this.d.sdk.threads.queuedMessages.list({threadId}).catch(() => undefined);
+    return queue && queue.some(q => JSON.stringify(q).includes(token));
+  }
+  /** BB refused a request of this chat before any turn: the message is kept, and the conversation moves on if its session is lost. */
+  private async notTaken(b: Binding, thread: Awaited<ReturnType<ChatBridge["validThread"]>>, requestId: string, seq: number, at: number, why: string) {
+    const threadId = b.threadId!, route = this.routes.routeOf(threadId, requestId), seenKey = refusalSeenKey(threadId, requestId);
+    if (this.s.get(seenKey)) return;
+    const mine = route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId ? route : undefined;
+    if (mine && this.routes.cancelled(mine)) return;
+    // What BB repeats by itself says only «go on»: the words are in the first request of the chain.
+    let first = requestId;
+    for (let i = 0, of; i < 50 && (of = this.routes.repeatOf(threadId, first)); i++) first = of;
+    let request: {seq: number; data: any} | undefined, before = String(seq);
+    for (let page = 0; page < 20 && !request; page++) {
+      const asked = await this.d.sdk.threads.events.list({threadId, beforeSeq: before, order: "desc", limit: "100", types: ["client/turn/requested"], signal: this.d.signal});
+      request = asked.find(e => e.type === "client/turn/requested" && e.data.requestId === first);
+      if (asked.length < 100) break;
+      before = String(asked.at(-1)!.seq);
+    }
+    // Nobody's message (a schedule, a subthread's notice): only the conversation itself moves on.
+    if (!mine && !(request && answerOfRequest(this.s, threadId, request.data))) {
+      if (sessionLost(why)) await this.leaveLost(b, thread, at).catch(error => { if (this.d.signal.aborted) throw error; });
+      return;
+    }
+    if (!request) {
+      this.s.put(seenKey, true);
+      this.d.log?.(`refused message ${mine!.messageId}: its request is not found in ${threadId}`);
+      this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined, "refused-lost:" + requestId, false, undefined, mine);
+      return;
+    }
+    const kept: Refused = {topicId: b.topicId, threadId, requestId: first, seq: request.seq, ...(mine && {route: mine}), at: Date.now(), ...(first !== requestId && {again: true as const})};
+    this.s.atomic(() => { this.s.put(seenKey, true); this.s.put(refusedKey(mine?.updateId ?? requestId), kept); });
+    this.d.log?.(`message not taken: topic=${b.topicId} message=${mine?.messageId ?? "answer"} thread=${threadId}: ${why.slice(0, 300)}`);
+    if (sessionLost(why)) try { if (await this.leaveLost(b, thread, at)) return; } catch (error) {
+      if (this.d.signal.aborted) throw error;
+      this.d.log?.(`no new thread in place of ${threadId}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+    }
+    const row = noteRefusal(this.s, threadId, why, sessionLost(why) && !mayBeginAnew(this.s, threadId));
+    if (!ownerDue(row)) return;
+    this.enqueue(b.topicId, this.tr("Пока не могу взяться за это:") + " " + whyWords(why) + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
+      undefined, `refused:${threadId}:${row.since}:${row.tries}`, false, undefined, mine);
+    keepRefusal(this.s, threadId, {...row, ownerAt: Date.now()});
+  }
+  /** The conversation of a lost session goes on: in the same thread with a new session, else in a new thread of the same project and model. False: not now. */
+  private async leaveLost(b: Binding, thread: Awaited<ReturnType<ChatBridge["validThread"]>>, at: number) {
+    const from = b.threadId!;
+    if (successor(this.s, from) !== from) return true;
+    const cleared = await clearLost(this.s, this.d.sdk.threads, from, at);
+    if (cleared === "cleared") { this.d.log?.(`the session of ${from} is lost: the thread goes on with a new one`); return true; }
+    if (cleared === "later" || !mayBeginAnew(this.s, from)) return false;
+    const to = await beginAnew(this.s, this.d.sdk.threads, thread, undefined, this.d.signal);
+    const now = this.binding(b.topicId);
+    if (!to || this.d.signal.aborted || now?.threadId !== from || now.projectId !== thread.projectId) return false;
+    this.watchInput(now);   // what the former thread's subthreads still bring goes out as before
+    const next: Binding = {...now, threadId: to, revision: fresh(), cursor: 0, ready: false, status: undefined, progressId: undefined, progressText: undefined,
+      activity: undefined, toolActivity: undefined, turnStartedAt: undefined};
+    this.s.atomic(() => { succeed(this.s, from, to); this.save(next); });
+    this.watchInput(next);
+    this.d.log?.(`the session of ${from} is lost: the conversation of topic=${b.topicId} goes on in ${to}`);
+    return true;
+  }
+  /** Messages BB refused go again: to the thread that leads the chat now, in their order, one at a time while it refuses. */
+  private async giveRefused() {
+    const rows = this.s.list<Refused>("chat:refused:").sort((a, b) => a.value.at - b.value.at || a.value.seq - b.value.seq);
+    for (const {key, value: r} of rows) {
+      const b = this.binding(r.topicId), threadId = b?.threadId;
+      if (this.lanes.has(r.topicId)) continue;
+      // The owner has no conversation there now, or took the message back.
+      if (!b || r.route && (this.routes.cancelled(r.route) || albumChanged(this.s, this.s.get<Inbox>("chat:in:" + r.route.updateId)?.input.albumKey))) { this.s.del(key); continue; }
+      if (!threadId) continue;
+      if (r.given) {
+        const taken = await this.taken(r.given.token, r.given.threadId, r);
+        if (taken === undefined) continue;
+        if (taken) { this.s.del(key); continue; }
+      }
+      const held = refusal(this.s, threadId);
+      if (held && held.next > Date.now()) continue;
+      try {
+        await this.validThread(b, threadId);
+        const [request] = await this.d.sdk.threads.events.list({threadId: r.threadId, afterSeq: String(r.seq - 1), limit: "1", types: ["client/turn/requested"], signal: this.d.signal});
+        if (request?.type !== "client/turn/requested" || request.data.requestId !== r.requestId) { this.d.log?.(`refused message ${r.route?.messageId ?? r.requestId}: its words are gone from ${r.threadId}`); this.s.del(key); continue; }
+        const note = handoverNote(this.s, threadId, {tail: this.d.tail?.(this.d.owner()!, r.topicId, r.route?.messageId ?? Number.MAX_SAFE_INTEGER), people: true, named: true});
+        const current = this.binding(r.topicId);
+        if (this.lanes.has(r.topicId) || current?.threadId !== threadId || current.revision !== b.revision) continue;
+        this.watchInput(b);
+        const marker = r.route && this.routes.ingress(threadId, r.route);
+        const token = /^\[bb-telegram-(?:reply-route|answer):([a-f0-9-]{36})\]/.exec(marker?.text ?? (request.data.input as {text?: string}[]).find(part => part.text?.startsWith("[bb-telegram-answer:"))?.text ?? "")![1];
+        this.s.put(key, {...r, given: {token, threadId}} satisfies Refused);
+        probing(this.s, threadId);
+        const input = (request.data.input as {type: string; text?: string; visibility?: string}[]).filter(part => !(part.type === "text" && part.visibility === "agent-only" && /^\[bb-telegram-reply-route:[a-f0-9-]{36}\]/.test(part.text ?? "")));
+        await this.d.sdk.threads.send({threadId, mode: "queue-if-active", input: [...input,
+          ...[note, r.again && RESUME_NOTE].flatMap(text => text ? [{type: "text" as const, visibility: "agent-only" as const, text, mentions: []}] : []), ...(marker ? [marker] : [])] as never});
+        this.s.del(key);
+      } catch (error) {
+        if (this.d.signal.aborted) return;
+        this.setError(error instanceof Error ? error.name : "operation_failed", {topicId: r.topicId, threadId});
+      }
     }
   }
   async tick() {
@@ -3101,6 +3219,7 @@ export class ChatBridge {
     this.focusNow = focus;
     this.childCache.clear();
     await this.separateQueuedTasks();
+    if (full || this.s.list<Refused>("chat:refused:").length) await this.giveRefused();
     const watches = this.deliveryWatches().filter(w=>!w.questionOnly);
     const observedBindings = [...watches, ...this.bindings().filter(b =>
       !watches.some(w => w.threadId === b.threadId && w.topicId === b.topicId))];
@@ -3140,6 +3259,7 @@ export class ChatBridge {
             "turn/completed",
             "turn/started",
             "client/turn/requested",
+            "client/turn/rejected",
             "turn/input/accepted",
           ],
           limit: "100",
@@ -3166,6 +3286,11 @@ export class ChatBridge {
             b.cursor = event.seq;
             continue;
           }
+          if (event.type === "client/turn/rejected") {
+            await this.notTaken(b, t, event.data.requestId, event.seq, event.createdAt, event.data.message);
+            b.cursor = event.seq;
+            continue;
+          }
           const saidKey = event.scope.kind === "turn" ? "chat:said:" + b.revision + ":" + event.scope.turnId : "";
           const saying = (text?: string) => {
             const said = this.s.get<Said>(saidKey) ?? {};
@@ -3174,6 +3299,8 @@ export class ChatBridge {
           };
           if (event.type === "turn/input/accepted" && event.scope.kind === "turn") {
             this.routes.accept(b.threadId, event.scope.turnId, event.data.clientRequestId, event.seq);
+            refusalOver(this.s, b.threadId);
+            if (this.routes.routeOf(b.threadId, event.data.clientRequestId)?.kind === "telegram") handoverRead(this.s, b.threadId);
             saying();
             if (this.s.get("reply:notification-request:" + b.threadId + ":" + event.data.clientRequestId)) {
               // When the notice was taken into the turn: a send by command after it belongs to this turn.

@@ -9,6 +9,7 @@ type Database=ReturnType<BbPluginApi["storage"]["database"]>;
 // with one tool; what a conversation may read is decided here, by the conversation that calls.
 
 /** Voice transcripts made by the bridge, for the archive. Set once by the bridge. */
+export type TailLine={id:number;date:number;own:boolean;name:string;text:string};
 export const voiceTranscripts:{observe?:(chat:number,message:number,transcript:string)=>void}={};
 
 export type ArchiveRow={chat:number;topic:number;message:number;date:number;sender:number;senderName:string;
@@ -315,6 +316,12 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       const rows=db.prepare("SELECT text FROM archive WHERE bot=? AND chat=? AND topic=? AND message<? ORDER BY message DESC LIMIT ?")
         .all(bot,chat,topic,before,n) as {text:string}[];
       return rows.reverse().map(row=>row.text);
+    },
+    /** The latest messages here before this one, the bot's own among them, oldest first. */
+    tail(bot:number,chat:number,topic:number,before:number,limit:number):TailLine[] {
+      return (db.prepare("SELECT message,date,sender,sender_name,COALESCE(NULLIF(transcript,''),text) AS text FROM archive WHERE bot=? AND chat=? AND topic=? AND message<? ORDER BY message DESC LIMIT ?")
+        .all(bot,chat,topic,before,limit) as {message:number;date:number;sender:number;sender_name:string;text:string}[])
+        .reverse().map(r=>({id:r.message,date:r.date,own:r.sender===bot,name:r.sender_name,text:r.text}));
     },
     /** 0.9.83: true if any of the given sender IDs (this bot or colleague agent bots) wrote in this topic after message N. */
     anySenderWroteAfter(bot:number,chat:number,topic:number,message:number,senders:number[]) {

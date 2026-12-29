@@ -609,7 +609,7 @@ test("С105: a message the bot already replied to is neither given again nor cal
  assert.ok(!sent.some(m=>/потерялось/.test(m.text ?? "")),"answered: no «lost» line");
 });
 
-test("a message the thread never took up is given once more, then closed with an honest line; typing stops",async t=>{
+test("a message the thread never took up is given again by itself, ever more seldom, and nobody is asked to repeat it; typing stops",async t=>{
  let now=Date.now();
  t.mock.method(Date,"now",()=>now);
  const rows=new Map<string,any>();
@@ -633,9 +633,15 @@ test("a message the thread never took up is given once more, then closed with an
  assert.equal(sends,2,"given once more");
  now+=16*60_000;
  await tick(); await tick();
- assert.equal(sends,2,"not a third time");
- assert.equal(rows.has("group:in:5:8"),false);
- assert.match(sent.at(-1).text,/потерялось/);
+ assert.equal(sends,2,"not at once a third time");
+ assert.equal(rows.get("group:in:5:8").state,"pending","kept");
+ assert.ok(sent.some(m=>/отвечу на него позже сам, повторять не нужно/.test(m.text ?? "")));
+ assert.ok(sent.some(m=>m.chat_id===7 && /ход так и не начался/.test(m.text ?? "")),"the owner knows why");
+ now+=2*60_000;
+ await tick(); await tick();
+ assert.equal(sends,3,"tried again by itself");
+ assert.ok(!sent.some(m=>/повторите|ещё раз/.test(m.text ?? "")));
+ rows.delete("group:in:5:8");
  // Typing would not be sent for a submission older than the limit.
  store.put("group:in:5:9",{route:{chatId:-1001,topicId:3,threadId:"t",senderId:7},ownerId:7,state:"submitted",submittedAt:now-11*60_000});
  const typed:any[]=[];
