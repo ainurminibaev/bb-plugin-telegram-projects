@@ -71,6 +71,20 @@ test("in a group nobody is guessed: set before this version, by two people, by o
   for (const {id} of b.schedules) assert.deepEqual(record(b, id), [], id);
   await failed(b, group, "auto_old"); assert.equal(await may(b, group, "auto_old", "--event", "run"), never);
 }));
+test("a schedule of a group changed or run before the record is nobody's: other words may go in it already; a program and a private chat's one are not", bench(async b => {
+  await looked(b); const change = (id: string) => { b.schedules.find(s => s.id === id)!.updatedAt = Date.now(); };
+  for (const [who, id] of [[GUEST, "auto_stranger"], [ZOE, "auto_other"]] as const) {
+    await says(b, MIRA); made(b, id, group, {thread: group}); await says(b, who); change(id); await looked(b); assert.deepEqual(record(b, id), [], id);
+  }
+  // The bridge or BB did not work for a while, and the schedule was changed meanwhile.
+  b.deafSchedules = true; await says(b, MIRA); made(b, "auto_down", group, {thread: group}); made(b, "auto_same", group, {thread: group}); made(b, "auto_p", group);
+  await b.pass(HOUR, 10_000); await says(b, GUEST); change("auto_down"); change("auto_p"); await b.stop(); await b.restart(); b.deafSchedules = false; await b.pass(12 * MIN, 1000);
+  assert.deepEqual(["auto_down", "auto_same", "auto_p"].map(id => record(b, id)), [[], [[group, MIRA]], [["script", MIRA]]]);
+  // Changed while BB was telling who had asked for it: seen by the second look right before the record.
+  await says(b, MIRA); made(b, "auto_mid", group, {thread: group}); let looks = 0; b.listing = () => { if (++looks === 2) change("auto_mid"); };
+  await looked(b); assert.ok(looks >= 2); assert.deepEqual(record(b, "auto_mid"), []);
+  made(b, "auto_old", own, {thread: own, createdAt: 1, updatedAt: Date.now(), runs: [{}]}); await looked(b); assert.deepEqual(record(b, "auto_old"), [[own, MIRA]]);
+}));
 test("a subthread's schedule is of whoever the subthread works for; one without a maker, the owner's and one aimed elsewhere stay as they are", bench(async b => {
   await looked(b); b.thread("thr_sub", {parentThreadId: own});
   made(b, "auto_sub", "thr_sub"); made(b, "auto_installer", undefined as any); made(b, "auto_mine", "thr_owner"); made(b, "auto_away", own, {thread: group});
