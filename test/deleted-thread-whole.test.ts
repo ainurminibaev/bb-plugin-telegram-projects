@@ -31,7 +31,7 @@ test("the thread of a group is deleted: the same message is answered in a new on
 }));
 
 test("nobody writes in the group: its schedules are switched on again in a new thread within minutes", bench(async b => {
-  schedule(b, "auto_1"); b.remove("thr_group"); await b.pass(3 * MIN);
+  schedule(b, "auto_1", {createdByThreadId: null}); b.remove("thr_group"); await b.pass(2 * MIN);   // made by a person in BB
   assert.equal(b.spawned.length, 1); assert.deepEqual([b.schedules[0].thread, b.schedules[0].enabled], [b.spawned[0].id, true]); assert.equal(policy(b).threadId, b.spawned[0].id);
   await b.pass(10 * MIN); assert.equal(b.spawned.length, 1);
 }));
@@ -66,7 +66,10 @@ test("BB does not begin a new thread: the message is kept, the person and the ow
 test("new threads are not begun without end when they are deleted again and again", bench(async b => {
   for (let i = 0; i < 6; i++) { b.remove(policy(b).threadId); b.say(MIRA, "@bot дело " + i, {}, GROUP); await b.pass(5 * MIN); }
   assert.equal(b.spawned.length, 3); assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 3);
-  await b.pass(DAY); assert.equal(b.spawned.length, 4); assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 6);
+  // A day later.
+  for (const {key, value} of b.rows("thread:instead-of-deleted:")) b.put(key, {...value as any, since: Date.now() - DAY - MIN});
+  for (const {key, value} of b.rows("thread:refuses:")) b.put(key, {...value as any, next: 0});
+  await b.pass(3 * MIN); assert.equal(b.spawned.length, 4); assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 6);
 }));
 
 test("a restart while the new thread is being begun does not begin a second one", bench(async b => {

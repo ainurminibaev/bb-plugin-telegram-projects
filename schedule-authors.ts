@@ -1,6 +1,7 @@
 import {z} from "zod";
 import {conversationOf} from "./archive-access";
 import {groupOnModeration,hasAccess} from "./rights";
+import {offWithThread} from "./conversation-address";
 import {automationIdPattern} from "./schedule-requester";
 import {recordScheduleRequester,scheduleRequesterForEdit} from "./send-command";
 import {placeOfThread,sameHome} from "./stalled-schedule";
@@ -11,11 +12,18 @@ import {notedAuthorKey,ownerOrGuest,PROGRAM,scheduleWritten,turnAskersAt,type As
  * agent to say `bind-schedule`. BB tells nothing when a schedule appears, so its list is looked through once a minute, and the turn it
  * was made in names the person. The owner's own conversations need no record: nothing there is closed to them.
  */
-const listed=z.object({id:z.string().regex(automationIdPattern),createdByThreadId:z.string(),createdAt:z.number(),updatedAt:z.number(),enabled:z.boolean().optional(),lastError:z.string().nullish(),
+const listed=z.object({id:z.string().regex(automationIdPattern),createdByThreadId:z.string(),createdAt:z.number(),updatedAt:z.number(),
   execution:z.object({mode:z.enum(["agent","script"]),targetThreadId:z.string().nullish()})});
 /** BB's own list, of which only readable rows count. */
 export const scheduleList=z.object({automations:z.array(z.object({automation:z.unknown()}).passthrough())}).passthrough()
   .transform(({automations})=>automations.flatMap(({automation})=>{const row=listed.safeParse(automation); return row.success ? [row.data] : [];}));
+/** Threads for whose deletion BB switched schedules off, whoever made those: a person in BB leaves no thread as the author. */
+export const overview=z.object({automations:z.array(z.object({automation:z.unknown()}).passthrough())}).passthrough();
+const aimed=z.object({id:z.string(),enabled:z.boolean(),lastError:z.string().nullish(),execution:z.object({targetThreadId:z.string().nullish()})});
+export const threadsGone=(list:z.infer<typeof overview>)=>[...new Set(list.automations.flatMap(({automation})=>{
+  const row=aimed.safeParse(automation).data, gone=row && offWithThread(row);
+  return gone && gone===row.execution.targetThreadId ? [gone] : [];
+}))];
 const sinceKey=(bot:number)=>`schedule:authors-since:${bot}`;
 const AGAIN_MS=10*60_000;
 type NoteDeps=AskersDeps&{schedules:()=>Promise<z.infer<typeof scheduleList>>;

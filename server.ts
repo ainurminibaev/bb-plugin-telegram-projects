@@ -34,7 +34,7 @@ import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channe
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
 import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
-import {followConversations,formerThreads,offWithThread,scheduleNames} from "./conversation-address";
+import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
@@ -82,7 +82,7 @@ import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import {checkMove,forgetMoveLimit} from "./schedule-moves";
-import {mayAsBefore,noteAuthors,scheduleList} from "./schedule-authors";
+import {mayAsBefore,noteAuthors,overview,scheduleList,threadsGone} from "./schedule-authors";
 import {bindSchedule,bindUsage,parseBindArgs,ownerTopicOf} from "./schedule-bind";
 import {sendHelp} from "./send-help";
 import {absoluteArtifactLinks,localArtifacts} from "./telegram-ux";
@@ -1961,8 +1961,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       ...(source?.providerId && {providerId:source.providerId})};
   }
   /** A chat may be silent for a month while its schedules work: BB has switched them off with the deleted thread, and no message will come to notice it. */
-  async function replaceForSchedules(rows:{enabled?:boolean;lastError?:string|null;execution:{targetThreadId?:string|null}}[],owner:number,bot:number,signal:AbortSignal) {
-    for (const threadId of new Set(rows.flatMap(row=>{const gone=offWithThread({id:"",...row}); return gone && gone===row.execution.targetThreadId ? [gone] : [];}))) {
+  async function replaceForSchedules(gone:string[],owner:number,bot:number,signal:AbortSignal) {
+    for (const threadId of gone) {
       const scope=store.get<string>("group:thread:"+threadId), policy=scope ? store.get<GroupTopicPolicy>(scope) : undefined;
       if (!policy || policy.threadId!==threadId || policy.botId!==bot || (refusal(store,threadId)?.next ?? 0)>Date.now() || isTopicPaused(store,bot,policy.chatId,policy.topicId)) continue;
       const line=(text:string)=>bb.log.warn("Telegram Projects: "+text);
@@ -1984,10 +1984,11 @@ export default async function plugin(rawBb: BbPluginApi) {
     noting=true;
     try {
       const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(50_000)]);
-      let rows:import("zod").infer<typeof scheduleList>=[];
+      const look=()=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_overview",input:null,outputSchema:overview,signal});
+      let read:Awaited<ReturnType<typeof look>>|undefined=await look();
+      await replaceForSchedules(threadsGone(read),owner,bot,signal);
       await noteAuthors({store,bot,owner,threads:bb.sdk.threads,signal,later:authorsLater,current:()=>botId()===bot && ownerId()===owner && !stateTransferBusy,
-        schedules:async()=>rows=await bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_overview",input:null,outputSchema:scheduleList,signal})});
-      await replaceForSchedules(rows,owner,bot,signal);
+        schedules:async()=>{const list=read ?? await look(); read=undefined; return scheduleList.parse(list);}});
     } catch { /* BB did not answer: the next look */ } finally {noting=false;}
   }
   const authorsTimer=setInterval(()=>void noteScheduleAuthors(),60_000);

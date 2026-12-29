@@ -74,7 +74,7 @@ export class Bridge {
   /** The machine takes a repeat this much later than BB asks for it. */
   slowStart = 0;
   /** Schedules BB keeps; it may not answer when asked to pause one. */
-  schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string; createdAt?: number;
+  schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string | null; createdAt?: number;
     trigger?: any; lastError?: string | null; lastRunAt?: number; lastRunStatus?: string; failures?: number}[] = [];
   /** Runs asked for by hand, by the key BB does not begin twice. */
   ranByHand: string[] = [];
