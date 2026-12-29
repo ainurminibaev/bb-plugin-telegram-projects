@@ -75,7 +75,7 @@ const reactionsFrom=(c:{reactionChoice?:boolean;reactionSet?:string;decideComman
   currentReactions={options:parseReactionOptions(c.reactionSet),
     ...(c.reactionChoice!==false ? {chooser:decideChooser(c.decideCommand || "vallis-decide")} : {})});
 import { successor, TAIL_LINES } from "./lost-session";
-import { refusedRuns, threadFailed } from "./refused-runs";
+import { anyRefused, refusedRuns, threadFailed } from "./refused-runs";
 import { applyThreadTitles, rememberGroupTitle, threadTitlesPass } from "./thread-titles";
 import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
@@ -4777,7 +4777,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       {zone:()=>safeTimeZone(String(cfg.timeZone ?? "").trim()) || "Europe/Moscow",returnAt:limitReturnOf,
         tail:(chat,topic,before)=>archive && botId() ? archive.tail(botId()!,chat,topic,before,TAIL_LINES) : [],
         moved:movedOn});
-    await refusedRuns({store,sdk:bb.sdk,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
+    if (anyRefused(store)) await refusedRuns({store,sdk:bb.sdk,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
       recover:async (threadId,at)=>{
         const policy=policyOfThread(threadId);
         return policy ? leaveLost({store,sdk:bb.sdk,signal,logLine:line=>bb.log.warn("Telegram Projects: "+line),moved:movedOn},policy,at) : await bridge?.recoverLost(threadId,at) ?? false;

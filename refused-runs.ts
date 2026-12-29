@@ -62,6 +62,9 @@ async function missed(d: RefusedDeps, now: number) {
   }
 }
 
+/** Whether there is anything to look at: without it the pass of the chats is not held up. */
+export const anyRefused = (store: Store) => !started.has(store) || [failedPrefix, runPrefix, answerPrefix].some(prefix => store.list(prefix).length > 0);
+
 export async function refusedRuns(d: RefusedDeps) {
   const now = d.now?.() ?? Date.now();
   await missed(d, now);
