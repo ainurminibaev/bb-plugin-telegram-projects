@@ -269,6 +269,25 @@ test("whoever may not call any more is given to nobody, though the message waite
   b.access(GROUP, {who: "access"}); byHand(b); await b.pass(40 * MIN, 1000);
   assert.deepEqual(asked(b, "thr_fresh"), []); assert.deepEqual(b.rows(`group:in:${BOT}:`), []); assert.deepEqual(b.rows(`group:receipt:${BOT}:`).map(r => r.value.state), ["revoked"]); assert.equal(texts(b, GROUP).length, 1);
 }));
+test("work that had begun is not given to the new thread: the person is told, once; without access — silence", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(MIRA, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
+  const [{key, value}] = b.rows(`group:in:${BOT}:`), {untaken, ...rest} = value; assert.ok(untaken); b.put(key, {...rest, waited: true, resume: true});
+  byHand(b); await b.pass(40 * MIN, 1000);
+  assert.deepEqual(asked(b, "thr_fresh"), []); assert.equal(texts(b, GROUP).length, 2); assert.match(texts(b, GROUP)[1], /началась и оборвалась.*напишите снова/); assert.deepEqual(b.rows(`group:in:${BOT}:`), []);
+}));
+test("the same for whoever may not call any more: silence", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(GUEST, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
+  const [{key, value}] = b.rows(`group:in:${BOT}:`), {untaken, ...rest} = value; assert.ok(untaken); b.put(key, {...rest, waited: true, resume: true});
+  b.access(GROUP, {who: "access"}); byHand(b); await b.pass(40 * MIN, 1000);
+  assert.deepEqual(asked(b, "thr_fresh"), []); assert.equal(texts(b, GROUP).length, 1); assert.deepEqual(b.rows(`group:in:${BOT}:`), []);
+}));
+test("two messages of one person made one, then a new thread by hand: the lines of the former binding stay with it", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(GUEST, "просто реплика", {}, GROUP); b.say(MIRA, "@bot первое", {}, GROUP); await b.pass(3 * MIN); b.say(GUEST, "ещё реплика", {}, GROUP); b.say(MIRA, "@bot второе", {}, GROUP); await b.pass(5000);
+  for (const {key, value} of b.rows(`group:in:${BOT}:`)) b.put(key, {...value, waited: true});
+  await b.pass(20 * MIN, 1000); const [{value}] = b.rows(`group:in:${BOT}:`); assert.match(value.route.text, /первое[^]*второе/); assert.match(value.route.text, /реплика/);
+  byHand(b); await b.pass(40 * MIN, 1000);
+  const given = asked(b, "thr_fresh").join("\n"); assert.equal(given.match(/@bot первое/g)?.length, 1); assert.equal(given.match(/@bot второе/g)?.length, 1); assert.doesNotMatch(given, /реплика/);
+}));
 test("a new thread by hand in the owner's own chat: the waiting message is answered there", bench(async b => {
   b.provider = "example-router"; b.lost.add("thr_owner"); b.say(OWNER, "дело"); await b.pass(3 * MIN);
   b.thread("thr_fresh"); b.put("chat:binding:0", {...b.rows("chat:binding:0")[0].value, threadId: "thr_fresh", revision: "by-hand", cursor: 0}); await b.pass(40 * MIN, 1000);

@@ -47,6 +47,8 @@ import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideC
 import {voiceHeader,acknowledge,reactByMeaning,react,SERVICE_REACTIONS,stepLabel,firstLine,progressText,DEFAULT_REACTION_OPTIONS,type ReactionChooser,type ReactionOption,type Stage} from "./turn-feedback";
 
 type GroupInput = Extract<Ingress,{kind:"group"}>;
+/** Its work was cut off in a thread that no longer leads the chat. */
+const CUT_OFF="Работа по этому сообщению началась и оборвалась, а разговор пришлось начать новый. Что успело сделаться, я не вижу: проверьте и, если ещё нужно, напишите снова.";
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
 export const LOST_SUBMIT_MS=15*60_000;
 /** A message lost longer ago than this is closed silently, with a line in the log: nobody is told about it in the chat. */
@@ -583,17 +585,20 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   /**
    * Somebody chose the place another thread by hand while the former one refused: what the agent never saw goes there. Who may
    * call is asked anew, as for a new message; whoever may not any more, their message is closed as for any new binding.
+   * Work that had begun and was cut off does not go to an agent who knows nothing of it: it could be done twice. The person,
+   * who was promised an answer, is told so.
    */
   function followBinding(key:string) {
     const job=store.get<Job>(key);
-    if (!job || job.state!=="pending" || job.turnId || job.submittedAt || job.resume || job.executionToken) return;
+    if (!job || job.state!=="pending" || job.turnId || job.submittedAt || job.executionToken) return;
     const r=job.route, p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
     if (!p || p.revision===job.revision || p.isolated || p.botId!==botId || !(job.untaken || refusal(store,r.threadId))) return;
     if (!canInvokeGroup(effectiveGroupPolicy(store,p,owner),owner,r.senderId)) return;
-    logLine(`group message not taken by ${r.threadId} goes to ${p.threadId}: chat=${r.chatId} topic=${r.topicId} message=${r.messageId}`);
+    logLine(`group message not taken by ${r.threadId} ${job.resume ? "was begun there and is not given" : "goes"} to ${p.threadId}: chat=${r.chatId} topic=${r.topicId} message=${r.messageId}`);
     withoutAdded(r); r.threadId=p.threadId; job.revision=p.revision;
     store.atomic(()=>{
-      if (job.taskId) {store.del("group:origin:"+job.taskId); store.del("selection:await-proposal:"+job.taskId); delete job.taskId;}   // of the former thread, which never saw it
+      if (job.taskId) {store.del("group:origin:"+job.taskId); store.del("selection:await-proposal:"+job.taskId); delete job.taskId;}   // of the former thread
+      if (job.resume) {job.state="ready"; job.stage="question"; job.answer=CUT_OFF;}
       store.put(key,job);
     });
   }
@@ -757,6 +762,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (m.forwarded && !r.forwarded) {r.forwarded=true; r.typedComment=true;}
       if (r.windowUpTo!==undefined || m.windowUpTo!==undefined) r.windowUpTo=Math.max(r.windowUpTo ?? 0,m.windowUpTo ?? 0,m.messageId);
       if (resume) job.resume=true;
+      if (m.added) r.added=[...r.added ?? [],...m.added];
     }
     // One of them asked the agent: the whole is a request, whatever was said by the way.
     if (![r,...same.map(m=>m.value.route)].every(silent)) {delete r.ownerUnaddressed; delete r.leaderUnaddressed; delete r.quietAck;}
