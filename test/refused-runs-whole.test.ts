@@ -144,3 +144,13 @@ test("the owner reads no keys and no paths, a curator reads only known reasons",
   const long = "a".repeat(200_000), at = performance.now(); cleanWhy(long); assert.ok(performance.now() - at < 500, "BB does not stand while a long refusal is read");
   assert.equal(whyWords(SPAWN, false), "сбой на моей стороне, подробности у владельца"); assert.equal(whyWords(FULL, false), "на сервере кончилось место");
 });
+
+test("a provider with sessions of its own: a one-off schedule goes once more and nothing is cleared; refused again, the owner hears why", bench(async b => {
+  b.provider = "example-router"; plan(b, true); let gone = true; b.reject = () => gone ? GONE : undefined;
+  await b.due("thr_group", "auto_1"); await b.pass(10_000); gone = false; await b.pass(15 * MIN, 500);
+  assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0); assert.equal(b.ranByHand.length, 1); assert.equal(taken(b, "thr_group", "auto_1"), 1); assert.deepEqual(texts(b, OWNER), []); assert.deepEqual(left(b), []);
+}));
+test("the same, and the session is not found the second time either", bench(async b => {
+  b.provider = "example-router"; plan(b, true); b.reject = () => GONE; await b.due("thr_group", "auto_1"); await b.pass(15 * MIN, 500);
+  assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0); assert.equal(b.ranByHand.length, 1); assert.equal(texts(b, OWNER).length, 1); assert.match(texts(b, OWNER)[0], /заново я его не начинаю.*Оно разовое/);
+}));

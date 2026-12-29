@@ -4,7 +4,7 @@ import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
-import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, ownerDue, probing, refusal, refusalOver, sessionLost, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
+import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, ownerDue, probing, refusal, refusalOver, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
@@ -1094,7 +1094,7 @@ export class ChatBridge {
     }
     // Nobody's message (a schedule, a subthread's notice): only the conversation itself moves on.
     if (!mine && !(request && answerOfRequest(this.s, threadId, request.data))) {
-      if (sessionLost(why)) await this.leaveLost(b, thread, at).catch(error => { if (this.d.signal.aborted) throw error; });
+      if (lostIn(this.s, threadId, why)) await this.leaveLost(b, thread, at).catch(error => { if (this.d.signal.aborted) throw error; });
       return;
     }
     if (!request) {
@@ -1106,13 +1106,13 @@ export class ChatBridge {
     const kept: Refused = {topicId: b.topicId, threadId, requestId: first, seq: request.seq, ...(mine && {route: mine}), at: Date.now(), ...(first !== requestId && {again: true as const})};
     this.s.atomic(() => { this.s.put(seenKey, true); this.s.put(refusedKey(mine?.updateId ?? requestId), kept); });
     this.d.log?.(`message not taken: topic=${b.topicId} message=${mine?.messageId ?? "answer"} thread=${threadId}: ${cleanWhy(why)}`);
-    if (sessionLost(why)) try { if (await this.leaveLost(b, thread, at)) return; } catch (error) {
+    if (lostIn(this.s, threadId, why)) try { if (await this.leaveLost(b, thread, at)) return; } catch (error) {
       if (this.d.signal.aborted) throw error;
       this.d.log?.(`no new thread in place of ${threadId}: ${cleanWhy(String((error as Error)?.message ?? error))}`);
     }
-    const row = noteRefusal(this.s, threadId, why, sessionLost(why) && !mayBeginAnew(this.s, threadId));
+    const row = noteRefusal(this.s, threadId, why, lostIn(this.s, threadId, why) && !mayBeginAnew(this.s, threadId));
     if (!ownerDue(row)) return;
-    this.enqueue(b.topicId, this.tr("Пока не могу взяться за это:") + " " + whyWords(why) + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
+    this.enqueue(b.topicId, this.tr("Пока не могу взяться за это:") + " " + whyWords(why, true, leftAsIs(this.s, threadId)) + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
       undefined, `refused:${threadId}:${row.since}:${row.tries}`, false, undefined, mine);
     keepRefusal(this.s, threadId, {...row, ownerAt: Date.now()});
   }
@@ -1122,7 +1122,7 @@ export class ChatBridge {
     if (successor(this.s, from) !== from) return true;
     const cleared = await clearLost(this.s, this.d.sdk.threads, from, at);
     if (cleared === "cleared") { this.d.log?.(`the session of ${from} is lost: the thread goes on with a new one`); return true; }
-    if (cleared === "later" || !mayBeginAnew(this.s, from)) return false;
+    if (cleared === "later" || cleared === "left" || !mayBeginAnew(this.s, from)) return false;
     const to = await beginAnew(this.s, this.d.sdk.threads, thread, undefined, this.d.signal);
     const now = this.binding(b.topicId);
     if (!to || this.d.signal.aborted || now?.threadId !== from || now.projectId !== thread.projectId) return false;

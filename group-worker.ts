@@ -6,7 +6,7 @@ import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillA
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
-import {LATER,beginAnew,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
+import {LATER,beginAnew,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {markHanded} from "./turn-window";
@@ -332,7 +332,7 @@ export async function leaveLost({store,sdk,signal,logLine,moved}:{store:Store;sd
   if (policy.isolated || !policy.projectId) return false;
   const cleared=await clearLost(store,sdk.threads,from,at);
   if (cleared==="cleared") {logLine(`the session of ${from} is lost: the thread goes on with a new one`); return true;}
-  if (cleared==="later") return false;
+  if (cleared==="later" || cleared==="left") return false;
   const thread=await sdk.threads.get({threadId:from,signal});
   if (thread.deletedAt || !groupThreadMatches(store,policy,thread.projectId)) return false;
   if (!mayBeginAnew(store,from)) return false;
@@ -590,13 +590,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     store.put(key,job);
     logLine(`group message not taken: chat=${r.chatId} topic=${r.topicId} message=${r.messageId} thread=${r.threadId}: ${cleanWhy(why)}`);
-    if (sessionLost(why)) try {
+    if (lostIn(store,r.threadId,why)) try {
       if (await leaveLost({store,sdk,signal,logLine,moved:carryOn.moved},policy,at)) {rehome(key,job); return;}
     } catch (error) {
       if (signal.aborted) return;
       logLine(`no new thread in place of ${r.threadId}: ${cleanWhy(String((error as Error)?.message ?? error))}`);
     }
-    const row=noteRefusal(store,r.threadId,why,sure || sessionLost(why) && !mayBeginAnew(store,r.threadId));
+    const row=noteRefusal(store,r.threadId,why,sure || lostIn(store,r.threadId,why) && !mayBeginAnew(store,r.threadId));
     dropProgress(job); store.put(key,job);
     await tellLater(key,job,row);
   }
@@ -606,7 +606,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     if (!worthTelling(row)) return;
     if (ownerDue(row,now)) {
       const waiting=store.list<Job>(`group:in:${botId}:`).filter(({value:j})=>j.state==="pending" && j.route.threadId===r.threadId).length;
-      if (await tellWhy(store,botId,owner,r,own=>`${whyWords(row.why,own)}. Сообщения храню (сейчас ждёт: ${waiting}) и пробую снова сам, отвечу, когда получится.`,transport)) {
+      if (await tellWhy(store,botId,owner,r,own=>`${whyWords(row.why,own,leftAsIs(store,r.threadId))}. Сообщения храню (сейчас ждёт: ${waiting}) и пробую снова сам, отвечу, когда получится.`,transport)) {
         row={...row,ownerAt:now}; keepRefusal(store,r.threadId,row);
       }
     }

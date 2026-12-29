@@ -18,21 +18,33 @@ type Mode = "full" | "auto" | "accept-edits";
  */
 export const sessionLost = (why: string) => /\bno conversation found with session id\b|\bno rollout found for thread id\b/i.test(why);
 
+/**
+ * Whose sessions BB clears. Another provider may keep several of its own for one thread (an account or a machine each) and
+ * is not told of the clearing: one of them may still have the conversation. Such a thread is left as it is.
+ */
+const CLEARABLE = new Set(["claude-code", "codex"]);
+const leftKey = (threadId: string) => "thread:left-as-is:" + threadId;
+/** The session is lost and the thread cannot be begun again here: the refusal is waited out like any other. */
+export const leftAsIs = (store: Store, threadId: string) => !!store.get(leftKey(threadId));
+export const lostIn = (store: Store, threadId: string, why: string) => sessionLost(why) && !leftAsIs(store, threadId);
+
 // ---- the same thread with a new session
 const clearedKey = (threadId: string) => "thread:cleared:" + threadId;
 /**
  * BB's own recovery (bb thread clear): the thread, its number, schedules and open questions stay, the next message begins
  * a new session. What the bridge remembers of the former session's knowledge is forgotten with it. `at` — when BB refused.
  * "useless": cleared less than a day ago already, and refused after that. "later": BB does not clear it now (it is busy).
+ * "left": the sessions are not BB's to clear.
  */
-export function clearLost(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless"> {
+export function clearLost(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless" | "left"> {
   // A message and a schedule may be refused by the same lost session: it is cleared once.
   let going = clearing.get(threadId);
   if (!going) clearing.set(threadId, going = clearOnce(store, threads, threadId, at).finally(() => clearing.delete(threadId)));
   return going;
 }
-const clearing = new Map<string, Promise<"cleared" | "later" | "useless">>();
-async function clearOnce(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless"> {
+const clearing = new Map<string, Promise<"cleared" | "later" | "useless" | "left">>();
+async function clearOnce(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless" | "left"> {
+  if (!CLEARABLE.has((await threads.get({ threadId })).providerId)) { store.put(leftKey(threadId), true); return "left"; }
   const before = store.get<number>(clearedKey(threadId));
   if (before && at <= before) return "cleared";   // another message refused by the same lost session
   if (before && Date.now() - before < DAY) return "useless";
@@ -141,7 +153,7 @@ export function probing(store: Store, threadId: string, now = Date.now()) {
 }
 export const keepRefusal = (store: Store, threadId: string, row: Refusal) => { if (refusal(store, threadId)) store.put(refusalKey(threadId), row); };
 /** The thread takes messages again. */
-export const refusalOver = (store: Store, threadId: string) => { if (refusal(store, threadId)) store.del(refusalKey(threadId)); };
+export const refusalOver = (store: Store, threadId: string) => { for (const key of [refusalKey(threadId), leftKey(threadId)]) if (store.get(key)) store.del(key); };
 /** Once per outage, then once a day while it lasts. */
 export const ownerDue = (row: Refusal, now = Date.now()) => worthTelling(row) && now - (row.ownerAt ?? 0) >= DAY;
 
@@ -156,8 +168,9 @@ export const cleanWhy = (why: string) => keptWhy(why)
   .replace(/([\w-]*(?:token|key|secret|passw(?:or)?d|authorization)[\w-]*)(["']?\s*(?:[:=]\s*)?)(?:"[^"]*"|'[^']*'|\S+)/gi, "$1 …")
   .replace(/[^\s"'«»()]*[\\/][^\s"'«»()]*/g, "…").replace(/[\w+=.-]{24,}/g, "…").replace(/\s+/g, " ").trim().slice(0, 200);
 /** The reason: a known one in plain words, else BB's own for the owner alone — anybody else learns only whom to ask. */
-export function whyWords(why: string, owner = true) {
+export function whyWords(why: string, owner = true, left = false) {
   if (/ENOSPC|no space left/i.test(why)) return "на сервере кончилось место";
+  if (sessionLost(why) && left) return "программа агента не нашла запись этого разговора; заново я его не начинаю, запись может быть цела в другом месте";
   if (sessionLost(why)) return "программа агента потеряла запись разговора, а начать новый пока не вышло";
   if (!owner) return UNNAMED;
   const said = cleanWhy(why);

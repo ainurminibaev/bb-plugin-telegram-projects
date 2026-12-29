@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { conversationOfThread } from "./archive-access";
 import type { Store } from "./model";
-import { keptWhy, mayBeginAnew, noteRefusal, refusal, sessionLost, successor, whyWords } from "./lost-session";
+import { keptWhy, leftAsIs, lostIn, mayBeginAnew, noteRefusal, refusal, successor, whyWords } from "./lost-session";
 import { answerOfRequest } from "./owner-ask";
 import { startRefused } from "./schedule-delivery";
 import { automationOfRequest } from "./schedule-requester";
@@ -98,7 +98,7 @@ async function read(d: RefusedDeps, thread: string, failed: Failed, now: number)
     store.put(seenKey(thread), { seq: e.seq, at: now } satisfies Seen);
   }
   const last = events[0];
-  if (last?.type !== "client/turn/rejected" || !sessionLost(last.data.message)) return true;
+  if (last?.type !== "client/turn/rejected" || !lostIn(store, thread, last.data.message)) return true;
   if (successor(store, thread) !== thread) return true;
   if ((refusal(store, thread)?.next ?? 0) > now) return now - failed.at > HOUR;
   if (await d.recover(thread, last.createdAt)) return true;
@@ -127,7 +127,7 @@ async function repeatRun(d: RefusedDeps, key: string, row: Run, now: number) {
   const { store } = d, id = key.slice(runPrefix.length);
   if (row.told) { if (now - row.told > DAY) store.del(key); return; }
   const thread = successor(store, row.thread), late = now - row.at > WAIT_MS;
-  const curing = sessionLost(row.why) && thread === row.thread && !!store.get(failedPrefix + thread);
+  const lost = lostIn(store, thread, row.why), curing = lost && thread === row.thread && !!store.get(failedPrefix + thread);
   if (curing && !late) return;
   if (row.ran && !row.again && !curing) { if (now - row.ran > WAIT_MS) store.del(key); return; }   // the repeat went
   const list = await d.sdk.plugins.callRpc({ pluginId: "automations", method: "automations_list", input: { targetThreadId: thread }, outputSchema: z.array(schedule), signal: d.signal });
@@ -137,15 +137,15 @@ async function repeatRun(d: RefusedDeps, key: string, row: Run, now: number) {
   if (!once && found.enabled === false) return void store.del(key);   // paused meanwhile
   // BB switches a one-off schedule off as it fires: one that is on was set anew, for another time.
   if (once && (found.enabled || (found.nextRunAt ?? 0) > now)) return void store.del(key);
-  const over = curing || !!row.again || !once && !sessionLost(row.why) && row.tries >= BB_TRIES;
+  const over = curing || !!row.again || !once && !lost && row.tries >= BB_TRIES;
   if (over) {
-    const told = await d.tell(thread, ({ owner, foreign }) => `Расписание ${foreign || !found.name ? id : `«${found.name}»`} не запустилось: ${whyWords(row.why, owner)}.` +
+    const told = await d.tell(thread, ({ owner, foreign }) => `Расписание ${foreign || !found.name ? id : `«${found.name}»`} не запустилось: ${whyWords(row.why, owner, leftAsIs(store, thread))}.` +
       (!once ? " Следующий запуск — в своё время." : " Оно разовое и само больше не запустится" + (foreign ? "." : ": если это ещё нужно, попросите меня сделать сейчас.")));
     if (told || now - row.at > DAY) store.put(key, { ...row, told: now } satisfies Run);
     return;
   }
   if (!once && row.tries < BB_TRIES) { if (late) store.del(key); return; }   // BB repeats it by itself
-  if (now - row.at < AGAIN_MS && !sessionLost(row.why)) return;
+  if (now - row.at < AGAIN_MS && !lost) return;
   // Asked again after an unclear answer, BB gives back the run it began by this key.
   await d.sdk.plugins.callRpc({ pluginId: "automations", method: "automations_run", input: { projectId: found.projectId, automationId: id, idempotencyKey: "refused:" + row.request },
     outputSchema: z.unknown(), signal: d.signal });
@@ -156,7 +156,7 @@ async function repeatRun(d: RefusedDeps, key: string, row: Run, now: number) {
 async function repeatAnswer(d: RefusedDeps, key: string, row: Answer, now: number) {
   const { store } = d, thread = successor(store, row.thread);
   if (row.given) { if (now - row.given > WAIT_MS) store.del(key); return; }
-  if (sessionLost(row.why) && thread === row.thread && store.get(failedPrefix + thread) || (refusal(store, thread)?.next ?? 0) > now) return;
+  if (lostIn(store, row.thread, row.why) && thread === row.thread && store.get(failedPrefix + thread) || (refusal(store, thread)?.next ?? 0) > now) return;
   const [asked] = await d.sdk.threads.events.list({ threadId: row.thread, afterSeq: String(row.seq - 1), limit: "1", types: ["client/turn/requested"], signal: d.signal });
   if (asked?.type !== "client/turn/requested" || asked.data.requestId !== row.request) return void store.del(key);
   // Refused again, it comes back as a new refusal with the same mark.

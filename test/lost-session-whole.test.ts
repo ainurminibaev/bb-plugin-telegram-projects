@@ -221,3 +221,30 @@ test("which refusals mean a lost session, and what the owner reads of the others
   for (const other of [FULL, "rollout at /x is empty", "Thread not found", "socket hang up"]) assert.ok(!sessionLost(other), other);
   assert.equal(whyWords("bad key sk-abcdefghijklmnopqrstuvwxyz012345 in /home/someone/.config/things/auth.json"), "BB отвечает «bad key … in …»");
 });
+
+/**
+ * A provider that leads one thread through several sessions of its own, one per account: the session of the account in turn is
+ * lost, another account still has the conversation. BB's clearing would begin an empty one: it must not be asked for.
+ */
+const router = (b: Bench) => {
+  const r = {step: "first" as "first" | "second", sessions: {first: "gone", second: "whole"}};
+  b.provider = "example-router"; b.clear = () => { r.sessions = {first: "empty", second: "empty"}; };
+  b.reject = () => r.sessions[r.step] === "gone" ? "Router: the former session was not restored — no rollout found for thread id 11111111-2222-3333-4444-555555555555" : undefined;
+  return r;
+};
+test("a provider with sessions of its own: nothing is cleared, the message waits for the whole session, the owner hears why", bench(async b => {
+  const r = router(b), before = policy(b); b.say(MIRA, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
+  assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0); assert.equal(r.sessions.second, "whole");
+  assert.deepEqual(texts(b, GROUP).length, 1); assert.match(texts(b, GROUP)[0], /Сообщение сохранил/);
+  assert.equal(texts(b, OWNER).length, 1); assert.match(texts(b, OWNER)[0], /не нашла запись этого разговора; заново я его не начинаю/);
+  r.step = "second"; await b.pass(20 * MIN);
+  assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 1); assert.deepEqual(policy(b), before); assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0);
+  assert.equal(asked(b, "thr_group").filter(t => /Это новый разговор/.test(t)).length, 0);
+  assert.deepEqual([...b.rows("thread:refuses:"), ...b.rows("thread:left-as-is:"), ...b.rows("thread:cleared:")], []); noAsking(b);
+}));
+test("the same in the owner's own chat", bench(async b => {
+  const r = router(b); b.say(OWNER, "дело"); await b.pass(3 * MIN);
+  assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0); assert.equal(texts(b, OWNER).length, 1); assert.match(texts(b, OWNER)[0], /заново я его не начинаю.*Сообщение сохранил/);
+  r.step = "second"; await b.pass(20 * MIN);
+  assert.equal(texts(b, OWNER).filter(t => t === "Готово.").length, 1); assert.equal(cleared(b), 0); assert.equal(b.spawned.length, 0); assert.equal(r.sessions.second, "whole"); noAsking(b);
+}));

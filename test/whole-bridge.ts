@@ -58,6 +58,7 @@ export class Bridge {
   reject: ((thread: string, words: string) => string | undefined) | undefined;
   /** What clearing a thread's context does: BB may refuse it. */
   clear: (thread: string) => void = () => {};
+  /** Whose agent leads the threads. */ provider = "claude-code";
   /** Every new thread as it was asked for. */
   spawned: any[] = [];
   /** Something happens while a new thread is being begun. */
@@ -387,7 +388,7 @@ export class Bridge {
   }
   private sdk() {
     const find = (id: string) => { const t = this.threads.get(id); if (!t) throw Object.assign(Error("Thread not found"), {status: 404}); return t; };
-    const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: "claude-code", visibility: "visible", environmentId: "env",
+    const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: this.provider, visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
     const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
