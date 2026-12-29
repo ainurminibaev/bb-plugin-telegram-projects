@@ -39,7 +39,15 @@ export function formerThreads(store: Store) {
   return store.list<Former>(formerPrefix).map(({ key, value }) => ({ threadId: key.slice(formerPrefix.length), ...value }));
 }
 
-export type Schedule = { id: string; projectId?: string; createdByThreadId?: unknown };
+export type Schedule = { id: string; projectId?: string; createdByThreadId?: unknown; enabled?: unknown; lastError?: unknown; trigger?: unknown };
+/** The thread for whose deletion BB switched this schedule off; one that a person paused has no such reason. */
+export const offWithThread = (s: Schedule) =>
+  s.enabled === false && typeof s.lastError === "string" ? /^Target thread (\S+) (?:was deleted|no longer exists)$/.exec(s.lastError)?.[1] : undefined;
+/** Its only time passed while it was off: BB does not switch such a one on. */
+const missed = (s: Schedule, now: number) => {
+  const trigger = s.trigger as { triggerType?: unknown; runAt?: unknown } | undefined;
+  return trigger?.triggerType === "once" && Number(trigger.runAt) <= now;
+};
 /** «auto_x (--project proj_a)»: a schedule stays stored in the project it was made in, commands about it need that project. */
 export const scheduleNames = (list: Schedule[]) =>
   list.map(s => s.projectId ? `${s.id} (--project ${s.projectId})` : s.id).join(", ");
@@ -56,7 +64,9 @@ export type FollowDeps = {
    * thread is not recognized in the new one. Not known now (it throws) — nothing moves in this pass.
    */
   projectOf?: (threadId: string) => Promise<string | null | undefined>;
-  notice?: (from: string, to: string, moved: Schedule[], left: Schedule[]) => void;
+  /** Switches on a schedule that BB switched off together with the former thread. */
+  resume?: (schedule: Schedule) => Promise<boolean>;
+  notice?: (from: string, to: string, moved: Schedule[], left: Schedule[], missed: Schedule[]) => void;
   now?: number;
 };
 
@@ -77,11 +87,16 @@ export async function followConversations(d: FollowDeps) {
     if (to === former.threadId) { d.store.del(key); continue; }
     let list: Schedule[];
     try { list = await d.schedulesOf(former.threadId); } catch { continue; }
-    const moved: Schedule[] = [];
+    const moved: Schedule[] = [], late: Schedule[] = [];
     let left: Schedule[] = [], home: string | null | undefined;
     try { home = list.length ? await d.projectOf?.(former.threadId) : undefined; } catch { continue; }
     for (const schedule of list) {
       if (d.bot) expectScheduleMove(d.store, d.bot, former.threadId, to, schedule, home);
+      // First on, then to the new thread: a failure in between leaves it with the former one for the next pass.
+      if (d.resume && offWithThread(schedule) === former.threadId) {
+        if (missed(schedule, Date.now())) late.push(schedule);
+        else if (!(await d.resume(schedule).catch(() => false))) { left.push(schedule); continue; }
+      }
       if (!(await d.retarget(schedule, to).catch(() => false))) { left.push(schedule); continue; }
       moved.push(schedule);
       if (d.bot) moveSchedulePermissions(d.store, d.bot, former.threadId, to, schedule);
@@ -98,7 +113,7 @@ export async function followConversations(d: FollowDeps) {
     // A schedule that would not move is named once, not on every pass.
     const tell = moved.length > 0 || (left.length > 0 && !former.leftNoticed);
     if (left.length && !former.leftNoticed) d.store.put(key, { ...d.store.get<Former>(key)!, leftNoticed: true });
-    if (tell) d.notice?.(former.threadId, to, moved, left);
+    if (tell) d.notice?.(former.threadId, to, moved, left, late.filter(s => moved.includes(s)));
     if (moved.length || left.length) result.push({ from: former.threadId, to, moved: moved.map(s => s.id), left: left.map(s => s.id) });
   }
   return result;

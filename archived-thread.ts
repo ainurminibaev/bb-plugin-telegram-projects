@@ -27,6 +27,7 @@ type Away = {
   lost?: { at: number; told?: number; missed?: number };
 };
 const awayKey = (threadId: string) => "thread:away:" + threadId;
+export const threadBack = (store: Store, threadId: string) => { if (threadAway(store, threadId)) store.del(awayKey(threadId)); };
 export const threadAway = (store: Store, threadId: string) => store.get<Away>(awayKey(threadId));
 
 /** The thread will not take messages again: deleted, or it does not come back. */

@@ -3,6 +3,7 @@
 // this conversation's thread; `/model <исполнитель> [модель]` moves the conversation to a new thread of that provider
 // (a thread keeps its provider in BB, as in the private chat a new provider means a new chat). It acts from the next
 // message, only for the owner, and only for this topic: other topics keep theirs.
+import { threadMissing } from "./archived-thread";
 import type { Store } from "./model";
 import type { GroupTopicPolicy } from "./ingress";
 import { messageTopic } from "./ingress";
@@ -58,8 +59,12 @@ export async function groupModelCommand(o: { store: Store; sdk: ModelSdk; owner:
   }
   const send = o.send(m.chat.id, topic);
   try {
-    const thread = await o.sdk.threads.get({ threadId: policy.threadId });
-    if (!thread || thread.archivedAt || thread.deletedAt || !thread.environmentId) {
+    const thread = await o.sdk.threads.get({ threadId: policy.threadId }).catch(error => { if (threadMissing(error)) return undefined; throw error; });
+    if (!thread || thread.deletedAt) {
+      await send("Прежний разговор этого чата удалён. Обратитесь ко мне здесь, начнётся новый, и модель можно будет сменить.");
+      return true;
+    }
+    if (thread.archivedAt || !thread.environmentId) {
       await send("Разговор этой темы сейчас недоступен — модель не сменить.");
       return true;
     }

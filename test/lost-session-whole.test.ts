@@ -39,6 +39,13 @@ test("the session of a group's thread is gone: BB clears the thread, and the sam
   assert.deepEqual([...b.rows("thread:handover:"), ...b.rows("thread:successor"), ...b.rows("thread:refuses:")], []);
 }));
 
+test("the thread is in the archive and its session is gone too: it is returned, cleared, and the message is answered in it", bench(async b => {
+  helps(b); b.say(MIRA, "@bot первое дело", {}, GROUP); await b.pass(15_000); const before = policy(b);
+  b.archived.add("thr_group"); b.lost.add("thr_group"); b.say(MIRA, "@bot второе дело", {}, GROUP); await b.pass(60_000);
+  assert.equal(b.archived.size, 0); assert.equal(cleared(b), 1); assert.equal(b.spawned.length, 0); assert.deepEqual(policy(b), before);
+  assert.deepEqual(texts(b, GROUP), ["Готово.", "Готово."]); assert.deepEqual(texts(b, OWNER), []); noAsking(b);
+}));
+
 test("the same in the owner's own chat, an answer to a question among it", bench(async b => {
   helps(b); b.agent = () => [{after: 15_000, say: "Готово."}];
   b.say(OWNER, "дело"); await b.pass(8000);

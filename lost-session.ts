@@ -76,27 +76,53 @@ export const mayBeginAnew = (store: Store, threadId: string, now = Date.now()) =
  * A new thread of the same project, folder, provider, model and effort. It learns nothing of the conversation until it
  * leads it: what was said before comes with the first message (handoverNote). Undefined — one is being begun already.
  */
-export async function beginAnew(store: Store, threads: Threads, thread: Thread, permissionMode?: Mode, signal?: AbortSignal): Promise<string | undefined> {
-  const journal = store.get<{ at: number; threadId?: string }>(startKey(thread.id));
-  if (journal?.threadId) return journal.threadId;
-  if (journal && Date.now() - journal.at < UNKNOWN_MS) return undefined;
-  if (!thread.environmentId || !thread.projectId) throw Error("former_thread_without_folder");
-  const options = await threads.defaultExecutionOptions({ threadId: thread.id }).catch(() => null);
-  const mode = permissionMode ?? options?.permissionMode;
-  signal?.throwIfAborted();
-  store.put(startKey(thread.id), { at: Date.now() });
-  try {
-    const child = await threads.spawn({ projectId: thread.projectId, visibility: "visible",
+export const beginAnew = (store: Store, threads: Threads, thread: Thread, permissionMode?: Mode, signal?: AbortSignal) =>
+  beginOnce(store, threads, thread.id, async () => {
+    if (!thread.environmentId || !thread.projectId) throw Error("former_thread_without_folder");
+    const options = await threads.defaultExecutionOptions({ threadId: thread.id }).catch(() => null);
+    const mode = permissionMode ?? options?.permissionMode;
+    return { projectId: thread.projectId,
       ...((thread.title ?? thread.titleFallback) && { title: (thread.title ?? thread.titleFallback)! }),
       environment: { type: "reuse", environmentId: thread.environmentId }, providerId: thread.providerId,
       ...(options?.model && { model: options.model }), ...(options?.reasoningLevel && { reasoningLevel: options.reasoningLevel }),
-      ...(options?.serviceTier && { serviceTier: options.serviceTier }), ...(mode && { permissionMode: mode }),
+      ...(options?.serviceTier && { serviceTier: options.serviceTier }), ...(mode && { permissionMode: mode }) };
+  }, signal);
+
+type Spawn = Parameters<Threads["spawn"]>[0];
+/** The thread that takes the place of `from`, begun once: a restart finds it in the journal. Undefined — one is being begun already. */
+async function beginOnce(store: Store, threads: Threads, from: string, how: () => Promise<Record<string, unknown> & { projectId: string }>, signal?: AbortSignal): Promise<string | undefined> {
+  const journal = store.get<{ at: number; threadId?: string }>(startKey(from));
+  if (journal?.threadId) return journal.threadId;
+  if (journal && Date.now() - journal.at < UNKNOWN_MS) return undefined;
+  const made = await how();
+  signal?.throwIfAborted();
+  store.put(startKey(from), { at: Date.now() });
+  try {
+    const child = await threads.spawn({ ...made, visibility: "visible",
       input: [{ type: "text", visibility: "agent-only", mentions: [],
-        text: "This thread takes over a messenger conversation. Wait for its next message. Reply with NO_REPLY, without using tools." }] } as Parameters<Threads["spawn"]>[0]);
-    if (!child.id || child.id === thread.id || child.projectId !== thread.projectId) throw Error("thread_unconfirmed");
-    store.put(startKey(thread.id), { at: Date.now(), threadId: child.id });
+        text: "This thread takes over a messenger conversation. Wait for its next message. Reply with NO_REPLY, without using tools." }] } as unknown as Spawn);
+    if (!child.id || child.id === from || child.projectId !== made.projectId) throw Error("thread_unconfirmed");
+    store.put(startKey(from), { at: Date.now(), threadId: child.id });
     return child.id;
-  } catch (error) { store.del(startKey(thread.id)); throw error; }
+  } catch (error) { store.del(startKey(from)); throw error; }
+}
+
+/** Somebody deleted the thread in BB: nothing of it can be asked, so the new one is begun as for a new conversation of this project. */
+export type NewThread = { projectId: string; title: string; environment: unknown; providerId?: string };
+const insteadKey = (threadId: string) => "thread:instead-of-deleted:" + threadId;
+/** So many a day in one conversation: threads that disappear again and again are not begun without end. */
+const INSTEAD = 3;
+export const mayReplaceDeleted = (store: Store, threadId: string, now = Date.now()) => {
+  const was = store.get<{ since: number; n: number }>(insteadKey(threadId));
+  return !was || was.n < INSTEAD || now - was.since > DAY;
+};
+export const beginInstead = (store: Store, threads: Threads, from: string, how: () => Promise<NewThread>, signal?: AbortSignal) =>
+  beginOnce(store, threads, from, async () => ({ ...await how(), permissionMode: "accept-edits" as Mode }), signal);
+/** After `succeed`, in the same transaction: the former thread is nowhere to be opened. */
+export function insteadOfDeleted(store: Store, from: string, to: string, now = Date.now()) {
+  const was = store.get<{ since: number; n: number }>(insteadKey(from));
+  store.put(insteadKey(to), was && now - was.since <= DAY ? { since: was.since, n: was.n + 1 } : { since: now, n: 1 });
+  store.del(insteadKey(from)); store.put(noteKey(to), to); refusalOver(store, from);
 }
 
 /** From now on `to` leads the conversation of `from`. In the same transaction as the binding itself. */
@@ -159,6 +185,8 @@ export const refusalOver = (store: Store, threadId: string) => { for (const key 
 /** Once per outage, then once a day while it lasts. */
 export const ownerDue = (row: Refusal, now = Date.now()) => worthTelling(row) && now - (row.ownerAt ?? 0) >= DAY;
 
+/** The refusal of a thread that is no more; BB's words about the new one follow. */
+export const DELETED = "the thread was deleted: ";
 /** For a curator, when only BB's own words name the reason. */
 export const UNNAMED = "сбой на моей стороне, подробности у владельца";
 export const LATER = "Пока не получается за это взяться: сбой на моей стороне. Сообщение сохранил и отвечу на него позже сам, повторять не нужно.";
@@ -174,6 +202,7 @@ export function whyWords(why: string, owner = true, left = false) {
   if (/ENOSPC|no space left/i.test(why)) return "на сервере кончилось место";
   if (sessionLost(why) && left) return "программа агента не нашла запись этого разговора; заново я его не начинаю, запись может быть цела в другом месте" +
     (owner ? ". Если она не вернётся, дайте этому чату новый тред: ждущие сообщения и расписания перейдут туда" : "");
+  if (why.startsWith(DELETED)) return "разговор этого чата удалён, а начать новый пока не вышло";
   if (sessionLost(why)) return "программа агента потеряла запись разговора, а начать новый пока не вышло";
   if (!owner) return UNNAMED;
   const said = cleanWhy(why);

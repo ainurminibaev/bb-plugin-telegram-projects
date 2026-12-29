@@ -34,7 +34,7 @@ import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channe
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
 import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
-import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
+import {followConversations,formerThreads,offWithThread,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
@@ -64,7 +64,7 @@ import {
 } from "./settings";
 import {channelPost,channelPostSchema,inspectChannelRights} from "./channel-post";
 import {rememberSentFiles,recentlySentFiles,sendOutcome,unsettledSendText} from "./send-outcome";
-import { bindGroupTopic, groupCliRestricted, groupTyping, leaveLost, placeWords, processGroupInputs, tellKeepers } from "./group-worker";
+import { bindGroupTopic, groupCliRestricted, groupTyping, leaveLost, placeWords, processGroupInputs, replaceDeleted, tellKeepers } from "./group-worker";
 import {decideChooser,decideChoice,chooseTopicIcon,parseReactionOptions,type ReactionChooser,type ReactionOption} from "./turn-feedback";
 /** С45: reaction choice from the settings, refreshed with them; the chat bridge and the group worker read it. */
 let currentReactions:{chooser?:ReactionChooser;options:ReactionOption[]}={options:parseReactionOptions(),chooser:decideChooser()};
@@ -74,7 +74,8 @@ const reactionsFrom=(c:{reactionChoice?:boolean;reactionSet?:string;decideComman
   (currentIconChooser=c.topicIcons===false ? undefined : decideChoice(c.decideCommand || "vallis-decide"),
   currentReactions={options:parseReactionOptions(c.reactionSet),
     ...(c.reactionChoice!==false ? {chooser:decideChooser(c.decideCommand || "vallis-decide")} : {})});
-import { successor, TAIL_LINES } from "./lost-session";
+import { cleanWhy, DELETED, noteRefusal, refusal, successor, TAIL_LINES } from "./lost-session";
+import { threadGone } from "./archived-thread";
 import { anyRefused, refusedRuns, threadFailed } from "./refused-runs";
 import { applyThreadTitles, rememberGroupTitle, threadTitlesPass } from "./thread-titles";
 import { groupModelCommand } from "./group-model";
@@ -1919,9 +1920,15 @@ export default async function plugin(rawBb: BbPluginApi) {
         return bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_update",
           input:{projectId,automationId:a.id,agent:{target:{type:"target-thread",threadId:to}}},outputSchema:z.unknown()}).then(()=>true,()=>false);
       },
-      notice:(from,to,moved,left)=>{
+      resume:a=>{
+        const projectId=a.projectId ?? ownerBinding()?.projectId;
+        return projectId ? bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_resume",
+          input:{projectId,automationId:a.id},outputSchema:z.unknown()}).then(()=>true,()=>false) : Promise.resolve(false);
+      },
+      notice:(from,to,all,left,missed)=>{
+        const moved=all.filter(s=>!missed.includes(s));
         bb.log.info(`Telegram Projects: schedules followed the conversation ${from} → ${to}: moved ${scheduleNames(moved) || "—"}`+
-          (left.length ? `; not moved ${scheduleNames(left)}` : ""));
+          (missed.length ? `; its time passed ${scheduleNames(missed)}` : "")+(left.length ? `; not moved ${scheduleNames(left)}` : ""));
         const service=(text:string)=>[{type:"text" as const,mentions:[],text:`[Мост ${messengerName()}] `+text+" Отвечать на это не нужно."}];
         const former=conversationOfThread(store,to)?.kind==="owner" ? ` (${from})` : "";   // thread numbers are for the owner only
         if (moved.length) {
@@ -1931,10 +1938,42 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (successor(store,from)===from) void bb.sdk.threads.send({threadId:from,mode:"queue-if-active",input:service(
             `Разговор ведёт ${conversationOfThread(store,to)?.kind==="owner" ? "тред "+to : "другой тред"}; расписания ${moved.map(s=>s.id).join(", ")} перенесены туда.`)}).catch(()=>undefined);
         }
+        if (missed.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
+          `Разовые расписания ${scheduleNames(missed)} не сработали: их время прошло, пока у этого разговора не было треда. Они выключены. Посмотри, что они должны были сделать; если ещё нужно – задай новое время (bb automation update … --at, затем resume).`)}).catch(()=>undefined);
         if (left.length) void bb.sdk.threads.send({threadId:to,mode:"queue-if-active",input:service(
           `Расписания ${scheduleNames(left)} прежнего треда${former} перенести не удалось — перенеси сам: bb automation update <id> --project <проект из скобок> --target-thread ${to}. Не вышло — скажи владельцу или координатору, а не в этот чат.`)}).catch(()=>undefined);
       },
     }).catch(()=>undefined).finally(()=>{following=undefined;});
+  }
+  const forumStillOwners=(owner:number,bot:number,signal:AbortSignal)=>(policy:GroupTopicPolicy)=>verifyOwnerForumState(
+    ()=>sharedOwnerForum(telegram(botToken,signal,15000,()=>policy.chatId,apiRoot),policy.chatId,owner,bot),
+    ()=>ownerId()===owner && botId()===bot && !stateTransferBusy);
+  /** Another thread leads the conversations of this chat now. */
+  const goesOn=(bot:number)=>(chat:number)=>{followSoon(); void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});};
+  /** In place of a deleted thread: the project of the binding, next to the owner's conversation if this one was there. */
+  async function threadAnew(policy:GroupTopicPolicy) {
+    const dm=ownerBinding(), projectId=policy.projectId!, chat=policy.chatId;
+    const source=dm?.threadId ? await bb.sdk.threads.get({threadId:dm.threadId,signal:lifetime.signal}).catch(()=>undefined) : undefined;
+    const beside=policy.inOwnerProject && !policy.ownFolder && source?.environmentId && source.projectId===projectId;
+    return {projectId,title:chat>0 ? "Личка: "+personName(store,policy.botId,chat) : movedTitle(chat) ?? "Группа",
+      environment:beside ? {type:"reuse",environmentId:source!.environmentId!}
+        : await newThreadEnvironment(bb.sdk.projects,projectId,!policy.ownFolder && (await settings.get()).newThreadsInCheckout===true),
+      ...(source?.providerId && {providerId:source.providerId})};
+  }
+  /** A chat may be silent for a month while its schedules work: BB has switched them off with the deleted thread, and no message will come to notice it. */
+  async function replaceForSchedules(rows:{enabled?:boolean;lastError?:string|null;execution:{targetThreadId?:string|null}}[],owner:number,bot:number,signal:AbortSignal) {
+    for (const threadId of new Set(rows.flatMap(row=>{const gone=offWithThread({id:"",...row}); return gone && gone===row.execution.targetThreadId ? [gone] : [];}))) {
+      const scope=store.get<string>("group:thread:"+threadId), policy=scope ? store.get<GroupTopicPolicy>(scope) : undefined;
+      if (!policy || policy.threadId!==threadId || policy.botId!==bot || (refusal(store,threadId)?.next ?? 0)>Date.now() || isTopicPaused(store,bot,policy.chatId,policy.topicId)) continue;
+      const line=(text:string)=>bb.log.warn("Telegram Projects: "+text);
+      try {
+        if (await threadGone(bb.sdk,threadId,signal)) await replaceDeleted({store,sdk:bb.sdk,signal,logLine:line,moved:goesOn(bot),anew:threadAnew,verifyOwnerForum:forumStillOwners(owner,bot,signal)},policy);
+      } catch (error) {
+        if (signal.aborted) return;
+        const why=String((error as Error)?.message ?? error);
+        line(`no new thread in place of the deleted ${threadId}: ${cleanWhy(why)}`); noteRefusal(store,threadId,DELETED+why,true);
+      }
+    }
   }
   // С61: BB tells nothing when a schedule appears, so who set it is written down on the next look at the list.
   const authorsLater=new Map<string,number>();
@@ -1945,8 +1984,10 @@ export default async function plugin(rawBb: BbPluginApi) {
     noting=true;
     try {
       const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(50_000)]);
+      let rows:import("zod").infer<typeof scheduleList>=[];
       await noteAuthors({store,bot,owner,threads:bb.sdk.threads,signal,later:authorsLater,current:()=>botId()===bot && ownerId()===owner && !stateTransferBusy,
-        schedules:()=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_overview",input:null,outputSchema:scheduleList,signal})});
+        schedules:async()=>rows=await bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_overview",input:null,outputSchema:scheduleList,signal})});
+      await replaceForSchedules(rows,owner,bot,signal);
     } catch { /* BB did not answer: the next look */ } finally {noting=false;}
   }
   const authorsTimer=setInterval(()=>void noteScheduleAuthors(),60_000);
@@ -4753,7 +4794,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     verifyOwnerForum:Parameters<typeof deliverGroupResults>[5];signal:AbortSignal;progress:boolean;
     transcribe:NonNullable<Parameters<typeof processGroupInputs>[6]>;receive:NonNullable<Parameters<typeof processGroupInputs>[8]>}) {
     const {cfg,owner,bot,signal,verifyOwnerForum}=p;
-    const movedOn=(chat:number)=>{followSoon(); void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});};
+    const movedOn=goesOn(bot);
     const policyOfThread=(threadId:string)=>{
       const scope=store.get<string>("group:thread:"+threadId), policy=scope ? store.get<GroupTopicPolicy>(scope) : undefined;
       return policy?.threadId===threadId ? policy : undefined;
@@ -4779,7 +4820,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       line=>bb.log.warn("Telegram Projects: "+line),
       {zone:()=>safeTimeZone(String(cfg.timeZone ?? "").trim()) || "Europe/Moscow",returnAt:limitReturnOf,
         tail:(chat,topic,before)=>archive && botId() ? archive.tail(botId()!,chat,topic,before,TAIL_LINES) : [],
-        moved:movedOn});
+        moved:movedOn,anew:threadAnew});
     if (anyRefused(store)) await refusedRuns({store,sdk:bb.sdk,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
       recover:async (threadId,at)=>{
         const policy=policyOfThread(threadId);
@@ -5073,9 +5114,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                 void typing?.();
                 await presentProjectProposals(store,owner,bot,telegram(botToken,signal,15000,ownerId,apiRoot));
                 collectDecisionResults(store,owner,bot);
-                const verifyOwnerForum=(policy:GroupTopicPolicy)=>verifyOwnerForumState(
-                  ()=>sharedOwnerForum(groupTransport(policy.chatId),policy.chatId,owner,bot),
-                  ()=>ownerId()===owner && botId()===bot && !stateTransferBusy);
+                const verifyOwnerForum=forumStillOwners(owner,bot,signal);
                 await groupPass({cfg,owner,bot,transport:groupTransport,verifyOwnerForum,signal,progress:true,
                   transcribe:voice=>transcribeTelegramVoice(botToken,bb.sdk,voice,signal,apiRoot,localFiles,
                     cfg.voiceRouterPath ? audio=>transcribeWithVoiceRouter(cfg.voiceRouterPath,audio,signal) : undefined,cfg.language as "ru"|"en"),

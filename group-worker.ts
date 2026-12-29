@@ -2,11 +2,11 @@ import {startOfRequest} from "./repeat-start";
 import {answersFor,answerTo,carryOn as carryOnTurn,endOf,entryOf,finalOf,follow,joinNote,labelFor,noteJoined,RESULT_RULE,RESUME_MS,isWork,type Said} from "./turn-entry";
 import {carriedOnLine,failedTurnLine,tellOwnerLimit} from "./limit-notice";
 import {answersAt,GONE_MS,LimitWait,lateNote,LOOK_MS,mayAskForOwner,quietFor,RESUME_NOTE,TURN_MS,WAITED_NOTE,type Next} from "./limit-wait";
-import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
+import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadBack,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
-import {LATER,beginAnew,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
+import {DELETED,LATER,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {markHanded} from "./turn-window";
@@ -349,6 +349,28 @@ export async function leaveLost({store,sdk,signal,logLine,moved}:{store:Store;sd
   return true;
 }
 
+type Replacing={store:Store;sdk:BbPluginApi["sdk"];signal:AbortSignal;logLine:(line:string)=>void;moved?:(chatId:number)=>void;
+  /** The new thread for this place, as for a new conversation. */ anew?:(policy:GroupTopicPolicy)=>Promise<NewThread>;
+  verifyOwnerForum?:(policy:GroupTopicPolicy)=>Promise<boolean|"retry">};
+/**
+ * The conversation's thread was deleted in BB: another one takes its place, the binding stays what it was. An archived thread
+ * is not deleted, and a place without a binding has no conversation to go on. "wait": it is being begun already; it throws when there is no new one.
+ */
+export async function replaceDeleted({store,sdk,signal,logLine,moved,anew,verifyOwnerForum}:Replacing,policy:GroupTopicPolicy):Promise<"done"|"wait"|"no"> {
+  const from=policy.threadId, topicKey=`group:policy:${policy.chatId}:${policy.topicId}`;
+  if (successor(store,from)!==from) return "done";
+  if (policy.isolated || !policy.projectId || !anew) return "no";
+  if (!mayReplaceDeleted(store,from)) throw Error("its replacements disappear too");
+  if (policy.ownerSharedProject && await verifyOwnerForum?.(policy)!==true) throw Error("private_owner_forum_unconfirmed");
+  const to=await beginInstead(store,sdk.threads,from,()=>anew(policy),signal);
+  const now=store.get<GroupTopicPolicy>(topicKey);
+  if (!to || signal.aborted || now?.threadId!==from || now.revision!==policy.revision || now.projectId!==policy.projectId) return "wait";
+  store.atomic(()=>{handTopicTo(store,now,to); insteadOfDeleted(store,from,to); threadBack(store,from);});
+  logLine(`the thread ${from} was deleted: the conversation of chat=${policy.chatId} topic=${policy.topicId} goes on in ${to}`);
+  moved?.(policy.chatId);
+  return "done";
+}
+
 // The owner manages the bridge from the private thread or an administrator
 // terminal. Group workers, including children in a group project, only need
 // the search command; its handler separately checks the bound topic.
@@ -432,7 +454,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   /** С158: the organization's time zone, and when the platform lets this thread's broken turn go on (null — not known). */
   carryOn:{zone?:()=>string;returnAt?:(threadId:string)=>Promise<number|null>;
     /** What stands in the chat before a message, the agent's own among it. */ tail?:(chatId:number,topicId:number,before:number)=>TailLine[];
-    /** Another thread leads this conversation now. */ moved?:(chatId:number)=>void}={}) {
+    /** Another thread leads this conversation now. */ moved?:(chatId:number)=>void;
+    /** What to begin in place of a deleted thread. */ anew?:(policy:GroupTopicPolicy)=>Promise<NewThread>}={}) {
   // С105 (narrow, until the incoming ledger): answered — the bot replied to this very message. Any other later message
   // of the bot proves nothing: several messages may wait, and an answer to one is not an answer to another.
   type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
@@ -605,10 +628,37 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     withoutAdded(r); r.threadId=p.threadId; job.revision=p.revision;
     store.atomic(()=>{
-      if (job.taskId) {store.del("group:origin:"+job.taskId); store.del("selection:await-proposal:"+job.taskId); delete job.taskId;}   // of the former thread
-      if (job.resume) {job.state="ready"; job.stage="question"; job.answer=CUT_OFF;}
+      leaveTask(job);
+      if (job.resume) cutOff(job);
       store.put(key,job);
     });
+  }
+  function leaveTask(job:Job) {   // of the former thread
+    if (job.taskId) {store.del("group:origin:"+job.taskId); store.del("selection:await-proposal:"+job.taskId); delete job.taskId;}
+  }
+  const cutOff=(job:Job)=>{job.state="ready"; job.stage="question"; job.answer=CUT_OFF;};
+  /** The chat's thread was deleted in BB. True: this message has its way on, or waits for it. */
+  async function goneOn(key:string,job:Job,policy:GroupTopicPolicy):Promise<boolean> {
+    const r=job.route, held=refusal(store,r.threadId);
+    if (held && held.next>Date.now()) return true;
+    let how:"done"|"wait"|"no";
+    try {how=await replaceDeleted({store,sdk,signal,logLine,moved:carryOn.moved,anew:carryOn.anew,verifyOwnerForum},policy);}
+    catch (error) {
+      if (signal.aborted) return true;
+      const why=String((error as Error)?.message ?? error);
+      logLine(`no new thread in place of the deleted ${r.threadId}: ${cleanWhy(why)}`);
+      const row=noteRefusal(store,r.threadId,DELETED+why,true);
+      if (job.state==="pending") {dropProgress(job); store.put(key,job); await tellLater(key,job,row);}
+      return true;
+    }
+    if (how==="no") return false;
+    if (how==="wait") return true;
+    // What the agent was at work on is not done a second time by one who knows nothing of it; an answer that is ready goes out.
+    if (job.state==="submitted" || job.state==="pending" && (job.resume || job.turnId)) {
+      r.threadId=successor(store,r.threadId);
+      store.atomic(()=>{leaveTask(job); cutOff(job); store.put(key,job);});
+    } else rehome(key,job);
+    return true;
   }
   /** BB refused the message before any turn: the agent never saw it, and it goes again — in a new thread when this one is lost, else later. */
   async function notTaken(key:string,job:Job,policy:GroupTopicPolicy,why:string,sure=false,at=Date.now()) {
@@ -1757,6 +1807,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     } catch (error) {
       // The chat's thread is lost: this job can never go on, and one chat's loss must not stop the others.
       if (signal.aborted || !(error instanceof ThreadLost) && (!threadMissing(error) || !await threadGone(sdk,r.threadId,signal))) throw error;
+      if (!store.channel && (!(error instanceof ThreadLost) || await threadGone(sdk,r.threadId,signal)) && await goneOn(key,job,policy)) continue;
       if (!store.channel) { if (await tellOwnerGone(store,botId,owner,r,transport)) finish("revoked",undefined,"thread_gone"); continue; }
       // A channel's chat goes on in a new conversation. What waited for the lost one is closed with it and counted in the line.
       const others=store.list<Job>(`group:in:${botId}:`).filter(row=>row.key!==key && row.value.route.threadId===r.threadId);

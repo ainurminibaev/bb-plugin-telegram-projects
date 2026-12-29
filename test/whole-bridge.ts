@@ -63,6 +63,10 @@ export class Bridge {
   spawned: any[] = [];
   /** Something happens while a new thread is being begun. */
   whileSpawning: () => void = () => {};
+  /** Threads in the archive: they take no message until they are returned. */
+  archived = new Set<string>();
+  /** …before BB begins it: it may refuse. */
+  spawning: () => void = () => {};
   /** BB does not answer when asked about a thread. */
   silent = false;
   /** BB does not take an answer to a question. */
@@ -71,7 +75,7 @@ export class Bridge {
   slowStart = 0;
   /** Schedules BB keeps; it may not answer when asked to pause one. */
   schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string; createdAt?: number;
-    trigger?: any; lastRunAt?: number; lastRunStatus?: string; failures?: number}[] = [];
+    trigger?: any; lastError?: string | null; lastRunAt?: number; lastRunStatus?: string; failures?: number}[] = [];
   /** Runs asked for by hand, by the key BB does not begin twice. */
   ranByHand: string[] = [];
   deafSchedules = false;
@@ -129,6 +133,7 @@ export class Bridge {
   /** A program the bridge calls: what it does, in shell; every call is noted. */
   program(name: string, does: string) { writeFileSync(join(this.dir, name), `#!/bin/sh\necho "$@" >> "${this.dir}/${name}.calls"\n${does}\n`, {mode: 0o755}); }
   calls(name: string) { const f = join(this.dir, name + ".calls"); return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n") : []; }
+  del(key: string) { this.host.bb.storage.database().prepare("DELETE FROM state WHERE key=?").run(key); }
   put(key: string, value: unknown) { this.host.bb.storage.database().prepare("INSERT OR REPLACE INTO state VALUES (?,?)").run(key, JSON.stringify(value)); }
   /** Settings of a group: by default everybody may ask, outsiders get the general view. */
   access(chat: number, extra: Record<string, unknown> = {}) { this.put(`rights:${BOT}:group:${chat}`, {version: 1, who: "all", reply: "mention", members: "read", zones: [], note: "", workingTools: true, ...extra}); }
@@ -252,6 +257,11 @@ export class Bridge {
     const s = this.schedules.find(s => String(input[0]?.text).startsWith(`[bb automation due:${s.id}]`)); if (!s || from.originPluginId !== "automations") return;
     s.lastRunAt = Date.now(); s.lastRunStatus = "failed"; s.failures = (s.failures ?? 0) + 1;
     if (s.trigger?.triggerType !== "once" && !from.byHand && s.failures <= 2) setTimeout(() => void this.due(s.thread, s.id), 30_000 * 2 ** (s.failures - 1));
+  }
+  /** Somebody deletes a thread in BB for good; as BB 0.52, it switches off the schedules aimed at it. */
+  remove(id: string) {
+    this.threads.delete(id);
+    for (const s of this.schedules) if (s.thread === id && s.enabled) { s.enabled = false; s.lastError = `Target thread ${id} was deleted`; }
   }
   /** A turn somebody else began: a schedule, another thread, the person in BB. */
   begin(id: string, input: any[], from: Record<string, unknown>) { return this.turn(this.threads.get(id)!, input, from); }
@@ -389,14 +399,14 @@ export class Bridge {
   private sdk() {
     const find = (id: string) => { const t = this.threads.get(id); if (!t) throw Object.assign(Error("Thread not found"), {status: 404}); return t; };
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: this.provider, visibility: "visible", environmentId: "env",
-      parentThreadId: t.parentThreadId ?? null, archivedAt: null, deletedAt: null, createdAt: START});
+      parentThreadId: t.parentThreadId ?? null, archivedAt: this.archived.has(t.id) ? START : null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
     const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,
       projects: {list: async () => [{id: "proj", name: "Дом", kind: "standard"}], get: async () => ({id: "proj", name: "Дом", kind: "standard"})},
-      environments: {get: async () => ({id: "env", path: this.dir, hostId: "host"}), list: async () => []},
+      environments: {get: async () => ({id: "env", path: this.dir, hostId: "host", status: "ready"}), list: async () => []},
       hosts: {list: async () => [{id: "host", name: "Tru", status: "connected"}], get: async () => ({id: "host", name: "Tru", status: "connected"})},
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
       system: {usageLimits: async () => this.numbers?.() ?? (this.limited === undefined ? {providers: []} : {"claude-code": {windows: [{usedPercent: Date.now() < this.limited ? 100 : 3, resetsAt: new Date(Date.now() < this.limited ? this.limited : this.limited + 5 * 3600_000).toISOString()}]}}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
@@ -409,6 +419,8 @@ export class Bridge {
         if (method === "automations_list") return this.schedules.filter(s => s.thread === input.targetThreadId).map(({thread, ...s}) => ({...s, projectId: "proj"}));
         if (method === "automations_get" || method === "automations_runs") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
           return method === "automations_runs" ? {runs: s.runs ?? [], nextCursor: null} : {...s, projectId: "proj", updatedAt: s.updatedAt ?? 1}; }
+        if (method === "automations_resume") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
+          if (s.trigger?.triggerType === "once" && s.trigger.runAt! <= Date.now()) throw Error("One-shot run time must be in the future"); s.enabled = true; s.lastError = null; return outputSchema.parse({}); }
         if (method === "automations_pause") { if (this.deafSchedules) throw Error("BB is not answering"); const s = this.schedules.find(s => s.id === input.automationId); if (!s || input.projectId !== "proj") throw Error("no such schedule"); s.enabled = false; return {}; } if (method === "decision.get" && this.limited !== undefined) return this.threads.get(input.threadId)?.decided ?? null; throw Error("no such plugin"); }},
       threads: {
         get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); return shown(find(threadId)); },
@@ -420,13 +432,14 @@ export class Bridge {
           return {threadId: id, descendantIds: below(id)}; })}); },
         list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
-        spawn: async (a: any) => { const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.whileSpawning();
+        spawn: async (a: any) => { this.spawning(); const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.whileSpawning();
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
         clearContext: async ({threadId}: any) => { const t = find(threadId); if (t.turn) throw Object.assign(Error("Context can only be cleared when the thread is idle or failed"), {status: 409});
           this.clear(threadId); this.note("BB", {очищен: threadId}); t.status = "idle"; return {}; },
+        unarchive: async ({threadId}: any) => { find(threadId); this.archived.delete(threadId); this.note("BB", {"из архива": threadId}); return {}; },
         stop: async ({threadId}: any) => { const t = find(threadId); this.note("BB", {стоп: threadId}); if (t.turn) this.halt(threadId, "manual-stop"); },
         send: async (a: any) => {
-          const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"};
+          const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"}; if (this.archived.has(t.id)) throw Object.assign(Error("Thread is archived"), {status: 409});
           this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
           if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
           if (!t.turn) return void await this.turn(t, a.input, from);

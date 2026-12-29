@@ -11,7 +11,7 @@ import {notedAuthorKey,ownerOrGuest,PROGRAM,scheduleWritten,turnAskersAt,type As
  * agent to say `bind-schedule`. BB tells nothing when a schedule appears, so its list is looked through once a minute, and the turn it
  * was made in names the person. The owner's own conversations need no record: nothing there is closed to them.
  */
-const listed=z.object({id:z.string().regex(automationIdPattern),createdByThreadId:z.string(),createdAt:z.number(),updatedAt:z.number(),
+const listed=z.object({id:z.string().regex(automationIdPattern),createdByThreadId:z.string(),createdAt:z.number(),updatedAt:z.number(),enabled:z.boolean().optional(),lastError:z.string().nullish(),
   execution:z.object({mode:z.enum(["agent","script"]),targetThreadId:z.string().nullish()})});
 /** BB's own list, of which only readable rows count. */
 export const scheduleList=z.object({automations:z.array(z.object({automation:z.unknown()}).passthrough())}).passthrough()
