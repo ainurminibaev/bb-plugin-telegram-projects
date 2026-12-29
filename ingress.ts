@@ -11,6 +11,7 @@ import {isSharedOwnerPolicy} from "./group-binding";
 import { agentBots, effectiveGroupPolicy } from "./rights";
 import type { ChatInput } from "./chat";
 import {forwardLabel} from "./forward-label";
+import {forgetSaid} from "./waiting-request";
 
 /** Groups: how long a forward from someone the agent answers without a mention waits for what follows (as in the
  * owner's chat, 10 s), so several forwards and a comment become one turn (0.9.75). */
@@ -445,7 +446,7 @@ export function clearWaitingOnUpdate(store:Store,update:any,owner:number|undefin
 }
 
 export function acceptGroupUpdate(store: Store, update: any, owner: number | undefined, botId: number | undefined,
-  waitingHandled=false, /** An update passed over earlier, given now on purpose: its number is behind the offset. */ late=false): boolean {
+  waitingHandled=false, /** When a message passed over earlier was written: it is given now on purpose, its number is behind the offset. */ late?: number): boolean {
   if (!waitingHandled) clearWaitingOnUpdate(store,update,owner);
   const guest=update?.guest_message;
   if (guest) {
@@ -513,7 +514,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       ? albumKey(`group:album:${botId}:${owner}:`,[chatId,topicId,message.from.id],albumId) : undefined;
     const position={messageId:message.message_id as number,updateId:update.update_id as number};
     if ((sourceAlbumKey && albumHasPosition(store,sourceAlbumKey,position)) ||
-        (!late && update.update_id < (store.get<number>("ingress:offset") ?? 0) &&
+        (late===undefined && update.update_id < (store.get<number>("ingress:offset") ?? 0) &&
           (!sourceAlbumKey || !albumKnown(store,sourceAlbumKey)))) {
       accepted = true;
       return;
@@ -619,6 +620,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
         } satisfies GroupAlbumItem);
         if (late) queueAlbumWarning(store,`group:album-warning:${botId}:${owner}:`+key,
           {chatId,topicId,replyTo:late},{senderId:sender.id,revision:policy.revision} satisfies GroupAlbumScope);
+        if (addressed && addressesAgent(message,policy)) forgetSaid(store,botId,message.from.id,chatId);
         if (addressed || !policy.includeTopicContext) {
           store.put("ingress:offset",Math.max(store.get<number>("ingress:offset")??0,update.update_id+1));
           accepted=true;
@@ -733,7 +735,8 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       }
       store.put(sourceKey,true);
     }
-    if (!store.get(key) && !store.get(`group:receipt:${botId}:${route.updateId}`)) store.put(key, { route, ownerId: owner, revision: policy.revision, state: "pending", ...(late && {late}) });
+    if (!store.get(key) && !store.get(`group:receipt:${botId}:${route.updateId}`)) store.put(key, { route, ownerId: owner, revision: policy.revision, state: "pending", ...(late!==undefined && {late}) });
+    if (late===undefined && addressesAgent(message,policy)) forgetSaid(store,botId,message.from.id,chatId);
     const nextOffset = Math.max(store.get<number>("ingress:offset") ?? 0, route.updateId + 1);
     store.put("ingress:offset", nextOffset);
     accepted = true;

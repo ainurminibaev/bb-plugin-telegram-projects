@@ -1,7 +1,7 @@
 import {startOfRequest} from "./repeat-start";
 import {answersFor,answerTo,carryOn as carryOnTurn,endOf,entryOf,finalOf,follow,joinNote,labelFor,noteJoined,RESULT_RULE,RESUME_MS,isWork,type Said} from "./turn-entry";
 import {carriedOnLine,failedTurnLine,tellOwnerLimit} from "./limit-notice";
-import {answersAt,GONE_MS,LimitWait,LOOK_MS,mayAskForOwner,quietFor,RESUME_NOTE,TURN_MS,WAITED_NOTE,type Next} from "./limit-wait";
+import {answersAt,GONE_MS,LimitWait,lateNote,LOOK_MS,mayAskForOwner,quietFor,RESUME_NOTE,TURN_MS,WAITED_NOTE,type Next} from "./limit-wait";
 import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
@@ -180,7 +180,7 @@ type Job = {
   /** BB never took this message, so the bot's own «⏳» line under it is not an answer. */ untaken?:true;
   /** For a press: the last reply under the question before the press was given to the agent. For a request that waited for
    * its author's access: the last of the bridge's own lines under it. */ repliedBefore?:number;
-  /** Asked before its author had access (access-ask.ts). */ late?:true;
+  /** Asked before its author had access (access-ask.ts): when it was written. */ late?:number;
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   /** The answer certainly did not leave: when to send it again, and since when it is being tried. */
@@ -1322,7 +1322,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           ...(joins && label ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:joinNote({messageId:r.messageId,name:senderName,label})}] : []),
           ...(job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:RESEND_LOST_NOTE,mentions:[]}] : []),
           ...(job.resume || job.waited ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],
-            text:job.resume ? RESUME_NOTE : WAITED_NOTE}] : [])]});
+            text:job.resume ? RESUME_NOTE : WAITED_NOTE}] : []),
+          ...(job.late ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:lateNote(job.late)}] : [])]});
       if (job.voiceFeedback) await updateProgress();
       if (changedRules) store.put(rulesVersionKey,rulesVersion);
       markHanded(store,r.threadId,r.windowUpTo);

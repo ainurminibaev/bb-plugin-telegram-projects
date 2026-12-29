@@ -83,3 +83,23 @@ test("what was asked is kept a week at most", bench(async b => {
   b.press(OWNER, "В этом чате"); await b.pass(10_000);
   assert.equal(asked(b).length, 0); assert.match(texts(b, GROUP).at(-1)!, AGAIN); assert.deepEqual(waiting(b), []);
 }));
+
+test("the settings let the person in, they asked again and were answered: a press on the old card does not do it a second time", bench(async b => {
+  b.say(GUEST, "@bot посчитай смету", {}, GROUP); await b.pass(5000);
+  assert.match(JSON.stringify(b.seen["чат " + OWNER]), /После открытия сразу отвечу на его просьбу/);
+  b.put(`rights:${BOT}:access`, [{id: GUEST, name: "Гость"}]); await b.pass(2000);
+  b.say(GUEST, "коллеги, я на месте", {}, GROUP); await b.pass(5000); assert.equal(waiting(b).length, 1);
+  b.say(GUEST, "@bot посчитай смету", {}, GROUP); await b.pass(15_000); assert.equal(asked(b).length, 1); assert.deepEqual(waiting(b), []);
+  b.press(OWNER, "В этом чате"); await b.pass(20_000);
+  assert.equal(asked(b).length, 1); assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 1); assert.ok(!texts(b, GROUP).some(t => AGAIN.test(t)));
+}));
+
+test("a request whose week is over is erased from the base without any press; the agent hears when a late one was written", bench(async b => {
+  b.say(GUEST, "@bot посчитай смету", {}, GROUP); await b.pass(5000);
+  const [{key, value}] = waiting(b) as any; value.updates[0].message.date -= 2 * DAY / 1000; b.put(key, value);
+  b.say(GUEST, "@bot проверь крышу", {}, OTHER); await b.pass(5000);
+  const two = waiting(b)[0] as any; two.value.updates[1].message.date -= 8 * DAY / 1000; b.put(two.key, two.value);
+  await b.pass(120_000); assert.equal((waiting(b)[0] as any).value.updates.length, 1); assert.ok(!JSON.stringify(b.rows("access-")).includes("крышу"));
+  b.press(OWNER, "Везде"); await b.pass(15_000);
+  assert.equal(asked(b).length, 1); assert.match(asked(b)[0], /Это сообщение написано \d+ \S+ в? ?\d\d:\d\d МСК\. Доступ к тебе автору открыли только сейчас/);
+}));

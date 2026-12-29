@@ -94,7 +94,8 @@ import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForS
 import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
-import {askForAccess, askInPrivate, correctSaid, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
+import {askForAccess, askInPrivate, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
+import {correctSaid} from "./waiting-request";
 import {tidyStrangers} from "./strangers";
 import { accessScreen, handleSetupUpdate, notifyGroupsAdded, requestGroupApproval, requestGroupSetup, welcomeScreen } from "./setup-screens";
 import { menuCommands } from "./commands";

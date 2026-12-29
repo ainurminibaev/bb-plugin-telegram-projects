@@ -1,8 +1,10 @@
 import test,{mock} from "node:test";
 import assert from "node:assert/strict";
-import {askForAccess,correctSaid,handleAccessAnswer,remindAccessCards,tidyAccessAsks} from "../access-ask";
+import {askForAccess,askInPrivate,handleAccessAnswer,remindAccessCards,tidyAccessAsks} from "../access-ask";
+import {correctSaid,forgetSaid} from "../waiting-request";
 import {ACCESS_LINES} from "../strangers";
 import {migrateGroupChat} from "../group-migration";
+import {acceptGroupUpdate} from "../ingress";
 import {accessList,groupSettings,hasAccess,hasToolsIn,saveGroupSettings,setAccess} from "../rights";
 
 const OWNER=7, BOT=5, CHAT=-1001000000101, LENA=11, PETR=99, NOW=1_800_000_000_000;
@@ -271,4 +273,35 @@ test("a group that became a supergroup while the request waited: it is answered 
 test("what waits goes away after a week",async()=>{
   const h=harness(); await h.say("@acme_bot привет"); tidyAccessAsks(h.store,BOT,NOW+6*86400_000); assert.equal(h.store.list("access-said:").length,1);
   tidyAccessAsks(h.store,BOT,NOW+7*86400_000); assert.equal(h.store.list("access-said:").length,0);
+});
+
+test("messages are put together only when nothing is lost: a forward, two replies or two files are requests of their own, in their order",async()=>{
+  const photo=(id:string)=>({text:undefined,photo:[{file_id:id,file_unique_id:id,width:1,height:1,file_size:9}]}), reply=(id:number)=>({reply_to_message:{message_id:id,from:{id:BOT,is_bot:true},chat:{id:CHAT}}});
+  for (const [says,words] of [
+    [[["Борис, глянь"],["@acme_bot срок до пятницы",{forward_origin:{type:"user",sender_user:{id:77,first_name:"Олег"},date:NOW/1000}}]],[/^Борис, глянь$/,/^\[Пересланное сообщение\. Автор оригинала: Олег.*\n@acme_bot срок до пятницы$/]],
+    [[["да",reply(40)],["нет",reply(41)]],[/№ 40 .*\nда$/s,/№ 41 .*\nнет$/s]],
+    [[["",{...photo("a"),caption:"Борис, это план"}],["",{...photo("b"),caption:"Борис, а это крыша"}]],[/это план/,/это крыша/]],
+  ] as [any[],RegExp[]][]) {
+    const h=harness(); for (const [text,extra] of says) await h.say(text,extra);
+    await h.press(OWNER,"В этом чате"); const given=h.given();
+    assert.equal(given.length,2); words.forEach((w,i)=>assert.match(given[i][1],w));
+  }
+});
+
+test("the card says that the answer will follow, only while a request waits, and never what was asked",async()=>{
+  const ONE=/После открытия сразу отвечу на его просьбу\./, MANY=/После открытия сразу отвечу на их просьбы\./, last=(h:any)=>h.sent.filter((x:any)=>x.to===OWNER && x.text).at(-1).text;
+  const h=harness(); await h.say("Борис, подготовь сводку"); assert.match(last(h),ONE); assert.doesNotMatch(last(h),/сводку/);
+  await h.say("Борис, и мне",{from:{id:98,first_name:"Олег"}}); assert.match(last(h),MANY); assert.doesNotMatch(last(h),ONE);
+  forgetSaid(h.store,BOT,98,CHAT); await remindAccessCards(h.ctx,NOW); assert.match(last(h),/сразу отвечу на просьбы, которые ждут: Пётр\./);
+  const late=harness(); await late.say("Борис, подготовь сводку"); tidyAccessAsks(late.store,BOT,NOW+7*86400_000); await remindAccessCards(late.ctx,NOW+7*86400_000);
+  assert.doesNotMatch(last(late),/отвечу/); assert.match(last(late),/Открыть\?/); const edits=late.sent.length; await remindAccessCards(late.ctx,NOW+7*86400_000); assert.equal(late.sent.length,edits);
+  const own=harness(); await askInPrivate(own.ctx,{message_id:1,from:{id:PETR,first_name:"Пётр"}},NOW); assert.match(last(own),/в личку/); assert.doesNotMatch(last(own),/отвечу/);
+});
+
+test("the person was let in by the settings and has asked again: what waited is erased, the old card runs and says nothing",async()=>{
+  const h=harness(); await h.say("Борис, посчитай"); setAccess(h.store,BOT,[{id:LENA,name:"Лена"},{id:PETR,name:"Пётр"}]);
+  const update=(text:string,id:number)=>({update_id:id,message:{message_id:id,date:NOW/1000,chat:{id:CHAT,type:"supergroup"},from:{id:PETR,first_name:"Пётр"},text}});
+  acceptGroupUpdate(h.store,update("коллеги, привет",900),OWNER,BOT,true); assert.equal(h.store.list("access-said:").length,1,"a remark to people erases nothing");
+  acceptGroupUpdate(h.store,update("Борис, посчитай",901),OWNER,BOT,true); assert.equal(h.store.list("access-said:").length,0);
+  const before=h.messages(CHAT).length; await h.press(OWNER,"В этом чате"); assert.equal(h.given().length,1); assert.equal(h.messages(CHAT).length,before);
 });

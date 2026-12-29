@@ -26,6 +26,9 @@ export const RESUME_NOTE="Ход по этому сообщению оборва
   "не делай и не отправляй это второй раз, доведи остальное. Если просьба потеряла смысл, не выполняй её и скажи об этом одной строкой.";
 /** …with a message that waited for the limit and was not given before. */
 export const WAITED_NOTE="Это сообщение ждало, пока был исчерпан лимит модели. Если просьба за это время потеряла смысл, не выполняй её и скажи об этом одной строкой.";
+/** …with a request written before its author had access. */
+export const lateNote=(at:number)=>`Это сообщение написано ${new Date(at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow",day:"numeric",month:"long",hour:"2-digit",minute:"2-digit"})} МСК. `+
+  "Доступ к тебе автору открыли только сейчас. Если просьба за это время потеряла смысл, не выполняй её и скажи об этом одной строкой.";
 
 /** …in the owner's chat, with a message after a turn the limit broke. */
 export const cutOffNote=(limit:boolean)=>"Ход по предыдущим сообщениям владельца оборвал "+(limit ? "исчерпанный лимит" : "сбой")+" модели, ответа на них не было. Проверь, что уже сделано и отправлено, "+

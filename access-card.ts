@@ -14,7 +14,7 @@ export type Asked<A extends AccessAsk> = A & {id: string};
 export type Offer = {text: string; act: string; arg?: string; wide?: true};
 export type CardView = {kind: "list"} | {kind: "one"; id: string} | /** A screen of the source's own. */ {kind: "own"; of: any};
 type Card = {/** New at every change: buttons of what was shown before decide nothing; empty — to be shown anew. */ nonce: string; message?: number; sent?: number; edited?: number;
-  /** Showing it failed then. */ tried?: number; view: CardView; /** Someone came since the last card that rang. */ added?: true; done: string[]};
+  /** Showing it failed then. */ tried?: number; /** What it says will follow the opening. */ after?: string; view: CardView; /** Someone came since the last card that rang. */ added?: true; done: string[]};
 /** done — what has been decided, a line for the card; without it nothing was. then — what follows for people, after the card. */
 export type Decision = {said: string; done?: string; view?: CardView; then?: () => Promise<unknown>};
 export type CardSource<A extends AccessAsk> = {
@@ -33,6 +33,7 @@ export type CardSource<A extends AccessAsk> = {
   may: (user: number, asks: Asked<A>[], act: string) => Promise<boolean>;
   /** Both within one record of the store. */
   open: (act: string, arg: string | undefined, asks: Asked<A>[], from: any, view: CardView | undefined) => Decision | undefined;
+  /** What will follow the opening at once, as things are now. */ after?: (asks: Asked<A>[], one: boolean) => string | undefined;
   refuse: (asks: Asked<A>[]) => Decision;
   footer?: (decider: number) => {text: string; callback_data: string}[];
   /** A card is not edited for new people more often than this. */ gap?: number;
@@ -76,7 +77,7 @@ async function draw<A extends AccessAsk>(c: CardSource<A>, decider: number, now:
   const card: Card = {...(before ?? {nonce: "", view: {kind: "list"}, done: []}), ...(fresh.length && {added: true as const})};
   // An edited message rings no bell: of people who came long after the card a new one tells.
   const ring = card.message === undefined || !!card.added && waiting.length > 0 && now - (card.sent ?? 0) > HOUR;
-  if (!fresh.length && !ring && card.nonce) return true;
+  if (!fresh.length && !ring && card.nonce && (card.view.kind !== "list" || afterOf(c, card, waiting) === card.after)) return true;
   const seen = (message?: number) => { for (const a of waiting) if (undecided(c.store.get<A>(c.asks + a.id)?.state)) changeAsk(c, a.id, {state: "pending", card: message} as Partial<A>); };
   if (!ring && card.nonce) {
     // While the one who decides looks at something else in the card, it is left alone: the list is shown anew after it.
@@ -84,7 +85,7 @@ async function draw<A extends AccessAsk>(c: CardSource<A>, decider: number, now:
     if (now - (card.edited ?? 0) < (c.gap ?? 0)) return false;
   }
   if (ring) card.view = {kind: "list"};
-  card.nonce = randomBytes(12).toString("hex");
+  card.nonce = randomBytes(12).toString("hex"); card.after = afterOf(c, card, waiting);
   c.store.put(at, card);
   const screen = screenOf(c, card, waiting, decider);
   let message = card.message;
@@ -112,6 +113,12 @@ async function draw<A extends AccessAsk>(c: CardSource<A>, decider: number, now:
   });
   return true;
 }
+const personOf = <A extends AccessAsk>({view}: Card, waiting: Asked<A>[]) =>
+  view.kind === "one" ? waiting.find(a => a.id === view.id) ?? waiting[0] : waiting.length > 1 ? undefined : waiting[0];
+function afterOf<A extends AccessAsk>(c: CardSource<A>, card: Card, waiting: Asked<A>[]) {
+  const one = personOf(card, waiting);
+  return card.view.kind === "own" || !waiting.length ? undefined : c.after?.(one ? [one] : waiting, !!one);
+}
 /** p — a person of the card, x — anything of the source's own. */
 type Button = Offer & {person?: string};
 function screenOf<A extends AccessAsk>(c: CardSource<A>, card: Card, waiting: Asked<A>[], decider: number) {
@@ -123,14 +130,14 @@ function screenOf<A extends AccessAsk>(c: CardSource<A>, card: Card, waiting: As
     ({text: lines.join("\n").slice(0, 4000), reply_markup: {inline_keyboard: [...rows.map(r => r.flatMap(button)), last].filter(r => r.length)}});
   const {view} = card, done = card.done.slice(-SHOWN), back: Button = {text: "‹ Назад", act: "l"}, many = waiting.length > 1;
   if (view.kind === "own" && c.own) { const own = c.own(view.of); return screen(own.lines, [...own.offers, [back]]); }
-  const one = view.kind === "one" ? waiting.find(a => a.id === view.id) ?? waiting[0] : many ? undefined : waiting[0];
+  const one = personOf(card, waiting), after = card.after ? [card.after] : [];
   if (one) {
-    const notes = c.notes?.(one, decider) ?? [], rows = c.offers([one], decider, true).map(r => r.filter(o => !many || !o.wide).map(o => o.wide ? o : {...o, person: one.id}));
+    const notes = [...after, ...c.notes?.(one, decider) ?? []], rows = c.offers([one], decider, true).map(r => r.filter(o => !many || !o.wide).map(o => o.wide ? o : {...o, person: one.id}));
     return screen([...(many ? [`Осталось решить: ${waiting.length}.`, ""] : done.length ? [...done, ""] : []), `${c.about(one)}, но доступа ко мне пока нет. Открыть?`, ...(notes.length ? ["", ...notes] : [])],
       [...rows, [{text: "Не открывать", act: "n", person: one.id}], ...(many ? [[back]] : [])]);
   }
   if (many) return screen([`Ко мне обращаются люди без доступа: ${waiting.length}.`, "", ...waiting.slice(0, SHOWN).map(a => "• " + c.line(a)), ...(waiting.length > SHOWN ? [`• и ещё ${waiting.length - SHOWN}`] : []),
-    "", "Открыть им доступ ко мне?", ...(done.length ? ["", ...done] : [])],
+    "", "Открыть им доступ ко мне?", ...after, ...(done.length ? ["", ...done] : [])],
     [...c.offers(waiting, decider, false), [{text: "Решить по одному", act: "s"}], [{text: `Не открывать никому из списка (${waiting.length})`, act: "n"}]]);
   return screen(done.length ? done : ["Решать больше нечего."], [], c.footer?.(decider));
 }
