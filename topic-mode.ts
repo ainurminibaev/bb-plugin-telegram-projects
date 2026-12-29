@@ -115,7 +115,8 @@ export function withTopicMode(store:Store,policy:GroupTopicPolicy,organization:n
 
 /** The turn's note on the topic (item 7) and, for a colleague called once, on leaving after the answer (item 5). */
 export function topicNote(store:Store,policy:GroupTopicPolicy,organization:number[],names:(id:number)=>string|undefined,
-  calledByColleague:boolean) {
+  calledByColleague:boolean, mayCall=true) {
+  const other=mayCall ? "позови коллегу отметкой" : "так и скажи";
   if (policy.privateChat) return "";
   const m=topicMode(store,policy.botId,policy.chatId,policy.topicId,organization);
   const others=otherAgentsInChat(store,policy.botId,policy.chatId,organization);
@@ -123,8 +124,8 @@ export function topicNote(store:Store,policy:GroupTopicPolicy,organization:numbe
   const who=others.map(id=>names(id) ?? "агент "+id).join(", ");
   const lines=[m.mode==="lead"
     ? (m.explicit
-      ? "Ты ведёшь эту тему: неадресованные сообщения людей здесь — тебе; если вопрос не твой, позови коллегу отметкой."
-      : "Ты ведёшь этот чат. Кто и как может к тебе обратиться, указано в правилах группы; если вопрос не твой, позови коллегу отметкой.")
+      ? "Ты ведёшь эту тему: неадресованные сообщения людей здесь — тебе; если вопрос не твой, "+other+"."
+      : "Ты ведёшь этот чат. Кто и как может к тебе обратиться, указано в правилах группы; если вопрос не твой, "+other+".")
     : "Ты в этой теме по отметке: отвечаешь, только когда к тебе обратились; тему ведёт не ты."];
   if (others.length) lines.push("Другие агенты организации в этом чате: "+who+". Обращённое к ним — не тебе.");
   if (calledByColleague || m.mode==="mention")

@@ -1,4 +1,5 @@
 import { channelScope } from "./channels/scope";
+import { forColleagues } from "./colleague-ask";
 import {imageAttachment,maxImageBytes} from "./group-attachments";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -120,6 +121,7 @@ export function telegram(
     // An explicitly addressed message must never be redirected to another chat.
     if (hasDestination && body.chat_id !== undefined && String(body.chat_id) !== String(chatId))
       throw Error("telegram_chat_mismatch");
+    if (chatId !== undefined) body = await forColleagues(method, chatId, body);
     const sends = method.startsWith("send") && method !== "sendChatAction";
     let secret: string, endpoint: string;
     try { secret = await token(); endpoint = telegramApiRoot(await apiRoot()); }

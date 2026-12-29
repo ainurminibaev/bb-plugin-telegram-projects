@@ -280,6 +280,8 @@ export function routeUpdate(
       fallbackPass:!group.requireMention || ownerUnaddressed || leaderUnaddressed,
       mentions:[],
     } : undefined;
+    // A colleague agent calls this one by a mention or a reply; the rest of what it says here is not a call, whoever may speak unasked.
+    if (from.is_bot && !addressed) return {kind: "ignore"};
     if (!useFastDecide && group.requireMention && !ownerUnaddressed && !leaderUnaddressed && (!addressed || repliesToDifferentBot)) return {kind: "ignore"};
     const reply = m.reply_to_message;
     const sameTopic = reply?.chat?.id === group.chatId && messageTopic(reply) === topicId;

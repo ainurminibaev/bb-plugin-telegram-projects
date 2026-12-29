@@ -5,7 +5,7 @@ import {answersAt,GONE_MS,LimitWait,lateNote,LOOK_MS,mayAskForOwner,quietFor,RES
 import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadBack,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
-import {agentNameKey,chatModeKey,curators,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
+import {agentNameKey,chatModeKey,curators,otherAgentsInChat,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
 import {DELETED,LATER,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
@@ -28,7 +28,9 @@ import {historyPrefix,topicPassages} from "./topic-search";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,renderTelegramParts,withoutArtifactLink,withoutArtifactLinks} from "./telegram-ux";
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
-import {outboundMessagePayload,plainFromHtml} from "./outbound-message";
+import {asksColleague,outboundMessagePayload,plainFromHtml} from "./outbound-message";
+import {NO_RELAY_NOTE,NOT_PASSED,ofPerson,ofTurn,turnMayAsk} from "./colleague-ask";
+import {mayAskColleague} from "./turn-askers";
 import {routedArtifactKind,routedCaption} from "./routed-message";
 import {ReplyRoutes, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
 import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
@@ -190,7 +192,7 @@ type Job = {
   albumSent?:number[];
   imageIndex?:number; failedImages?:string[];
   opaqueFiles?:SavedTelegramFile[]; captionSent?:true;
-  cursor?:number; turnId?:string; answer?:string; part?:number;
+  cursor?:number; turnId?:string; answer?:string; part?:number; /** The answer says that a colleague was not asked. */ notPassed?:true;
   /** It joined a running turn: the turn's one «⏳» line is under the message that began it. */ joined?:true;
   /** Since when a turn that is only starting is waited for, to join it. */ entryAt?:number;
   /** The message goes again because its answer did not reach the person: the agent is told so. */
@@ -488,6 +490,12 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       return own(r,job).some(m=>m.message!==progressId && m.message!==job?.voiceEchoId);
     } catch {return false;}
   };
+  // A press carries the number of the question, not of the person's own message.
+  const authorOf=(r:GroupInput)=>r.click || !(r.messageId>0) ? undefined : {[r.messageId]:r.senderId};
+  /** The bridge's own words to the one who wrote. */
+  const bridgeLine=(r:GroupInput)=>ofPerson(transport(r.chatId),r.chatId,r.senderId,authorOf(r));
+  /** What the turn of this message says. */
+  const spoken=(r:GroupInput,job:Job)=>job.turnId ? ofTurn(transport(r.chatId),r.chatId,r.threadId,job.turnId,authorOf(r)) : bridgeLine(r);
   const routes=new ReplyRoutes(store);
   let pausedNow:boolean|undefined;
   const isPaused=async()=>pausedNow??=(paused ? await paused().catch(()=>false) : false);
@@ -578,7 +586,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     try {
       const end=beginTopicSend(store,botId,r.chatId,r.topicId);
       try {
-        const sent=await transport(r.chatId)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
+        const sent=await bridgeLine(r)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
           reply_parameters:{message_id:r.messageId},text:carriedOnLine(at)});
         if (Number.isSafeInteger(sent?.message_id)) {job.limitLine=sent.message_id; store.put(key,job);}
       } finally {end();}
@@ -696,7 +704,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     try {
       const end=beginTopicSend(store,botId,r.chatId,r.topicId);
       try {
-        const sent=await transport(r.chatId)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,reply_parameters:{message_id:r.messageId},text:LATER});
+        const sent=await bridgeLine(r)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,reply_parameters:{message_id:r.messageId},text:LATER});
         // No answer to the message.
         if (Number.isSafeInteger(sent?.message_id)) job.oldProgress=[...job.oldProgress ?? [],sent.message_id];
       } finally {end();}
@@ -1072,7 +1080,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (job.voiceFeedback && await checkSafeToSend()!=="ok") return;
         const end=beginTopicSend(store,botId,r.chatId,r.topicId);
         try {
-          const tg=transport(r.chatId);
+          const tg=spoken(r,job);
           if (job.progressId) await tg("editMessageText",{chat_id:r.chatId,message_id:job.progressId,text});
           else {
             // A lost Telegram acknowledgement must not create a second status on restart.
@@ -1120,7 +1128,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               try {
                 const body="🎙 Распознано:\n"+transcript;
                 const text=body.length<=4096 ? body : body.slice(0,4095).replace(/[\uD800-\uDBFF]$/u,"")+"…";
-                const sent=await transport(r.chatId)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
+                const sent=await bridgeLine(r)("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
                   reply_parameters:{message_id:r.messageId},text,disable_notification:true});
                 if (Number.isSafeInteger(sent?.message_id)) {job.voiceEchoId=sent.message_id;store.put(key,job);}
               } finally { end(); }
@@ -1316,8 +1324,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если сообщение обращено не к тебе (он говорит с другими людьми), "+leave+"." : "";
       const leader=r.leaderUnaddressed ? "Сообщение в теме без отметки; ты ведёшь эту тему. Если оно обращено не к тебе или ответ не нужен, "+leave+"." : "";
       // Agents in chats (items 5 and 7): who leads the topic, which colleagues are here, a colleague called once.
+      const passes=policy.privateChat || !otherAgentsInChat(store,botId,r.chatId,agentBots(store)).length || mayAskColleague(store,botId,owner,r.chatId,r.senderId);
       const topic=topicNote(store,policy,agentBots(store),id=>store.get<string>(`chat:agent-name:${id}`),
-        agentBots(store).includes(r.senderId));
+        agentBots(store).includes(r.senderId),passes);
+      const relay=passes ? "" : NO_RELAY_NOTE;
       const day=todayOf ? (()=>{try {return todayOf(r.chatId,r.topicId);} catch {return "";}})() : "";
       // 0.9.77: a person changed how the agent answers here since its last turn — one line, so it is not surprised.
       const seenKey="group:settings-seen:"+r.threadId;
@@ -1325,7 +1335,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const lastReply=replyChanges.at(-1);
       const modeChanged=lastReply ? `Режим ответа в этом чате сменил ${lastReply.by}: теперь ${lastReply.changes.reply[1]==="mention" ? "только по отметке или ответу на твоё сообщение" : "отвечаешь сам, когда к тебе по делу"}.` : "";
       store.put(seenKey,Date.now());
-      const rules=[rulesBase,policy.privateChat ? "" : aboutNote(store,r.chatId),people,asks,unaddressed,leader,topic,day,modeChanged].filter(Boolean).join("\n");
+      const rules=[rulesBase,policy.privateChat ? "" : aboutNote(store,r.chatId),people,asks,unaddressed,leader,topic,relay,day,modeChanged].filter(Boolean).join("\n");
       // A running session keeps the rules it started with: the rules in force come with the turn — in full once per edit,
       // otherwise one line (0.9.59).
       const rulesVersionKey="group:rules-version:"+r.threadId;
@@ -1599,6 +1609,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           `[Мост ${messengerName()}] Файл(ы) из ответа не ушли в чат: они не из этого разговора — `+refused.join(", ")+
           ". Скопируй их в "+dir+" и пришли командой bb telegram-projects send "+target+" --file <путь>. Ответ человеку не повторяй."}]}).catch(()=>undefined);
       }
+      // The call to a colleague is taken off on its way (colleague-ask.ts): people are told so, once.
+      if (job.turnId && !job.notPassed && asksColleague(r.chatId,text) && !await turnMayAsk(r.chatId,r.threadId,job.turnId)) {
+        job.notPassed=true; job.answer=job.answer!+"\n\n"+NOT_PASSED; text=text.trim()+"\n\n"+NOT_PASSED; store.put(key,job);
+      }
       const artifacts=localArtifacts(text);
       const caption=routedCaption(text,artifacts);
       // С106: after an edit in this turn, in this chat and topic, the answer is a reply to the edited message.
@@ -1645,7 +1659,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           try {
             store.put(key,{...job,state:"sending"});
             onWay={paths:unique.map(link=>link.path),set:true};
-            const sent=await sendAlbum(transport(r.chatId),{...reply,replyTo:reply.replyTo ?? 0},files);
+            const sent=await sendAlbum(spoken(r,job),{...reply,replyTo:reply.replyTo ?? 0},files);
             job.albumSent=sent.messageIds;
             store.put(key,job);
           } finally {end();}
@@ -1683,7 +1697,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           (kind==="pdf" && artifacts.length>1 ? document.name.slice(0,900) : undefined),html:html && caption!==undefined,
           file:{kind:"document",name:document.name,data:document.document}});
         onWay={paths:[path]};
-        const sent=await sendCaptioned(transport(r.chatId),docPayload,caption!==undefined);
+        const sent=await sendCaptioned(spoken(r,job),docPayload,caption!==undefined);
         if (!Number.isSafeInteger(sent?.message_id) || !sent.document?.file_id) throw Error("missing_document_receipt");
         job.pdfIndex=i+1; went(path);
         if (caption) {job.captionSent=true;store.waiting?.delivered(r.chatId,r.topicId,sent.message_id,plainFromHtml(caption));}
@@ -1725,7 +1739,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         const photoPayload=(html:boolean)=>outboundMessagePayload({...reply,text:caption!==undefined && !html ? plainFromHtml(caption) : caption,
           html:html && caption!==undefined,file:{kind:"photo",name:image.name,data:image.photo}});
         onWay={paths:[images[i]],image:true};
-        const sent=await sendCaptioned(transport(r.chatId),photoPayload,caption!==undefined);
+        const sent=await sendCaptioned(spoken(r,job),photoPayload,caption!==undefined);
         if (!Number.isSafeInteger(sent?.message_id) || !sent.photo?.length) throw Error("missing_photo_receipt");
         job.imageIndex=i+1; went(images[i]);
         if (caption) {job.captionSent=true;store.waiting?.delivered(r.chatId,r.topicId,sent.message_id,plainFromHtml(caption));}
@@ -1744,7 +1758,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         store.put(key,{...job,state:"sending",part:i});
         const send=(html:boolean)=>{
           const {method,body}=outboundMessagePayload({...reply,replyTo:i===0 ? reply.replyTo : undefined,text:html ? parts[i] : plainFromHtml(parts[i]),html});
-          return transport(r.chatId)(method,body);
+          return spoken(r,job)(method,body);
         };
         const sent=await send(true).catch(error=>{
           if (error instanceof TelegramFailure && error.code==="telegram_400") return send(false);

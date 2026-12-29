@@ -4,6 +4,7 @@ import {TelegramFailure,type Store,type Telegram} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
 import {finalOf,follow,type Said} from "./turn-entry";
+import {ofTurn} from "./colleague-ask";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
@@ -141,7 +142,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           if (own && !wrote && allowed()) {
             store.put(partKey(threadId,turnId),trying ?? {parts:0,ids:[],at:now()});
             store.put(sentKey(threadId,turnId),Date.now());
-            const tg=transport(policy.chatId);
+            const tg=ofTurn(transport(policy.chatId),policy.chatId,threadId,turnId);
             let ids:number[]|undefined;
             try {
               ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text,posted:trying});

@@ -275,7 +275,7 @@ test("the owner and a colleague agent have turns of their own; the owner's word 
     const tick = () => processGroupInputs(store, { threads } as any, 7, 5, () => async (method: string, p: any) => {
       if (method === "sendMessage") said.push(p.text); return { message_id: 90 + said.length } as any; }, signal);
     const say = (update_id: number, who: "owner" | "colleague") => assert.ok(acceptGroupUpdate(store, { update_id, message: { message_id: update_id + 2, chat: { type: "supergroup", id: -1001 },
-      from: who === "owner" ? { id: 7 } : { id: COLLEAGUE, is_bot: true }, is_topic_message: true, message_thread_id: 3, text: "слово" } } as any, 7, 5));
+      from: who === "owner" ? { id: 7 } : { id: COLLEAGUE, is_bot: true }, is_topic_message: true, message_thread_id: 3, ...(who === "owner" ? { text: "слово" } : { text: "@bot слово", entities: [{ type: "mention", offset: 0, length: 4 }] }) } } as any, 7, 5));
     say(8, first); await tick();
     say(9, first === "owner" ? "colleague" : "owner");
     store.put(rights, { version: 1, who: "all", workingTools: true, data: "internal", reply: "mention", members: "propose", zones: [], note: "" });

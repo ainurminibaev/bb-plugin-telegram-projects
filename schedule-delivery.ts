@@ -8,6 +8,7 @@ import {maxAlbumItems,sendAlbum,type AlbumMedia} from "./media-album";
 import {TelegramFailure,type Store,type Telegram} from "./model";
 import {formattedCaption,plainFromHtml,sendFormattedFile,sendFormattedText,sendOutboundMessage,type OutboundFile} from "./outbound-message";
 import {ReplyRoutes,stripTelegramMarkers} from "./reply-routing";
+import {ofTurn} from "./colleague-ask";
 import {accessList,groupOnModeration,hasAccess} from "./rights";
 import {automationOfRequest,startingRequest} from "./schedule-requester";
 import {scheduleRequesterForEdit,sendRefusal} from "./send-command";
@@ -693,7 +694,7 @@ export class ScheduleDelivery {
     const steps=out.steps ?? run.steps ?? [];
     while (out.step<steps.length) {
       out.sending=true; this.sync(bot,run,out);
-      try { out.messageIds.push(...await this.step(steps[out.step],out,out.step===0 ? out.replyTo : undefined)); }
+      try { out.messageIds.push(...await this.step(run,steps[out.step],out,out.step===0 ? out.replyTo : undefined)); }
       catch (error) {
         const outcome=sendOutcome(error);
         if (outcome==="unknown") return this.settle(bot,run,out,"unknown");
@@ -710,8 +711,8 @@ export class ScheduleDelivery {
     this.settle(bot,run,out,"delivered");
     if (out.chat<0 && out.messageIds.length) this.s.waiting?.delivered(out.chat,topicOf(out.topic),out.messageIds.at(-1)!,run.text ?? "",run.thread,run.turn);
   }
-  private async step(step:Step,out:Out,replyTo?:number):Promise<number[]> {
-    const tg=this.d.tg(out.chat), to={chatId:out.chat,topicId:topicOf(out.topic)};
+  private async step(run:ScheduleRun,step:Step,out:Out,replyTo?:number):Promise<number[]> {
+    const tg=ofTurn(this.d.tg(out.chat),out.chat,run.thread,run.turn), to={chatId:out.chat,topicId:topicOf(out.topic)};
     // Telegram refused (nothing was posted): the next form is tried — plain words, then without the reply.
     const forms=async(tries:(()=>Promise<number[]>)[])=>{
       for (const [i,go] of tries.entries()) try { return await go(); }

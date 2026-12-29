@@ -2,7 +2,7 @@ import { newThreadEnvironment } from "./thread-environment";
 import {homedir,tmpdir} from "node:os";
 import {windowChars,windowCharsKey,windowSinceLastKey} from "./turn-window";
 import {ensureConversationProject,foldersTrouble,moveConversation,ownFolderProject,restoreConversation} from "./conversation-folder";
-import {curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
+import {agentNameKey,curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
 import {activeTurn, automationOfRequest, automationIdPattern, automationInThread, automationStartingTurn, requestsOfTurn, startingRequest} from "./schedule-requester";
@@ -24,7 +24,8 @@ import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./gr
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
-import {TextPartFailure,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
+import {colleagueGuard,ofServer,ofTurn} from "./colleague-ask";
+import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
@@ -33,7 +34,7 @@ import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
-import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
+import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnAskersAt,mayAskColleague,askersMayAskColleague,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
@@ -1102,6 +1103,21 @@ export default async function plugin(rawBb: BbPluginApi) {
   let chatWake: (() => void) | undefined;
   sentMessages.noTopic=(chat,topic)=>{ const bot=botId(); if (bot) topicMissing(store,bot,chat,topic); };
   sentMessages.observe=(message)=>{ const bot=botId(); if (bot) archive?.record(bot,{message}); };
+  colleagueGuard.known=()=>{
+    const ids=agentBots(store);
+    return ids.length ? {ids,names:ids.map(id=>store.get<string>(agentNameKey(id))?.replace(/^@/,"")).filter((name):name is string=>!!name),me:store.get<string>("bot:username")} : undefined;
+  };
+  colleagueGuard.message=(chat,message)=>{
+    const bot=botId(), sender=bot ? archive?.sender(bot,chat,message) : undefined;
+    return sender===undefined ? undefined : {sender,replyTo:archive?.message(bot!,chat,message)?.replyTo};
+  };
+  colleagueGuard.person=(chat,person)=>{ const bot=botId(),owner=ownerId(); return !!bot && !!owner && mayAskColleague(store,bot,owner,chat,person); };
+  colleagueGuard.asked=async({chat,thread,turn})=>{
+    const bot=botId(),owner=ownerId();
+    if (!bot || !owner) return false;
+    return askersMayAskColleague(store,bot,owner,chat,await turnAskersAt({store,bot,owner,threads:bb.sdk.threads,
+      signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},thread,turn));
+  };
   voiceTranscripts.observe=(chat,message,transcript)=>{ const bot=botId(); if (bot) archive?.transcript(bot,chat,message,transcript); };
   /** The reading turn and its parts change nothing and write to nobody; when that cannot be told, neither. */
   const notReading=async (threadId?:string|null)=>{
@@ -3799,7 +3815,9 @@ export default async function plugin(rawBb: BbPluginApi) {
                 hint:"в исправленном тексте нет этих ссылок исходного сообщения; возьми текст со ссылками из поля markdown (search-history --message "+message+") и поправь; если убираешь их нарочно — повтори тот же текст"})};
             }
           }
-          const tg=telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot);
+          const unasked=await colleagueRefusal(chat,ctx.threadId,body,stored?.replyTo ?? undefined);
+          if (unasked) return {exitCode:1,stderr:unasked};
+          const tg=ofTurn(telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot),chat,ctx.threadId);
           // A file's caption is edited as a caption (editMessageCaption), formatted the same way as a text.
           try { await editFormatted(tg,{chatId:chat,messageId:message,markdown:body,caption:stored ? !!stored.file : undefined}); }
           catch (error) {
@@ -4281,7 +4299,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
           }
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
-          const direct=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
+          const plain=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
+          const direct=threadId ? ofTurn(plain,target.chat,threadId,turn) : ofServer(plain);
           // The owner's own chat gets no last message of a run without a record: nothing to count there.
           if (hit && !(hit.own && caller?.kind==="owner")) command=scheduleDelivery.command(threadId,hit.run,hit.place,unprefixed ?? text ?? "");
           const tg=command ? command.through(direct) : direct;
@@ -4291,6 +4310,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             ? ownerRelayForTurn(store,bot,threadId,turn) : undefined;
           const linkedRelay=explicitReply===undefined || explicitReply===previousRelay ? previousRelay : undefined;
           const replyTo=explicitReply ?? linkedRelay ?? hit?.place.replyTo;
+          const unasked=await colleagueRefusal(target.chat,threadId,text,explicitReply);
+          if (unasked) return {exitCode:1,stderr:unasked};
           let remembered:string|undefined;
           const ownerThreadAsk=caller?.kind==="owner" && (target.chat===owner || questionToOwnerForum(store,bot,owner,target.chat,target.topic));
           const topicAsk=ask && !opt.answer && (ownerThreadAsk || (caller?.kind==="group" && caller.chat===target.chat &&

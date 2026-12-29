@@ -6,6 +6,7 @@ import {z} from "zod";
 import {imageFormat} from "./group-attachments";
 import {PartlySent,TelegramFailure,type Telegram} from "./model";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
+import {callsColleague,COLLEAGUE_REFUSAL,ofColleague,turnMayAsk} from "./colleague-ask";
 
 export const maxOutboundDocumentBytes = 49 * 1024 * 1024;
 const maxPhotoBytes = 10_000_000;
@@ -192,6 +193,15 @@ export function agentText(markdown: string) {
   const parts = renderTelegramParts(cleanAssistantText(markdown).trim());
   const html = parts.length === 1 ? parts[0] : undefined;
   return {html, plain: html !== undefined ? plainFromHtml(html) : plainFromHtml(parts.join("\n"))};
+}
+
+/** The agent's text, as people will see it, calls a colleague agent of this group. */
+export const asksColleague=(chat:number,markdown:string)=>
+  chat<0 && renderTelegramParts(cleanAssistantText(markdown).trim()).some(part=>callsColleague(chat,part,true));
+/** Why a command of this thread may not write such a message; undefined — it may. */
+export async function colleagueRefusal(chat:number,thread:string|undefined,markdown?:string,replyTo?:number) {
+  if (!thread || !(markdown && asksColleague(chat,markdown)) && !(replyTo!==undefined && ofColleague(chat,replyTo))) return undefined;
+  return await turnMayAsk(chat,thread) ? undefined : COLLEAGUE_REFUSAL;
 }
 
 /** Sends (or edits) one message of an agent's text: formatted, or as plain words if Telegram refuses the formatting. */

@@ -75,15 +75,15 @@ async function waitedSince(store: Store, thread: string, sender: string, at: num
   }
 }
 
-/** The turn running in a thread at this moment, or the last one before it. */
-export async function turnAt({threads, signal}: AskersDeps, threadId: string, at = Infinity): Promise<Turn | undefined> {
+/** The turn running in a thread at this moment, or the last one before it; by its ID — that very turn. */
+export async function turnAt({threads, signal}: AskersDeps, threadId: string, at: number | string = Infinity): Promise<Turn | undefined> {
   let before: number | undefined, newer: Row | undefined, found: Turn | undefined;
   for (let page = 0; page < 10; page++) {
     const rows: Row[] = await threads.events.list({threadId, order: "desc", limit: PAGE, types: ["turn/started", "turn/completed"], signal,
       ...(before !== undefined && {beforeSeq: String(before)})});
     for (const row of rows) {
       if (found) return {...found, afterSeq: row.seq};
-      if (row.type === "turn/started" && row.scope.kind === "turn" && row.createdAt <= at)
+      if (row.type === "turn/started" && row.scope.kind === "turn" && (typeof at === "string" ? row.scope.turnId === at : row.createdAt <= at))
         found = {id: row.scope.turnId, at: row.createdAt, ...(newer && {beforeSeq: newer.seq, endedAt: newer.createdAt})};
       newer = row;
     }
@@ -235,8 +235,8 @@ export const stalledMarks = (data: Request): (string | undefined)[] => data.orig
 
 /** Whoever asked for the work of this thread's current turn. */
 export const turnAskers = async (deps: AskersDeps, threadId: string) => (await askersOf(deps, threadId)).asked;
-/** The same with where the words came from; `at` — of the turn that was running at that moment, also when it is over by now. */
-export const turnAskersAt = async (deps: AskersDeps, threadId: string, at?: number) => { const {asked, forwarded, handed} = await askersOf(deps, threadId, undefined, at); return {...asked, forwarded, handed}; };
+/** The same with where the words came from; `at` — of the turn that was running at that moment (or the turn of that ID), also when it is over by now. */
+export const turnAskersAt = async (deps: AskersDeps, threadId: string, at?: number | string) => { const {asked, forwarded, handed} = await askersOf(deps, threadId, undefined, at); return {...asked, forwarded, handed}; };
 
 /**
  * Before BB repeats a request in a guest conversation (or in its subthread): whose words the repeat carries, read anew each
@@ -255,7 +255,7 @@ export async function noteRepeat(deps: AskersDeps, threadId: string, original: s
 /** Those who wrote in the thread itself, without anyone its work came from. */
 type Words = {people: Set<number>; unknown?: true; forwarded?: true};
 
-async function askersOf(given: AskersDeps, threadId: string, repeats?: string, moment?: number): Promise<{asked: Askers; words?: Words;
+async function askersOf(given: AskersDeps, threadId: string, repeats?: string, moment?: number | string): Promise<{asked: Askers; words?: Words;
   /** Somebody's forwarded words are in the work. */ forwarded?: boolean; /** The owner is named because the work came from their own thread, not by their word here. */ handed?: boolean}> {
   const deps: AskersDeps = {...given, history: new Map()};
   const {store, bot, owner, threads, signal} = deps, words: Words = {people: new Set()};
@@ -469,7 +469,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
   }
   const turn = await turnAt(deps, threadId, moment);
   // Between turns nobody asks for anything.
-  if (!turn || (moment === undefined ? turn.beforeSeq !== undefined : turn.endedAt !== undefined && turn.endedAt < moment)) out.unknown.push("no_turn"); else await ofTurn(threadId, turn);
+  if (!turn || (moment === undefined ? turn.beforeSeq !== undefined : typeof moment === "number" && turn.endedAt !== undefined && turn.endedAt < moment)) out.unknown.push("no_turn"); else await ofTurn(threadId, turn);
   return {asked: out, forwarded, handed};
 }
 
@@ -509,6 +509,14 @@ export async function toolsRefusal(deps: AskersDeps, threadId: string, chat: num
   const others = strangers.some(id => ![...asked.schedules.values()].includes(id)) || asked.unknown.some(why => why !== "schedule");
   return {code: schedules.length && !others ? "schedule" : strangers.length ? "person" : "unknown", schedules};
 }
+
+/** A colleague agent works for whoever calls it through this one: only somebody this agent itself works for in the chat may. */
+export const mayAskColleague = (store: Store, bot: number, owner: number, chat: number, id: number) =>
+  id === owner || agentBots(store).includes(id) || hasToolsIn(store, bot, owner, chat, id);
+/** The same for a turn's work: for everyone in it, and with nobody unknown. A schedule lives on access to the agent itself. */
+export const askersMayAskColleague = (store: Store, bot: number, owner: number, chat: number, asked: Askers) =>
+  asked.people.size > 0 && !asked.unknown.length && [...asked.people].every(id => mayAskColleague(store, bot, owner, chat, id)) &&
+  [...asked.schedules.values()].every(by => by !== undefined && (by === owner || agentBots(store).includes(by) || hasAccess(store, bot, owner, by)));
 
 /**
  * The owner asks for something to be sent, and a colleague agent's lines join the turn: in a «Только свои» group with working

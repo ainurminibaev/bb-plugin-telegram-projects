@@ -13,6 +13,7 @@ import {sourcesVisible} from "./source-access";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
 import {canInvokeGroup, type GroupTopicPolicy} from "./ingress";
+import {ofPerson} from "./colleague-ask";
 import {effectiveGroupPolicy,senderRole} from "./rights";
 import {groupExecutor} from "./isolated-client";
 import {TelegramFailure, type Store, type Telegram} from "./model";
@@ -271,12 +272,13 @@ export async function deliverGroupResults(store:Store,sdk:BbPluginApi["sdk"],
     store.atomic(()=>{finish("unknown"); sendBegins(store,bot,"result:"+taskId,{chatId});});
     try {
       // The same formatting as the private chat; plain words if Telegram rejects it.
+      const tg=ofPerson(transport(chatId),chatId,sender);
       for (const [index,part] of renderTelegramParts(cleanAssistantText(text)).entries()) {
         const body={chat_id:chatId,message_thread_id:topicId||undefined,
           ...(index===0 && {reply_parameters:{message_id:origin.messageId,allow_sending_without_reply:false}})};
-        sent=await transport(chatId)("sendMessage",{...body,text:part,parse_mode:"HTML"}).catch(error=>{
+        sent=await tg("sendMessage",{...body,text:part,parse_mode:"HTML"}).catch(error=>{
           if (error instanceof TelegramFailure && error.code==="telegram_400")
-            return transport(chatId)("sendMessage",{...body,text:plainFromHtml(part)});
+            return tg("sendMessage",{...body,text:plainFromHtml(part)});
           throw error;
         });
       }
