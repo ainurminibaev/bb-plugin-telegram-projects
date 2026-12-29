@@ -1,5 +1,5 @@
 import { channelScope } from "./channels/scope";
-import { forColleagues } from "./colleague-ask";
+import { forColleagues, sentToColleagues } from "./colleague-ask";
 import {imageAttachment,maxImageBytes} from "./group-attachments";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -188,6 +188,7 @@ export function telegram(
         if (message && typeof message === "object" && "message_id" in message) {
           try { sentMessages.observe(message); } catch { /* the archive never blocks delivery */ }
         }
+    if (sends) try { sentToColleagues(body, data.result); } catch { /* only a note: the message has gone */ }
     return data.result as T;
   };
 }

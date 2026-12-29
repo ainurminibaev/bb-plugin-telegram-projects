@@ -10,7 +10,7 @@ import {agentBots,groupOnModeration,hasAccess} from "./rights";
 import {ownerPlaceRefusal,personName,placedByOthers,scheduleAddress,temporary,type Place,type Right} from "./schedule-delivery";
 import {scheduleRequesterForEdit} from "./send-command";
 import {automationOfRequest} from "./schedule-requester";
-import {PROGRAM,repeatedTurns,requestsOf,stalledMarks,turnAt,turnBefore,type AskersDeps,type Request} from "./turn-askers";
+import {PROGRAM,repeatedTurns,requestsOf,stalledMarks,endMarks,turnAt,turnBefore,type AskersDeps,type Request} from "./turn-askers";
 
 /**
  * С162: a schedule failed, and the platform tells of it the conversation that set it up. In that turn — and in no other
@@ -66,7 +66,7 @@ export async function eventTurn(given:AskersDeps,threadId:string):Promise<EventT
     if (data.originPluginId==="personal-assistant") {
       const marks=stalledMarks(data);
       for (const id of marks) if (id) {out.marks.add(id); if (!out.requests.has(id)) out.requests.set(id,data.requestId);} else out.nameless=true;
-      if ((data.input ?? []).some(one=>one.text?.startsWith("[подписка w-"))) out.others=out.foreign=true;
+      if ((data.input ?? []).some(one=>one.text?.startsWith("[подписка w-")) || endMarks(data).length) out.others=out.foreign=true;
       return;
     }
     if (data.originPluginId==="telegram-projects") return;   // the note about promises

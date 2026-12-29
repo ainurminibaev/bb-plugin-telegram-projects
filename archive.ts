@@ -351,6 +351,18 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
     sender(bot:number,chat:number,message:number) {
       return (db.prepare("SELECT sender FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as {sender:number}|undefined)?.sender;
     },
+    /** С181: where a message stands, whose it is and when it came, in Telegram seconds. */
+    placed(bot:number,chat:number,message:number) {
+      return db.prepare("SELECT topic,sender,date FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as {topic:number|null;sender:number;date:number}|undefined;
+    },
+    /** С181: the first thing somebody wrote to this bot in a topic after its message N: a reply to it or its @name. */
+    answerFrom(bot:number,chat:number,topic:number,message:number,sender:number,me?:string) {
+      const rows=db.prepare(`SELECT a.message,a.date,a.text,o.sender AS replied FROM archive a LEFT JOIN archive o ON o.bot=a.bot AND o.chat=a.chat AND o.message=a.reply_to
+        WHERE a.bot=? AND a.chat=? AND a.topic=? AND a.sender=? AND a.message>? ORDER BY a.message LIMIT 200`).all(bot,chat,topic,sender,message) as {message:number;date:number;text:string;replied:number|null}[];
+      const name=me && new RegExp(`@${me.replace(/^@/,"")}(?![a-z0-9_])`,"i");
+      const one=rows.find(r=>!r.text.startsWith("⏸") && (r.replied===bot || !!name && name.test(r.text)));
+      return one && {message:one.message,at:one.date*1000};
+    },
     file(bot:number,chat:number,message:number) {
       return db.prepare("SELECT file_id,file_name,file_kind,file_size,file_removed FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as
         {file_id:string|null;file_name:string|null;file_kind:string|null;file_size:number|null;file_removed:number|null}|undefined;

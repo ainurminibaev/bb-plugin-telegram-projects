@@ -85,6 +85,7 @@ import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import {checkMove,forgetMoveLimit} from "./schedule-moves";
+import {backAt,callRefusal,colleagueRequests,forgetStop,nameCall,noteCall,endedPlace,noteStop,placeMessage,scheduleStops,scheduleTerms,threadOfPlace,troubleOf} from "./assignment-ends";
 import {mayAsBefore,noteAuthors,overview,scheduleList,threadsGone} from "./schedule-authors";
 import {bindSchedule,bindUsage,parseBindArgs,ownerTopicOf} from "./schedule-bind";
 import {sendHelp} from "./send-help";
@@ -1107,7 +1108,8 @@ export default async function plugin(rawBb: BbPluginApi) {
   sentMessages.observe=(message)=>{ const bot=botId(); if (bot) archive?.record(bot,{message}); };
   colleagueGuard.known=()=>{
     const ids=agentBots(store);
-    return {ids,names:ids.map(id=>store.get<string>(agentNameKey(id))?.replace(/^@/,"")).filter((name):name is string=>!!name),me:store.get<string>("bot:username")};
+    const named=ids.map(id=>[store.get<string>(agentNameKey(id))?.replace(/^@/,""),id] as const).filter((one):one is [string,number]=>!!one[0]);
+    return {ids,names:named.map(([name])=>name),of:Object.fromEntries(named.map(([name,id])=>[name.toLowerCase(),id])),me:store.get<string>("bot:username")};
   };
   colleagueGuard.message=(chat,message)=>{
     const bot=botId(), sender=bot ? archive?.sender(bot,chat,message) : undefined;
@@ -1117,9 +1119,12 @@ export default async function plugin(rawBb: BbPluginApi) {
   colleagueGuard.asked=async({chat,thread,turn})=>{
     const bot=botId(),owner=ownerId();
     if (!bot || !owner) return false;
-    return askersMayAskColleague(store,bot,owner,chat,await turnAskersAt({store,bot,owner,threads:bb.sdk.threads,
-      signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},thread,turn));
+    const asked=await turnAskersAt({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},thread,turn);
+    return askersMayAskColleague(store,bot,owner,chat,asked) && {by:[...asked.people]};
   };
+  // С181: a request to a colleague waits for an answer even when the agent has named no time.
+  const orgZone=()=>safeTimeZone(orgTimeZone || "Europe/Moscow");
+  colleagueGuard.called=({command,...one})=>{ const bot=botId(), at=Date.now(); if (bot) noteCall(store,bot,{...one,at,back:backAt(undefined,orgZone(),at)},command); };
   voiceTranscripts.observe=(chat,message,transcript)=>{ const bot=botId(); if (bot) archive?.transcript(bot,chat,message,transcript); };
   /** The reading turn and its parts change nothing and write to nobody; when that cannot be told, neither. */
   const notReading=async (threadId?:string|null)=>{
@@ -2866,6 +2871,26 @@ export default async function plugin(rawBb: BbPluginApi) {
       return {scope:createHash("sha256").update(JSON.stringify([bot,scope.chat,scope.topic,scope.revision])).digest("hex"),rows};
     },
   }, {experimental_discoverable:false});
+  // С181: what only the bridge knows of assignments. Read only, for the platform; people and places by number, never words.
+  const namedPlace=z.union([z.object({person:z.union([z.number().int().positive(),z.literal("owner")])}).strict(),z.object({chat:z.number().int(),topic:z.number().int().nonnegative().optional()}).strict()]), sinceAt=z.object({since:z.number().nonnegative()}).strict();
+  const saidAt=z.object({message:z.number(),at:z.number()});
+  bb.rpc.register(defineRpcContract({
+    scheduleTerms:{input:z.null(),output:z.array(z.object({automation:z.string(),by:z.number().optional(),owner:z.literal(true).optional(),
+      place:namedPlace.optional(),ends:z.number().optional(),thread:z.string().optional(),sent:saidAt.optional()}))},
+    scheduleStops:{input:sinceAt,output:z.array(z.object({automation:z.string(),how:z.enum(["stop","delete"]),at:z.number(),by:z.number().optional(),message:z.number().optional()}))},
+    placeMessage:{input:z.object({place:namedPlace,message:z.number().int().positive(),givenBy:z.number().int().positive().optional()}).strict(),
+      output:z.object({from:z.enum(["bot","person","unknown"]),by:z.number().optional(),mayStop:z.boolean().optional(),at:z.number().optional()})},
+    colleagueRequests:{input:sinceAt,output:z.array(z.object({thread:z.string(),chat:z.number(),topic:z.number().optional(),message:z.number(),at:z.number(),by:z.number().optional(),
+      owner:z.literal(true).optional(),people:z.array(z.number()).optional(),colleague:z.string(),back:z.number(),case:z.string().optional(),answered:saidAt.optional()}))},
+    threadOfPlace:{input:namedPlace,output:z.object({threadId:z.string()}).nullable()},
+  }), {
+    scheduleTerms:async(_,ctx)=>{ const {bot,owner}=await refreshCaller(ctx); return scheduleTerms(store,bot,owner); },
+    scheduleStops:async({since},ctx)=>scheduleStops(store,(await refreshCaller(ctx)).bot,since),
+    placeMessage:async(asked,ctx)=>{ const {bot,owner,archive}=await refreshCaller(ctx); return placeMessage(store,archive,{bot,owner},asked); },
+    colleagueRequests:async({since},ctx)=>{ const {bot,owner,archive}=await refreshCaller(ctx);
+      return colleagueRequests(store,archive,{bot,owner,me:store.get<string>("bot:username")},since,id=>store.get<string>(agentNameKey(id))); },
+    threadOfPlace:async(asked,ctx)=>threadOfPlace(store,(await refreshCaller(ctx)).owner,asked),
+  }, {experimental_discoverable:false});
   // С26: the platform's «и впредь» permissions take the author of the turn from here, never from the agent.
   bb.rpc.register(defineRpcContract({
     turnAuthor: {
@@ -3685,7 +3710,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         usage:allowScheduleUsage},
       {name:"windows", summary:"Send the owner every BB browser they confirmed, each with a button to take it back", usage:"bb telegram-projects windows"},
       {name:"check-schedule-edit", summary:"Check whether this Telegram turn may change a bound schedule",
-        usage:"bb telegram-projects check-schedule-edit <id> [--stop | --move <time> | --moved | --event pause|resume|run|runs]"},
+        usage:"bb telegram-projects check-schedule-edit <id> [--stop | --delete | --move <time> | --moved | --event pause|resume|run|runs]"},
       {
         name: "sync",
         summary: "Sync now",
@@ -4026,6 +4051,11 @@ export default async function plugin(rawBb: BbPluginApi) {
           };
           return await checkEventEdit({store,bot,owner,maker:makerOf(bot,signal,threadId),threads:bb.sdk.threads,sdk:bb.sdk,signal,place,
             projects:async()=>[(await scheduleRecordOf(bot,argv[1],threadId))?.projectId]},threadId,argv[1],argv[3] as EventVerb)
+            .then(result=>{
+              if (result.exitCode===0 && argv[3]==="pause") noteStop(store,bot,argv[1],{what:"stop",by:"agent"});
+              if (result.exitCode===0 && argv[3]==="resume") forgetStop(store,bot,argv[1]);
+              return result;
+            })
             .catch(()=>({exitCode:1,stderr:"schedule_event_required"}));
         }
         if ((argv[2]==="--move" && argv.length===4) || (argv[2]==="--moved" && argv.length===3)) {
@@ -4037,14 +4067,16 @@ export default async function plugin(rawBb: BbPluginApi) {
               schedule:()=>automationInThread(bb.sdk,threadId,argv[1],signal,movedScheduleProject(store,bot,threadId,argv[1]))},threadId,argv[1],argv[3]);
           })().catch(()=>({exitCode:1,stderr:"schedule_move: BB не ответил, чей это ход. Повтори команду один раз."}));
         }
-        if (stateTransferBusy || !threadId || !owner || !bot || !(argv.length===2 || (argv.length===3 && argv[2]==="--stop")) || !automationIdPattern.test(argv[1])) return denied;
-        const stop=argv[2]==="--stop", allow=()=>{
+        if (stateTransferBusy || !threadId || !owner || !bot || !(argv.length===2 || (argv.length===3 && ["--stop","--delete"].includes(argv[2]))) || !automationIdPattern.test(argv[1])) return denied;
+        // To delete is to change: only stopping is open wider.
+        const stop=argv[2]==="--stop", allow=(by:number|"agent",message?:number)=>{
           forgetEventPause(store,bot,argv[1]);
           if (stop) forgetMoveLimit(store,bot,argv[1]);
+          if (argv[2]) noteStop(store,bot,argv[1],{what:stop ? "stop" : "delete",by,...(message && {message})}); else forgetStop(store,bot,argv[1]);
           return {exitCode:0};
         };
         if (await mayAsBefore({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(2_500)])},threadId,argv[1],stop).catch(()=>false) &&
-          ownerId()===owner && botId()===bot && !stateTransferBusy) return allow();
+          ownerId()===owner && botId()===bot && !stateTransferBusy) return allow("agent");
         const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
         const caller=conversationOfThread(store,threadId);
         if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return denied;
@@ -4062,7 +4094,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         // The owner named its place: the one who asked may stop it, the task is changed by the owner.
         if (!stop && !people.every(id=>id===owner || !placedByOthers(store,bot,argv[1],id)))
           return {exitCode:1,stderr:ownerPlaceRefusal(personName(store,bot,owner))};
-        return allow();
+        const route=new ReplyRoutes(store).destination(threadId,started.id);
+        return allow(people.includes(owner) ? owner : people[0],byMessage && route?.kind==="telegram" ? route.messageId : undefined);
       }
       if(argv[0]==="bind-schedule"){
         // Д4: remember the verified Telegram requester of a schedule created during this turn (never accepts user ID from args).
@@ -4098,6 +4131,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (!ctx.threadId || !owner || !bot) return {exitCode:1,stderr:"run_from_a_conversation_thread"};
         const threadId=ctx.threadId;
         // С147: without a named place a schedule's run writes to its recorded places, one after another.
+        /** С181: what became of the sending itself, for whoever has to find another place. */
+        const went:{some?:true;error?:unknown}={};
         const sendTo=async(toPlace?:Place):Promise<{exitCode:number;stdout?:string;stderr?:string}>=>{
         let command:ReturnType<ScheduleDelivery["command"]>|undefined;
         let unprefixed:string|undefined;   // the agent's own words, without the line the bridge puts before them
@@ -4118,6 +4153,8 @@ export default async function plugin(rawBb: BbPluginApi) {
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
+        const wrongCall=callRefusal(opt);
+        if (wrongCall) return {exitCode:2,stderr:wrongCall};
         const words=askLabels(opt.yes,opt.no);
         if ("error" in words) return {exitCode:2,stderr:words.error};
         if (words.labels && !ask) return {exitCode:2,stderr:"button_labels_only_with_ask: --yes и --no — подписи кнопок вопроса владельцу, вместе с --ask"};
@@ -4201,6 +4238,16 @@ export default async function plugin(rawBb: BbPluginApi) {
               if (right.reason || right.retry) return {exitCode:1,stderr:right.reason ?? "не удалось проверить права, повтори команду"};
             }
           }
+          // С181: the last word of an assignment that has ended goes where its results went, by the right they went with.
+          let ended:Place|undefined;
+          if (!hit && turn && started && caller && !scheduledTurn && !ask && !opt.answer && !turnStartedByMessage(store,threadId,turn)) {
+            const at=await endedPlace({store,bot,owner,threads:bb.sdk.threads,signal:lifetime.signal},threadId,started,caller,()=>{ try { const at=locate(); return at && "target" in at ? at.target : undefined; } catch { return undefined; } },unnamed);
+            if (at) {
+              const right=await scheduleRight(at,at.place);
+              if (right.reason || right.retry) return {exitCode:1,stderr:right.reason ?? "не удалось проверить права, повтори команду"};
+              ended=at.place;
+            }
+          }
           if (scheduledTurn && caller && author===undefined && legacyChat===undefined && !ownerReportOnly && !hit)
             return {exitCode:1,stderr:scheduleRequesterRefusal};
           if (!hit && legacyChat!==undefined && (opt.person || opt.answer) && !ownerReportOnly)
@@ -4234,6 +4281,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           let target:{chat:number;topic:number}; let curatorAsked=false;
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
           if (hit) target={chat:hit.place.chat,topic:hit.place.topic};
+          else if (ended) target={chat:ended.chat,topic:ended.topic};
           else if (opt.answer) { if (!answer) return {exitCode:1,stderr:"no_open_question_for_this_answer"}; target=answer.origin; }
           else {
             const at=locate();
@@ -4245,7 +4293,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             return {exitCode:1,stderr:scheduleRequesterRefusal};
           const relayTo=opt.for ? findPerson(store,bot,opt.for) : undefined;
           // A question to the curator is allowed from any conversation, like one to the owner; his chat must be open.
-          const refusal=hit ? undefined : await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,authorFor(target.chat),ask,curatorAsked ? !forwarded : ownMessage,lookup,participants,scheduledTurn);
+          const refusal=hit || ended ? undefined : await sendRefusal(store,bot,owner,curatorAsked ? {kind:"owner"} : caller,target,p=>archive?.groupsOf(bot,p) ?? [],opt.answer,authorFor(target.chat),ask,curatorAsked ? !forwarded : ownMessage,lookup,participants,scheduledTurn);
           if (refusal) return {exitCode:1,stderr:refusal};
           if (caller?.kind==="person" && target.chat<0 && relayTo!==undefined && !archive?.groupsOf(bot,relayTo).includes(target.chat))
             return {exitCode:1,stderr:"relay_needs_addressee_in_this_group: укажи группу, в которой состоит адресат"};
@@ -4333,7 +4381,11 @@ export default async function plugin(rawBb: BbPluginApi) {
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
           }
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
-          const direct=ofTurn(telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot),target.chat,threadId,turn);
+          const line=ofTurn(telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot),target.chat,threadId,turn,undefined,true,!!(opt.case || opt.back));
+          const direct:import("./model").Telegram=async(method:string,body:Record<string,unknown>)=>{
+            if (!method.startsWith("send") || method==="sendChatAction") return line(method,body);
+            try { const sent=await line(method,body); went.some=true; return sent as any; } catch (error) { went.error=error; throw error; }
+          };
           // The owner's own chat gets no last message of a run without a record: nothing to count there.
           if (hit && !(hit.own && caller?.kind==="owner")) command=scheduleDelivery.command(threadId,hit.run,hit.place,unprefixed ?? text ?? "");
           const tg=command ? command.through(direct) : direct;
@@ -4513,9 +4565,10 @@ export default async function plugin(rawBb: BbPluginApi) {
           const waits=!ask && !opt.answer && caller && target.chat>0 && target.chat!==owner && !(caller.kind==="person" && caller.subject===target.chat) &&
             !!text && looksLikeQuestion(text);
           const incomplete=mismatches.some(m=>m.incomplete);
+          const back=nameCall(store,bot,target.chat,[...messageIds,...(messageId ? [messageId] : [])],orgZone(),opt);
           const note=mismatches.length ? mismatches.map(m=>m.note).join(". ")+". Не повторяй отправку автоматически."
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
-          return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(note && {note}),...(remembered && {ask:remembered}),
+          return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(back && {back}),...(note && {note}),...(remembered && {ask:remembered}),
             ...(remembered && (ownerAsk || topicAsk) && {notNeeded:`Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask ${remembered}`}),
             ...(waits && {hint:"Похоже на вопрос, а отправлен он без --ask: ответ человека сюда не вернётся. Этот вопрос не повторяй; следующий, на который ждёшь ответа, отправляй с --ask (срок — --until 24h)."}),
             ...(command && {schedule:"Это сообщение и есть итог запуска для этого места: последнее сообщение хода сюда не уйдёт. Есть что добавить — отправь этой же командой."}),
@@ -4523,7 +4576,10 @@ export default async function plugin(rawBb: BbPluginApi) {
         } catch (error) { return {exitCode:1,stderr:String((error as Error).message)}; }
         finally { command?.done(); }
         };
-        return sendTo();
+        const result=await sendTo();
+        // A part that has arrived is not to be sent elsewhere: the words of the refusal say what is left.
+        const place=result.exitCode && !result.stdout && !went.some ? went.error ? troubleOf(went.error) : result.stderr?.startsWith("bot_is_not_in_this_group") ? "gone" : undefined : undefined;
+        return place ? {...result,stdout:JSON.stringify({sent:false,place})} : result;
       }
       if(argv[0]==="check-rights"){
         // С117 / С114: verify the bot's real Telegram rights (getChatMember) in connected groups.

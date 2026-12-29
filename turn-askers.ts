@@ -227,6 +227,15 @@ export const scheduleSetBy = (store: Store, bot: number, automation: string) =>
  * С162: the schedules whose failure the platform tells of in this message; undefined for a mark without a readable number.
  * Only the platform's own message counts, and only its beginning: what the program printed comes after the mark.
  */
+/**
+ * С181: the people an assignment's end or its check works for, by the mark at the very beginning of the platform's message;
+ * undefined for a mark that names nobody.
+ */
+export const endMarks = (data: Pick<Request, "originPluginId" | "input">): ({id: string; by: number[]} | undefined)[] => data.originPluginId !== "personal-assistant" ? [] :
+  (data.input ?? []).filter(one => /^\[(?:окончание поручения|пора проверить) /.test(one.text ?? "")).map(one => {
+    const mark = /^\[(?:окончание поручения (auto_[\w-]{1,120})|пора проверить (c-[\w-]{1,120})) · по просьбе ([1-9]\d{0,15}(?:, [1-9]\d{0,15})*)\] /.exec(one.text!);
+    return mark ? {id: mark[1] ?? mark[2], by: mark[3].split(", ").map(Number)} : undefined;
+  });
 export const stalledMarks = (data: Request): (string | undefined)[] => data.originPluginId !== "personal-assistant" ? [] :
   (data.input ?? []).filter(one => one.text?.startsWith("[сбой расписания")).map(one => {
     const id = /^\[сбой расписания (auto_[a-zA-Z0-9_-]{1,120})\] /.exec(one.text!)?.[1];
@@ -405,7 +414,11 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
         if (automation) out.schedules.set(automation, by || undefined);
         if (by) out.people.add(by); else out.unknown.push("schedule");
       }
-      if (waited.length || marks.length) return true;
+      // С181: an assignment has ended, or it is time to look at one — the work of whoever asked for it.
+      const ends = endMarks(data);
+      for (const by of ends.flatMap(one => one?.by ?? [])) out.people.add(by);
+      if (!ends.every(Boolean)) out.unknown.push("assignment");
+      if (waited.length || marks.length || ends.length) return true;
     }
     if (data.originPluginId === "personal-assistant" || data.originPluginId === "telegram-projects") return false;
     if (data.senderThreadId) {
