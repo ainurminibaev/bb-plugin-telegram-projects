@@ -82,10 +82,10 @@ export async function eventTurn(given:AskersDeps,threadId:string):Promise<EventT
 type Home=Conversation;
 /** A deleted topic is nobody's home: its schedules are over. */
 const gone=(home:Home)=>home.kind==="group" && !!home.deleted;
-const sameHome=(a:Home|undefined,b:Home|undefined)=>!!a && !!b && !gone(a) && !gone(b) && a.kind===b.kind && (a.kind!=="person" || a.subject===(b as typeof a).subject) &&
+export const sameHome=(a:Home|undefined,b:Home|undefined)=>!!a && !!b && !gone(a) && !gone(b) && a.kind===b.kind && (a.kind!=="person" || a.subject===(b as typeof a).subject) &&
   (a.kind!=="group" || (a.chat===(b as typeof a).chat && ((a.topic ?? 0)<=1 ? 0 : a.topic)===(((b as typeof a).topic ?? 0)<=1 ? 0 : (b as typeof a).topic)));
 /** The conversation a thread leads or led before it moved to another thread. */
-function placeOfThread(store:Store,thread:string):Home|undefined {
+export function placeOfThread(store:Store,thread:string):Home|undefined {
   const now=conversationOfThread(store,thread);
   if (now) return now;
   const policy=store.get<GroupTopicPolicy>(store.get<string>("group:thread:"+thread) ?? "");

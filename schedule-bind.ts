@@ -6,6 +6,7 @@ import {exactTime,saveMoveLimit,wrongTime,type OneOff} from "./schedule-moves";
 import {scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {ownerPlaceRefusal,personName,placedByOthers,recordAddress,recordRefusedPlace,scheduleAddress,type Place,type Right,type ScheduleDelivery} from "./schedule-delivery";
 import {automationIdPattern} from "./schedule-requester";
+import {notedAuthorKey} from "./turn-askers";
 import {findGroup,findPerson,findTopic,recordScheduleRequester,scheduleRequesterForEdit,scheduleRequesterKey} from "./send-command";
 
 // С147: `bind-schedule` records who asked for a schedule (Д4) and, with a place, where the bridge delivers its result.
@@ -101,6 +102,7 @@ export async function bindSchedule(argv:string[],c:BindContext):Promise<{exitCod
   const bound=store.get<number>(scheduleRequesterKey(bot,target,automation));
   if (limit && !created && !recorded?.length) return refusal("schedule_author_unknown: не записано, кто поставил это расписание");
   if (!(!created && (named ? bound!==undefined : limit)) && !recordScheduleRequester(store,bot,owner,target,by,automation)) return refusal(scheduleRequesterRefusal);
+  store.del(notedAuthorKey(bot,automation));
   // Nobody reads the last message of such a run, so its result has nowhere to go by itself.
   const unread=(target!==thread || caller.kind==="owner") && !scheduleAddress(store,bot,automation)?.places.length;
   // Said while it can still be done: in the run itself there is no person's word to record.

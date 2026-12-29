@@ -61,7 +61,7 @@ export class Bridge {
   /** The machine takes a repeat this much later than BB asks for it. */
   slowStart = 0;
   /** Schedules BB keeps; it may not answer when asked to pause one. */
-  schedules: {id: string; name: string; thread: string; enabled: boolean; updatedAt?: number; runs?: any[]}[] = [];
+  schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string; createdAt?: number}[] = [];
   deafSchedules = false;
   /** BB does not tell who is under a thread. */
   blind = false;
@@ -370,7 +370,10 @@ export class Bridge {
       hosts: {list: async () => [{id: "host", name: "Tru", status: "connected"}], get: async () => ({id: "host", name: "Tru", status: "connected"})},
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
       system: {usageLimits: async () => this.numbers?.() ?? (this.limited === undefined ? {providers: []} : {"claude-code": {windows: [{usedPercent: Date.now() < this.limited ? 100 : 3, resetsAt: new Date(Date.now() < this.limited ? this.limited : this.limited + 5 * 3600_000).toISOString()}]}}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
-      plugins: {list: async () => ({plugins: []}), callRpc: async ({method, input}: any) => { if (method === "automations_list") return this.schedules.filter(s => s.thread === input.targetThreadId).map(({thread, ...s}) => ({...s, projectId: "proj"}));
+      plugins: {list: async () => ({plugins: []}), callRpc: async ({method, input, outputSchema}: any) => {
+        if (method === "automations_overview") { if (this.deafSchedules) throw Error("BB is not answering"); return outputSchema.parse({automations: this.schedules.map(({thread, ...s}) => ({project: {id: "proj", name: "Дом"},
+          automation: {...s, projectId: "proj", execution: thread ? {mode: "agent", targetThreadId: thread} : {mode: "script", scriptFile: "run.py"}}}))}); }
+        if (method === "automations_list") return this.schedules.filter(s => s.thread === input.targetThreadId).map(({thread, ...s}) => ({...s, projectId: "proj"}));
         if (method === "automations_get" || method === "automations_runs") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
           return method === "automations_runs" ? {runs: s.runs ?? [], nextCursor: null} : {...s, projectId: "proj", updatedAt: s.updatedAt ?? 1}; }
         if (method === "automations_pause") { if (this.deafSchedules) throw Error("BB is not answering"); const s = this.schedules.find(s => s.id === input.automationId); if (!s || input.projectId !== "proj") throw Error("no such schedule"); s.enabled = false; return {}; } if (method === "decision.get" && this.limited !== undefined) return this.threads.get(input.threadId)?.decided ?? null; throw Error("no such plugin"); }},

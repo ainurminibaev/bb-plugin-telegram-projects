@@ -79,6 +79,7 @@ import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
 import { handoffDispatch } from "./handoff";
 import {checkMove,forgetMoveLimit} from "./schedule-moves";
+import {mayAsBefore,noteAuthors,scheduleList} from "./schedule-authors";
 import {bindSchedule,bindUsage,parseBindArgs,ownerTopicOf} from "./schedule-bind";
 import {sendHelp} from "./send-help";
 import {absoluteArtifactLinks,localArtifacts} from "./telegram-ux";
@@ -1925,6 +1926,20 @@ export default async function plugin(rawBb: BbPluginApi) {
       },
     }).catch(()=>undefined).finally(()=>{following=undefined;});
   }
+  // С61: BB tells nothing when a schedule appears, so who set it is written down on the next look at the list.
+  const authorsLater=new Map<string,number>();
+  let noting=false;
+  async function noteScheduleAuthors() {
+    const bot=botId(), owner=ownerId();
+    if (!bot || !owner || noting || stateTransferBusy || lifetime.signal.aborted) return;
+    noting=true;
+    try {
+      const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(50_000)]);
+      await noteAuthors({store,bot,owner,threads:bb.sdk.threads,signal,later:authorsLater,current:()=>botId()===bot && ownerId()===owner && !stateTransferBusy,
+        schedules:()=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_overview",input:null,outputSchema:scheduleList,signal})});
+    } catch { /* BB did not answer: the next look */ } finally {noting=false;}
+  }
+  const authorsTimer=setInterval(()=>void noteScheduleAuthors(),60_000);
   const followTimer=setInterval(followSoon,10*60_000);
   moveRecords(store);
   { const bot=botId(); if (bot) store.atomic(()=>markDeletedBefore(store,bot)); }
@@ -3889,6 +3904,13 @@ export default async function plugin(rawBb: BbPluginApi) {
           })().catch(()=>({exitCode:1,stderr:"schedule_move: BB не ответил, чей это ход. Повтори команду один раз."}));
         }
         if (stateTransferBusy || !threadId || !owner || !bot || !(argv.length===2 || (argv.length===3 && argv[2]==="--stop")) || !automationIdPattern.test(argv[1])) return denied;
+        const stop=argv[2]==="--stop", allow=()=>{
+          forgetEventPause(store,bot,argv[1]);
+          if (stop) forgetMoveLimit(store,bot,argv[1]);
+          return {exitCode:0};
+        };
+        if (await mayAsBefore({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(2_500)])},threadId,argv[1],stop).catch(()=>false) &&
+          ownerId()===owner && botId()===bot && !stateTransferBusy) return allow();
         const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
         const caller=conversationOfThread(store,threadId);
         if (!started || !caller || (caller.kind==="group" && groupOnModeration(store,bot,caller.chat))) return denied;
@@ -3904,11 +3926,9 @@ export default async function plugin(rawBb: BbPluginApi) {
         const allowed=people.length>0 && people.every(id=>id===owner || (id===requester && hasAccess(store,bot,owner,id)));
         if (!allowed) return denied;
         // The owner named its place: the one who asked may stop it, the task is changed by the owner.
-        if (argv[2]!=="--stop" && !people.every(id=>id===owner || !placedByOthers(store,bot,argv[1],id)))
+        if (!stop && !people.every(id=>id===owner || !placedByOthers(store,bot,argv[1],id)))
           return {exitCode:1,stderr:ownerPlaceRefusal(personName(store,bot,owner))};
-        forgetEventPause(store,bot,argv[1]);
-        if (argv[2]==="--stop") forgetMoveLimit(store,bot,argv[1]);
-        return {exitCode:0};
+        return allow();
       }
       if(argv[0]==="bind-schedule"){
         // Д4: remember the verified Telegram requester of a schedule created during this turn (never accepts user ID from args).
@@ -5509,7 +5529,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
   });
   bb.onDispose(async () => {
-    clearInterval(historyTimer); clearInterval(followTimer); clearTimeout(followStart);
+    clearInterval(historyTimer); clearInterval(followTimer); clearInterval(authorsTimer); clearTimeout(followStart);
     clearInterval(inboxTimer);
     clearInterval(outcomeTimer); clearInterval(lateTimer);
     clearTimeout(firstExpiry);

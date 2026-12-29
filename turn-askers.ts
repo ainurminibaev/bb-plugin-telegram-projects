@@ -235,6 +235,8 @@ export const stalledMarks = (data: Request): (string | undefined)[] => data.orig
 
 /** Whoever asked for the work of this thread's current turn. */
 export const turnAskers = async (deps: AskersDeps, threadId: string) => (await askersOf(deps, threadId)).asked;
+/** The same with where the words came from; `at` — of the turn that was running at that moment, also when it is over by now. */
+export const turnAskersAt = async (deps: AskersDeps, threadId: string, at?: number) => { const {asked, forwarded, handed} = await askersOf(deps, threadId, undefined, at); return {...asked, forwarded, handed}; };
 
 /**
  * Before BB repeats a request in a guest conversation (or in its subthread): whose words the repeat carries, read anew each
@@ -253,12 +255,13 @@ export async function noteRepeat(deps: AskersDeps, threadId: string, original: s
 /** Those who wrote in the thread itself, without anyone its work came from. */
 type Words = {people: Set<number>; unknown?: true; forwarded?: true};
 
-async function askersOf(given: AskersDeps, threadId: string, repeats?: string): Promise<{asked: Askers; words?: Words}> {
+async function askersOf(given: AskersDeps, threadId: string, repeats?: string, moment?: number): Promise<{asked: Askers; words?: Words;
+  /** Somebody's forwarded words are in the work. */ forwarded?: boolean; /** The owner is named because the work came from their own thread, not by their word here. */ handed?: boolean}> {
   const deps: AskersDeps = {...given, history: new Map()};
   const {store, bot, owner, threads, signal} = deps, words: Words = {people: new Set()};
   const out: Askers = {people: new Set(), schedules: new Map(), unknown: []}, seen = new Set<string>();
   // Turns already read together with the thread's history cost nothing: hours of failed attempts leave the repeat its people.
-  let followed = 0;
+  let followed = 0, forwarded = false, handed = false;
   const threadOf = async (id: string) => await threads.get({threadId: id, signal}) as {parentThreadId?: string | null; createdAt?: number};
   const parentOf = async (id: string) => (await threadOf(id)).parentThreadId ?? undefined;
 
@@ -290,7 +293,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string): 
    * what it passes on is that person's word too, and does not become the owner's alone by one step.
    */
   async function ofOwnerWork(id: string, ...moments: (number | undefined)[]): Promise<void> {
-    out.people.add(owner);
+    out.people.add(owner); handed = true;
     const looked = new Set<string>();
     let searched = 0;
     const look = async (thread: string, turn: Turn | undefined, repeated = false): Promise<void> => {
@@ -333,7 +336,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string): 
       out.people.add(joined);
       if (id === threadId) words.people.add(joined);
     }
-    if (id === threadId && new ReplyRoutes(store).hasForwardedInput(id, turn.id)) words.forwarded = true;
+    if (new ReplyRoutes(store).hasForwardedInput(id, turn.id)) { forwarded = true; if (id === threadId) words.forwarded = true; }
     const requests = await requestsOf(deps, id, turn);
     if (!requests) return blind("requests");
     // Marked as unknown (repeat-people.ts): nobody vouches for the words in it. A repeat itself is read below, with its whole row.
@@ -464,10 +467,10 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string): 
     if (!words.people.size && !out.people.size) words.unknown = true;
     return {asked: out, words};
   }
-  const turn = await turnAt(deps, threadId);
+  const turn = await turnAt(deps, threadId, moment);
   // Between turns nobody asks for anything.
-  if (!turn || turn.beforeSeq !== undefined) out.unknown.push("no_turn"); else await ofTurn(threadId, turn);
-  return {asked: out};
+  if (!turn || (moment === undefined ? turn.beforeSeq !== undefined : turn.endedAt !== undefined && turn.endedAt < moment)) out.unknown.push("no_turn"); else await ofTurn(threadId, turn);
+  return {asked: out, forwarded, handed};
 }
 
 /**
@@ -583,7 +586,7 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
  * another channel. BB keeps the thread a schedule was set in, so one replaced by /new (`former`) is judged by the conversation that goes
  * on in the same chat and topic; nowhere else does a former thread have one (archive-access.ts).
  */
-async function ownerOrGuest({store, bot, threads, signal}: AskersDeps, threadId: string): Promise<{place: Conversation; former?: true} | undefined> {
+export async function ownerOrGuest({store, bot, threads, signal}: AskersDeps, threadId: string): Promise<{place: Conversation; former?: true} | undefined> {
   for (let current: string | undefined = threadId, depth = 0; current; depth++) {
     if (depth > 50 || store.get(channelThreadKey(current))) return undefined;
     const scope = store.get<string>("group:thread:" + current), policy = scope ? store.get<GroupTopicPolicy>(scope) : undefined;
@@ -604,6 +607,9 @@ async function ownerOrGuest({store, bot, threads, signal}: AskersDeps, threadId:
   }
   return {place: {kind: "owner"}};
 }
+/** Something is recorded about who set the schedule, readable or not. */
+export const scheduleWritten = (store: Store, bot: number, automation: string) =>
+  store.list(`schedule:req:${bot}:`).some(({key}) => key.endsWith(":" + automation)) || !!store.get(addressKey(bot, automation));
 type ProgramRights = {ok: true; /** who is written down as having set the schedule */ author: "none" | "owner" | "other"} |
   {ok: false; reason: "author_unknown" | "no_access" | "unknown_conversation"};
 /**
@@ -617,7 +623,7 @@ export async function scheduleRights(deps: AskersDeps, automation: string, threa
   const {place, former} = found;
   const by = scheduleSetBy(store, bot, automation), may = (id: number) => id === owner || hasAccess(store, bot, owner, id);
   // Records that differ or cannot be read are not «no record»: nobody is known then, wherever it was set.
-  const written = by !== undefined || store.list(`schedule:req:${bot}:`).some(({key}) => key.endsWith(":" + automation)) || !!store.get(addressKey(bot, automation));
+  const written = by !== undefined || scheduleWritten(store, bot, automation);
   // A former thread's topic may have become the owner's after the schedule was set: without a record only a private chat is known.
   if (by === undefined && (written || place.kind === "group" || former && place.kind !== "person")) return no("author_unknown");
   const yes = {ok: true as const, author: by === undefined ? "none" as const : by === owner ? "owner" as const : "other" as const};
@@ -632,6 +638,8 @@ export async function scheduleRights(deps: AskersDeps, automation: string, threa
 }
 
 export const allowScheduleUsage = "bb telegram-projects allow-schedule --automation <id> --project <project> [--by <Telegram id of a person with access>]";
+/** Set beside a record the bridge made by itself (schedule-authors.ts), until somebody binds or allows the schedule by a command. */
+export const notedAuthorKey = (bot: number, automation: string) => `schedule:noted:${bot}:${automation}`;
 /** Stands for the thread in the record of who set a program: a program is aimed at none. */
 export const PROGRAM = "script";
 const namedSchedule = z.object({id: z.string(), projectId: z.string(), name: z.string().optional(),
@@ -665,6 +673,7 @@ export async function allowSchedule(argv: string[], deps: AskersDeps & {sdk: Pic
     for (const {key} of store.list(`schedule:req:${bot}:`)) if (key.endsWith(":" + id)) store.del(key);
     store.put(scheduleRequesterKey(bot, found.execution.targetThreadId ?? PROGRAM, id), by);
     store.del(`schedule:no-rights:${bot}:${id}`);
+    store.del(notedAuthorKey(bot, id));
   });
   return {exitCode: 0, stdout: JSON.stringify({allowed: true, automationId: id, name: found.name, by: by === owner ? "владелец" : personName(store, bot, by)})};
 }
