@@ -69,7 +69,10 @@ export class Bridge {
   /** The machine takes a repeat this much later than BB asks for it. */
   slowStart = 0;
   /** Schedules BB keeps; it may not answer when asked to pause one. */
-  schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string; createdAt?: number}[] = [];
+  schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string; createdAt?: number;
+    trigger?: any; lastRunAt?: number; lastRunStatus?: string; failures?: number}[] = [];
+  /** Runs asked for by hand, by the key BB does not begin twice. */
+  ranByHand: string[] = [];
   deafSchedules = false;
   /** Called each time the whole list of schedules is asked for. */
   listing: () => void = () => {};
@@ -235,12 +238,19 @@ export class Bridge {
     for (const f of this.changed) f({id: t.id});
   }
   /** The time of a schedule has come: BB asks the plugin first, as for any dispatch. */
-  async due(id: string, automation: string) {
+  async due(id: string, automation: string, byHand = false) {
     const t = this.threads.get(id)!, input = [{type: "text", text: `[bb automation due:${automation}]\nпора`}];
     const said = await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id, projectId: t.projectId, title: t.title, parentThreadId: t.parentThreadId ?? null},
       attempt: "new-turn", input: {blocks: input}, initiator: "user", originPluginId: "automations", senderThreadId: null, queuedMessages: []});
-    if (said.action === "proceed") await this.begin(id, input, {originPluginId: "automations", initiator: "user"});
+    if (said.action === "proceed") await this.begin(id, input, {originPluginId: "automations", initiator: "user", ...(byHand && {byHand})});
     return said.action as string;
+  }
+  /** As BB 0.52: it says the thread failed, and repeats a refused run of a recurring schedule after 30 and 60 seconds. */
+  private failed(t: Thread, from: Record<string, unknown>, input: any[]) {
+    void this.host.harness.behavior.emitThreadEvent("thread.failed", {thread: {id: t.id}, error: null} as any);
+    const s = this.schedules.find(s => String(input[0]?.text).startsWith(`[bb automation due:${s.id}]`)); if (!s || from.originPluginId !== "automations") return;
+    s.lastRunAt = Date.now(); s.lastRunStatus = "failed"; s.failures = (s.failures ?? 0) + 1;
+    if (s.trigger?.triggerType !== "once" && !from.byHand && s.failures <= 2) setTimeout(() => void this.due(s.thread, s.id), 30_000 * 2 ** (s.failures - 1));
   }
   /** A turn somebody else began: a schedule, another thread, the person in BB. */
   begin(id: string, input: any[], from: Record<string, unknown>) { return this.turn(this.threads.get(id)!, input, from); }
@@ -263,11 +273,13 @@ export class Bridge {
     if (message !== undefined) {
       setTimeout(() => { t.turn = undefined; t.status = "error"; this.event(t, "client/turn/rejected", {requestId: request, reason: "command_failed", message});
         this.event(t, "system/error", {code: "thread_command_failed", message});
+        this.failed(t, from, input);
         const next = t.queue.shift(); if (next) void this.turn(t, next.input, next.from); }, 1000);
       return request;
     }
     if (this.slowStart && from.retryOfRequestId) { await (t.starting = new Promise(r => setTimeout(r, this.slowStart))); t.starting = undefined; }
     this.event(t, "turn/started", {}, turn); this.event(t, "turn/input/accepted", {clientRequestId: request}, turn);
+    const run = from.originPluginId === "automations" && this.schedules.find(s => String(input[0]?.text).startsWith(`[bb automation due:${s.id}]`)); if (run) { run.failures = 0; run.lastRunStatus = "succeeded"; }
     if (this.limited !== undefined && Date.now() < this.limited) { void this.play(t, turn, [{after: 500, end: "failed"}]); return request; }
     void this.play(t, turn, this.agent(input.map((b: any) => b.text ?? "").join("\n"), t.id));
     return request;
@@ -391,6 +403,8 @@ export class Bridge {
         if (method === "automations_overview") { if (this.deafSchedules) throw Error("BB is not answering"); this.listing(); return outputSchema.parse({automations: this.schedules.map(({thread, ...s}) => ({project: {id: "proj", name: "Дом"},
           automation: {updatedAt: s.createdAt, ...s, projectId: "proj", execution: thread ? {mode: "agent", targetThreadId: thread} : {mode: "script", scriptFile: "run.py"}}}))}); }
         if (method === "automations_update" && input.agent?.target?.threadId) { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s) throw Error("no such schedule"); s.thread = input.agent.target.threadId; return outputSchema.parse({}); }
+        if (method === "automations_run") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
+          if (!this.ranByHand.includes(input.idempotencyKey)) { this.ranByHand.push(input.idempotencyKey); setTimeout(() => void this.due(s.thread, s.id, true), 0); } return outputSchema.parse({run: {}}); }
         if (method === "automations_list") return this.schedules.filter(s => s.thread === input.targetThreadId).map(({thread, ...s}) => ({...s, projectId: "proj"}));
         if (method === "automations_get" || method === "automations_runs") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
           return method === "automations_runs" ? {runs: s.runs ?? [], nextCursor: null} : {...s, projectId: "proj", updatedAt: s.updatedAt ?? 1}; }

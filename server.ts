@@ -64,7 +64,7 @@ import {
 } from "./settings";
 import {channelPost,channelPostSchema,inspectChannelRights} from "./channel-post";
 import {rememberSentFiles,recentlySentFiles,sendOutcome,unsettledSendText} from "./send-outcome";
-import { bindGroupTopic, groupCliRestricted, groupTyping, processGroupInputs } from "./group-worker";
+import { bindGroupTopic, groupCliRestricted, groupTyping, leaveLost, placeWords, processGroupInputs, tellKeepers } from "./group-worker";
 import {decideChooser,decideChoice,chooseTopicIcon,parseReactionOptions,type ReactionChooser,type ReactionOption} from "./turn-feedback";
 /** С45: reaction choice from the settings, refreshed with them; the chat bridge and the group worker read it. */
 let currentReactions:{chooser?:ReactionChooser;options:ReactionOption[]}={options:parseReactionOptions(),chooser:decideChooser()};
@@ -75,6 +75,7 @@ const reactionsFrom=(c:{reactionChoice?:boolean;reactionSet?:string;decideComman
   currentReactions={options:parseReactionOptions(c.reactionSet),
     ...(c.reactionChoice!==false ? {chooser:decideChooser(c.decideCommand || "vallis-decide")} : {})});
 import { successor, TAIL_LINES } from "./lost-session";
+import { refusedRuns, threadFailed } from "./refused-runs";
 import { applyThreadTitles, rememberGroupTitle, threadTitlesPass } from "./thread-titles";
 import { groupModelCommand } from "./group-model";
 import { ChatBridge } from "./chat";
@@ -897,6 +898,9 @@ export default async function plugin(rawBb: BbPluginApi) {
     if (decision.action === "proceed" && bot) scheduleDelivery?.admitted(ctx);
     if (decision.action === "proceed") noteNonTelegramTurn(ctx);
     return decision;
+  });
+  bb.events.on("thread.failed", ({thread}) => {
+    for (const one of [store, ...(channels?.ports() ?? []).map(port => port.store)]) threadFailed(one, thread.id);   // whose thread it is, each finds out itself
   });
   bb.events.on("message.queued", ({entry}) => messageWaits(store, entry, "waits"));
   bb.events.on("message.dispatched", ({entry}) => { queueMoved(store, entry, true); messageWaits(store, entry, "left"); });
@@ -4746,6 +4750,11 @@ export default async function plugin(rawBb: BbPluginApi) {
     verifyOwnerForum:Parameters<typeof deliverGroupResults>[5];signal:AbortSignal;progress:boolean;
     transcribe:NonNullable<Parameters<typeof processGroupInputs>[6]>;receive:NonNullable<Parameters<typeof processGroupInputs>[8]>}) {
     const {cfg,owner,bot,signal,verifyOwnerForum}=p;
+    const movedOn=(chat:number)=>{followSoon(); void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});};
+    const policyOfThread=(threadId:string)=>{
+      const scope=store.get<string>("group:thread:"+threadId), policy=scope ? store.get<GroupTopicPolicy>(scope) : undefined;
+      return policy?.threadId===threadId ? policy : undefined;
+    };
     await deliverGroupResults(store,bb.sdk,o=>o.owner===ownerId() && o.bot===botId() && !stateTransferBusy,
       p.transport,signal,verifyOwnerForum);
     reactionsFrom(cfg);
@@ -4767,7 +4776,16 @@ export default async function plugin(rawBb: BbPluginApi) {
       line=>bb.log.warn("Telegram Projects: "+line),
       {zone:()=>safeTimeZone(String(cfg.timeZone ?? "").trim()) || "Europe/Moscow",returnAt:limitReturnOf,
         tail:(chat,topic,before)=>archive && botId() ? archive.tail(botId()!,chat,topic,before,TAIL_LINES) : [],
-        moved:chat=>{followSoon(); void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});}});
+        moved:movedOn});
+    await refusedRuns({store,sdk:bb.sdk,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
+      recover:async (threadId,at)=>{
+        const policy=policyOfThread(threadId);
+        return policy ? leaveLost({store,sdk:bb.sdk,signal,logLine:line=>bb.log.warn("Telegram Projects: "+line),moved:movedOn},policy,at) : await bridge?.recoverLost(threadId,at) ?? false;
+      },
+      tell:(threadId,text)=>{
+        const policy=policyOfThread(threadId), name=policy?.privateChat ? personName(store,bot,policy.chatId) : undefined;
+        return tellKeepers(store,owner,policy?.chatId ?? owner,own=>(policy ? `В ${placeWords(store,bot,{chatId:policy.chatId,senderName:name})}: ` : "")+text(own),p.transport);
+      }}).catch(error=>{if (!signal.aborted) bb.log.warn("Refused runs: "+String(error?.name ?? "failed"));});
   }
   // ---- other channels (С138): the same common part, each in its own scope and loop ----
   const channelPlugins=new Map<string,string>();

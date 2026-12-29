@@ -4,7 +4,7 @@ import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
-import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, ownerDue, probing, refusal, refusalOver, sessionLost, succeed, successor, whyWords } from "./lost-session";
+import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, ownerDue, probing, refusal, refusalOver, sessionLost, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
@@ -826,6 +826,7 @@ export class ChatBridge {
     this.s.put("chat:binding:" + b.topicId, b);
     // С141: another thread leads the owner's chat (or topic) now — the schedules of the former one follow it.
     const owner = this.d.owner();
+    if (before !== b.threadId && b.threadId) leadsAgain(this.s, b.threadId);
     if (owner && before !== b.threadId) {
       conversationMoved(this.s, {channel: "telegram", chat: owner, topic: b.topicId}, before, b.threadId);
       if (b.threadId) this.d.conversationMoved?.();
@@ -1104,10 +1105,10 @@ export class ChatBridge {
     }
     const kept: Refused = {topicId: b.topicId, threadId, requestId: first, seq: request.seq, ...(mine && {route: mine}), at: Date.now(), ...(first !== requestId && {again: true as const})};
     this.s.atomic(() => { this.s.put(seenKey, true); this.s.put(refusedKey(mine?.updateId ?? requestId), kept); });
-    this.d.log?.(`message not taken: topic=${b.topicId} message=${mine?.messageId ?? "answer"} thread=${threadId}: ${why.slice(0, 300)}`);
+    this.d.log?.(`message not taken: topic=${b.topicId} message=${mine?.messageId ?? "answer"} thread=${threadId}: ${cleanWhy(why)}`);
     if (sessionLost(why)) try { if (await this.leaveLost(b, thread, at)) return; } catch (error) {
       if (this.d.signal.aborted) throw error;
-      this.d.log?.(`no new thread in place of ${threadId}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+      this.d.log?.(`no new thread in place of ${threadId}: ${cleanWhy(String((error as Error)?.message ?? error))}`);
     }
     const row = noteRefusal(this.s, threadId, why, sessionLost(why) && !mayBeginAnew(this.s, threadId));
     if (!ownerDue(row)) return;
@@ -1132,6 +1133,11 @@ export class ChatBridge {
     this.watchInput(next);
     this.d.log?.(`the session of ${from} is lost: the conversation of topic=${b.topicId} goes on in ${to}`);
     return true;
+  }
+  /** The same for whoever else was refused there (a schedule). Undefined: no chat of the owner is led by this thread. */
+  async recoverLost(threadId: string, at: number) {
+    const b = this.bindings().find(b => b.threadId === threadId);
+    return b ? this.leaveLost(b, await this.validThread(b, threadId), at) : undefined;
   }
   /** Messages BB refused go again: to the thread that leads the chat now, in their order, one at a time while it refuses. */
   private async giveRefused() {

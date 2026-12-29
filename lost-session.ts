@@ -3,8 +3,8 @@ import type { TailLine } from "./archive";
 import type { Store } from "./model";
 import { moveAnswers } from "./owner-ask";
 import { windowSeenKey } from "./turn-window";
-import { nextKey, successor } from "./successor";
-export { successor };
+import { leadsAgain, nextKey, successor } from "./successor";
+export { leadsAgain, successor };
 
 type Threads = BbPluginApi["sdk"]["threads"];
 type Thread = Awaited<ReturnType<Threads["get"]>>;
@@ -25,7 +25,14 @@ const clearedKey = (threadId: string) => "thread:cleared:" + threadId;
  * a new session. What the bridge remembers of the former session's knowledge is forgotten with it. `at` — when BB refused.
  * "useless": cleared less than a day ago already, and refused after that. "later": BB does not clear it now (it is busy).
  */
-export async function clearLost(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless"> {
+export function clearLost(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless"> {
+  // A message and a schedule may be refused by the same lost session: it is cleared once.
+  let going = clearing.get(threadId);
+  if (!going) clearing.set(threadId, going = clearOnce(store, threads, threadId, at).finally(() => clearing.delete(threadId)));
+  return going;
+}
+const clearing = new Map<string, Promise<"cleared" | "later" | "useless">>();
+async function clearOnce(store: Store, threads: Threads, threadId: string, at: number): Promise<"cleared" | "later" | "useless"> {
   const before = store.get<number>(clearedKey(threadId));
   if (before && at <= before) return "cleared";   // another message refused by the same lost session
   if (before && Date.now() - before < DAY) return "useless";
@@ -138,11 +145,19 @@ export const refusalOver = (store: Store, threadId: string) => { if (refusal(sto
 /** Once per outage, then once a day while it lasts. */
 export const ownerDue = (row: Refusal, now = Date.now()) => worthTelling(row) && now - (row.ownerAt ?? 0) >= DAY;
 
+/** For a curator, when only BB's own words name the reason. */
+export const UNNAMED = "сбой на моей стороне, подробности у владельца";
 export const LATER = "Пока не получается за это взяться: сбой на моей стороне. Сообщение сохранил и отвечу на него позже сам, повторять не нужно.";
-/** The reason for the owner: a known one in plain words, else BB's own, without anything that looks like a key or a path. */
-export function whyWords(why: string) {
+/** BB's own words without paths, keys and anything long enough to be one: for the owner and for the bridge's log. */
+export const cleanWhy = (why: string) => why
+  .replace(/\bbearer\s+\S+/gi, "Bearer …").replace(/\bsk-\S+/gi, "…")
+  .replace(/([\w-]*(?:token|key|secret|passw(?:or)?d|authorization)[\w-]*)(["']?\s*(?:[:=]\s*)?)(?:"[^"]*"|'[^']*'|\S+)/gi, "$1 …")
+  .replace(/[^\s"'«»()]*[\\/][^\s"'«»()]*/g, "…").replace(/[\w+=.-]{24,}/g, "…").replace(/\s+/g, " ").trim().slice(0, 200);
+/** The reason: a known one in plain words, else BB's own for the owner alone — anybody else learns only whom to ask. */
+export function whyWords(why: string, owner = true) {
   if (/ENOSPC|no space left/i.test(why)) return "на сервере кончилось место";
   if (sessionLost(why)) return "программа агента потеряла запись разговора, а начать новый пока не вышло";
-  const said = why.replace(/[\w+/=.-]{24,}/g, "…").replace(/\s+/g, " ").trim().slice(0, 200);
+  if (!owner) return UNNAMED;
+  const said = cleanWhy(why);
   return said ? `BB отвечает «${said}»` : "BB не объяснил причину";
 }

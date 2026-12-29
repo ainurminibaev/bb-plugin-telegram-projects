@@ -7,3 +7,5 @@ export function successor(store: Store, threadId: string) {
   for (let i = 0, next; i < 50 && (next = store.get<string>(nextKey(id))); i++) id = next;
   return id;
 }
+/** Somebody chose this thread to lead a conversation (again): what once took over from it no longer does. In the transaction of the binding. */
+export const leadsAgain = (store: Store, threadId: string) => { if (store.get(nextKey(threadId))) store.del(nextKey(threadId)); };

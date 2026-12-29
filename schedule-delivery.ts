@@ -99,6 +99,11 @@ export function moveScheduleAddress(store:Store,bot:number,from:string,to:string
 
 type Active={automation:string;at:number;turn?:string};
 /** A run whose result has its own address is going on in this thread. */
+/** BB refused the run before its turn: nobody's message waits for it any more. */
+export function startRefused(store:Store,thread:string,automation:string) {
+  const mark=store.get<Active>(activeKey(thread));
+  if (mark?.automation===automation && !mark.turn) store.del(activeKey(thread));
+}
 export function addressedRunActive(store:Store,thread:string,now=Date.now()) {
   const mark=store.get<Active>(activeKey(thread));
   return !!mark && now-mark.at<(mark.turn ? ACTIVE_LIMIT_MS : START_LIMIT_MS);
