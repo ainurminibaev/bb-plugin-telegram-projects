@@ -1950,11 +1950,11 @@ export default async function plugin(rawBb: BbPluginApi) {
     ()=>ownerId()===owner && botId()===bot && !stateTransferBusy);
   /** Another thread leads the conversations of this chat now. */
   const goesOn=(bot:number)=>(chat:number)=>{followSoon(); void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});};
-  /** In place of a deleted thread: the project of the binding, next to the owner's conversation if this one was there. */
+  /** In place of a deleted thread: the project of the binding, next to the owner's conversation if this one was begun there. */
   async function threadAnew(policy:GroupTopicPolicy) {
     const dm=ownerBinding(), projectId=policy.projectId!, chat=policy.chatId;
     const source=dm?.threadId ? await bb.sdk.threads.get({threadId:dm.threadId,signal:lifetime.signal}).catch(()=>undefined) : undefined;
-    const beside=policy.inOwnerProject && !policy.ownFolder && source?.environmentId && source.projectId===projectId;
+    const beside=(policy.inOwnerProject || policy.privateChat) && !policy.ownFolder && source?.environmentId && source.projectId===projectId;
     return {projectId,title:chat>0 ? "Личка: "+personName(store,policy.botId,chat) : movedTitle(chat) ?? "Группа",
       environment:beside ? {type:"reuse",environmentId:source!.environmentId!}
         : await newThreadEnvironment(bb.sdk.projects,projectId,!policy.ownFolder && (await settings.get()).newThreadsInCheckout===true),

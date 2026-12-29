@@ -78,3 +78,14 @@ test("/model in a chat whose thread was deleted says what to do", bench(async b 
   b.remove("thr_group"); b.say(OWNER, "/model@bot", {entities: [{type: "bot_command", offset: 0, length: 10}]}, GROUP); await b.pass(5000);
   assert.match(texts(b, GROUP)[0], /Прежний разговор этого чата удалён/);
 }));
+
+test("a colleague's private chat goes on in the same folder, next to the owner's conversation; one with a folder of its own does not", bench(async b => {
+  const group = policy(b);
+  for (const [person, own] of [[MIRA, false], [GUEST, true]] as const) {
+    const thread = "thr_dm" + person; b.thread(thread); b.put("group:thread:" + thread, `group:policy:${person}:0`);
+    b.put(`group:policy:${person}:0`, {...group, inOwnerProject: undefined, threadId: thread, chatId: person, privateChat: true, requireMention: false, revision: "r" + person, ...(own && {ownFolder: true})});
+  }
+  b.put(`rights:${BOT}:access`, [{id: MIRA, name: "Мира"}, {id: GUEST, name: "Гость"}]);
+  for (const person of [MIRA, GUEST]) { b.remove("thr_dm" + person); b.say(person, "личное дело"); await b.pass(30_000); assert.deepEqual(texts(b, person), ["Готово."]); }
+  assert.deepEqual(b.spawned.map(t => t.environment), [{type: "reuse", environmentId: "env"}, {type: "project-default"}]);
+}));
