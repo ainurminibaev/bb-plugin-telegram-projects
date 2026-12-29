@@ -199,8 +199,8 @@ export function agentText(markdown: string) {
 export const asksColleague=(chat:number,markdown:string)=>
   chat<0 && renderTelegramParts(cleanAssistantText(markdown).trim()).some(part=>callsColleague(chat,part,true));
 /** Why a command of this thread may not write such a message; undefined — it may. */
-export async function colleagueRefusal(chat:number,thread:string|undefined,markdown?:string,replyTo?:number) {
-  if (!thread || !(markdown && asksColleague(chat,markdown)) && !(replyTo!==undefined && ofColleague(chat,replyTo))) return undefined;
+export async function colleagueRefusal(chat:number,thread:string,markdown?:string,replyTo?:number) {
+  if (!(markdown && asksColleague(chat,markdown)) && !(replyTo!==undefined && ofColleague(chat,replyTo))) return undefined;
   return await turnMayAsk(chat,thread) ? undefined : COLLEAGUE_REFUSAL;
 }
 

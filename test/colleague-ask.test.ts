@@ -11,11 +11,11 @@ const words = (one: any) => String(one.text ?? one.caption ?? "").replace(/<[^>]
 const sent = (b: Bridge, chat = GROUP) => ((b.seen["чат " + chat] ?? []) as any[]).filter(one => /^(send|edit|copy|forward)/.test(one.method ?? ""));
 const called = (b: Bridge, chat = GROUP) => sent(b, chat).filter(quiet.calls);
 
-async function open(run: (b: Bridge) => Promise<void>) {
-  const b = await Bridge.open({installKind: "employee", leadsChatsByDefault: "no", agentBots: String(COLLEAGUE)});
+async function open(run: (b: Bridge) => Promise<void>, listed = true) {
+  const b = await Bridge.open({installKind: "employee", leadsChatsByDefault: "no", ...(listed && {agentBots: String(COLLEAGUE)})});
   try {
-    b.put(`chat:agent-name:${COLLEAGUE}`, "@colleague_bot");
-    for (const chat of [GROUP, OTHER]) { b.access(chat, {data: "internal"}); b.put(`chat:agents:${BOT}:${chat}`, [COLLEAGUE]); }
+    if (listed) b.put(`chat:agent-name:${COLLEAGUE}`, "@colleague_bot");
+    for (const chat of [GROUP, OTHER]) { b.access(chat, {data: "internal"}); if (listed) b.put(`chat:agents:${BOT}:${chat}`, [COLLEAGUE]); }
     b.start(); await b.pass(3000);
     await run(b);
   } finally { await b.close(); }
@@ -122,6 +122,29 @@ test("a private chat and a shared group: a person with access is heard, words of
   b.say(OWNER, "попроси коллегу", {forward_origin: {type: "user", sender_user: {id: GUEST, first_name: "Гость", is_bot: false}, date: 1}}); await b.pass(30_000);
   assert.equal(out[1].exitCode, 1); assert.equal(called(b).length, 1);
 }));
+
+for (const [by, joins, goes] of [[MIRA, GUEST, "refused"], [MIRA, OWNER, 1], [MIRA, undefined, 1], [GUEST, undefined, 0]] as const)
+  test(`work put off until later: ${by === MIRA ? "a person with access" : "a guest"} asks${joins ? joins === GUEST ? ", a guest joins" : ", the owner joins" : ""}`, () => open(async b => {
+    const out: any[] = [];
+    let turns = 0;
+    b.agent = given => !turns++ ? [{after: 3000, run: async () => {
+      const taskId = /Group taskId: ([0-9a-f-]{36})/.exec(given)![1];
+      if (joins) b.put(turnParticipantsKey("thr_group", b.threads.get("thr_group")!.turn!), [joins]);
+      out.push(await b.tool("thr_group", "telegram_group_followup", {taskId, dueAt: Date.now() + 60_000, text: "позови коллегу"}).then(() => "taken", error => String(error.message)));
+    }}, {after: 8000, say: "Хорошо."}] : [{after: 1000, say: CALL}];
+    b.say(by, "@bot потом позови коллегу", {}, GROUP); await b.pass(120_000);
+    if (goes === "refused") { assert.match(out[0], /^followup_mixed_request/); assert.equal(called(b).length, 0); assert.equal(b.rows("group:reminder:").length, 0); }
+    else { assert.equal(out[0], "taken"); assert.equal(called(b).length, goes); assert.ok(sent(b).some(one => words(one).includes("посмотри заявку"))); }
+  }));
+
+test("no list of colleagues: another bot is not called for a guest, and nothing is said of a colleague", () => open(async b => {
+  b.agent = () => [{after: 1000, say: CALL}];
+  b.say(GUEST, "@bot привет", {}, GROUP); await b.pass(20_000);
+  assert.equal(called(b).length, 0);
+  assert.equal(words(sent(b).at(-1)), "＠colleague_bot посмотри заявку");
+  b.say(MIRA, "@bot привет", {}, GROUP); await b.pass(20_000);
+  assert.equal(called(b).length, 1);
+}, false));
 
 test("BB does not tell whose work it is: the answer waits and goes later as it is", () => open(async b => {
   b.agent = () => [{after: 1000, say: CALL}];

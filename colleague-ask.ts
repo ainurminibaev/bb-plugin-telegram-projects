@@ -12,7 +12,7 @@ const asker = new AsyncLocalStorage<Asker>();
 type Known = {ids: number[]; names: string[]; me?: string};
 /** Set once by the bridge. */
 export const colleagueGuard: {
-  /** Undefined: no colleagues, nothing is looked at. */
+  /** Without a list of colleagues every other bot named in the words may be one. */
   known?: () => Known | undefined;
   message?: (chat: number, message: number) => {sender: number; replyTo?: number | null} | undefined;
   /** Whether everybody who asked for this turn's work may ask a colleague. An error: not known just now. */
@@ -27,9 +27,6 @@ export const ofTurn = (tg: Telegram, chat: number, thread: string, turn?: string
 /** What the bridge itself answers one person, or sends at their request. */
 export const ofPerson = (tg: Telegram, chat: number, person: number, authors?: Record<number, number>) =>
   through(tg, {may: () => !!colleagueGuard.person?.(chat, person), authors});
-
-/** A command typed on the server itself, outside every thread. */
-export const ofServer = (tg: Telegram) => through(tg, {may: () => true});
 
 export async function turnMayAsk(chat: number, thread: string, turn?: string) {
   if (!colleagueGuard.asked) return false;
@@ -53,7 +50,7 @@ const MENTION = /@([a-z0-9_]+)/gi;
 function calls(text: string, known: Known, html = false) {
   const theirs = names(known), all = decoded(text);
   return [...shown(text, html).matchAll(MENTION)].some(([, name]) => theirs(name)) ||
-    /tg:\/*user/i.test(all) && (all.includes("%") || known.ids.some(id => new RegExp(`(?<!\\d)${id}(?!\\d)`).test(all)));
+    /tg:\/*user/i.test(all) && (all.includes("%") || known.ids.some(id => new RegExp(`(?<!\\d)0*${id}(?!\\d)`).test(all)));
 }
 /** The same words to the eye, calling nobody; as long as before, so formatting marks keep their places. */
 function quiet(text: string, known: Known, html: boolean) {
@@ -81,10 +78,12 @@ export function callsColleague(chat: number, text: string, html = false) {
   const known = chat < 0 ? colleagueGuard.known?.() : undefined;
   return !!known && calls(text, known, html);
 }
+/** This agent has colleagues it knows of. */
+export const hasColleagues = () => !!colleagueGuard.known?.()?.ids.length;
 /** The message belongs to a colleague: a reply to it is a call. Undefined — its author is not known. */
 export function ofColleague(chat: number, message: number, authors?: Record<number, number>) {
   const known = chat < 0 ? colleagueGuard.known?.() : undefined;
-  if (!known) return false;
+  if (!known?.ids.length) return false;
   const sender = authors?.[message] ?? colleagueGuard.message?.(chat, message)?.sender;
   return sender === undefined ? undefined : known.ids.includes(sender);
 }
@@ -111,8 +110,8 @@ export async function forColleagues(method: string, chat: number, body: Body): P
   return out;
 }
 
-export const COLLEAGUE_REFUSAL = "colleague_not_for_this_request: сообщение обращено к коллеге-агенту, а среди тех, кто просил об этой работе, есть человек без доступа к тебе (или не видно, кто просил). "+
-  "Коллеге оно не передано. Скажи об этом просившему прямо; в чат можно написать без обращения к коллеге.";
+export const COLLEAGUE_REFUSAL = "colleague_not_for_this_request: сообщение обращено к другому боту или агенту, а среди тех, кто просил об этой работе, есть человек без доступа к тебе (или не видно, кто просил). "+
+  "Оно не отправлено. Скажи об этом просившему прямо; в чат можно написать без такого обращения.";
 /** Added under an answer whose call has been taken off. */
 export const NOT_PASSED = "Коллеге я это не передал: поручать ему через меня могут только люди с доступом.";
 /** For the turn of a person whose words go no further. */

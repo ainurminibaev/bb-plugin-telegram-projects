@@ -24,7 +24,7 @@ import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./gr
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
-import {colleagueGuard,ofServer,ofTurn} from "./colleague-ask";
+import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
@@ -1105,7 +1105,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   sentMessages.observe=(message)=>{ const bot=botId(); if (bot) archive?.record(bot,{message}); };
   colleagueGuard.known=()=>{
     const ids=agentBots(store);
-    return ids.length ? {ids,names:ids.map(id=>store.get<string>(agentNameKey(id))?.replace(/^@/,"")).filter((name):name is string=>!!name),me:store.get<string>("bot:username")} : undefined;
+    return {ids,names:ids.map(id=>store.get<string>(agentNameKey(id))?.replace(/^@/,"")).filter((name):name is string=>!!name),me:store.get<string>("bot:username")};
   };
   colleagueGuard.message=(chat,message)=>{
     const bot=botId(), sender=bot ? archive?.sender(bot,chat,message) : undefined;
@@ -1321,6 +1321,11 @@ export default async function plugin(rawBb: BbPluginApi) {
           j.route.threadId===threadId && j.route.senderId===origin.sender);
       if (!active) throw Error("group_request_required");
       if (args.dueAt<=Date.now()) throw Error("due_time_in_past");
+      // The later turn has the rights of the one who wrote this request: nobody with less may have a word in it.
+      const asked=await turnAskers({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},threadId);
+      if (asked.unknown.length || [...asked.people].some(id=>id!==origin.sender && !mayAskColleague(store,bot,owner,chat,id)))
+        throw Error("followup_mixed_request: в этой работе участвует ещё и человек без доступа к тебе, поэтому отложить её от имени просившего нельзя. "+
+          "Скажи об этом прямо: пусть тот, кому нужна проверка, попросит о ней отдельным сообщением.");
       const receipt=queueGroupReminder(store,owner,bot,{taskId:args.taskId,dueAt:args.dueAt,waitingFor:"agent",text:args.text});
       chatWake?.();
       return JSON.stringify(receipt);
@@ -4299,8 +4304,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
           }
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
-          const plain=telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot);
-          const direct=threadId ? ofTurn(plain,target.chat,threadId,turn) : ofServer(plain);
+          const direct=ofTurn(telegram(botToken,lifetime.signal,files.length ? 120_000 : 60_000,()=>target.chat,apiRoot),target.chat,threadId,turn);
           // The owner's own chat gets no last message of a run without a record: nothing to count there.
           if (hit && !(hit.own && caller?.kind==="owner")) command=scheduleDelivery.command(threadId,hit.run,hit.place,unprefixed ?? text ?? "");
           const tg=command ? command.through(direct) : direct;

@@ -165,6 +165,9 @@ export class Bridge {
     try { return await this.host.harness.behavior.runCli(argv, {threadId: thread, projectId: "proj", cwd: this.dir} as any); } finally { this.commands--; }
   }
 
+  /** The agent of a thread calls a tool of the bridge. */
+  tool(thread: string, name: string, args: unknown) { return this.host.harness.behavior.callAgentTool(name, args, {threadId: thread, projectId: "proj"} as any); }
+
   // ---- Telegram
   private give(u: any) { this.updates.push({update_id: ++this.update, ...u}); this.poll?.(); }
   /** An update as it is, of any form. */

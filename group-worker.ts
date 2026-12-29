@@ -29,7 +29,7 @@ import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,renderTelegramParts,withoutArtifactLink,withoutArtifactLinks} from "./telegram-ux";
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {asksColleague,outboundMessagePayload,plainFromHtml} from "./outbound-message";
-import {NO_RELAY_NOTE,NOT_PASSED,ofPerson,ofTurn,turnMayAsk} from "./colleague-ask";
+import {hasColleagues,NO_RELAY_NOTE,NOT_PASSED,ofPerson,ofTurn,turnMayAsk} from "./colleague-ask";
 import {mayAskColleague} from "./turn-askers";
 import {routedArtifactKind,routedCaption} from "./routed-message";
 import {ReplyRoutes, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
@@ -1610,7 +1610,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           ". Скопируй их в "+dir+" и пришли командой bb telegram-projects send "+target+" --file <путь>. Ответ человеку не повторяй."}]}).catch(()=>undefined);
       }
       // The call to a colleague is taken off on its way (colleague-ask.ts): people are told so, once.
-      if (job.turnId && !job.notPassed && asksColleague(r.chatId,text) && !await turnMayAsk(r.chatId,r.threadId,job.turnId)) {
+      if (job.turnId && !job.notPassed && hasColleagues() && asksColleague(r.chatId,text) && !await turnMayAsk(r.chatId,r.threadId,job.turnId)) {
         job.notPassed=true; job.answer=job.answer!+"\n\n"+NOT_PASSED; text=text.trim()+"\n\n"+NOT_PASSED; store.put(key,job);
       }
       const artifacts=localArtifacts(text);
