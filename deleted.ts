@@ -1,5 +1,5 @@
 /** The parts of a question that carry other messages of the chat. */
-type Question = {messageId: number; text: string; examples?: {messageId: number}[]; precedingExamples?: {messageId: number}[]};
+type Question = {messageId: number; text: string; /** Pieces of the text the bridge put there. */ added?: string[]; examples?: {messageId: number}[]; precedingExamples?: {messageId: number}[]};
 
 /**
  * The question without the messages deleted by their authors since it was composed: their lines among the quoted ones, in
@@ -12,7 +12,7 @@ export function withoutDeleted<T extends Question>(route: T, deleted: (message: 
     if (left?.length !== files?.length) changed = true;
     return left;
   };
-  const text = route.text.split("\n").map(row => {
+  const cut = (text: string) => text.split("\n").map(row => {
     if (!row.startsWith('[{"id":')) return row;
     let lines: any;
     try { lines = JSON.parse(row); } catch { return row; }
@@ -23,6 +23,7 @@ export function withoutDeleted<T extends Question>(route: T, deleted: (message: 
     changed = true;
     return JSON.stringify(left);
   }).join("\n");
+  const text = cut(route.text), added = route.added?.map(cut);
   const examples = kept(route.examples), precedingExamples = kept(route.precedingExamples);
-  return changed ? {...route, text, ...(examples && {examples}), ...(precedingExamples && {precedingExamples})} : route;
+  return changed ? {...route, text, ...(added && {added}), ...(examples && {examples}), ...(precedingExamples && {precedingExamples})} : route;
 }

@@ -4,6 +4,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, PIXEL} from "./whole-bridge";
 import {sessionLost, whyWords} from "../lost-session";
+import {withoutDeleted} from "../deleted";
+import {withoutAdded} from "../ingress";
 
 const GONE = "Claude Code returned an error result: No conversation found with session ID: 11111111-2222-3333-4444-555555555555";
 const FULL = "ENOSPC: no space left on device, write", MIN = 60_000;
@@ -275,6 +277,19 @@ test("work that had begun is not given to the new thread: the person is told, on
   byHand(b); await b.pass(40 * MIN, 1000);
   assert.deepEqual(asked(b, "thr_fresh"), []); assert.equal(texts(b, GROUP).length, 2); assert.match(texts(b, GROUP)[1], /началась и оборвалась.*напишите снова/); assert.deepEqual(b.rows(`group:in:${BOT}:`), []);
 }));
+test("work that had begun, and the same thread is bound anew: it waits on and goes on there", bench(async b => {
+  b.provider = "example-router"; b.lost.add("thr_group"); b.say(MIRA, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
+  const [{key, value}] = b.rows(`group:in:${BOT}:`), {untaken, ...rest} = value; assert.ok(untaken); b.put(key, {...rest, waited: true, resume: true});
+  b.put(`group:policy:${GROUP}:0`, {...policy(b), revision: "by-hand"}); await b.pass(5 * MIN);
+  const [now] = b.rows(`group:in:${BOT}:`); assert.equal(now.value.revision, "by-hand"); assert.equal(now.value.taskId, value.taskId); assert.equal(b.rows("group:origin:" + value.taskId)[0].value.revision, "by-hand");
+  b.lost.clear(); await b.pass(40 * MIN, 1000);
+  assert.equal(texts(b, GROUP).filter(t => t === "Готово.").length, 1); assert.ok(!texts(b, GROUP).some(t => /оборвалась/.test(t))); assert.deepEqual(b.rows(`group:in:${BOT}:`), []);
+}));
+test("a line deleted by its author goes out of what the bridge has put into the text as well", () => {
+  const line = (id: number, text: string) => ({id, sender: MIRA, name: "Мира", date: 1, text}), words = (...lines: any[]) => "Реплики:\n" + JSON.stringify(lines) + "\n";
+  const route = {kind: "group", messageId: 9, text: words(line(1, "тайна"), line(2, "дело")) + "вопрос", added: [words(line(1, "тайна"), line(2, "дело"))]} as any, left = withoutDeleted(route, id => id === 1);
+  assert.doesNotMatch(JSON.stringify(left), /тайна/); withoutAdded(left); assert.equal(left.text, "вопрос");
+});
 test("the same for whoever may not call any more: silence", bench(async b => {
   b.provider = "example-router"; b.lost.add("thr_group"); b.say(GUEST, "@bot дело", {}, GROUP); await b.pass(3 * MIN);
   const [{key, value}] = b.rows(`group:in:${BOT}:`), {untaken, ...rest} = value; assert.ok(untaken); b.put(key, {...rest, waited: true, resume: true});

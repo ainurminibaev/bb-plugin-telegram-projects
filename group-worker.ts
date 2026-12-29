@@ -595,6 +595,12 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     if (!p || p.revision===job.revision || p.isolated || p.botId!==botId || !(job.untaken || refusal(store,r.threadId))) return;
     if (!canInvokeGroup(effectiveGroupPolicy(store,p,owner),owner,r.senderId)) return;
     logLine(`group message not taken by ${r.threadId} ${job.resume ? "was begun there and is not given" : "goes"} to ${p.threadId}: chat=${r.chatId} topic=${r.topicId} message=${r.messageId}`);
+    if (job.resume && p.threadId===r.threadId) {   // the same thread, only a setting was changed: it may still go on by itself
+      const originKey="group:origin:"+job.taskId, origin=job.taskId ? store.get<Record<string,unknown>>(originKey) : undefined;
+      job.revision=p.revision;
+      store.atomic(()=>{if (origin) store.put(originKey,{...origin,revision:p.revision}); store.put(key,job);});
+      return;
+    }
     withoutAdded(r); r.threadId=p.threadId; job.revision=p.revision;
     store.atomic(()=>{
       if (job.taskId) {store.del("group:origin:"+job.taskId); store.del("selection:await-proposal:"+job.taskId); delete job.taskId;}   // of the former thread
