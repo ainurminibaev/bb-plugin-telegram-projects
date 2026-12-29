@@ -2947,11 +2947,12 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (store.channel || stateTransferBusy || !owner || !bot) return null;
       const caller=conversationOfThread(store,threadId);
       const started=await activeTurn(bb.sdk.threads.events,threadId,lifetime.signal);
-      const asked=started ? await askedBy({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)])},threadId,started.id) : null;
-      if (!caller) return {conversation:false,people:[],owner:false,asked};
+      // Beside the rest and not for long: who may close a case is decided by the same answer.
+      const asking=started ? askedBy({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(2_500)])},threadId,started.id) : Promise.resolve(null);
+      if (!caller) return {conversation:false,people:[],owner:false,asked:await asking};
       if (!started) return null;
       const requests=await requestsOfTurn(bb.sdk.threads.events,threadId,started,lifetime.signal);
-      const people=turnPeople(store,threadId,started.id,requests,caller.kind==="owner" ? owner : undefined);
+      const people=turnPeople(store,threadId,started.id,requests,caller.kind==="owner" ? owner : undefined), asked=await asking;
       if (!people || ownerId()!==owner || botId()!==bot || stateTransferBusy) return null;
       return {conversation:true,people,owner:people.includes(owner),asked};
     },
