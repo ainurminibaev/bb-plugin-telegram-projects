@@ -12,6 +12,7 @@ import { agentBots, effectiveGroupPolicy } from "./rights";
 import type { ChatInput } from "./chat";
 import {forwardLabel} from "./forward-label";
 import {forgetSaid} from "./waiting-request";
+import {repliedTo,type Replied} from "./replied";
 import {colleagueEdited,colleagueWrote,personWrote,withPersonsTurn} from "./agent-chain";
 
 /** Groups: how long a forward from someone the agent answers without a mention waits for what follows (as in the
@@ -199,7 +200,7 @@ export function messageTopic(m: any): number {
 }
 
 export type Ingress =
-  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number; /** What the bridge put into the text besides the person's words, for this binding of the place. */ added?:string[]}
+  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; /** С182: answered messages that are more than words. */ replied?:Replied[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number; /** What the bridge put into the text besides the person's words, for this binding of the place. */ added?:string[]}
   | { kind: "chat"; input: ChatInput; callbackId?: string }
   | { kind: "tasks"; topicId: number }
   | { kind: "pair"; userId: number }
@@ -289,7 +290,7 @@ export function routeUpdate(
     const repliedToMessage = sameTopic && reply.message_id !== topicId;
     // С81: only which message it answers — the number, chat and topic; the agent reads the text itself when it needs it.
     const target = repliedToMessage && Number.isSafeInteger(reply.message_id) ? {
-      messageId:reply.message_id, chat:group.chatId, topic:topicId, ...(reply.document?.file_name && {fileName:reply.document.file_name})
+      messageId:reply.message_id, chat:group.chatId, topic:topicId, replied:repliedTo(reply), words:!!(reply.text || reply.caption), ...(reply.document?.file_name && {fileName:reply.document.file_name})
     } : undefined;
     const canUseReply=sameTopicReply(m,group) && originalPerson(reply) &&
       (reply.from.id===from.id || (from.id===owner && group.includeTopicContext && !group.ownerSharedProject && originalPerson(m))) &&
@@ -300,7 +301,7 @@ export function routeUpdate(
     // С73: a forwarded message says whose words it carries.
     const said = forwarded ? forwardLabel(forwardOriginOf(m.forward_origin), group.botId) + text : text;
     const prompt = target ? "Ответ на сообщение № " + target.messageId + " (чат " + target.chat + ", тема " + target.topic + (target.fileName ? ", файл " + target.fileName : "") +
-      "; текст: bb telegram-projects search-history --message " + target.messageId + ")\n" + said : said;
+      (target.words || !target.replied ? "; текст: bb telegram-projects search-history --message " + target.messageId : "; " + target.replied.what) + ")\n" + said : said;
     // Where the agent answers without a mention: a forward waits for what follows (more forwards, a comment);
     // any message of the same person may join an open window.
     const unmentioned = !group.requireMention || ownerUnaddressed || leaderUnaddressed;
@@ -312,7 +313,7 @@ export function routeUpdate(
     // People with access talk between themselves too: only the owner's own message keeps the sign.
     const quietAck = (!group.requireMention && !addressed && from.id !== owner) || !!fastDecide;
     return {kind: "group", ...(forwarded ? {forwarded:true as const} : text.trim() ? {typedComment:true as const} : {}), ...(quietAck && {quietAck:true as const}), ...(ownerUnaddressed && {ownerUnaddressed:true as const}), ...(leaderUnaddressed && {leaderUnaddressed:true as const}), ...(fastDecide && {fastDecide}), chatId: group.chatId, topicId, senderId: from.id, ...(senderName && {senderName}),
-      threadId: group.threadId, messageId: m.message_id, updateId: u.update_id, text:prompt, ...(voice && {voice}), ...(examples.length && {examples}), ...collect};
+      threadId: group.threadId, messageId: m.message_id, updateId: u.update_id, text:prompt, ...(voice && {voice}), ...(examples.length && {examples}), ...(target?.replied && {replied:[target.replied]}), ...collect};
   }
   if (!m || m.chat?.type !== "private" || from?.id !== m.chat?.id)
     return { kind: "ignore", callbackId };
@@ -375,6 +376,7 @@ export function routeUpdate(
         kind,
       } : undefined,
       replyTo: m.reply_to_message?.message_id,
+      ...(replied && !callback && sameTopic && {replied:repliedTo(replied)}),
       ...(replyExcerpt && {replyExcerpt,replyOriginal:replied.text ?? replied.caption}),
       voice: v
         ? {

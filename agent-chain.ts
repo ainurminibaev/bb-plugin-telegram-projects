@@ -168,6 +168,9 @@ export async function acceptChainCallback(d: {store: Store; bot: number; owner: 
   return true;
 }
 
+/** Whether the pass has anything to do. */
+export const chainWaits = (store: Store, bot: number) => store.list(heldPrefix(bot)).length > 0 || store.list(linePrefix(bot)).length > 0;
+
 /** One pass: gives what somebody let go on, lets go what waited a week, sends the lines. */
 export async function chainPass(d: {store: Store; bot: number; owner: number; tg: (chat: number) => Telegram; signal: AbortSignal;
   /** The common intake; it checks the place and the colleague again. */ accept: (update: any, note: string) => boolean; log?: (line: string) => void}) {

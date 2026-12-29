@@ -355,6 +355,12 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       return db.prepare("SELECT file_id,file_name,file_kind,file_size,file_removed FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as
         {file_id:string|null;file_name:string|null;file_kind:string|null;file_size:number|null;file_removed:number|null}|undefined;
     },
+    /** The files of a message, or of its whole album, in order. */
+    album(bot:number,chat:number,message:number) {
+      return db.prepare("SELECT message,file_id,file_name,file_kind,file_size,file_removed FROM archive a WHERE bot=? AND chat=? AND "+
+        "(message=? OR album=(SELECT album FROM archive WHERE bot=a.bot AND chat=a.chat AND message=?)) ORDER BY message LIMIT 10").all(bot,chat,message,message) as
+        {message:number;file_id:string|null;file_name:string|null;file_kind:string|null;file_size:number|null;file_removed:number|null}[];
+    },
     /**
      * Retention (В2): texts stay forever; files older than the term are no longer kept. The message keeps
      * its text and file name with a "removed by term" mark. Returns the messages whose files went.

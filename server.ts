@@ -25,7 +25,8 @@ import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} fro
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
-import {acceptChainCallback,chainPass} from "./agent-chain";
+import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
+import {REPLIED_FILE_MAX,repliedLine,type Replied,type RepliedFile} from "./replied";
 import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
@@ -1140,6 +1141,55 @@ export default async function plugin(rawBb: BbPluginApi) {
   const archiveMemberCache=createMembershipCache(60_000);
   const archiveMemberLookup=(signal:AbortSignal)=>(chat:number,person:number)=>
     telegram(botToken,signal,5_000,()=>chat,apiRoot)<{status:string;is_member?:boolean}>("getChatMember",{chat_id:chat,user_id:person});
+  type ArchivedFile={file_id:string;file_name:string|null;file_kind:string|null;file_size:number|null};
+  /** Fetches a file of a kept message into the folder of the conversation. The caller has checked that it may see it. */
+  async function archivedFile(threadId:string,at:{chat:number;message:number},f:ArchivedFile,cfg:Awaited<ReturnType<typeof settings.get>>,signal:AbortSignal) {
+    const inboxRoot=await inboxOf(threadId,cfg);
+    if (!inboxRoot) throw Error("inbox_not_configured");
+    const info=await telegram(botToken,signal,60_000,undefined,apiRoot)<{file_path?:string}>("getFile",{file_id:f.file_id});
+    if (!info.file_path) throw Error("file_unavailable");
+    const dir=join(inboxRoot,"archive",String(botId()),String(at.chat),String(at.message));
+    await openInboxDirs(inboxRoot,dir);
+    const name=safeTelegramFilename(f.file_name || info.file_path.split("/").at(-1) || "file");
+    const path=join(dir,name);
+    if (store.channel) {
+      const saved=await fromChannelSpool(info.file_path,sourcePath=>saveLocalTelegramFile({sourcePath,localRoot:channelSpool,inboxRoot:dir,inboxBase:inboxRoot,
+        threadId,updateId:at.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,signal}));
+      return {path:saved.path,name,kind:f.file_kind,size:f.file_size};
+    }
+    if (checkedApiRoot(await apiRoot())!=="https://api.telegram.org") {
+      // A local Telegram server keeps the file on disk and returns its absolute path: copy it with the usual checks.
+      if (!cfg.telegramLocalRoot) throw Error("attachment_local_api_required");
+      const saved=await saveLocalTelegramFile({sourcePath:info.file_path,localRoot:cfg.telegramLocalRoot,inboxRoot:dir,inboxBase:inboxRoot,
+        threadId,updateId:at.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,signal});
+      return {path:saved.path,name,kind:f.file_kind,size:f.file_size};
+    }
+    const res=await fetch(`${checkedApiRoot(await apiRoot())}/file/bot${await botToken()}/${info.file_path}`,{signal});
+    if (!res.ok) throw Error("file_download_failed");
+    await writeFile(path,Buffer.from(await res.arrayBuffer()),{mode:0o640});
+    await chmod(path,0o640);
+    return {path,name,kind:f.file_kind,size:f.file_size};
+  }
+  /** С182: which message of this very chat is answered, when it is more than words, and where its files are. */
+  async function repliedNote(threadId:string,chat:number,r:Replied,signal:AbortSignal,given:number[]=[]) {
+    const bot=botId(), files:RepliedFile[]=[];
+    try {
+      const kept=bot && archive ? archive.album(bot,chat,r.message) : [];
+      const parts=kept.some(row=>row.message===r.message) ? kept : [{message:r.message,file_id:r.file?.id ?? null,file_name:r.file?.name ?? null,file_kind:null,file_size:r.file?.size ?? null,file_removed:null}];
+      const cfg=await settings.get(), limit=AbortSignal.any([signal,AbortSignal.timeout(60_000)]);
+      for (const row of parts) {
+        const at={message:row.message,...(row.file_name && {what:JSON.stringify(row.file_name)})};
+        if (given.includes(row.message)) files.push({...at,missing:"приложен к этому ходу"});
+        else if (row.file_removed) files.push({...at,missing:FILE_REMOVED});
+        else if (!row.file_id) continue;
+        else if ((row.file_size ?? 0)>REPLIED_FILE_MAX) files.push({...at,missing:`не скачан, большой (${Math.round(row.file_size!/1048576)} МБ); скачать: bb telegram-projects search-history --file ${chat}:${row.message}`});
+        else files.push({...at,...await archivedFile(threadId,{chat,message:row.message},row as ArchivedFile,cfg,limit).then(f=>({path:f.path}),
+          ()=>({missing:"не скачался; попробовать ещё раз: bb telegram-projects search-history --file "+chat+":"+row.message}))});
+      }
+    } catch { /* what it was is said anyway */ }
+    const words=r.what.startsWith("голосовое") && bot ? String(archive?.message(bot,chat,r.message)?.text ?? "") : "";
+    return repliedLine(r,files,words);
+  }
   async function readArchive(args:z.infer<typeof archiveToolInput>,threadId:string,signal:AbortSignal) {
       const owner=ownerId(),bot=botId();
       if (!owner || !bot || !archive) throw Error("archive_unavailable");
@@ -1203,31 +1253,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         const f=archive.file(bot,args.file.chat,args.file.message);
         if (f?.file_removed) throw Error(FILE_REMOVED);
         if (!f?.file_id) throw Error("message_has_no_file");
-        const inboxRoot=await inboxOf(threadId,cfg);
-        if (!inboxRoot) throw Error("inbox_not_configured");
-        const info=await telegram(botToken,signal,60_000,undefined,apiRoot)<{file_path?:string}>("getFile",{file_id:f.file_id});
-        if (!info.file_path) throw Error("file_unavailable");
-        const dir=join(inboxRoot,"archive",String(bot),String(args.file.chat),String(args.file.message));
-        await openInboxDirs(inboxRoot,dir);
-        const name=safeTelegramFilename(f.file_name || info.file_path.split("/").at(-1) || "file");
-        const path=join(dir,name);
-        if (store.channel) {
-          const saved=await fromChannelSpool(info.file_path,sourcePath=>saveLocalTelegramFile({sourcePath,localRoot:channelSpool,inboxRoot:dir,inboxBase:inboxRoot,
-            threadId,updateId:args.file!.message,fileId:f.file_id!,name,expectedBytes:f.file_size||undefined,signal}));
-          return JSON.stringify({path:saved.path,name,kind:f.file_kind,size:f.file_size});
-        }
-        if (checkedApiRoot(await apiRoot())!=="https://api.telegram.org") {
-          // A local Telegram server keeps the file on disk and returns its absolute path: copy it with the usual checks.
-          if (!cfg.telegramLocalRoot) throw Error("attachment_local_api_required");
-          const saved=await saveLocalTelegramFile({sourcePath:info.file_path,localRoot:cfg.telegramLocalRoot,inboxRoot:dir,inboxBase:inboxRoot,
-            threadId,updateId:args.file.message,fileId:f.file_id,name,expectedBytes:f.file_size||undefined,signal});
-          return JSON.stringify({path:saved.path,name,kind:f.file_kind,size:f.file_size});
-        }
-        const res=await fetch(`${checkedApiRoot(await apiRoot())}/file/bot${await botToken()}/${info.file_path}`,{signal});
-        if (!res.ok) throw Error("file_download_failed");
-        await writeFile(path,Buffer.from(await res.arrayBuffer()),{mode:0o640});
-        await chmod(path,0o640);
-        return JSON.stringify({path,name,kind:f.file_kind,size:f.file_size});
+        return JSON.stringify(await archivedFile(threadId,args.file,f as ArchivedFile,cfg,signal));
       }
       const zone=safeTimeZone(cfg.timeZone);
       const messages=archive.find(bot,readable,query,zone);
@@ -1327,6 +1353,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       if (asked.unknown.length || [...asked.people].some(id=>id!==origin.sender && !mayAskColleague(store,bot,owner,chat,id)))
         throw Error("followup_mixed_request: в этой работе участвует ещё и человек без доступа к тебе, поэтому отложить её от имени просившего нельзя. "+
           "Скажи об этом прямо: пусть тот, кому нужна проверка, попросит о ней отдельным сообщением.");
+      // Reading who asked took a while.
+      if (owner!==ownerId() || bot!==botId() || !bridge || stateTransferBusy) throw Error("bot_unavailable");
       const receipt=queueGroupReminder(store,owner,bot,{taskId:args.taskId,dueAt:args.dueAt,waitingFor:"agent",text:args.text});
       chatWake?.();
       return JSON.stringify(receipt);
@@ -4866,7 +4894,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     await deliverGroupResults(store,bb.sdk,o=>o.owner===ownerId() && o.bot===botId() && !stateTransferBusy,
       p.transport,signal,verifyOwnerForum);
     reactionsFrom(cfg);
-    await chainPass({store,bot,owner,tg:p.transport,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
+    if (chainWaits(store,bot)) await chainPass({store,bot,owner,tg:p.transport,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
       accept:(update,note)=>acceptGroupUpdate(store,update,owner,bot,true,undefined,note)});
     await processGroupInputs(store,bb.sdk,owner,bot,
       p.transport,signal,
@@ -4886,7 +4914,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       line=>bb.log.warn("Telegram Projects: "+line),
       {zone:()=>safeTimeZone(String(cfg.timeZone ?? "").trim()) || "Europe/Moscow",returnAt:limitReturnOf,
         tail:(chat,topic,before)=>archive && botId() ? archive.tail(botId()!,chat,topic,before,TAIL_LINES) : [],
-        moved:movedOn,anew:threadAnew});
+        moved:movedOn,anew:threadAnew},
+      (r,one,given)=>repliedNote(r.threadId,r.chatId,one,signal,given));
     if (anyRefused(store)) await refusedRuns({store,sdk:bb.sdk,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
       recover:async (threadId,at)=>{
         const policy=policyOfThread(threadId);
@@ -5158,6 +5187,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                   return transcribeTelegramVoice(botToken, bb.sdk, v, bridgeSignal, apiRoot, localFiles,
                     voiceRouterPath ? audio => transcribeWithVoiceRouter(voiceRouterPath, audio, bridgeSignal) : undefined, language);
                 },
+                repliedNote:(threadId,chat,r)=>repliedNote(threadId,chat,r,bridgeSignal),
                 receiveAttachment: async (input, threadId) => {
                   return receiveLocalFile(input.attachment!,input.updateId,threadId,bridgeSignal);
                 },

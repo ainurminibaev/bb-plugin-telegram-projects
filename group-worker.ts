@@ -1,3 +1,4 @@
+import {repliedLine,type Replied} from "./replied";
 import {startOfRequest} from "./repeat-start";
 import {answersFor,answerTo,carryOn as carryOnTurn,endOf,entryOf,finalOf,follow,joinNote,labelFor,noteJoined,RESULT_RULE,RESUME_MS,isWork,type Said} from "./turn-entry";
 import {carriedOnLine,failedTurnLine,tellOwnerLimit} from "./limit-notice";
@@ -458,7 +459,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   carryOn:{zone?:()=>string;returnAt?:(threadId:string)=>Promise<number|null>;
     /** What stands in the chat before a message, the agent's own among it. */ tail?:(chatId:number,topicId:number,before:number)=>TailLine[];
     /** Another thread leads this conversation now. */ moved?:(chatId:number)=>void;
-    /** What to begin in place of a deleted thread. */ anew?:(policy:GroupTopicPolicy)=>Promise<NewThread>}={}) {
+    /** What to begin in place of a deleted thread. */ anew?:(policy:GroupTopicPolicy)=>Promise<NewThread>}={},
+  /** С182: the line about an answered message that is more than words; `given` — files this turn has anyway. */
+  repliedNote?:(route:GroupInput,replied:Replied,given:number[])=>Promise<string>) {
   // С105 (narrow, until the incoming ledger): answered — the bot replied to this very message. Any other later message
   // of the bot proves nothing: several messages may wait, and an answer to one is not an answer to another.
   type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
@@ -824,6 +827,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     r.text=[...before.map(text),before.length ? `[Сообщение №${r.messageId}]\n`+r.text : r.text,...after.map(text)].join("\n\n");
     const examples=[...before,{value:job},...after].flatMap(m=>m.value.route.examples ?? []);
     if (examples.length) r.examples=examples.slice(0,maxGroupAttachments);
+    const replied=[...before,{value:job},...after].flatMap(m=>m.value.route.replied ?? []);
+    if (replied.length) r.replied=replied;
     if (examples.length>maxGroupAttachments) r.text+=`\n\n[Последние вложения не поместились: ${examples.length-maxGroupAttachments}. Нужны — попроси прислать их ещё раз.]`;
     for (const {value:{route:m,resume}} of same) {
       if (m.forwarded && !r.forwarded) {r.forwarded=true; r.typedComment=true;}
@@ -1156,6 +1161,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (mr.typedComment) r.typedComment=true;
         r.text += "\n\n"+(r.forwarded && mr.typedComment ? "[Собственный комментарий отправителя]\n" : "")+(mr.ownText ?? mr.text)+(mr.ownText!==undefined && mr.voiceText ? "\n"+mr.voiceText : "");
         if (mr.examples?.length) r.examples=[...(r.examples ?? []),...mr.examples];
+        if (mr.replied?.length) r.replied=[...(r.replied ?? []),...mr.replied];
         // Topic window: the merged messages are in this turn — the next turn does not bring them again as new.
         if (r.windowUpTo!==undefined) r.windowUpTo=Math.max(r.windowUpTo,mr.messageId);
         store.put(m.key,{...m.job,state:"ready",answer:NO_REPLY,mergedInto:r.updateId});
@@ -1243,6 +1249,20 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         job.state="ready"; job.stage="failed";
         store.put(key,job);
       }
+    }
+    const repliedLines:string[]=[];
+    if (job.state==="pending" && r.replied?.length) {
+      // An answered message that is itself in this turn needs no line.
+      for (const one of r.replied.filter((one,i,all)=>!job.asks?.includes(one.message) && all.findIndex(other=>other.message===one.message)===i).slice(0,maxGroupAttachments)) {
+        // An isolated conversation opens no files of the server: what it was, without them.
+        const got=executor || !repliedNote ? {value:repliedLine(one,[])} :
+          await settled(key+":file:replied-"+one.message,()=>repliedNote(r,one,(r.examples ?? []).map(e=>e.messageId)),true);
+        if (!got) {waiting=true; break;}
+        repliedLines.push("value" in got ? String(got.value) : repliedLine(one,[]));
+      }
+      if (!allowed()) {finish("revoked");continue;}
+      if (waiting) continue;
+      for (const k of [...slowWork.keys()]) if (k.startsWith(key+":file:")) slowWork.delete(k);
     }
     if (job.state==="pending" && !job.taskId && !job.executionToken && policy.revision && policy.projectId) {
       job.taskId=randomUUID();
@@ -1376,7 +1396,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       probing(store,r.threadId);
       // The mode persists for later messages of the thread, so every group message sets it.
       await sdk.threads.send({threadId:r.threadId,mode:joins ? "steer-if-active" : "queue-if-active",permissionMode,
-        input:[{type:"text",text:r.text,mentions:[]},...localInputs,marker,{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
+        input:[{type:"text",text:r.text,mentions:[]},...localInputs,marker,
+          ...(repliedLines.length ? [{type:"text" as const,visibility:"agent-only" as const,text:repliedLines.join("\n"),mentions:[]}] : []),{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
           ...(rulesInForce ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInForce,mentions:[]}] : []),
           ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : []),
           ...(before ? [{type:"text" as const,visibility:"agent-only" as const,text:before,mentions:[]}] : []),

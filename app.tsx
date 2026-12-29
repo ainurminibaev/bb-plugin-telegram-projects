@@ -1256,7 +1256,7 @@ function Owner(props: {
           </li>
           <li>
             {t(
-              "Бот ответит «Бот привязан к BB», и эта страница обновится сама.",
+              "Бот ответит, что подключён, и эта страница обновится сама.",
               "The bot replies that it is linked to BB, and this page updates by itself.",
             )}
           </li>

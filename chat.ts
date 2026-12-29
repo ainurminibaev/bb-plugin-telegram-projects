@@ -1,3 +1,4 @@
+import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
@@ -88,6 +89,7 @@ export const inputSchema = z.object({
   replyTo: z.number().int().optional(),
   replyExcerpt: z.string().max(16000).optional(),
   replyOriginal: z.string().max(16000).optional(),
+  replied: repliedSchema.optional(),
   attachment: z.object({
     fileId: z.string().min(1).max(512),
     name: z.string().max(512),
@@ -360,6 +362,8 @@ export class ChatBridge {
       todayOf?: (chatId: number, topicId: number) => string;
       rich: () => boolean;
       transcribe?: (v: NonNullable<ChatInput["voice"]>) => Promise<string>;
+      /** С182: the line about an answered message that is more than words. */
+      repliedNote?: (threadId: string, chat: number, replied: Replied) => Promise<string>;
       receiveAttachment?: (input: ChatInput, threadId: string) => Promise<{
         path: string; name: string; bytes: number; sha256: string;
       }>;
@@ -1053,7 +1057,7 @@ export class ChatBridge {
           taken = queue.some(q => JSON.stringify(q).includes(sent.token));
         }
       }
-      const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, voice: undefined, attachment: undefined};
+      const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined};
       if (taken) { this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
       if ((r.attempts ?? 1) < 2) {
         this.s.del(dispatchKey(r.input.updateId));
@@ -1270,7 +1274,7 @@ export class ChatBridge {
           attachmentThreadId:r.attachmentThreadId ?? (parts.length > 1 ? this.binding(r.input.topicId)?.threadId : undefined),
           phase:parts.length > 1 ? "preparing" : r.phase });
         for (const part of batch.slice(1)) this.s.put("chat:in:" + part.input.updateId, {
-          state:"done", at:part.at, input:{...part.input,text:undefined,replyExcerpt:undefined,replyOriginal:undefined,voice:undefined,attachment:undefined}
+          state:"done", at:part.at, input:{...part.input,text:undefined,replyExcerpt:undefined,replyOriginal:undefined,replied:undefined,voice:undefined,attachment:undefined}
         });
       });
       this.recentInputAt = Date.now();   // С72: an incoming message keeps the 2 s pace for a while
@@ -1293,7 +1297,7 @@ export class ChatBridge {
           if (current?.state !== "uncertain" &&
               !(this.d.signal.aborted && (current?.phase === "attachment-download" || current?.phase === "preparing"))) {
             this.s.put(key, {
-              input: { ...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, voice: undefined, attachment: undefined },
+              input: { ...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined },
               state: "done",
               at: Date.now(),
             });
@@ -1939,7 +1943,12 @@ export class ChatBridge {
       keys,
     );
   }
-  private withReplyContext(input: ChatInput, text: string) {
+  private async withReplyContext(input: ChatInput, b: Binding, text: string) {
+    // С182: more than words was answered: what it was and where its files are.
+    if (input.replied) {
+      const line = b.threadId && await this.d.repliedNote?.(b.threadId, input.chatId, input.replied).catch(() => "") || repliedLine(input.replied, []);
+      text = [text, line].filter(Boolean).join("\n\n");
+    }
     // С81: the owner's answer names the message it answers; the agent reads its text by number when needed.
     if (!input.replyTo || !input.replyExcerpt) return text;
     const excerpt=messageExcerpt(input.replyExcerpt,2000,input.chatId,input.replyTo);
@@ -2303,7 +2312,7 @@ export class ChatBridge {
         if (prepared === undefined || this.d.signal.aborted) return;
         voiceSaid[index] = prepared;
         const includesOriginal = parts.some(other => other.messageId === part.replyTo);
-        const body=!includesOriginal ? this.withReplyContext(part,prepared) : prepared;
+        const body=!includesOriginal && part.replyTo ? await this.withReplyContext(part,b,prepared) : prepared;
         texts.push(input.albumId ? `Элемент ${index+1} из ${parts.length} в порядке альбома Telegram:\n${body}` : body);
       }
       text = parts.some(p => p.forwarded) && parts.some(p => !p.forwarded)
@@ -2334,7 +2343,7 @@ export class ChatBridge {
         return;
       }
     }
-    if (!parts) text = this.withReplyContext(input,text);
+    if (!parts && input.replyTo) text = await this.withReplyContext(input,b,text);
     const messages=parts ?? [input];
     const forwardedOnly=messages.some(p=>p.forwarded) && !messages.some(p=>!p.forwarded && p.text?.trim());
     // Several messages in a row are one request: its answer goes under the latest; an album is one message, under its first part.
