@@ -2881,7 +2881,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     placeMessage:{input:z.object({place:namedPlace,message:z.number().int().positive(),givenBy:z.number().int().positive().optional()}).strict(),
       output:z.object({from:z.enum(["bot","person","unknown"]),by:z.number().optional(),mayStop:z.boolean().optional(),at:z.number().optional()})},
     colleagueRequests:{input:sinceAt,output:z.array(z.object({thread:z.string(),chat:z.number(),topic:z.number().optional(),message:z.number(),at:z.number(),by:z.number().optional(),
-      owner:z.literal(true).optional(),people:z.array(z.number()).optional(),colleague:z.string(),back:z.number(),case:z.string().optional(),answered:saidAt.optional()}))},
+      owner:z.literal(true).optional(),people:z.array(z.number()),colleague:z.string(),back:z.number(),case:z.string().optional(),answered:saidAt.optional()}))},
     threadOfPlace:{input:namedPlace,output:z.object({threadId:z.string()}).nullable()},
   }), {
     scheduleTerms:async(_,ctx)=>{ const {bot,owner}=await refreshCaller(ctx); return scheduleTerms(store,bot,owner); },

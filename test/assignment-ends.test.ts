@@ -92,7 +92,7 @@ test("a request to a colleague is written down with the time to look at it; its 
   await says(b, MIRA); const back = inDays(1);
   const r = await cli(b, group, "send", "--chat", String(GROUP), "--text", "@colleague_bot пришли отчёт", "--case", "c-7", "--back", back);
   assert.equal(r.exitCode, 0, String(r.stderr)); assert.equal(out(r).back, back);
-  let [one] = await list(); assert.deepEqual([one.thread, one.chat, one.message, one.by, one.owner, one.colleague, one.back, one.case, one.answered], [group, GROUP, out(r).messageId, MIRA, undefined, "@colleague_bot", Date.parse(back), "c-7", undefined]);
+  let [one] = await list(); assert.deepEqual(one.people, [MIRA], "always, and whoever's case it is: the agent names the case, not the person"); assert.deepEqual([one.thread, one.chat, one.message, one.by, one.owner, one.colleague, one.back, one.case, one.answered], [group, GROUP, out(r).messageId, MIRA, undefined, "@colleague_bot", Date.parse(back), "c-7", undefined]);
   b.say(COLLEAGUE, "это другому", bot, GROUP); b.say(COLLEAGUE, "⏸ Дальше без человека не отвечаю", {...bot, reply_to_message: {message_id: one.message, from: {id: BOT, is_bot: true, first_name: "Бот"}, chat: {id: GROUP, type: "supergroup"}, date: 1, text: "x"}}, GROUP); await b.pass(3000);
   assert.equal((await list())[0].answered, undefined, "said to somebody else, or the exchange is stopped");
   const answer = b.say(COLLEAGUE, "@bot вот отчёт", bot, GROUP); await b.pass(3000); [one] = await list(); assert.equal(one.answered.message, answer);

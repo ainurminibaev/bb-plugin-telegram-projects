@@ -134,7 +134,7 @@ export function nameCall(store: Store, bot: number, chat: number, messages: read
   if (said.back || said.case) store.put(`${callPrefix(bot)}${chat}:${call.message}`, {...call, ...(said.case && {case: said.case}), back: backAt(said.back, zone, call.at)} satisfies Call);
   return iso(backAt(said.back, zone, call.at));
 }
-/** One row for each colleague asked. Answered — they wrote to us there afterwards; that they stopped the exchange («⏸») is no answer. */
+/** One row for each colleague asked. The later check works for `people`, whoever a case belongs to. Answered — they wrote to us there afterwards; that they stopped the exchange («⏸») is no answer. */
 export function colleagueRequests(store: Store, archive: Archive, d: {bot: number; owner: number; me?: string}, since: number, name: (id: number) => string | undefined) {
   return store.list<Call>(callPrefix(d.bot)).map(({value}) => value).filter(call => call.at >= since).sort((a, b) => a.at - b.at).slice(-500).flatMap(call => {
     const chat = currentGroup(store, call.chat), agents = agentBots(store), people = call.by.filter(one => !agents.includes(one));
@@ -143,7 +143,7 @@ export function colleagueRequests(store: Store, archive: Archive, d: {bot: numbe
     return call.to.map(to => {
       const answer = archive.answerFrom(d.bot, chat, call.topic, call.message, to, d.me);
       return {thread: call.thread, chat, ...(topicOf(call.topic) && {topic: call.topic}), message: call.message, at: call.at,
-        ...(by !== undefined && {by}), ...(by === d.owner && {owner: true as const}), ...(call.by.length > 1 && {people: call.by}),
+        ...(by !== undefined && {by}), ...(by === d.owner && {owner: true as const}), people: call.by,
         colleague: name(to) ?? String(to), back: call.back, ...(call.case && {case: call.case}), ...(answer && {answered: answer})};
     });
   });
