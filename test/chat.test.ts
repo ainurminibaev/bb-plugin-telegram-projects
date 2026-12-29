@@ -3694,6 +3694,8 @@ for (const addressed of [true,false]) test("С147: a message in the owner's chat
 const LOST = "Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз.";
 for (const [name, steps, expected] of [
   ["the final answer after the note", ["joined", "note", "Ответ на вопрос"], ["Ответ на вопрос"]],
+  ["the note joined while the answer was being written, then NO_REPLY to it", ["joined", "note", "Ответ на вопрос", "NO_REPLY"], ["Ответ на вопрос"]],
+  ["the same, with a word between steps instead of an answer", ["joined", "note", "Сейчас посмотрю", "tool", "NO_REPLY"], []],
   ["an answer written before the note, then NO_REPLY to the thread's message", ["Ответ на вопрос", "joined", "note", "NO_REPLY"], ["Ответ на вопрос"]],
   ["a finished answer is not lost when the agent speaks again after something joined", ["Ответ на вопрос", "joined", "Полный ответ"], ["Ответ на вопрос\n\nПолный ответ"]],
   ["a word between steps, then work and NO_REPLY stays silent", ["Сейчас посмотрю", "tool", "joined", "note", "NO_REPLY"], []],

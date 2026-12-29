@@ -103,6 +103,14 @@ test("several places are independent: one refusal neither stops nor repeats the 
   f.fail=(_m:string,p:any)=>p.chat_id===GROUP ? refuse("topic_missing") : undefined;
   await f.run("d","Итог 4"); assert.equal(f.sent.length,11);
 });
+test("the bridge's own note joins a run while its result is being written: NO_REPLY to the note does not take the result back",async()=>{
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass();
+  const note=()=>{ f.ev("t","client/turn/requested",{requestId:"note",originPluginId:"telegram-projects",input:[{type:"text",text:"[bb-telegram-promise-note]"}]});
+    f.ev("t","turn/input/accepted",{clientRequestId:"note"},"a"); };
+  f.start("a"); note(); f.ev("t","item/completed",{item:{type:"agentMessage",text:"Отчёт готов"}},"a"); f.end("a","NO_REPLY"); await f.pass();
+  assert.deepEqual(f.brief(),[[OTHER,0,"Отчёт готов"]]); assert.equal(f.show().state,"delivered");
+});
+
 test("NO_REPLY and an empty result are silent",async()=>{
   const f=fixture(); f.to([{chat:OTHER}]); await f.pass();
   await f.run("a","NO_REPLY"); assert.equal(f.show().state,"silent"); assert.equal(f.sent.length,0);

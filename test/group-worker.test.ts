@@ -860,6 +860,7 @@ test("0.9.77: a message the agent wrote before working on is interim — not the
 // The bridge's own note about promised answers joins a person's turn after another thread's message: the person's answer stays theirs.
 for (const privateChat of [false,true]) for (const [name,steps,expected] of [
  ["the answer after the note",["joined","note","Ответ на вопрос"],["Ответ на вопрос"]],
+ ["the note while the answer was being written, then NO_REPLY",["joined","note","Ответ на вопрос","NO_REPLY"],["Ответ на вопрос"]],
  ["the answer before the note, then NO_REPLY",["Ответ на вопрос","joined","note","NO_REPLY"],["Ответ на вопрос"]],
  ["an interim word, work and NO_REPLY",["Сейчас посмотрю","joined","note","tool","NO_REPLY"],[]],
  ["NO_REPLY with nothing joined",["Здесь отвечать нечего","NO_REPLY"],[]],

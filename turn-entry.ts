@@ -65,6 +65,8 @@ export const labelFor=(store:Store,entry:Omit<PromiseLabel,"label"|"createdAt"|"
 /** What the agent has said in a turn so far. */
 export type Said={text?:string;/** Where in the thread's events, and when. */seq?:number;at?:number;/** It worked on after saying it: a word between steps. */worked?:true;
   /** Something joined the turn after it was said, and the agent has thought since. */joined?:true;thought?:true;
+  /** The turn has begun; something joined it before the agent spoke: maybe while the model was writing, which then sees it only after its answer. */
+  begun?:true;early?:true;
   /** Answers finished before something joined: they belong to the final. */kept?:{text:string;seq:number;at?:number}};
 type Event={type:string;seq:number;createdAt?:number;data:any};
 /** A step of the work, not words or thoughts. */
@@ -86,13 +88,20 @@ export function follow(said:Said,e:Event,text?:string) {
     for (const k of ["text","seq","at","worked","joined","thought"] as const) delete said[k];
   };
   if (e.type==="item/started") {
+    if (isWork(e.data.item)) delete said.early;   // what had joined goes to the model with the result of this step
     if (said.text===undefined) return;
     if (e.data.item.type==="reasoning") {if (said.joined) said.thought=true;}
     else if (!isWork(e.data.item)) return;
     else if (said.thought) finished();
     else {said.worked=true; delete said.joined;}
-  } else if (e.type==="turn/input/accepted") {if (said.text!==undefined && !said.worked) said.joined=true;}
+  } else if (e.type==="turn/input/accepted") {
+    if (said.text!==undefined && !said.worked) said.joined=true;
+    else if (said.begun) said.early=true;
+    said.begun=true;
+  }
   else if (e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
+    // NO_REPLY right after an answer is about what joined while that answer was being written.
+    if (said.early && !said.worked && text!==undefined && silent(text)) said.joined=true;
     if (text!==undefined || said.worked) finished();
     if (text!==undefined) Object.assign(said,{text,seq:e.seq,at:e.createdAt});
   }
