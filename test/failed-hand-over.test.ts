@@ -170,3 +170,21 @@ test("did BB take it: the queue first, then the requests; what could not be read
   assert.equal(await ask(bb(() => [mine, ...newer], () => []), 20), true);
   assert.equal(await ask(bb(() => [row(1, at - 5), ...newer], () => []), 20), false);
 });
+
+for (const [place, thread, from, chat] of [["the owner's private chat", "thr_owner", OWNER, OWNER], ["a group", "thr_group", MIRA, GROUP]] as const)
+test(`${place}: BB refused the message and the thread is deleted before the check: the chat is not stuck`, async () => {
+  const b = await open();
+  try {
+    let refused = false;
+    b.sending = async (a, give) => { if (refused || a.threadId !== thread) return give(a); refused = true; b.threads.delete(thread); throw away(); };
+    b.say(from, chat < 0 ? "@bot первый" : "первый", {}, chat);
+    for (let i = 0; i < 120 && !refused; i++) await b.pass(500, 500);
+    assert.ok(refused); await b.pass(2000, 500);
+    b.say(from, chat < 0 ? "@bot второй" : "второй", {}, chat); await b.pass(5 * 60_000, 1000);
+    const got = answers(b, chat).map(a => a.text);
+    assert.equal(got.length, 2, JSON.stringify(got)); assert.ok(b.rows("chat:in:").every(r => (r.value as any).state === "done"));
+    // The private chat: both are told of. The group goes on in a new thread: the first is told of, the second answered.
+    if (chat === OWNER) assert.ok(got.every(t => /удалён или не восстанавливается/.test(t)), JSON.stringify(got));
+    else { assert.match(got[0], /разговор пришлось начать новый/); assert.equal(got[1], "Ответ."); }
+  } finally { await b.close(); }
+});

@@ -1,3 +1,4 @@
+import {threadMissing} from "./archived-thread";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TailLine } from "./archive";
 import type { Store } from "./model";
@@ -195,12 +196,14 @@ export const LATER = "Пока не получается за это взять�
 /** The call that gives a message failed. BB said it did not take it — it is checked in a moment; the call broke off or only waited too long (408, 504) — BB may still take it, so later. */
 export const FAILED_CHECK_MS = 10_000, UNSURE_CHECK_MS = 2 * 60_000;
 export const saidNo = (error: unknown) => { const status = Number((error as {status?: number} | undefined)?.status); return status >= 400 && status !== 408 && status !== 504; };
+/** A deleted thread has taken nothing; any other failed reading says nothing. */
+const noThread = (error: unknown) => threadMissing(error) ? false as const : undefined;
 /** Does BB have a request with this mark, given at `since`? "perhaps": not everything asked since then was read. Undefined: BB does not say. */
 export async function requestWith(threads: Threads, threadId: string, mark: string, since: number, o: {signal?: AbortSignal; pages?: number; not?: (requestId: string) => boolean} = {}): Promise<boolean | "perhaps" | undefined> {
   let before: string | undefined;
   for (let page = 0; page < (o.pages ?? 1); page++) {
-    const asked = await threads.events.list({threadId, order: "desc", limit: "100", types: ["client/turn/requested"], signal: o.signal, ...(before && {beforeSeq: before})}).catch(() => undefined);
-    if (!asked) return undefined;
+    const asked = await threads.events.list({threadId, order: "desc", limit: "100", types: ["client/turn/requested"], signal: o.signal, ...(before && {beforeSeq: before})}).catch(noThread);
+    if (!asked) return asked;
     if (asked.some(e => JSON.stringify(e.data ?? null).includes(mark) && !o.not?.((e.data as {requestId?: string}).requestId ?? ""))) return true;
     // Claimed only when everything asked since the message was given has been read.
     if (asked.length < 100 || (asked.at(-1)!.createdAt ?? Infinity) < since) return false;
@@ -210,8 +213,8 @@ export async function requestWith(threads: Threads, threadId: string, mark: stri
 }
 /** Did BB take what was given with this mark? The queue is read first: what goes from it into a turn between the two calls is found among the requests. */
 export async function tookIt(threads: Threads, threadId: string, mark: string, since: number, o: Parameters<typeof requestWith>[4] = {}): Promise<boolean | "perhaps" | undefined> {
-  const queue = threads.queuedMessages ? await threads.queuedMessages.list({threadId}).catch(() => undefined) : [];
-  if (!queue) return undefined;
+  const queue = threads.queuedMessages ? await threads.queuedMessages.list({threadId}).catch(noThread) : [];
+  if (!queue) return queue;
   return queue.some(row => JSON.stringify(row).includes(mark)) || requestWith(threads, threadId, mark, since, o);
 }
 /** A refusal may carry a whole output of a program: no more of it than this is kept or looked through. */
