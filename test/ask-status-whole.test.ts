@@ -57,7 +57,7 @@ inBench("no answer yet, then the term passes, then the answer: each is told as i
   assert.equal((await answer(b, id, "В среду")).exitCode, 0);
   const done = await status(b, "thr_group");
   assert.equal(done.questions[0].state, "answered"); assert.ok(done.questions[0].answered);
-  assert.match(done.note, /не переспрашивай/); assert.doesNotMatch(JSON.stringify(done), /среду/);   // the answer came as a turn of its own
+  assert.match(done.note, /не переспрашивай.*один раз спроси того же человека/); assert.doesNotMatch(JSON.stringify(done), /среду/);   // the answer came as a turn of its own
 });
 
 inBench("what the person wrote before the question is no answer; their other words are not told", async b => {
@@ -82,7 +82,7 @@ inBench("an answer the person asked to keep is an answer: the fact goes back, th
   assert.equal(kept.exitCode, 0, kept.stderr);
   assert.match(got, /Ответ получен, самих слов здесь не будет.*Мира/); assert.doesNotMatch(got, /среду|туда не говори/);
   const seen = await status(b, "thr_group");
-  assert.equal(seen.questions[0].state, "answered"); assert.equal(seen.questions[0].kept, true);
+  assert.equal(seen.questions[0].state, "answered"); assert.equal(seen.questions[0].ask_person, true); assert.doesNotMatch(JSON.stringify(seen), /kept/);
   assert.match(seen.note, /Решение уточните у/); assert.doesNotMatch(JSON.stringify(seen), /среду|пришёл сюда отдельным ходом/);
 });
 

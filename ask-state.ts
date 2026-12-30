@@ -70,18 +70,19 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
     }[state];
     return {ask: ask.id, to, ...(d.words && {question: ask.question.slice(0, 300)}), asked: new Date(ask.at).toISOString(), delivered: reached, state,
       ...(!closed && ask.until !== undefined && {until: new Date(ask.until).toISOString()}), ...(passed && {termPassed: true}),
-      ...(state === "answered" && {answered: new Date(closed).toISOString()}), ...(kept && {kept: true}),
+      ...(state === "answered" && {answered: new Date(closed).toISOString()}), ...(kept && {ask_person: true}),
       ...(withdrawn && {withdrawn: new Date(closed).toISOString()}),
       says: `${to}, спрошено ${at(ask.at)}: ${says}`};
   });
-  const waiting = questions.some(q => q.state === "waiting"), answered = questions.some(q => q.state === "answered" && !q.kept);
+  const waiting = questions.some(q => q.state === "waiting"), answered = questions.some(q => q.state === "answered" && !q.ask_person);
   const note = !questions.length ? "Вопросов через send --ask из этого разговора нет. Ответ на вопрос, отправленный без --ask, сюда не приходит."
     : [waiting && "Ответа нет. Одно сообщение: «ответа пока нет», что готово, что сделаешь дальше и когда посмотришь снова (день и время). "+
         "Этим же ходом перенеси проверку на это время; until ещё впереди — не позже него. Дело не закрывай, даже если в задании проверки написано «сообщи и закрой»: "+
         "остановиться без ответа решает человек, который просил. Второй раз с тем же текстом не спрашивай — ответ придёт сюда сам.",
       questions.some(q => q.state === "not_delivered") && "Вопрос не дошёл — скажи это и что сделаешь дальше: другой способ связаться или кто может передать.",
-      answered && "Ответ есть, он в этом разговоре — действуй по нему и не переспрашивай.",
-      questions.some(q => q.kept) && "Где kept — слов ответа здесь нет: пиши «Ответ получен. Решение уточните у <кому задавали>» и ничего не добавляй, не переспрашивай.",
+      answered && "Ответ есть, он в этом разговоре — действуй по нему и не переспрашивай. Слов ответа нет ни в деле, ни в истории этого разговора — "+
+        "один раз спроси того же человека честно: ответ приходил, текст не сохранился, повтори, пожалуйста.",
+      questions.some(q => q.ask_person) && "Где ask_person — слов ответа здесь нет: пиши «Ответ получен. Решение уточните у <кому задавали>» и ничего не добавляй, также на вопрос «почему»; не переспрашивай.",
       !d.words && "Текст вопросов виден, только когда просят люди с доступом."].filter(Boolean).join(" ");
   return {exitCode: 0, stdout: JSON.stringify({questions, ...(rows.length > SHOWN && {more: rows.length - SHOWN}), ...(note && {note})})};
 }
