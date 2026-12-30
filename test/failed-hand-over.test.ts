@@ -8,7 +8,7 @@ import {forgetUsage} from "../limit-wait";
 beforeEach(forgetUsage);
 const away = () => Object.assign(Error("Host is not connected"), {status: 502});
 const answers = (b: Bridge, chat = GROUP) => ((b.seen["чат " + chat] ?? []) as any[]).filter(m => m.method === "sendMessage" && !/^⏳/.test(m.text)).map(m => ({text: String(m.text), to: m.reply_parameters?.message_id}));
-const given = (b: Bridge) => ((b.seen["агент thr_group"] ?? []) as any[]).map(g => JSON.stringify(g.input));
+const given = (b: Bridge, thread = "thr_group") => ((b.seen["агент " + thread] ?? []) as any[]).map(g => JSON.stringify(g.input));
 async function open() {
   const b = await Bridge.open({installKind: "employee", leadsChatsByDefault: "no"});
   b.agent = () => [{after: 2000, say: "Ответ."}];
@@ -53,12 +53,12 @@ test("the machine is away for 10 minutes: the pauses grow, the person is told on
 for (const said of [true, false]) test(`BB took the message and only its answer was lost${said ? "" : " on the way"}: one turn, one answer`, async () => {
   const b = await open();
   try {
-    const threads = (b as any).host.bb.sdk.threads, send = threads.send; let lost = true;
-    threads.send = async (a: any) => { await send(a); if (lost) { lost = false; throw said ? away() : Error("fetch failed"); } };
+    let lost = true;
+    b.sending = async (a, give) => { await give(a); if (lost) { lost = false; throw said ? away() : Error("fetch failed"); } };
     b.agent = () => [{after: 200_000, say: "Ответ."}];
     const asked = b.say(MIRA, "@bot вопрос", {}, GROUP);
     await b.pass(30 * 60_000, 1000);
-    assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(given(b).length, 1);
+    assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(given(b).length, 1); assert.ok(!lost);
   } finally { await b.close(); }
 });
 
@@ -71,5 +71,19 @@ test("the call broke off without a word of BB: the message goes again only after
     await b.pass(6 * 60_000, 1000);
     assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(tries.length, 2);
     assert.ok(tries[1] > 120_000 && tries[1] < 200_000, String(tries));
+  } finally { await b.close(); }
+});
+
+for (const status of [504, 408]) test(`${status}: BB was only waited for too long and took the message 30 seconds later: one turn`, async () => {
+  const b = await open();
+  try {
+    let late: (() => Promise<any>) | undefined, at = 0;
+    b.sending = async (a, give) => { if (late) return give(a); late = () => give(a); at = Date.now(); throw Object.assign(Error("Request timed out"), {status}); };
+    const asked = b.say(MIRA, "@bot вопрос", {}, GROUP);
+    for (let i = 0; i < 120 && !late; i++) await b.pass(500, 500);
+    assert.ok(late); await b.pass(20_000, 500); assert.equal(given(b).length, 0);
+    await b.pass(at + 30_000 - Date.now(), 500); await late!();
+    await b.pass(30 * 60_000, 1000);
+    assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(given(b).length, 1);
   } finally { await b.close(); }
 });

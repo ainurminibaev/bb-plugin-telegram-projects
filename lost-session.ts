@@ -192,6 +192,9 @@ export const DELETED = "the thread was deleted: ";
 /** For a curator, when only BB's own words name the reason. */
 export const UNNAMED = "сбой на моей стороне, подробности у владельца";
 export const LATER = "Пока не получается за это взяться: сбой на моей стороне. Сообщение сохранил и отвечу на него позже сам, повторять не нужно.";
+/** The call that gives a message failed. BB said it did not take it — it is checked in a moment; the call broke off or only waited too long (408, 504) — BB may still take it, so later. */
+export const FAILED_CHECK_MS = 10_000, UNSURE_CHECK_MS = 2 * 60_000;
+export const saidNo = (error: unknown) => { const status = Number((error as {status?: number} | undefined)?.status); return status >= 400 && status !== 408 && status !== 504; };
 /** A refusal may carry a whole output of a program: no more of it than this is kept or looked through. */
 export const keptWhy = (why: string) => why.slice(0, 2000);
 /** BB's own words without paths, keys and anything long enough to be one: for the owner and for the bridge's log. */

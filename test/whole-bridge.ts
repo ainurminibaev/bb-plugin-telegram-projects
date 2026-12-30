@@ -54,6 +54,8 @@ export class Bridge {
   takesLong = false;
   /** BB does not take a message with these words now. */
   refuse: ((words: string) => boolean) | undefined;
+  /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
+  sending: ((a: any, give: (a: any) => Promise<any>) => Promise<any>) | undefined;
   /** BB takes a message and refuses it before any turn, with these words. */
   reject: ((thread: string, words: string) => string | undefined) | undefined;
   /** What clearing a thread's context does: BB may refuse it. */
@@ -408,6 +410,22 @@ export class Bridge {
   }
   private sdk() {
     const find = (id: string) => { const t = this.threads.get(id); if (!t) throw Object.assign(Error("Thread not found"), {status: 404}); return t; };
+    const give = async (a: any) => {
+      const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"}; if (this.archived.has(t.id)) throw Object.assign(Error("Thread is archived"), {status: 409});
+      this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
+      if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
+      if (!t.turn) return void await this.turn(t, a.input, from);
+      // As BB: the plugin says whether the message may join; one that may not has a turn of its own.
+      const joins = a.mode.startsWith("steer") && (await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id: t.id, projectId: t.projectId, title: t.title}, attempt: "join-turn",
+        input: {blocks: a.input}, initiator: "user", originPluginId: "telegram-projects", senderThreadId: null, queuedMessages: []})).action === "proceed" && !!t.turn;
+      if (!t.turn) return void await this.turn(t, a.input, from);
+      if (!joins) { t.queue.push({id: "queued-" + ++this.n, input: a.input, from}); return; }
+      const request = `request-${++this.n}`;
+      this.overtake(t);
+      this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input: a.input, ...from}, t.turn);
+      const takes = () => this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
+      if (t.starting) void t.starting.then(() => setTimeout(takes, 0)); else takes();
+    };
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: this.provider, visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: this.archived.has(t.id) ? START : null, deletedAt: null, createdAt: START});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
@@ -448,22 +466,7 @@ export class Bridge {
           this.clear(threadId); this.note("BB", {очищен: threadId}); t.status = "idle"; return {}; },
         unarchive: async ({threadId}: any) => { find(threadId); this.archived.delete(threadId); this.note("BB", {"из архива": threadId}); return {}; },
         stop: async ({threadId}: any) => { const t = find(threadId); this.note("BB", {стоп: threadId}); if (t.turn) this.halt(threadId, "manual-stop"); },
-        send: async (a: any) => {
-          const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"}; if (this.archived.has(t.id)) throw Object.assign(Error("Thread is archived"), {status: 409});
-          this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
-          if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
-          if (!t.turn) return void await this.turn(t, a.input, from);
-          // As BB: the plugin says whether the message may join; one that may not has a turn of its own.
-          const joins = a.mode.startsWith("steer") && (await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id: t.id, projectId: t.projectId, title: t.title}, attempt: "join-turn",
-            input: {blocks: a.input}, initiator: "user", originPluginId: "telegram-projects", senderThreadId: null, queuedMessages: []})).action === "proceed" && !!t.turn;
-          if (!t.turn) return void await this.turn(t, a.input, from);
-          if (!joins) { t.queue.push({id: "queued-" + ++this.n, input: a.input, from}); return; }
-          const request = `request-${++this.n}`;
-          this.overtake(t);
-          this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer", expectedTurnId: t.turn}, input: a.input, ...from}, t.turn);
-          const takes = () => this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
-          if (t.starting) void t.starting.then(() => setTimeout(takes, 0)); else takes();
-        },
+        send: (a: any) => this.sending ? this.sending(a, give) : give(a),
         // As BB 0.52: the thread's last turn, when it failed, goes on with its people and its words.
         retry: async ({threadId, sendAt}: any) => { const t = find(threadId); this.note("BB", {продолжить: threadId}); if (this.noRetry || t.turn) throw Error("no_failed_turn"); if (!(sendAt > Date.now())) throw Error("without a time BB sends it past the bridge's check of whose words it carries"); await this.carryOn(threadId, sendAt); },
         queue: {list: async ({threadId}: any) => { const t = find(threadId); return structuredClone([...t.queue.map(q => ({id: q.id, state: "waiting", content: q.input, payload: {kind: "inline"}})), ...(t.repeats ?? [])]); }},

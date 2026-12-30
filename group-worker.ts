@@ -7,7 +7,7 @@ import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillA
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,otherAgentsInChat,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
-import {DELETED,LATER,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverWaits,TAIL_CHARS,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
+import {DELETED,FAILED_CHECK_MS,LATER,UNSURE_CHECK_MS,saidNo,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverWaits,TAIL_CHARS,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {handover,markHanded,markHandover,type TopicLine} from "./turn-window";
@@ -56,7 +56,6 @@ const CUT_OFF="Работа по этому сообщению началась 
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
 export const LOST_SUBMIT_MS=15*60_000;
 /** The call that gave the message failed: BB is asked this soon whether it has it. Without an answer of BB itself the call may still be on its way. */
-const FAILED_CHECK_MS=10_000, UNSURE_CHECK_MS=2*60_000;
 /** A message lost longer ago than this is closed silently, with a line in the log: nobody is told about it in the chat. */
 export const LOST_OLD_MS=24*3600_000;
 /** The agent's own message into its conversation's chat during a turn (send): the final answer is then not repeated. */
@@ -1460,7 +1459,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
             text:job.resume ? RESUME_NOTE : WAITED_NOTE}] : []),
           ...(job.late ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:lateNote(job.late)}] : [])]}).catch(error=>{
         if (!signal.aborted) {
-          job.giveFailed={at:Date.now(),why:String((error as Error)?.message ?? error),...(Number((error as {status?:number})?.status)>=400 && {said:true as const})};
+          job.giveFailed={at:Date.now(),why:String((error as Error)?.message ?? error),...(saidNo(error) && {said:true as const})};
           store.put(key,job);
         }
         throw error;
