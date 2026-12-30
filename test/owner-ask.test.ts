@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {askedFor, closedCardNote, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, askLabels, cleanQuestion, namesAsker, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
+import {askedFor, closedCardNote, settleChatLines, takeChatLines, acceptOwnerAskCallback, ACKNOWLEDGED, NO_OUTCOME, answerOutcomeLine, openCardOfThread, postOutcome, postWaiting, parseOutcome, waitedFor, WAITED_OUT, sweepOutcomes, answerMarkerText, answerOfRequest, answerOfUpdate, answerTurnText, queueAnswerTurn, recordAnswer, askButtons, askLabels, cleanQuestion, namesAsker, forwardOriginal, messageLink, ownerQuestion, rememberAskMessage,
   acceptOwnerAskReply, rememberOwnerCard, ownerRelayForTurn, rememberOwnerRelay, questionToOwnerForum, parseWithdraw, withdrawAsk} from "../owner-ask";
 import {closeAsk, ownerAskNotes, rememberAsk} from "../send-command";
 import {setAccess} from "../rights";
@@ -69,8 +69,14 @@ test("«Да» and «Нет» are buttons; a press reaches the asking conversati
   assert.deepEqual(delivered, [`${ask.id}:да`], "a closed question is not answered twice");
   assert.equal(await press(OWNER, "ep:allow:x"), false, "other buttons are not this kind");
   // 0.9.77, case 35: the card and its button answer reach this chat's own conversation once, as a line of the chat.
-  assert.match(takeChatLines(s as never, OWNER), /Создать тестовую задачу\? — владелец ответил кнопкой: «да»/);
-  assert.equal(takeChatLines(s as never, OWNER), "", "taken once");
+  assert.match(takeChatLines(s as never, OWNER, 1), /Создать тестовую задачу\? — владелец ответил кнопкой: «да»/);
+  // They go with one message until it is known whether BB took it: with no other meanwhile, with the next one when it was not.
+  assert.equal(takeChatLines(s as never, OWNER, 2), "", "not with another message");
+  assert.match(takeChatLines(s as never, OWNER, 1), /Создать тестовую задачу/, "the same message again");
+  settleChatLines(s as never, OWNER, 1, false);
+  assert.match(takeChatLines(s as never, OWNER, 2), /Создать тестовую задачу/);
+  settleChatLines(s as never, OWNER, 2, true);
+  assert.equal(takeChatLines(s as never, OWNER, 3), "", "given once");
 });
 
 test("С178: the buttons carry the agent's words, the answer inside is still «да» or «нет»", async () => {
@@ -103,7 +109,7 @@ test("С178: the trace of an answered question in the owner's chat always says w
     const ask = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic: 68}, ownerQuestion({store: s as never, bot: BOT, owner: OWNER, place: {group: title}, body, ...named}));
     await acceptOwnerAskCallback({store: s as never, bot: BOT, owner: OWNER, tg, deliver: async () => true},
       {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 9 + i, chat: {id: OWNER}}}});
-    const trace = takeChatLines(s as never, OWNER);
+    const trace = takeChatLines(s as never, OWNER, 1);
     assert.match(trace, "turn" in named ? /Кто просит: О{60} \(без доступа к агенту\), в группе \[«Г{120}»\]\(\S+\), сегодня в \d\d:\d\d/ : /Вопрос из группы «Г{120}»/);
     assert.match(trace, /владелец ответил кнопкой: «да»/);
   }

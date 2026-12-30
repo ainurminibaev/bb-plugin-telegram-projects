@@ -56,6 +56,8 @@ export class Bridge {
   refuse: ((words: string) => boolean) | undefined;
   /** Before the bridge reads a thread's queue or its requests: it may fail. */
   reading: ((what: "queue" | "requests", thread: string) => unknown) | undefined;
+  /** Before BB is asked about a thread, its questions or its project: it may fail. */
+  asking: ((what: "thread" | "questions" | "project", id: string) => unknown) | undefined;
   /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
   sending: ((a: any, give: (a: any) => Promise<any>) => Promise<any>) | undefined;
   /** BB takes a message and refuses it before any turn, with these words. */
@@ -435,7 +437,7 @@ export class Bridge {
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,
-      projects: {list: async () => [{id: "proj", name: "Дом", kind: "standard"}], get: async () => ({id: "proj", name: "Дом", kind: "standard"})},
+      projects: {list: async () => [{id: "proj", name: "Дом", kind: "standard"}], get: async () => { await this.asking?.("project", "proj"); return {id: "proj", name: "Дом", kind: "standard"}; }},
       environments: {get: async () => ({id: "env", path: this.dir, hostId: "host", status: "ready"}), list: async () => []},
       hosts: {list: async () => [{id: "host", name: "Tru", status: "connected"}], get: async () => ({id: "host", name: "Tru", status: "connected"})},
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
@@ -453,7 +455,7 @@ export class Bridge {
           if (s.trigger?.triggerType === "once" && s.trigger.runAt! <= Date.now()) throw Error("One-shot run time must be in the future"); s.enabled = true; s.lastError = null; return outputSchema.parse({}); }
         if (method === "automations_pause") { if (this.deafSchedules) throw Error("BB is not answering"); const s = this.schedules.find(s => s.id === input.automationId); if (!s || input.projectId !== "proj") throw Error("no such schedule"); s.enabled = false; return {}; } if (method === "decision.get" && this.limited !== undefined) return this.threads.get(input.threadId)?.decided ?? null; throw Error("no such plugin"); }},
       threads: {
-        get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); return shown(find(threadId)); },
+        get: async ({threadId}: any) => { if (this.silent) throw Error("BB does not answer"); await this.asking?.("thread", threadId); return shown(find(threadId)); },
         experimental_listAncestors: async ({threadIds}: any) => ({threads: threadIds.map((id: string) => {
           const above: string[] = []; for (let t = this.threads.get(id); t?.parentThreadId; t = this.threads.get(t.parentThreadId)) above.push(t.parentThreadId);
           return {threadId: id, ancestorIds: above}; })}),
@@ -481,7 +483,7 @@ export class Bridge {
           return structuredClone(rows.slice(0, Number(q.limit ?? 100)));
         }},
         interactions: {
-          list: async ({threadId}: any) => find(threadId) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
+          list: async ({threadId}: any) => (await this.asking?.("questions", threadId), find(threadId)) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
           get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
           resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
             settle(a.interactionId, a.value);

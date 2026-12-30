@@ -260,13 +260,23 @@ export const answerIntro = (ask: Ask, answer: string, via: "button" | "text", wh
 /** The owner pressed «Да» or «Нет» under a question. Returns true when the update was this kind of button. */
 /** Lines of the owner's chat the conversation did not take part in (a card of another conversation and its answer). */
 const chatLinesKey = (owner: number) => `chat:owner-lines:${owner}`;
+/** `with` — the message they go with: until it is known whether BB took it, they go with no other. */
+const chatLines = (store: Store, owner: number) => store.get<{line: string; at: number; with?: number}[]>(chatLinesKey(owner)) ?? [];
+/** The message they went with was taken, or it was not and they go with the next one. */
+export function settleChatLines(store: Store, owner: number, updateId: number, taken: boolean) {
+  const all = chatLines(store, owner);
+  if (!all.some(l => l.with === updateId)) return;
+  const left = taken ? all.filter(l => l.with !== updateId) : all.map(l => l.with === updateId ? {line: l.line, at: l.at} : l);
+  if (left.length) store.put(chatLinesKey(owner), left); else store.del(chatLinesKey(owner));
+}
 export function rememberChatLine(store: Store, owner: number, line: string) {
-  store.put(chatLinesKey(owner), [...(store.get<{line: string; at: number}[]>(chatLinesKey(owner)) ?? []), {line, at: Date.now()}].slice(-5));
+  store.put(chatLinesKey(owner), [...chatLines(store, owner), {line, at: Date.now()}].slice(-5));
 }
 /** Taken once, into the next turn of the owner's chat. */
-export function takeChatLines(store: Store, owner: number) {
-  const lines = (store.get<{line: string; at: number}[]>(chatLinesKey(owner)) ?? []).filter(l => Date.now() - l.at < 86400_000);
-  store.del(chatLinesKey(owner));
+export function takeChatLines(store: Store, owner: number, updateId: number) {
+  const all = chatLines(store, owner).filter(l => Date.now() - l.at < 86400_000);
+  const lines = all.filter(l => l.with === undefined || l.with === updateId);
+  if (lines.length) store.put(chatLinesKey(owner), all.map(l => lines.includes(l) ? {...l, with: updateId} : l));
   return lines.length ? "Раньше в этом чате (без тебя): " + lines.map(l => l.line).join("; ") + "." : "";
 }
 

@@ -2651,7 +2651,7 @@ for (const order of ["forward-first","question-first"]) test("forwarded photo po
       const first=f.calls.filter(c=>c[0]==="send");
       assert.equal(first.length,1);
       assert.equal(first[0][1].mode,"queue-if-active");
-      const marker=first[0][1].input[1];
+      const marker=first[0][1].input.at(-1);
       f.running("q-turn",[marker]);
       await f.bridge.handle(b);
       const sends=f.calls.filter(c=>c[0]==="send");
@@ -2670,7 +2670,7 @@ for (const running of [true,false]) test("late question joins the running forwar
     await f.bridge.handle(f.input("start"));
     const forward={...f.input("Пост канала"),forwarded:true,sentAt:200};
     await f.bridge.handle(forward);
-    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
+    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input.at(-1);
     f.running("f-turn",[marker],undefined,!running);
     setFollowupStartWait(1);
     const question={...f.input("Как это попробовать?"),sentAt:215};
@@ -2688,7 +2688,7 @@ test("П5: a message that follows the owner's text while that turn runs joins it
     await f.bridge.handle(f.input("start"));
     const first={...f.input("Посмотри, что не так на странице"),sentAt:300};
     await f.bridge.handle(first);
-    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
+    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input.at(-1);
     f.running("t-turn",[marker]);
     await f.bridge.handle({...f.input("вот снимок"),sentAt:309});
     const send=f.calls.filter(c=>c[0]==="send").at(-1)[1];
@@ -2718,7 +2718,7 @@ test("П5: a follow-up waits for the first message's turn that is still starting
     await f.bridge.handle(f.input("start"));
     const first={...f.input("Выполни шаги"),sentAt:500};
     await f.bridge.handle(first);
-    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input[1];
+    const marker=f.calls.filter(c=>c[0]==="send").at(-1)[1].input.at(-1);
     f.thread.status="active";
     setTimeout(()=>f.running("s-turn",[marker]),8);
     await f.bridge.handle({...f.input("и ещё одно"),sentAt:506});
@@ -3969,4 +3969,56 @@ test("the owner's words under a question he has already answered: one ordinary t
     assert.match(turns[0],/узнай, на какой день/);
     assert.match(turns[0],/уже ответил: «да».*не повторяй.*thr_person/s);
   } finally {f.cleanup();}
+});
+
+/** Takes the message as the bridge does, and again after each wait, until nothing is left to do. */
+async function untilDone(f: ReturnType<typeof fixture>, input: ChatInput, passes = 6) {
+  const key = "chat:in:" + input.updateId;
+  f.bridge.accept(input);
+  for (let i = 0; i < passes && f.store.get<any>(key).state !== "done"; i++) {
+    const row = f.store.get<any>(key);
+    if (row.checkAt) f.store.put(key, {...row, checkAt: Date.now() - 1});
+    await f.bridge.tick(); await new Promise(r => setTimeout(r, 30)); await f.bridge.tick(); await new Promise(r => setTimeout(r, 30));
+  }
+  await f.bridge.flush();
+  return f.store.get<any>(key);
+}
+const noBb = () => Object.assign(Error("HTTP 502: Host is not connected"), {status: 502});
+
+test("a voice whose hand-over failed is recognised once and shown once", async () => {
+  let heard = 0;
+  const f = fixture(undefined, async () => { heard++; return "купи доски"; });
+  try {
+    await f.bridge.handle(f.input("start"));
+    const list = f.sdk.threads.interactions.list; let fails = 2;
+    f.sdk.threads.interactions.list = async () => { if (fails-- > 0) throw noBb(); return []; };
+    const sends = () => f.calls.filter(c => c[0] === "send" && /купи доски/.test(JSON.stringify(c[1].input)));
+    const row = await untilDone(f, {...f.input(""), text: undefined, voice: {fileId: "v", mime: "audio/ogg", size: 10, duration: 5}} as ChatInput);
+    assert.equal(heard, 1); assert.equal(sends().length, 1); assert.equal(row.heard, undefined); assert.equal(row.input.voice, undefined);
+    assert.equal(f.sent.filter(m => /Распознано/.test(String(m.text))).length, 1);
+    f.sdk.threads.interactions.list = list;
+  } finally { f.cleanup(); }
+});
+
+for (const [name, error, tries, words] of [
+  ["BB does not answer while it is saved", noBb, 3, undefined],
+  ["Telegram does not give it", () => Error("telegram_502"), 3, /файл не сохранился, три попытки/],
+  ["it is too large", () => Error("attachment_too_large"), 1, /Файл превышает допустимый размер/],
+] as const) test(`a file: ${name}`, async () => {
+  let n = 0;
+  const f = fixture(async () => {
+    n++;
+    if (n <= 2 || words) { if (error !== noBb) throw error(); await (f.bridge as any).d.sdk.threads.failing(); }
+    return {path: "/inbox/a.pdf", name: "a.pdf", bytes: 3, sha256: "0".repeat(64)};
+  });
+  try {
+    (f.sdk.threads as any).failing = async () => { throw noBb(); };
+    await f.bridge.handle(f.input("start"));
+    const before = f.calls.filter(c => c[0] === "send").length;
+    const row = await untilDone(f, {...f.input("смета"), attachment: {kind: "document", fileId: "d", name: "a.pdf", mime: "application/pdf", size: 3}} as ChatInput);
+    assert.equal(row.state, "done"); assert.equal(n, tries);
+    assert.equal(f.calls.filter(c => c[0] === "send").length - before, words ? 0 : 1);
+    const lines = f.sent.map(m => String(m.text)).filter(t => /файл/i.test(t));
+    if (words) { assert.equal(lines.length, 1, JSON.stringify(lines)); assert.match(lines[0], words); } else assert.deepEqual(lines, []);
+  } finally { f.cleanup(); }
 });

@@ -62,6 +62,7 @@ import { agencyIntegration, agencyDeliverySchema, agencyCapabilitySchema, agency
 import { translate } from "./locale";
 import {markdownLinks} from "./entities-markdown";
 import { today, todayLine } from "./today";
+import { markCalls } from "./before-hand-over";
 import {
   preferencesSchema,
   diagnosisSchema,
@@ -1630,9 +1631,9 @@ export default async function plugin(rawBb: BbPluginApi) {
   }
   const apiRoot = async () => (await settings.get()).telegramApiRoot;
   async function assertTelegramThreadHost(threadId:string,fileHostId:string) {
-    const thread=await bb.sdk.threads.get({threadId});
+    const sdk=markCalls(bb.sdk), thread=await sdk.threads.get({threadId});
     if (!thread.environmentId || !fileHostId) throw Error("attachment_wrong_host");
-    const env=await bb.sdk.environments.get({environmentId:thread.environmentId});
+    const env=await sdk.environments.get({environmentId:thread.environmentId});
     if (env.hostId!==fileHostId) throw Error("attachment_wrong_host");
   }
   async function inboxOf(threadId:string,c:{telegramInboxRoot:string;projectInboxRoots?:string}) {
@@ -5388,6 +5389,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                 log: line => bb.log.info("Telegram Projects: " + line),
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),
                 todayOf,
+                zone:()=>orgZone(),
                 wake: wakeChat,
                 reactions: () => currentReactions,
                 transcribe: async (v) => {
@@ -5831,6 +5833,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             }
             // С136: a person without access who addresses the agent hears whom to ask; the message itself goes no further.
             if (privateBot && u.edited_message) correctSaid(store,privateBot,u);
+            if (cfg.chatEnabled && u.edited_message) bridge?.corrected(u.edited_message);
             if (cfg.chatEnabled && !legacyOperations && privateOwner && privateBot && refusedCall(store,privateBot,privateOwner,u,Date.now()))
               await askForAccess(await setupContext(signal),u).catch(()=>false);
             if (cfg.chatEnabled && acceptGroupUpdate(store, u, ownerId(), botId(),true)) continue;

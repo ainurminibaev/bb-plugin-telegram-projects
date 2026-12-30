@@ -1,5 +1,5 @@
 import {repliedLine, repliedSchema, type Replied} from "./replied";
-import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadMissing } from "./archived-thread";
+import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
@@ -32,7 +32,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
-import { answerOfRequest, closedCardNote, takeChatLines } from "./owner-ask";
+import { answerOfRequest, closedCardNote, settleChatLines, takeChatLines } from "./owner-ask";
+import { FILE_NOT_SAVED, OWN_TRIES, bbFailed, markCalls, notHanded, ownFault, passes, when, writtenNote } from "./before-hand-over";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
@@ -77,6 +78,8 @@ export const inputSchema = z.object({
   albumId: z.string().regex(/^[^\p{C}\s]{1,128}$/u).optional(),
   protectedContent: z.literal(true).optional(),
   sentAt: z.number().int().nonnegative().optional(),
+  /** Corrected into something that looks like a command: words for the agent all the same. */
+  plain: z.literal(true).optional(),
   forwarded: z.boolean().optional(),
   /** С73: who wrote the forwarded original and when (Telegram forward_origin). */
   forwardOrigin: z.object({
@@ -173,6 +176,16 @@ type Inbox = {
   returning?: string;
   parts?: ChatInput[];
   phase?: "attachment-download" | "preparing";
+  /** The hand-over has not begun: after a failure the message goes again by itself. "question" — it may have answered or closed a question of the agent and does not. */
+  before?: "safe" | "question";
+  /** It goes again after a wait, before any hand-over (kept) or after BB did not take it: a question open now may be one its author has not seen. */
+  waited?: "kept" | "refused";
+  /** The bridge itself failed on it so many times. */
+  ownTries?: number;
+  /** Why it waits, in the person's words, and when they last heard that it still does. */
+  why?: string; remindedAt?: number;
+  /** Transcripts already made and later corrections, by message. */
+  heard?: Record<number, string>; edits?: Record<number, string>;
   attachmentThreadId?: string;
   at: number;
 };
@@ -180,6 +193,20 @@ type PairedAlbumItem = ChatInput & {bindingRevision?:string};
 /** How long to wait before checking whether BB took a message whose hand-over was not confirmed. */
 const UNCERTAIN_CHECK_MS = 120_000;
 class ThreadReturning extends Error {}
+/** A command of the person, not words for the agent. */
+const isCommand = (i: ChatInput) => !i.callback && !i.forwarded && !i.albumId && !i.plain && /^\s*\/(?!say\b)/i.test(i.text ?? "");
+/** What the author corrected while the message waited; a correction never becomes a command. */
+function withEdits(r: Inbox): Inbox {
+  if (!r.edits) return r;
+  const now = (i: ChatInput): ChatInput => {
+    const text = r.edits![i.messageId];
+    return text === undefined ? i : {...i, text, plain: isCommand({...i, text}) ? true : undefined};
+  };
+  return {...r, input: now(r.input), parts: r.parts?.map(now), edits: undefined};
+}
+/** Where a message without a thread waits. */
+const placeOf = (topicId: number, threadId?: string | null) => threadId ?? "topic:" + topicId;
+const DAY = 86400_000;
 /** A message BB refused before any turn. Its words stay in BB: the refused request is read again when the message is given anew. */
 type Refused = {topicId: number; threadId: string; requestId: string; seq: number;
   /** None: an answer to a question of the agent, given to it by the bridge. */ route?: Extract<ReplyRoute, {kind: "telegram"}>;
@@ -366,6 +393,8 @@ export class ChatBridge {
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
+      /** The time zone people here live by. */
+      zone?: () => string;
       todayOf?: (chatId: number, topicId: number) => string;
       rich: () => boolean;
       transcribe?: (v: NonNullable<ChatInput["voice"]>) => Promise<string>;
@@ -376,6 +405,8 @@ export class ChatBridge {
       }>;
     },
   ) {
+    // BB's own failures are told from the bridge's by where they happen.
+    this.d = Object.assign(Object.create(d) as typeof d, {sdk: markCalls(d.sdk)});
     this.handoffs = new TelegramHandoff({store: d.store, sdk: d.sdk,
       binding: topic => this.binding(topic),
       assertDeliveryDrained: (_source, topic) => {
@@ -1036,6 +1067,11 @@ export class ChatBridge {
           this.s.put(key, { ...r, state: "pending" });
           continue;
         }
+        // A restart before the hand-over: nothing was given, it goes again — unless the bridge keeps falling on it.
+        if (r.before === "safe" && !this.s.get(dispatchKey(r.input.updateId)) && (r.ownTries ?? 0) + 1 < OWN_TRIES) {
+          this.s.put(key, { ...r, state: "pending", before: undefined, waited: "kept", ownTries: (r.ownTries ?? 0) + 1 });
+          continue;
+        }
         // A restart during handling: whether BB took the message is checked, as after a failed call (0.9.74).
         this.s.put(key, { ...r, state: "uncertain", attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + UNCERTAIN_CHECK_MS });
       }
@@ -1045,8 +1081,9 @@ export class ChatBridge {
    * thread's queue) — done silently; not taken — kept and given again after growing pauses.
    */
   private async checkUncertain() {
+    this.remindWaiting();
     for (const { key, value: r } of this.s.list<Inbox>("chat:in:")) {
-      const moved = (r.returning || r.held) && (r.returning ?? r.held) !== this.binding(r.input.topicId)?.threadId;   // the chat goes on elsewhere
+      const moved = (r.returning || r.held) && (r.returning ?? r.held) !== placeOf(r.input.topicId, this.binding(r.input.topicId)?.threadId);   // the chat goes on elsewhere
       if (r.state !== "uncertain" || !moved && (r.checkAt ?? 0) > Date.now()) continue;
       const sent = this.s.get<{token: string; threadId: string; at?: number}>(dispatchKey(r.input.updateId));
       let taken = false;
@@ -1058,28 +1095,90 @@ export class ChatBridge {
         taken = has;
       }
       const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined};
+      if (sent) settleChatLines(this.s, r.input.chatId, r.input.updateId, taken);
       if (taken) { this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
       // С179: BB has neither its request nor the message in the queue. It is kept and goes again by itself; nobody is asked to repeat it.
       if (sent && (r.failed || (r.attempts ?? 1) >= 2)) {
         const why = r.failed?.why ?? "", row = noteRefusal(this.s, sent.threadId, why), owner = this.d.owner();
-        this.s.put(key, {...r, attempts: 0, failed: undefined, held: sent.threadId, checkAt: row.next});
+        this.s.put(key, {...r, attempts: 0, failed: undefined, held: sent.threadId, waited: "refused", checkAt: row.next, why: whyWords(why, true, leftAsIs(this.s, sent.threadId))});
         this.s.del(dispatchKey(r.input.updateId));
         this.d.log?.(`message not taken: topic=${r.input.topicId} message=${r.input.messageId} thread=${sent.threadId}: ${cleanWhy(why)}`);
-        this.tellHeld(r.input.topicId, sent.threadId, row, why, owner && r.input.messageId
+        if (Date.now() - r.at < DAY) this.tellHeld(r.input.topicId, sent.threadId, row, whyWords(why, true, leftAsIs(this.s, sent.threadId)), owner && r.input.messageId
           ? {kind: "telegram", chatId: owner, topicId: r.input.topicId, updateId: r.input.updateId, messageId: r.input.messageId} : undefined);
         continue;
       }
-      if (r.held) { this.s.put(key, {...r, state: "pending", checkAt: undefined, held: undefined}); continue; }
-      if ((r.attempts ?? 1) < 2) {
+      if (r.held) { this.s.put(key, {...r, state: "pending", checkAt: undefined, held: undefined, waited: r.waited ?? "refused"}); continue; }
+      if ((r.attempts ?? 1) < 2 && r.before !== "question") {
         this.s.del(dispatchKey(r.input.updateId));
-        this.s.put(key, {...r, state: "pending", checkAt: undefined, returning: undefined});
+        this.s.put(key, {...r, state: "pending", checkAt: undefined, returning: undefined, ...(sent && {waited: "refused" as const})});
         continue;
       }
+      settleChatLines(this.s, r.input.chatId, r.input.updateId, false);
       this.enqueue(r.input.topicId, this.tr("Не получилось передать ваше сообщение — повторите его, пожалуйста."),
         undefined, "error:" + r.input.updateId);
       this.s.put(key, {input: wiped, state: "done", at: Date.now()});
       this.s.del(dispatchKey(r.input.updateId));
     }
+  }
+  /** A step before the hand-over failed: the message waits and goes again, or its author hears why it cannot and what to do. */
+  private async notGiven(key: string, r: Inbox, e: unknown) {
+    const {topicId, updateId, chatId, messageId} = r.input, b = this.binding(topicId), place = placeOf(topicId, b?.threadId);
+    const verdict = await notHanded(e, async () => {
+      if (b?.threadId && await threadGone(this.d.sdk, b.threadId, this.d.signal)) return "thread";
+      if (b?.projectId) try { await this.d.sdk.projects.get({projectId: b.projectId}); } catch (x) { if ((x as {status?: number})?.status === 404) return "project"; }
+      return undefined;
+    });
+    settleChatLines(this.s, chatId, updateId, false);
+    const route = messageId ? {kind: "telegram" as const, chatId, topicId, updateId, messageId} : undefined;
+    const ownTries = (r.ownTries ?? 0) + (verdict.kind === "own" ? 1 : 0);
+    this.d.log?.(`message not handed over (${verdict.kind}): topic=${topicId} message=${messageId}: ${cleanWhy(String((e as Error)?.message ?? e))}`);
+    if (verdict.kind === "never" || ownTries >= OWN_TRIES) {
+      this.enqueue(topicId, this.tr("Не смог передать это сообщение:") + " " + (verdict.kind === "never" ? verdict.why : ownFault(verdict.why)) + ".",
+        undefined, "error:" + updateId, false, undefined, route);
+      this.s.put(key, {input: {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined}, state: "done", at: Date.now()});
+      return;
+    }
+    const waits: Inbox = {...r, state: "uncertain", attempts: 0, failed: undefined, before: undefined, held: place, waited: "kept", ownTries};
+    if (verdict.kind === "own") { this.s.put(key, {...waits, checkAt: Date.now() + (ownTries === 1 ? 15_000 : 60_000)}); return; }
+    const row = noteRefusal(this.s, place, String((e as Error)?.message ?? e));
+    this.s.put(key, {...waits, checkAt: row.next, why: verdict.why});
+    if (Date.now() - r.at < DAY) this.tellHeld(topicId, place, row, verdict.why, route);
+  }
+  /** A day has passed and a message still waits: its author hears it again, one line for the topic, and what can be done. */
+  private remindWaiting(now = Date.now()) {
+    const waiting = this.s.list<Inbox>("chat:in:").filter(({value: r}) => (r.state === "uncertain" || r.state === "pending") && !r.input.callback)
+      .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
+    const seen = new Set<number>();
+    for (const {key, value: r} of waiting) {
+      const topic = r.input.topicId;
+      if (seen.has(topic)) continue;
+      seen.add(topic);
+      if (r.state !== "uncertain" || now - (r.remindedAt ?? r.at) < DAY) continue;
+      const more = waiting.filter(({value: x}) => x.input.topicId === topic).length - 1, zone = this.d.zone?.() || "Europe/Moscow";
+      const day = when(r.input.sentAt ? r.input.sentAt * 1000 : r.at, zone);
+      this.s.put(key, {...r, remindedAt: now});
+      this.enqueue(topic, (r.held || r.returning
+        ? this.tr("Это сообщение так и не ушло агенту, написано") + ` ${day}${r.why ? ": " + r.why : ""}. ` + this.tr("Оно сохранено, пробую дальше. Можно не ждать: начни новый разговор в /menu, и оно уйдёт туда.")
+        : this.tr("Так и не узнал, дошло ли до агента это сообщение, написано") + ` ${day}. ` + this.tr("Второй раз сам не отправляю. Если ответа нет, отправь его ещё раз.")) +
+        (more > 0 ? " " + this.tr("За ним в этой теме ждут ещё:") + ` ${more}.` : ""),
+        undefined, `waits:${r.input.updateId}:${now}`, false, undefined,
+        r.input.messageId ? {kind: "telegram", chatId: r.input.chatId, topicId: topic, updateId: r.input.updateId, messageId: r.input.messageId} : undefined);
+    }
+  }
+  /** The owner corrected a message that has not gone yet: the last version goes, once. One BB may have already keeps its text until that is known. */
+  corrected(m: any) {
+    const owner = this.d.owner(), text = m?.text ?? m?.caption ?? "";
+    if (!owner || m?.chat?.id !== owner || m.from?.id !== owner || typeof text !== "string" || text.length > 16000) return;
+    for (const {key, value: r} of this.s.list<Inbox>("chat:in:")) {
+      const of = (r.parts ?? [r.input]).find(i => i.messageId === m.message_id);
+      if (r.state === "done" || !of || of.callback || isCommand(of) || !text.trim() && !of.attachment && !of.voice) continue;
+      this.s.put(key, {...r, edits: {...r.edits, [m.message_id]: text}});
+    }
+  }
+  /** Notes in the message's row how far it got. A message handled without a row has none. */
+  private mark(updateId: number, change: Partial<Inbox>) {
+    const key = "chat:in:" + updateId, row = this.s.get<Inbox>(key);
+    if (row) this.s.put(key, {...row, ...change});
   }
   /** Did BB take the submission with this mark? Undefined — not known now. */
   private async taken(token: string, threadId: string, r: Refused): Promise<boolean | undefined> {
@@ -1124,12 +1223,12 @@ export class ChatBridge {
       this.d.log?.(`no new thread in place of ${threadId}: ${cleanWhy(String((error as Error)?.message ?? error))}`);
     }
     const row = noteRefusal(this.s, threadId, why, lostIn(this.s, threadId, why) && !mayBeginAnew(this.s, threadId));
-    this.tellHeld(b.topicId, threadId, row, why, mine);
+    this.tellHeld(b.topicId, threadId, row, whyWords(why, true, leftAsIs(this.s, threadId)), mine);
   }
   /** The owner hears once per outage why their message waits. */
   private tellHeld(topicId: number, threadId: string, row: ReturnType<typeof noteRefusal>, why: string, route: Parameters<ChatBridge["enqueue"]>[6]) {
     if (!ownerDue(row)) return;
-    this.enqueue(topicId, this.tr("Пока не могу взяться за это:") + " " + whyWords(why, true, leftAsIs(this.s, threadId)) + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
+    this.enqueue(topicId, this.tr("Пока не могу взяться за это:") + " " + why + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
       undefined, `refused:${threadId}:${row.since}:${row.tries}`, false, undefined, route);
     keepRefusal(this.s, threadId, {...row, ownerAt: Date.now()});
   }
@@ -1235,12 +1334,13 @@ export class ChatBridge {
     }
     await this.checkUncertain().catch(() => undefined);
     const pending = this.s.list<Inbox>("chat:in:").filter(row => row.value.state === "pending")
+      .map(row => ({key: row.key, value: withEdits(row.value)}))
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
     const waiting = new Set<number>();
     const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held || row.value.failed?.said).map(row => row.value.input.topicId));
-    for (const [index, {key, value:r}] of pending.entries()) {
-      if (returning.has(r.input.topicId) && !r.input.callback &&
-        (r.input.forwarded || r.input.albumId || !/^\s*\/(?!say\b)/i.test(r.input.text ?? ""))) continue;
+    for (const [index, {key, value}] of pending.entries()) {
+      let r = value;
+      if (returning.has(r.input.topicId) && !r.input.callback && !isCommand(r.input)) continue;
       if (
         r.state !== "pending" ||
         waiting.has(r.input.topicId) || this.lanes.has(r.input.topicId) ||
@@ -1256,7 +1356,7 @@ export class ChatBridge {
       }
       const batch = [r];
       const window = this.d.collectMs ?? 0;
-      const isMessage = (i: ChatInput) => !i.callback && (i.forwarded || !i.text?.trimStart().startsWith("/")) &&
+      const isMessage = (i: ChatInput) => !i.callback && (i.forwarded || i.plain || !i.text?.trimStart().startsWith("/")) &&
         !(i.replyTo && this.s.get("chat:question:" + i.topicId + ":" + i.replyTo));
       if (window && !r.parts && !r.input.albumId && isMessage(r.input)) {
         let boundary = false;
@@ -1292,25 +1392,34 @@ export class ChatBridge {
       });
       this.recentInputAt = Date.now();   // С72: an incoming message keeps the 2 s pace for a while
       const p = (parts.length === 1 ? this.handle(r.input) : this.handleInput(r.input, parts))
-        .catch((e) => {
+        .catch((e): void | Promise<void> => {
+          const now = this.s.get<Inbox>(key);
+          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before};
           if (e instanceof ThreadReturning) {
-            this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: e.message,
+            this.s.put(key, { ...r, before: undefined, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: e.message,
               checkAt: threadAway(this.s, e.message)?.at ?? Date.now() });
             return;
           }
           this.setError(e instanceof Error ? e.name : "operation_failed", { topicId: r.input.topicId });
           const given = !!this.s.get(dispatchKey(r.input.updateId)), said = given && saidNo(e);
+          if (!given && r.before === "safe") {
+            const kept: Inbox = {...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined};
+            if (this.d.signal.aborted) { this.s.put(key, {...kept, state: "pending", before: undefined, waited: "kept"}); return; }
+            return this.notGiven(key, kept, e);
+          }
           // A failed call is not a failed message: BB may have taken it (a slow server answers late). The message is
           // kept and checked later; the person hears nothing unless it really could not be handed over (0.9.74).
           this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain",
-            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS),
+            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : !given && r.before === "question" ? 0 : UNCERTAIN_CHECK_MS),
             failed: given ? {why: String((e as Error)?.message ?? e), ...(said && {said: true as const})} : undefined });
         })
         .finally(() => {
           const current = this.s.get<Inbox>(key);
           // Only pre-dispatch file work is safe to replay after a shutdown; an uncertain message waits for its check.
-          if (current?.state !== "uncertain" &&
-              !(this.d.signal.aborted && (current?.phase === "attachment-download" || current?.phase === "preparing"))) {
+          if ((!current || current.state === "claimed") &&
+              !(this.d.signal.aborted && (current?.phase === "attachment-download" || current?.phase === "preparing" ||
+                current?.before === "safe" && !this.s.get(dispatchKey(r.input.updateId))))) {
+            settleChatLines(this.s, r.input.chatId, r.input.updateId, false);   // taken ones are gone by now
             this.s.put(key, {
               input: { ...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined },
               state: "done",
@@ -1973,7 +2082,7 @@ export class ChatBridge {
     if (excerpt!==input.replyExcerpt) return text+"\n\n[Цитата сообщения № "+input.replyTo+"]\n"+excerpt;
     return text + "\n\n[Ответ на сообщение Telegram № " + input.replyTo + "; текст: bb telegram-projects search-history --message " + input.replyTo + "]";
   }
-  private async preparePart(input: ChatInput, b: Binding, text: string, batched: boolean, albumImages?:ImageAttachment[]): Promise<string | undefined> {
+  private async preparePart(input: ChatInput, b: Binding, text: string, batched: boolean, albumImages?:ImageAttachment[], row = input.updateId): Promise<string | undefined> {
     if (input.voice) {
       if (!this.d.transcribe) {
         this.enqueue(
@@ -1983,7 +2092,9 @@ export class ChatBridge {
         return;
       }
       try {
-        const transcript = await this.d.transcribe(input.voice);
+        const heard = this.s.get<Inbox>("chat:in:" + row)?.heard;
+        const transcript = heard?.[input.messageId] ?? await this.d.transcribe(input.voice);
+        if (heard?.[input.messageId] === undefined) this.mark(row, {heard: {...heard, [input.messageId]: transcript}});
         // С56: the agent knows how long the voice message was (a long one gets a PDF and a scheme).
         text = [text, transcript ? voiceHeader(input.voice.duration) + transcript : ""].filter(Boolean).join("\n");
         if (transcript) voiceTranscripts.observe?.(input.chatId, input.messageId, transcript);
@@ -2026,7 +2137,7 @@ export class ChatBridge {
         const saved = await this.d.receiveAttachment(input, b.threadId);
         if (this.d.signal.aborted) return;
         // From here onward the outcome may include agent dispatch; never replay it.
-        if (inbox && !batched) this.s.put(inboxKey, { ...inbox, phase: undefined });
+        if (inbox && !batched) this.mark(input.updateId, {phase: undefined});
         if (input.attachment.kind === "voice")
           this.enqueue(input.topicId, this.tr(
             "Голосовое сохранено целиком как файл. Автоматическое распознавание доступно для записей до 10 минут и 15 МБ.",
@@ -2051,7 +2162,8 @@ export class ChatBridge {
           code === "attachment_too_large" ? "Файл превышает допустимый размер." :
           code === "attachment_disk_space_low" ? "На сервере недостаточно места." :
           code === "attachment_local_api_required" ? "Для этого файла нужен настроенный локальный Bot API." :
-          "Не удалось безопасно сохранить файл. Можно повторить отправку после проверки подключения.";
+          undefined;
+        if (!reason) throw bbFailed(error) || passes(error) || error instanceof ThreadReturning ? error : Error(FILE_NOT_SAVED);
         this.enqueue(input.topicId, reason + " Файл не передан помощнику.");
         return;
       }
@@ -2203,7 +2315,7 @@ export class ChatBridge {
     }
     let text = input.text?.trim() ?? "";
     const [raw, ...args] = text.split(/\s+/);
-    const cmd = input.forwarded || input.albumId ? "" : raw?.split("@")[0].toLowerCase();
+    const cmd = input.forwarded || input.albumId || input.plain ? "" : raw?.split("@")[0].toLowerCase();
     // С102: an employee's owner never sets anything up; the chat goes to the employee's project by itself.
     const employee = this.s.get("rights:install-kind") === "employee";
     if (!b && employee) {
@@ -2306,7 +2418,7 @@ export class ChatBridge {
       return;
     }
     if (cmd === "/say") text = args.join(" ");
-    else if (!input.forwarded && !input.albumId && text.startsWith("/")) {
+    else if (!input.forwarded && !input.albumId && !input.plain && text.startsWith("/")) {
       this.enqueue(
         input.topicId,
         this.tr(
@@ -2315,6 +2427,7 @@ export class ChatBridge {
       );
       return;
     }
+    this.mark(input.updateId, {before: "safe"});
     if (b.threadId && !await this.threadBack(b, input)) return;
     const albumImages:ImageAttachment[]|undefined=input.albumId ? [] : undefined;
     const voiceSaid: string[] = [];   // a voice's transcript, for its reaction by meaning
@@ -2323,7 +2436,7 @@ export class ChatBridge {
       if (prior && prior !== b.threadId) throw Error("batch_binding_changed");
       const texts: string[] = [];
       for (const [index,part] of parts.entries()) {
-        const prepared = await this.preparePart(part,b,part.text ?? "",true,albumImages);
+        const prepared = await this.preparePart(part,b,part.text ?? "",true,albumImages,input.updateId);
         if (prepared === undefined || this.d.signal.aborted) return;
         voiceSaid[index] = prepared;
         const includesOriginal = parts.some(other => other.messageId === part.replyTo);
@@ -2354,6 +2467,7 @@ export class ChatBridge {
     if (input.replyTo) {
       const q = this.s.get<QuestionDelivery>("chat:question:" + input.topicId + ":" + input.replyTo);
       if (q) {
+        this.mark(input.updateId, {before: "question"});
         await this.answerText(this.deliveryBinding(input.topicId, q.revision) ?? b, q, text);
         return;
       }
@@ -2366,7 +2480,7 @@ export class ChatBridge {
     const ownRoute={kind:"telegram" as const,chatId:input.chatId,topicId:input.topicId,updateId:input.updateId,
       messageId,...(forwardedOnly && {forwardedOnly:true as const})};
     // Questions to the owner from other conversations (С43): the owner's turn knows them and returns the answer.
-    const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo),closedCardNote(this.s,input.chatId,input.replyTo)].filter(Boolean).join("\n") : "";
+    const ownerAsks=input.chatId===this.d.owner() ? [takeChatLines(this.s,input.chatId,input.updateId),ownerAskNotes(this.s,input.chatId,Date.now(),input.replyTo),closedCardNote(this.s,input.chatId,input.replyTo)].filter(Boolean).join("\n") : "";
     if (ownerAsks) text=text+"\n\n"+ownerAsks;
     // The rules in force (0.9.59): in full once per edit, otherwise one line; the session keeps what it started with.
     // Asked early, alongside the thread checks, so the turn's timing does not change.
@@ -2374,6 +2488,8 @@ export class ChatBridge {
       ? Promise.resolve().then(() => this.d.sdk.plugins.callRpc({pluginId:"personal-assistant",method:"turnRules",input:{projectId:b!.projectId!},
           outputSchema:z.object({version:z.string(),text:z.string()}).nullable()})).catch(() => null)
       : undefined;
+    const late = () => { const note = writtenNote(messages.at(-1)!.sentAt, Date.now(), this.d.zone?.() || "Europe/Moscow");
+      return note ? [{type:"text" as const,visibility:"agent-only" as const,text:note,mentions:[]}] : []; };
     if (b.threadId) {
       const pending = await this.d.sdk.threads.interactions.list({
         threadId: b.threadId,
@@ -2385,8 +2501,14 @@ export class ChatBridge {
       const open = pending.filter(i => interactionOpen(i) && !codexAsyncQuestions(i));
       // The person's own words (not a forward, no attachment) — only those may decide a permission request.
       const ownWords = (parts ?? [input]).every(p => !p.forwarded && !p.attachment) ? (parts ?? [input]).map(p => p.text ?? "").join("\n").trim() : undefined;
-      if (open.length === 1 && await this.answerInWords(b.threadId, open[0], text, ownWords)) return;
-      if (open.length) text = text + "\n\n" + openQuestionsNote(open, open.length === 1 && (open[0] as any).payload?.kind !== "approval");
+      // After a wait the question may be a newer one, which the person has not seen: old words neither answer nor close it, and grant nothing.
+      const waited = this.s.get<Inbox>("chat:in:" + input.updateId)?.waited, asks = open.length === 1 && (open[0] as any).payload?.kind !== "approval";
+      if (open.length === 1 && waited !== "refused" && (!waited || asks && (open[0] as any).createdAt < ((messages.at(-1)!.sentAt ?? 0) + 1) * 1000)) {
+        this.mark(input.updateId, {before: "question"});
+        if (waited) throw Error("question_after_wait");
+        if (await this.answerInWords(b.threadId, open[0], text, ownWords)) { settleChatLines(this.s, input.chatId, input.updateId, true); return; }
+      }
+      if (open.length) text = text + "\n\n" + openQuestionsNote(open, asks && !waited);
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
@@ -2429,6 +2551,7 @@ export class ChatBridge {
           ...(() => { try { const day = this.d.todayOf?.(input.chatId, input.topicId);
             return day ? [{type:"text" as const,visibility:"agent-only" as const,text:day,mentions:[]}] : []; } catch { return []; } })(),
           ...(cutOff ? [{type:"text" as const,visibility:"agent-only" as const,text:cutOffNote(cutOff.limit),mentions:[]}] : []),
+          ...late(),
           ...(joins ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:joinNote({messageId,name:"владелец",replyTo:input.replyTo,label:answerLabel!})}] : []),
           ...(albumImages??[]),marker],
       });
@@ -2463,10 +2586,11 @@ export class ChatBridge {
       }
       const marker = this.routes.ingress(null, ownRoute);
       if (albumChanged(this.s,input.albumKey)) return;
+      this.mark(input.updateId, {before: undefined});   // whether a thread was made is not known after a failure
       const t = await this.d.sdk.threads.spawn({
         projectId: b.projectId,
         environment,
-        input: [{type: "text", text: prompt, mentions: []}, ...(albumImages??[]),marker],
+        input: [{type: "text", text: prompt, mentions: []}, ...late(), ...(albumImages??[]),marker],
         title: label(text, 85),
         visibility: "visible",
         ...(b.providerId ? { providerId: b.providerId } : {}),
@@ -2477,6 +2601,8 @@ export class ChatBridge {
       this.save(b);
       this.watchInput(b);
     }
+    settleChatLines(this.s, input.chatId, input.updateId, true);
+    refusalOver(this.s, placeOf(input.topicId));
     // The reaction acknowledges input without adding a service receipt to the chat (С45: 👀, then the chosen one).
     for (const [i, part] of (parts ?? [input]).entries())
       this.acknowledgeInput(part, b.threadId ?? "", part.voice ? (parts ? voiceSaid[i] : text) ?? "" : part.text || "");

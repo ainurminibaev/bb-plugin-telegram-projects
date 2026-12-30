@@ -81,6 +81,18 @@ export const english: Record<string, string> = {
   "Меню отправлено в тему «": "Menu sent to topic “",
   "». Для отдельного разговора создай тему Telegram и выбери в ней /project.":
     "”. For a separate conversation, create a Telegram topic and use /project there.",
+  "Не смог передать это сообщение:":
+    "I couldn't pass this message on:",
+  "Это сообщение так и не ушло агенту, написано":
+    "This message has still not reached the agent; written on",
+  "Оно сохранено, пробую дальше. Можно не ждать: начни новый разговор в /menu, и оно уйдёт туда.":
+    "It is kept and I go on trying. You need not wait: start a new conversation in /menu and it goes there.",
+  "Так и не узнал, дошло ли до агента это сообщение, написано":
+    "I still don't know whether the agent got this message; written on",
+  "Второй раз сам не отправляю. Если ответа нет, отправь его ещё раз.":
+    "I don't send it twice on my own. If there is no answer, send it again.",
+  "За ним в этой теме ждут ещё:":
+    "Waiting after it in this topic:",
   "Не получилось передать ваше сообщение — повторите его, пожалуйста.":
     "I couldn't pass your message on — please send it again.",
   "Разговор этого чата был в архиве и ещё не вернулся. Сообщение не потеряно: передам его, как только разговор вернётся.":
