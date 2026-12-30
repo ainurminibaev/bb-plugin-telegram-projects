@@ -123,6 +123,8 @@ export const english: Record<string, string> = {
     "the agent waits for an answer to its question",
   "Агент ждёт ответа на вопрос. Ответь ему, и файл уйдёт сам: я его сохранил.":
     "The agent waits for an answer to its question. Answer it and the file goes by itself: I have kept it.",
+  "Решение по запросу не принято: связь оборвалась. Нажми кнопку под запросом или напиши ещё раз.":
+    "The decision on the request was not taken: the connection broke. Press the button under the request or write again.",
   "Вопрос агента уже закрыт, поэтому эти слова ответом на него не стали. Передал их агенту обычным сообщением.":
     "The agent's question is already closed, so these words did not become its answer. I passed them to the agent as an ordinary message.",
   "Не получилось передать ваше сообщение — повторите его, пожалуйста.":

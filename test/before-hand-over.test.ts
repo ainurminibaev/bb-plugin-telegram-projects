@@ -160,6 +160,23 @@ test("«Разрешить один раз» in words and the connection broke: 
   assert.equal(asked(b).length + b.threads.get("thr_owner")!.queue.length, 1);
 }));
 
+const undecided = (b: Bridge) => own(b).filter(t => /^Решение по запросу не принято: связь оборвалась/.test(t)).length;
+for (const broke of ["the answer", "the step before"]) for (const [words, lines] of [["Разрешить один раз", 1], ["Отказать", 1], ["да, можно", 0]] as const)
+  test(`«${words}» in reply to a request for permission, ${broke} broke off: ${lines ? "its author hears that nothing was decided" : "no line, it promised nothing"}`, bench(async b => {
+    b.interactions.push(question("asks", Date.now() - 60_000, "approval"));
+    if (broke === "the answer" && lines) b.deaf = () => true; else failing(b, "questions", away);
+    b.say(OWNER, words); await b.pass(9000); b.deaf = () => false; b.asking = undefined; await b.pass(200_000, 500);
+    assert.equal(undecided(b), lines, JSON.stringify(own(b))); assert.equal(b.interactions[0].status, "pending"); assert.deepEqual(inbox(b), []);
+    b.say(OWNER, "Отказать"); await b.pass(9000); assert.equal(b.interactions[0].status, "resolved", "written again it decides"); assert.equal(undecided(b), lines);
+  }));
+for (const forwarded of [true, false]) test(`«Разрешить один раз» ${forwarded ? "forwarded" : "written before the request"}: it promised nothing, no line`, bench(async b => {
+  const ask = () => b.interactions.push(question("asks", forwarded ? Date.now() - 60_000 : Date.now(), "approval"));
+  if (forwarded) ask();
+  failing(b, "questions", away); b.say(OWNER, "Разрешить один раз", forwarded ? {forward_origin: {type: "hidden_user", sender_user_name: "Кто-то", date: 1}} : {});
+  await b.pass(9000); if (!forwarded) ask(); b.asking = undefined; await b.pass(200_000, 500);
+  assert.equal(undecided(b), 0, JSON.stringify(own(b))); assert.equal(b.interactions[0].status, "pending"); assert.deepEqual(inbox(b), []);
+}));
+
 test("its question is closed and another is open: the words go to neither, the new one stays open", bench(async b => {
   b.interactions.push(question("one", Date.now() - 60_000));
   b.deaf = () => { const row = b.interactions[0]; row.status = "resolved"; row.resolution = other(); return true; };

@@ -4055,6 +4055,24 @@ test("«Не отправлять» while BB is silent: the saved copy goes from
   } finally { f.cleanup(); rmSync(root, {recursive: true, force: true}); }
 });
 
+test("a file that waited for BB and then for the agent's question: both lines come", async () => {
+  const f = fixture(async () => ({path: "/inbox/a.pdf", name: "a.pdf", bytes: 3, sha256: "0".repeat(64)}));
+  try {
+    await f.bridge.handle(f.input("start"));
+    const q = {id: "int_1", threadId: "thr_one", status: "pending", createdAt: Date.now(), payload: {kind: "user_question", questions: [{id: "q", prompt: "Сколько?", allowFreeText: true, options: []}]}} as any;
+    let away = true; f.sdk.threads.interactions.list = async () => { if (away) throw noBb(); return [q]; };
+    const file = {...f.input("смета"), attachment: {kind: "document", fileId: "d", name: "a.pdf", mime: "application/pdf", size: 3}} as ChatInput, key = "chat:in:" + file.updateId;
+    const turn = async () => { for (let i = 0; i < 5; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 30)); } await f.bridge.flush(); };
+    f.bridge.accept(file); await turn(); assert.ok(f.store.get<any>(key).held);
+    // A minute later it fails again: now it is told.
+    const again = () => { f.store.put(key, {...f.store.get<any>(key), checkAt: 0}); f.store.put("thread:refuses:thr_one", {...f.store.get<any>("thread:refuses:thr_one"), next: 0}); };
+    again(); await turn();
+    away = false; again(); await turn();
+    assert.equal(f.store.get<any>(key).behind, "int_1");
+    for (const line of [/^Пока не могу взяться/, /Ответь ему, и файл уйдёт сам/]) assert.equal(f.sent.filter(m => line.test(String(m.text))).length, 1, "" + line);
+  } finally { f.cleanup(); }
+});
+
 for (const by of ["words", "button"]) test(`a file while the agent waits for an answer: kept, the answer in ${by} goes past it, then the file`, async () => {
   const f = fixture(async () => ({path: "/inbox/a.pdf", name: "a.pdf", bytes: 3, sha256: "0".repeat(64)}));
   try {

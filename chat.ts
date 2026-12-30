@@ -1148,7 +1148,7 @@ export class ChatBridge {
     const {topicId, updateId, chatId, messageId} = r.input, b = this.binding(topicId), place = placeOf(topicId, b?.threadId);
     if (e instanceof Settling || e instanceof Behind) {
       settleChatLines(this.s, chatId, updateId, false);
-      const behind = e instanceof Behind ? e.message : undefined, told = !!r.notices?.length;
+      const behind = e instanceof Behind ? e.message : undefined, told = !!r.notices?.some(n => n.id.startsWith("behind:"));
       this.s.put(key, {...r, state: "uncertain", attempts: 0, before: undefined, held: place, waited: "kept", behind, checkAt: Date.now() + (behind ? 60_000 : 15_000),
         ...(behind && {why: this.tr("агент ждёт ответа на вопрос")})});
       if (behind && !told) {
@@ -2597,6 +2597,9 @@ export class ChatBridge {
       const theirs = open.length === 1 && !isLater(open[0]) && (!approval || !waited && written !== undefined && askedAt(open[0]) !== undefined) && waited !== "refused";
       // Once given to a question, they go to that one alone.
       const given = row?.asked && !row.asked.reply ? row.asked : undefined;
+      // The words of a button that waited decide nothing: the one who wrote them must know it.
+      if (!aside && !given && waited && approval && open.length === 1 && written !== undefined && askedAt(open[0]) !== undefined && !isLater(open[0]))
+        aside = this.undecided(open[0], ownWords);
       if (!aside && (given || theirs)) {
         aside = await this.answered(b, input, given ?? {threadId: b.threadId, interactionId: open[0].id, revision: b.revision}, text, ownWords);
         if (!aside) { settleChatLines(this.s, input.chatId, input.updateId, true); return; }
@@ -3108,6 +3111,11 @@ export class ChatBridge {
     return ([["allow_once", this.tr("Разрешить один раз")], ["deny", this.tr("Отказать")]] as const)
       .find(([value, label]) => allowed.has(value) && label.toLowerCase() === plain)?.[0];
   }
+  /** A request for permission stays open after a wait, whatever the words were; words equal to a button promised a decision. */
+  private undecided(i: PendingInteraction, own: string | undefined) {
+    return {about: i.id, note: openQuestionsNote([i], false), ...(own !== undefined && this.approvalInWords((i as any).payload, own) &&
+      {tell: this.tr("Решение по запросу не принято: связь оборвалась. Нажми кнопку под запросом или напиши ещё раз.")})};
+  }
   private async answerInWords(threadId: string, interaction: PendingInteraction, text: string, own: string | undefined, trying: (answer: unknown) => void) {
     const i = interaction as any;
     // A permission request: only the button, or the person's own words exactly equal to a button's label; any other
@@ -3213,7 +3221,7 @@ export class ChatBridge {
       tell: this.tr("Вопрос агента уже закрыт, поэтому эти слова ответом на него не стали. Передал их агенту обычным сообщением.")});
     if (!i) return asked.answer ? {about, note: maybeNote("")} : closed(false);
     if (interactionOpen(i) && (!asked.reply || this.questionRouteCurrent(asked))) {
-      if (kind === "approval" && waited) return {about, note: openQuestionsNote([i], false)};
+      if (kind === "approval" && waited) return this.undecided(i, own ?? (asked.reply && !input.forwarded && !input.attachment ? input.text : undefined));
       const trying = (answer: unknown) => keep({answer, at: Date.now()});
       if (asked.reply) await this.answerText(b, asked, i, text, trying);
       else if (!await this.answerInWords(asked.threadId, i, text, own, trying)) {
