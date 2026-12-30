@@ -1,6 +1,6 @@
 import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
-import {askingNow as askerNow, askingThread, closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask, type AskLabels, type ClosedAsk} from "./send-command";
+import {askingNow as askerNow, askingThread, closeAsk, LATE_ANSWER_DAYS, NOTHING_YET, ownerForumPolicy, type Ask, type AskLabels, type ClosedAsk} from "./send-command";
 import {accessList, authorStatus} from "./rights";
 import {cleanAssistantText, renderTelegramParts} from "./telegram-ux";
 import {saidAt} from "./today";
@@ -383,6 +383,9 @@ export function threadAnswerText(ask: Ask, answer: string, via: "button" | "text
 
 /** No answer by the term: said once to the conversation that asked. The bridge's words, not the person's. */
 export function lateAskText(ask: Ask, who: string, toOwner: boolean) {
+  if (ask.nothing) return `[мост] Срок вопроса прошёл; об этом сообщается один раз. Спрашивали: ${who}. Вопрос: «${ask.question.slice(0, 600)}». ` +
+    `Напиши ровно «${NOTHING_YET}» — не «ответа нет» и не «ответ получен» — и что сделаешь дальше. Не переспрашивай. ` +
+    (toOwner ? "Владельцу — одна строка, если для него это что-то меняет; иначе заверши ход ровно NO_REPLY." : "Тому, кто просил, — явной отправкой (bb telegram-projects send …), если для него это что-то меняет; иначе NO_REPLY.");
   return `[мост] Ответа пока нет. Спрашивали: ${who}. Вопрос: «${ask.question.slice(0, 600)}». Срок, до которого ждали, прошёл; об этом сообщается один раз.\n` +
     `Реши по делу, что дальше: подождать, один раз напомнить или обойтись без ответа. Ответит в ближайшие ${LATE_ANSWER_DAYS} дня — его слова всё равно придут сюда, второй раз не спрашивай с тем же текстом. ` +
     (toOwner ? "Владельцу — одна строка, если для него это что-то меняет; иначе заверши ход ровно NO_REPLY."

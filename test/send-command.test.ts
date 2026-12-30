@@ -65,7 +65,7 @@ test("a remembered question lets the answer go back where it was asked, once",as
   const ask=rememberAsk(s,BOT,ALICE,{chat:OWNER,topic:0},"когда будет макет?");
   assert.equal(openAsks(s,BOT,ALICE).length,1);
   assert.match(askNotes(s,BOT,ALICE),/«когда будет макет\?».*--answer /);
-  assert.match(askNotes(s,BOT,ALICE),/просил содержание туда не передавать.*--kept/);
+  assert.match(askNotes(s,BOT,ALICE),/просил содержание туда не передавать.*--kept.*--nothing-yet.*«По этому вопросу сообщить пока нечего»/);
   assert.equal((await sendRefusal(s,BOT,OWNER,{kind:"person",subject:ALICE},{chat:OWNER,topic:0},groupsOf,ask.id)),undefined);
   assert.match((await sendRefusal(s,BOT,OWNER,{kind:"person",subject:BOB},{chat:OWNER,topic:0},groupsOf,ask.id))!,/no_open_question/);
 });

@@ -44,7 +44,15 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   lateTries?:number;
   lateNext?:number;
   /** С183: did it reach the person; absent — a question from before this was kept. */
-  delivered?:true|"no"|"unknown"};
+  delivered?:true|"no"|"unknown";
+  /** The person wrote, but there is nothing to tell the asking conversation: asked to keep even that, or nothing of substance yet. Never said which. */
+  nothing?:true};
+/** С183, the words the owner's curator set: neither «ответил» nor «ответа нет». */
+export const NOTHING_YET="По этому вопросу сообщить пока нечего";
+export function markNothing(store:Store,bot:number,id:string) {
+  const ask=store.get<Ask>(askPrefix(bot)+id);
+  if (ask) store.put(askPrefix(bot)+id,{...ask,nothing:true} satisfies Ask);
+}
 /** С183: a question that takes no answer any more: answered or taken back, and when. The answer itself is not kept. */
 export type ClosedAsk={ask:Ask;at:number;withdrawn?:true;/** Answered, the words stay with who answered (`--kept`). */kept?:true};
 /** What the asking conversation gets instead of words that the person asked not to pass on: the fact, and whom to ask. */
@@ -272,7 +280,7 @@ export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarg
   const same=openAsks(store,bot,target).find(a=>a.origin.chat===origin.chat && a.origin.topic===origin.topic &&
     a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic &&
     a.labels?.yes===route.labels?.yes && a.labels?.no===route.labels?.no);   // other buttons may mean another thing by «да»
-  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,at:Date.now()}); return same; }
+  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,nothing:undefined,at:Date.now()}); return same; }
   const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};
   store.put(askPrefix(bot)+ask.id,ask);
   return ask;
@@ -365,7 +373,8 @@ export function askNotes(store:Store,bot:number,target:number,topic=0) {
     `Открытый вопрос по просьбе другого разговора: «${a.question}». Когда получишь ответ, передай его туда: `+
     `bb telegram-projects send --answer ${a.id} --text "…"`),
     ...(asks.length ? ["Ответил, но просил содержание туда не передавать — вместо --text поставь --kept: там узнают только, что ответ получен и у кого уточнить; "+
-      "иначе там решат, что ответа нет. Просил не говорить и о самом ответе — не передавай ничего."] : [])].join("\n");
+      "иначе там решат, что ответа нет. Просил не говорить и о самом ответе или по сути вопроса ещё ничего не сказал — поставь --nothing-yet: "+
+      `там скажут «${NOTHING_YET}», а разрешит или ответит позже — передашь обычным --text.`] : [])].join("\n");
 }
 
 /** A group conversation's plain report to the owner: at most one per this gap per conversation. */

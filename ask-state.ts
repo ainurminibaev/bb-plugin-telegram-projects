@@ -2,7 +2,7 @@ import type {Conversation} from "./archive-access";
 import type {Store} from "./model";
 import {currentGroup} from "./group-migration";
 import {accessList} from "./rights";
-import {askPrefix, askingNow, CLOSED_ASK_DAYS, closedAskPrefix, openUntil, type Ask, type ClosedAsk} from "./send-command";
+import {askPrefix, askingNow, NOTHING_YET, CLOSED_ASK_DAYS, closedAskPrefix, openUntil, type Ask, type ClosedAsk} from "./send-command";
 import {saidAt} from "./today";
 
 // С183: what became of the questions this conversation asked with `send --ask`: whom, when, did it reach them, is there an
@@ -56,10 +56,11 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
   const questions = rows.slice(0, SHOWN).map(({ask, at: closed, withdrawn, kept}) => {
     const to = ask.target === owner ? "владелец" : accessList(store, bot).find(p => p.id === ask.target)?.name ?? "собеседник";
     const reached = closed || ask.delivered === true || ask.message !== undefined ? "yes" : ask.delivered ?? "unknown";
-    const state = withdrawn ? "withdrawn" : closed ? "answered" : d.arriving(ask.id) ? "answer_arriving" : reached === "no" ? "not_delivered"
+    const state = withdrawn ? "withdrawn" : closed ? "answered" : d.arriving(ask.id) ? "answer_arriving" : ask.nothing ? "nothing_to_tell" : reached === "no" ? "not_delivered"
       : now >= openUntil(ask) ? "closed_without_answer" : "waiting";
     const passed = !closed && ask.until !== undefined && now >= ask.until;
     const says = {
+      nothing_to_tell: "по этому вопросу сообщить пока нечего",
       withdrawn: `отозван ${at(closed)}`,
       answered: `ответ получен ${at(closed)}` + (kept ? `, решение уточнить у того, кто ответил: ${to}` : " и пришёл сюда отдельным ходом"),
       answer_arriving: "ответ получен и сейчас придёт сюда отдельным ходом",
@@ -82,6 +83,8 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
       questions.some(q => q.state === "not_delivered") && "Вопрос не дошёл — скажи это и что сделаешь дальше: другой способ связаться или кто может передать.",
       answered && "Ответ есть, он в этом разговоре — действуй по нему и не переспрашивай. Слов ответа нет ни в деле, ни в истории этого разговора — "+
         "один раз спроси того же человека честно: ответ приходил, текст не сохранился, повтори, пожалуйста.",
+      questions.some(q => q.state === "nothing_to_tell") && `Где nothing_to_tell — пиши ровно «${NOTHING_YET}», то же и на вопрос «он ответил?»: не «ответа нет» и не «ответ получен». Не переспрашивай. ` +
+        "Дальше — следующий шаг и когда посмотришь снова: перенеси проверку этим же ходом, дело не закрывай.",
       questions.some(q => q.ask_person) && "Где ask_person — слов ответа здесь нет: пиши «Ответ получен. Решение уточните у <кому задавали>» и ничего не добавляй, также на вопрос «почему»; не переспрашивай.",
       !d.words && "Текст вопросов виден, только когда просят люди с доступом."].filter(Boolean).join(" ");
   return {exitCode: 0, stdout: JSON.stringify({questions, ...(rows.length > SHOWN && {more: rows.length - SHOWN}), ...(note && {note})})};

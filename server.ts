@@ -23,7 +23,7 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePoli
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
-import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
+import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,markNothing,NOTHING_YET,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
 import {keysUnsure,settleLines} from "./late-line";
@@ -4200,21 +4200,22 @@ export default async function plugin(rawBb: BbPluginApi) {
           // A deliberate second send of the same files to the same place within a short while.
           else if (rest[i]==="--again") again=true;
           else if (rest[i]==="--targets") opt.targets="1";
+          else if (rest[i]==="--nothing-yet") opt["nothing-yet"]="1";
           else if (rest[i]==="--kept") opt.kept="1";   // С183: an answer whose words stay with the person
           // С84: several files in one send: --file A --file B … (one album per up to ten files).
           else if (rest[i]==="--file" && rest[i+1]!==undefined) { files.push(rest[++i]); opt.file??=files[0]; }
           else if (rest[i]==="--button" && rest[i+1]!==undefined) { rawButtons.push(rest[++i]); }
           else if (rest[i]==="--json") continue;
           // --key=value as well as --key value.
-          else if (/^--(?:ask|again|targets|json|kept)=/.test(rest[i])) return {exitCode:2,stderr:"flag_takes_no_value: "+rest[i].split("=")[0]};
+          else if (/^--(?:ask|again|targets|json|kept|nothing-yet)=/.test(rest[i])) return {exitCode:2,stderr:"flag_takes_no_value: "+rest[i].split("=")[0]};
           else if (/^--[a-z-]+=/.test(rest[i])) { const [k,...v]=rest[i].slice(2).split("="); if (k==="file") { files.push(v.join("=")); opt.file??=files[0]; } else if (k==="button") { rawButtons.push(v.join("=")); } else opt[k]=v.join("="); }
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
         const wrongCall=callRefusal(opt);
         if (wrongCall) return {exitCode:2,stderr:wrongCall};
-        if (opt.kept && (!opt.answer || opt.text!==undefined || opt["text-file"]!==undefined || files.length || ask))
-          return {exitCode:2,stderr:"kept_only_with_answer: --kept — только вместе с --answer и без текста и файлов: в разговор, где спрашивали, уйдёт только то, что ответ получен"};
+        if ((opt.kept || opt["nothing-yet"]) && (!opt.answer || (opt.kept && opt["nothing-yet"]) || opt.text!==undefined || opt["text-file"]!==undefined || files.length || ask))
+          return {exitCode:2,stderr:"kept_only_with_answer: --kept или --nothing-yet — одно из двух, только вместе с --answer и без текста и файлов: сами слова в разговор, где спрашивали, не уйдут"};
         const words=askLabels(opt.yes,opt.no);
         if ("error" in words) return {exitCode:2,stderr:words.error};
         if (words.labels && !ask) return {exitCode:2,stderr:"button_labels_only_with_ask: --yes и --no — подписи кнопок вопроса владельцу, вместе с --ask"};
@@ -4342,6 +4343,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
           const answeredBy=!answer ? "" : answer.target===owner ? "Владелец" : (accessList(store,bot).find(p=>p.id===answer.target)?.name ?? "Собеседник");
           if (opt.kept && answer) opt.text=keptLine(answeredBy);
+          if (opt["nothing-yet"]) opt.text=NOTHING_YET+".";   // for the checks below only, it is not sent
           if (hit) target={chat:hit.place.chat,topic:hit.place.topic};
           else if (ended) target={chat:ended.chat,topic:ended.topic};
           else if (opt.answer) { if (!answer) return {exitCode:1,stderr:"no_open_question_for_this_answer"}; target=answer.origin; }
@@ -4437,12 +4439,14 @@ export default async function plugin(rawBb: BbPluginApi) {
           // The owner's answer to a question of another conversation goes to that conversation as a turn: it carries on.
           // Any answer to a question asked from a group or a person's chat comes back there as a turn (the agent there carries on);
           // an answer to the owner's own question is posted to the owner's chat as before.
-          if (opt.answer && answer && (answer.origin.chat!==owner || answer.originThread)) {
+          if (opt.answer && answer && (answer.origin.chat!==owner || answer.originThread || opt["nothing-yet"])) {
             // С183: what the person wrote before the question reached them is no answer to it. Only when it is seen: their last message is an earlier one.
             const wroteAfter=(message:number)=>!!archive?.anySenderWroteAfter(bot,answer.target,0,message,[answer.target]);
             if (caller?.kind==="person" && caller.subject===answer.target && answer.message && wroteAfter(0) && !wroteAfter(answer.message) &&
                 !(Number(((turn ? new ReplyRoutes(store).destination(threadId,turn) : undefined) as {messageId?:number}|undefined)?.messageId)>answer.message))   // a contact or a place is not in the archive
               return {exitCode:1,stderr:"no_answer_yet: после этого вопроса человек ещё ничего не написал, прежние его слова — не ответ. Напишет — передай"};
+            // Nothing is sent: a message there at this very moment would tell that the person has written. The question stays open.
+            if (opt["nothing-yet"]) { markNothing(store,bot,opt.answer); return {exitCode:0,stdout:JSON.stringify({recorded:true,note:`Там, где спрашивали, на вопрос об ответе скажут «${NOTHING_YET}». Вопрос открыт: появится что передать — send --answer ${opt.answer} --text "…"`})}; }
             const delivered=await deliverOwnerAnswer(answer,opt.kept ? keptAnswer(answeredBy) : text ?? "","text",answeredBy);
             if (delivered && opt.kept) markKept(store,bot,opt.answer);
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};

@@ -86,6 +86,39 @@ inBench("an answer the person asked to keep is an answer: the fact goes back, th
   assert.match(seen.note, /Решение уточните у/); assert.doesNotMatch(JSON.stringify(seen), /среду|пришёл сюда отдельным ходом/);
 });
 
+inBench("asked to keep even that they answered: neither «answered» nor «no answer», at the term too; the words may come later", async b => {
+  const {ask: id} = JSON.parse((await ask(b, "thr_group", "--until", "1h")).stdout!);
+  let done: any, got = ""; const wrong: any[] = [];
+  const mira = (...how: string[]) => { b.agent = (w, at) => at !== "thr_mira" ? (got += JSON.stringify(w), [{after: 500, say: "NO_REPLY"}])
+    : [{after: 1000, run: async () => { done = await b.cli("thr_mira", "send", "--answer", id, ...how); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}]; };
+  mira("--nothing-yet", "--kept"); b.say(MIRA, "В среду, и что я ответила, не говори"); await b.pass(15_000); wrong.push(done.exitCode);
+  mira("--nothing-yet"); b.say(MIRA, "Договорились?"); await b.pass(15_000);
+  assert.deepEqual(wrong, [2]); assert.equal(done.exitCode, 0, done.stderr);
+  assert.equal(got, "", "the asking conversation is not told at that moment");
+  const seen = await status(b, "thr_group");
+  assert.equal(seen.questions[0].state, "nothing_to_tell"); assert.match(seen.note, /ровно «По этому вопросу сообщить пока нечего».*он ответил.*дело не закрывай/);
+  assert.doesNotMatch(JSON.stringify(seen.questions[0]), /среду|ответ|kept|nothing"/i);
+  await b.pass(3700_000, 5000);
+  assert.match(got, /Срок вопроса прошёл.*По этому вопросу сообщить пока нечего/); assert.doesNotMatch(got, /Ответа пока нет|среду/);
+  const passed = await status(b, "thr_group"); assert.equal(passed.questions[0].state, "nothing_to_tell"); assert.doesNotMatch(JSON.stringify(passed), /ответа пока нет/);
+  mira("--text", "В среду"); b.say(MIRA, "Теперь можно: в среду"); await b.pass(15_000);
+  assert.equal(done.exitCode, 0, done.stderr); assert.match(got, /В среду/);
+  assert.equal((await status(b, "thr_group")).questions[0].state, "answered");
+});
+
+inBench("nothing to tell stays so after the question's time is over; plain silence is told as before", async b => {
+  const {ask: quiet} = JSON.parse((await ask(b, "thr_group", "--until", "1h")).stdout!);
+  let done: any;
+  b.agent = (_w, at) => at !== "thr_mira" ? [{after: 500, say: "NO_REPLY"}] : [{after: 1000, run: async () => { done = await b.cli("thr_mira", "send", "--answer", quiet, "--nothing-yet"); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}];
+  b.say(MIRA, "ок, посмотрю"); await b.pass(15_000); assert.equal(done.exitCode, 0, done.stderr);
+  const kept = b.rows(`send:ask:${BOT}:${quiet}`)[0].value as any, silent = {...kept, id: "11111111", nothing: undefined, question: "А кто?"}, week = 11 * 86400_000;
+  const put = (...asks: any[]) => asks.forEach(q => b.put(`send:ask:${BOT}:${q.id}`, q));
+  const states = async () => Object.fromEntries((await status(b, "thr_group")).questions.map((q: any) => [q.ask, q.state]));
+  put(silent); assert.deepEqual(await states(), {[quiet]: "nothing_to_tell", 11111111: "waiting"});
+  put(...[kept, silent].map(q => ({...q, at: q.at - week, until: q.until - week, late: true})));
+  assert.deepEqual(await states(), {[quiet]: "nothing_to_tell", 11111111: "closed_without_answer"});
+});
+
 inBench("only the conversation that asked sees the question, its subthread too", async b => {
   const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!);
   assert.equal((await status(b, "thr_sub")).questions[0].ask, id);
