@@ -119,6 +119,12 @@ export const english: Record<string, string> = {
     "The agent already has it. To stop the work use /stop.",
   "Не знаю, взял ли агент это сообщение: связь оборвалась при передаче. Сам второй раз не отправлю. Если агент его взял, останови работу через /stop.":
     "I don't know whether the agent got this message: the connection broke while passing it on. I won't send it again on my own. If the agent has it, stop the work with /stop.",
+  "агент ждёт ответа на вопрос":
+    "the agent waits for an answer to its question",
+  "Агент ждёт ответа на вопрос. Ответь ему, и файл уйдёт сам: я его сохранил.":
+    "The agent waits for an answer to its question. Answer it and the file goes by itself: I have kept it.",
+  "Вопрос агента уже закрыт, поэтому эти слова ответом на него не стали. Передал их агенту обычным сообщением.":
+    "The agent's question is already closed, so these words did not become its answer. I passed them to the agent as an ordinary message.",
   "Не получилось передать ваше сообщение — повторите его, пожалуйста.":
     "I couldn't pass your message on — please send it again.",
   "Разговор этого чата был в архиве и ещё не вернулся. Сообщение не потеряно: передам его, как только разговор вернётся.":

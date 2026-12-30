@@ -122,10 +122,66 @@ test("a request for permission is never granted by words that waited", bench(asy
   assert.equal(settled(b), 0);
 }));
 
-test("a question the words were meant for: not answered later by itself, the person is asked to repeat", bench(async b => {
+test("a question the words were meant for, still open after the wait: they are its answer, no turn of their own", bench(async b => {
   b.interactions.push(question("older", Date.now() - 60_000));
   failing(b, "questions", away); b.say(OWNER, "двадцать"); await b.pass(7000); b.asking = undefined; await b.pass(120_000, 500);
-  assert.equal(settled(b), 0); assert.equal(asked(b).length, 0); assert.ok(own(b).some(t => /повторите его, пожалуйста/.test(t)), JSON.stringify(own(b)));
+  assert.equal(b.interactions[0].status, "resolved"); assert.equal(b.interactions[0].resolution.answers.q.freeText, "двадцать");
+  assert.equal(asked(b).length, 0); assert.deepEqual(inbox(b), []); assert.ok(!own(b).some(t => /овторите/.test(t)), JSON.stringify(own(b)));
+}));
+
+// BB's word on the question when the bridge comes back to it: [status, its answer, how many turns, what the agent reads, what the person reads].
+const mine = (how: any) => how, other = () => ({kind: "user_answer", answers: {q: {selected: [], freeText: "сорок"}}}), part = () => ({kind: "user_answer", answers: {q: {selected: [], freeText: "двадцать штук"}}});
+for (const [name, state, how, turns, note, told] of [
+  ["BB took the answer though the call broke off", "resolved", mine, 0, undefined, false],
+  ["it was closed by another answer", "resolved", other, 1, /уже закрыт другим ответом. Ответом или разрешением они не считаются/, true],
+  ["another answer with the same first words is another answer", "resolved", part, 1, /закрыт другим ответом/, true],
+  ["it was closed with none", "interrupted", () => null, 1, /уже закрыт\. Ответом или разрешением/, true],
+] as const) test(`the answer was given and the connection broke: ${name}`, bench(async b => {
+  b.interactions.push(question("one", Date.now() - 60_000));
+  b.deaf = given => { const row = b.interactions[0]; if (row.status === "pending") { row.status = state; row.resolution = (how as any)(given); } return true; };
+  b.say(OWNER, "двадцать"); await b.pass(9000); b.deaf = () => false; await b.pass(200_000, 500);
+  assert.equal(asked(b).length, turns, JSON.stringify(own(b))); if (note) assert.match(asked(b)[0], note);
+  assert.equal(own(b).some(t => /эти слова ответом на него не стали/.test(t)), told); assert.deepEqual(inbox(b), []);
+}));
+
+for (const ends of [true, false]) test(`BB is still taking the answer: waited for${ends ? "" : ", at most ten minutes, then the agent is told it may have it"}`, bench(async b => {
+  b.interactions.push(question("one", Date.now() - 60_000)); const row = b.interactions[0];
+  b.deaf = given => { if (row.status === "pending") { row.status = "resolving"; row.given = given; } return true; };
+  b.say(OWNER, "двадцать"); await b.pass(300_000, 1000); assert.equal(asked(b).length, 0); assert.equal(own(b).length, 0, JSON.stringify(own(b)));
+  if (ends) { row.status = "resolved"; row.resolution = row.given; }
+  await b.pass(600_000, 1000);
+  assert.equal(asked(b).length, ends ? 0 : 1); if (!ends) assert.match(asked(b)[0], /возможно, ты уже получил эти слова как ответ.*второй раз не выполняй/);
+}));
+
+test("«Разрешить один раз» in words and the connection broke: given once, never again by itself", bench(async b => {
+  b.interactions.push(question("asks", Date.now() - 60_000, "approval")); let gave = 0; b.deaf = () => { gave++; return true; };
+  b.say(OWNER, "Разрешить один раз"); await b.pass(9000); assert.equal(gave, 1); b.deaf = () => { gave++; return false; }; await b.pass(200_000, 500);
+  assert.equal(gave, 1); assert.equal(b.interactions[0].status, "pending"); assert.deepEqual(inbox(b), []);
+  assert.equal(asked(b).length + b.threads.get("thr_owner")!.queue.length, 1);
+}));
+
+test("its question is closed and another is open: the words go to neither, the new one stays open", bench(async b => {
+  b.interactions.push(question("one", Date.now() - 60_000));
+  b.deaf = () => { const row = b.interactions[0]; row.status = "resolved"; row.resolution = other(); return true; };
+  b.say(OWNER, "двадцать"); await b.pass(9000); b.deaf = () => false; b.interactions.push(question("two", Date.now())); await b.pass(200_000, 500);
+  assert.equal(b.interactions[1].status, "pending"); const got = JSON.stringify([asked(b), b.threads.get("thr_owner")!.queue]);
+  assert.match(got, /закрыт другим ответом/); assert.match(got, /написано раньше твоего вопроса/);
+}));
+
+for (const taken of [true, false]) test(`an answer by a reply to the question, and the connection broke: ${taken ? "BB took it" : "closed by another answer"}`, bench(async b => {
+  b.agent = () => [{after: 500, ask: question("x", 0).payload as any}, {after: 500, say: "Готово."}];
+  b.say(OWNER, "сделай смету"); await b.pass(9000); const row = b.interactions[0], turns = asked(b).length;
+  const at = Number(b.rows("chat:question:")[0].key.split(":").at(-1));
+  b.deaf = given => { if (row.status === "pending") { row.status = "resolved"; row.resolution = taken ? given : other(); } return true; };
+  b.say(OWNER, "двадцать", {reply_to_message: {message_id: at, chat: {id: OWNER}, from: {id: 1, is_bot: true}, text: "❓ Вопрос"}});
+  await b.pass(9000); b.deaf = () => false; await b.pass(200_000, 500);
+  assert.equal(asked(b).length - turns, taken ? 0 : 1); assert.equal(own(b).some(t => /ответом на него не стали/.test(t)), !taken); assert.deepEqual(inbox(b), []);
+}));
+
+test("a press on «Не отправлять» does not promise what is not known: the words may have become the answer", bench(async b => {
+  b.interactions.push(question("one", Date.now() - 60_000)); b.deaf = () => true;
+  b.say(OWNER, "двадцать"); await b.pass(100_000, 500); await press(b); assert.match(own(b).at(-1)!, /^Не знаю, взял ли агент/);
+  b.deaf = () => false; await b.pass(1200_000, 1000); assert.equal(asked(b).length, 0); assert.equal(b.interactions[0].status, "pending");
 }));
 
 test("a day passes: said again under the message, with what can be done, once a day and one line for the topic", bench(async b => {

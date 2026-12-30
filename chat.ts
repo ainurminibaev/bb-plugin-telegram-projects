@@ -22,7 +22,7 @@ import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedCaption} from "./routed-message";
-import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote } from "./codex-async-question";
+import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
 import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
@@ -33,7 +33,7 @@ import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
 import { answerOfRequest, closedCardNote, settleChatLines, takeChatLines } from "./owner-ask";
-import { FILE_NOT_SAVED, OWN_TRIES, bbFailed, markCalls, notHanded, ownFault, passes, when, writtenNote } from "./before-hand-over";
+import { Behind, FILE_NOT_SAVED, OWN_TRIES, SETTLING, Settling, bbFailed, closedNote, markCalls, maybeNote, notHanded, ownFault, passes, passing, sameAnswer, when, writtenNote, type Asked } from "./before-hand-over";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
@@ -176,8 +176,12 @@ type Inbox = {
   returning?: string;
   parts?: ChatInput[];
   phase?: "attachment-download" | "preparing";
-  /** The hand-over has not begun: after a failure the message goes again by itself. "question" — it may have answered or closed a question of the agent and does not. */
-  before?: "safe" | "question";
+  /** The hand-over has not begun: after a failure the message goes again by itself. */
+  before?: "safe";
+  /** The agent's question it was given to as an answer: it goes to that one alone, never to a newer one. */
+  asked?: Asked;
+  /** A file that waits for an answer to this question; words of the topic go past it. */
+  behind?: string;
   /** It goes again after a wait, before any hand-over (kept) or after BB did not take it: a question open now may be one its author has not seen. */
   waited?: "kept" | "refused";
   /** The bridge itself failed on it so many times. */
@@ -1125,8 +1129,8 @@ export class ChatBridge {
           ? {kind: "telegram", chatId: owner, topicId: r.input.topicId, updateId: r.input.updateId, messageId: r.input.messageId} : undefined, r.input.updateId);
         continue;
       }
-      if (r.held) { this.s.put(key, {...r, state: "pending", checkAt: undefined, held: undefined, waited: r.waited ?? "refused"}); continue; }
-      if ((r.attempts ?? 1) < 2 && r.before !== "question") {
+      if (r.held) { this.s.put(key, {...r, state: "pending", checkAt: undefined, held: undefined, behind: undefined, waited: r.waited ?? "refused"}); continue; }
+      if ((r.attempts ?? 1) < 2) {
         this.s.del(dispatchKey(r.input.updateId));
         this.s.put(key, {...r, state: "pending", checkAt: undefined, returning: undefined, ...(sent && {waited: "refused" as const})});
         continue;
@@ -1142,6 +1146,17 @@ export class ChatBridge {
   /** A step before the hand-over failed: the message waits and goes again, or its author hears why it cannot and what to do. */
   private async notGiven(key: string, r: Inbox, e: unknown) {
     const {topicId, updateId, chatId, messageId} = r.input, b = this.binding(topicId), place = placeOf(topicId, b?.threadId);
+    if (e instanceof Settling || e instanceof Behind) {
+      settleChatLines(this.s, chatId, updateId, false);
+      const behind = e instanceof Behind ? e.message : undefined, told = !!r.notices?.length;
+      this.s.put(key, {...r, state: "uncertain", attempts: 0, before: undefined, held: place, waited: "kept", behind, checkAt: Date.now() + (behind ? 60_000 : 15_000),
+        ...(behind && {why: this.tr("агент ждёт ответа на вопрос")})});
+      if (behind && !told) {
+        const id = "behind:" + updateId, text = this.tr("Агент ждёт ответа на вопрос. Ответь ему, и файл уйдёт сам: я его сохранил.");
+        this.enqueue(topicId, text, this.dropKeys(topicId, updateId, id, text), id, false, undefined, messageId ? {kind: "telegram", chatId, topicId, updateId, messageId} : undefined);
+      }
+      return;
+    }
     const verdict = await notHanded(e, async () => {
       if (b?.threadId && await threadGone(this.d.sdk, b.threadId, this.d.signal)) return "thread";
       if (b?.projectId) try { await this.d.sdk.projects.get({projectId: b.projectId}); } catch (x) { if ((x as {status?: number})?.status === 404) return "project"; }
@@ -1221,7 +1236,7 @@ export class ChatBridge {
     const key = "chat:in:" + updateId, r = this.s.get<Inbox>(key), say = (text: string) => this.enqueue(topicId, this.tr(text));
     if (!r || r.input.topicId !== topicId) return say("Это сообщение уже не ждёт.");
     if (r.state === "done") return say(r.end === "dropped" ? "Это сообщение уже отменено." : r.end === "failed" ? "Это сообщение уже не ждёт: передать его не вышло." : "Оно уже передано агенту. Остановить работу — /stop.");
-    const never = !this.s.get(dispatchKey(updateId)) && (r.state === "pending" ? !r.attempts || !!r.waited : r.state === "uncertain" && !!(r.held || r.returning));
+    const never = !this.s.get(dispatchKey(updateId)) && (r.state === "pending" ? !r.attempts || !!r.waited : r.state === "uncertain" && !!(r.held || r.returning)) && !r.asked?.answer;
     if (never) return this.callOff(key, r, this.tr("Хорошо, это сообщение не отправлю."));
     this.s.put(key, {...r, drop: true});
     say("Не знаю, взял ли агент это сообщение: связь оборвалась при передаче. Сам второй раз не отправлю. Если агент его взял, останови работу через /stop.");
@@ -1403,11 +1418,12 @@ export class ChatBridge {
       .map(row => ({key: row.key, value: withEdits(row.value)}))
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
     const waiting = new Set<number>();
-    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held || row.value.failed?.said).map(row => row.value.input.topicId));
+    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held && !row.value.behind || row.value.failed?.said).map(row => row.value.input.topicId));
     for (const [index, {key, value}] of pending.entries()) {
       let r = value;
       if (r.drop) { this.callOff(key, r, ""); continue; }
-      if (returning.has(r.input.topicId) && !r.input.callback && !isCommand(r.input)) continue;
+      if (returning.has(r.input.topicId) && !r.input.callback && !isCommand(r.input) &&
+        !(r.input.replyTo && this.s.get("chat:question:" + r.input.topicId + ":" + r.input.replyTo))) continue;   // a reply to a question of the agent is a press of a button in words
       if (
         r.state !== "pending" ||
         waiting.has(r.input.topicId) || this.lanes.has(r.input.topicId) ||
@@ -1461,7 +1477,7 @@ export class ChatBridge {
       const p = (parts.length === 1 ? this.handle(r.input) : this.handleInput(r.input, parts))
         .catch((e): void | Promise<void> => {
           const now = this.s.get<Inbox>(key);
-          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before, files: now?.files};
+          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before, files: now?.files, asked: now?.asked, notices: now?.notices};
           if (e instanceof ThreadReturning) {
             this.s.put(key, { ...r, before: undefined, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: e.message,
               checkAt: threadAway(this.s, e.message)?.at ?? Date.now() });
@@ -1477,7 +1493,7 @@ export class ChatBridge {
           // A failed call is not a failed message: BB may have taken it (a slow server answers late). The message is
           // kept and checked later; the person hears nothing unless it really could not be handed over (0.9.74).
           this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain",
-            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : !given && r.before === "question" ? 0 : UNCERTAIN_CHECK_MS),
+            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS),
             failed: given ? {why: String((e as Error)?.message ?? e), ...(said && {said: true as const})} : undefined });
         })
         .finally(() => {
@@ -2192,6 +2208,7 @@ export class ChatBridge {
         const questions = await this.d.sdk.threads.interactions.list({threadId: b.threadId, signal: this.d.signal});
         const replyQuestion = input.replyTo && this.s.get("chat:question:" + input.topicId + ":" + input.replyTo);
         if (questions.some(q => interactionOpen(q) && !codexAsyncQuestions(q)) && !replyQuestion) {
+          if (this.s.get<Inbox>("chat:in:" + row)?.before === "safe") throw new Behind(questions.find(q => interactionOpen(q) && !codexAsyncQuestions(q))!.id);
           this.enqueue(input.topicId, "Помощник ждёт ответ на вопрос. Сначала ответь ему, затем отправь файл ещё раз. Файл пока не передан помощнику.");
           return;
         }
@@ -2232,7 +2249,7 @@ export class ChatBridge {
           code === "attachment_disk_space_low" ? "На сервере недостаточно места." :
           code === "attachment_local_api_required" ? "Для этого файла нужен настроенный локальный Bot API." :
           undefined;
-        if (!reason) throw bbFailed(error) || passes(error) || error instanceof ThreadReturning ? error : Error(FILE_NOT_SAVED);
+        if (!reason) throw bbFailed(error) || passes(error) || error instanceof ThreadReturning || error instanceof Behind ? error : Error(FILE_NOT_SAVED);
         this.enqueue(input.topicId, reason + " Файл не передан помощнику.");
         return;
       }
@@ -2534,12 +2551,13 @@ export class ChatBridge {
       );
       return;
     }
+    let aside: {about: string; note: string; tell?: string} | undefined;   // the words went to a question and did not become its answer
     if (input.replyTo) {
       const q = this.s.get<QuestionDelivery>("chat:question:" + input.topicId + ":" + input.replyTo);
       if (q) {
-        this.mark(input.updateId, {before: "question"});
-        await this.answerText(this.deliveryBinding(input.topicId, q.revision) ?? b, q, text);
-        return;
+        const said = await this.answered(this.deliveryBinding(input.topicId, q.revision) ?? b, input, {...q, reply: true}, text);
+        if (!said) return;
+        aside = said;
       }
     }
     if (!parts && input.replyTo) text = await this.withReplyContext(input,b,text);
@@ -2573,16 +2591,19 @@ export class ChatBridge {
       const ownWords = (parts ?? [input]).every(p => !p.forwarded && !p.attachment) ? (parts ?? [input]).map(p => p.text ?? "").join("\n").trim() : undefined;
       // Words written before a question neither answer nor close it and permit nothing. Telegram's time is in whole seconds, rounded down.
       const written = messages.at(-1)!.sentAt, askedAt = (i: unknown) => (i as {createdAt?: number}).createdAt;
-      const later = open.filter(i => written !== undefined && askedAt(i) !== undefined && askedAt(i)! >= (written + 1) * 1000), seen = open.filter(i => !later.includes(i));
-      const approval = (open[0] as any)?.payload?.kind === "approval", waited = this.s.get<Inbox>("chat:in:" + input.updateId)?.waited;
+      const row = this.s.get<Inbox>("chat:in:" + input.updateId), waited = row?.waited, approval = (open[0] as any)?.payload?.kind === "approval";
+      const isLater = (i: unknown) => written !== undefined && askedAt(i) !== undefined && askedAt(i)! >= (written + 1) * 1000;
       // A permission is not decided by words when either time is not known, nor by words that waited.
-      const theirs = open.length === 1 && !later.length && (!approval || !waited && written !== undefined && askedAt(open[0]) !== undefined) && waited !== "refused";
-      if (theirs) {
-        this.mark(input.updateId, {before: "question"});
-        if (waited) throw Error("question_after_wait");
-        if (await this.answerInWords(b.threadId, open[0], text, ownWords)) { settleChatLines(this.s, input.chatId, input.updateId, true); return; }
+      const theirs = open.length === 1 && !isLater(open[0]) && (!approval || !waited && written !== undefined && askedAt(open[0]) !== undefined) && waited !== "refused";
+      // Once given to a question, they go to that one alone.
+      const given = row?.asked && !row.asked.reply ? row.asked : undefined;
+      if (!aside && (given || theirs)) {
+        aside = await this.answered(b, input, given ?? {threadId: b.threadId, interactionId: open[0].id, revision: b.revision}, text, ownWords);
+        if (!aside) { settleChatLines(this.s, input.chatId, input.updateId, true); return; }
       }
-      if (seen.length) text = text + "\n\n" + openQuestionsNote(seen, theirs && !approval);
+      const others = open.filter(i => i.id !== aside?.about), later = others.filter(isLater), seen = others.filter(i => !isLater(i));
+      if (aside?.note) text = text + "\n\n" + aside.note;
+      if (seen.length) text = text + "\n\n" + openQuestionsNote(seen, false);
       if (later.length) text = text + "\n\n" + laterQuestionsNote(later);
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
@@ -2677,6 +2698,7 @@ export class ChatBridge {
       this.watchInput(b);
     }
     settleChatLines(this.s, input.chatId, input.updateId, true);
+    if (aside?.tell) this.enqueue(input.topicId, aside.tell, undefined, "aside:" + input.updateId, false, undefined, ownRoute);
     refusalOver(this.s, placeOf(input.topicId));
     // The reaction acknowledges input without adding a service receipt to the chat (С45: 👀, then the chosen one).
     for (const [i, part] of (parts ?? [input]).entries())
@@ -3069,6 +3091,7 @@ export class ChatBridge {
         },
       });
     } else throw Error("unsupported_question");
+    this.release(interaction.id);
     this.enqueue(b.topicId, this.tr("Ответ принят."));
   }
   /** A form question answered in words: an option named in words is chosen, otherwise the words are the answer.
@@ -3085,15 +3108,17 @@ export class ChatBridge {
     return ([["allow_once", this.tr("Разрешить один раз")], ["deny", this.tr("Отказать")]] as const)
       .find(([value, label]) => allowed.has(value) && label.toLowerCase() === plain)?.[0];
   }
-  private async answerInWords(threadId: string, interaction: PendingInteraction, text: string, own?: string) {
+  private async answerInWords(threadId: string, interaction: PendingInteraction, text: string, own: string | undefined, trying: (answer: unknown) => void) {
     const i = interaction as any;
     // A permission request: only the button, or the person's own words exactly equal to a button's label; any other
     // text leaves it open (neither granted nor refused) and goes to the agent with a note.
     if (i.payload?.kind === "approval") {
       const decision = own === undefined ? undefined : this.approvalInWords(i.payload, own);
       if (!decision) return false;
-      await this.d.sdk.threads.interactions.resolve({threadId, interactionId: i.id, resolution: decision === "deny" ? {decision: "deny"} :
-        {decision: "allow_once", grantedPermissions: i.payload.subject?.kind === "permission_grant" ? i.payload.subject.permissions : null}} as never);
+      const resolution = decision === "deny" ? {decision: "deny"} :
+        {decision: "allow_once", grantedPermissions: i.payload.subject?.kind === "permission_grant" ? i.payload.subject.permissions : null};
+      trying(resolution);
+      await this.d.sdk.threads.interactions.resolve({threadId, interactionId: i.id, resolution} as never);
       return true;
     }
     // A form of one question takes the words; a form of several does not get the same words in each — it is closed.
@@ -3104,37 +3129,27 @@ export class ChatBridge {
         return [qq.id, option ? {selected: [option.value]} : {selected: [], freeText: text}];
       }));
       try {
+        trying({kind: "user_answer", answers});
         await this.d.sdk.threads.interactions.resolve({threadId, interactionId: i.id, resolution: {kind: "user_answer", answers} as never});
         return true;
-      } catch { /* a choice-only form refuses words: close it below */ }
+      } catch (e) { if (passing(e)) throw e; /* a choice-only form refuses words: close it below */ }
     }
-    try { await this.d.sdk.threads.interactions.cancel({threadId, interactionId: i.id} as never); } catch { /* already gone */ }
+    trying({cancel: true});
+    try { await this.d.sdk.threads.interactions.cancel({threadId, interactionId: i.id} as never); } catch (e) { if (passing(e)) throw e; /* cannot be closed */ }
     return false;
   }
   private async answerText(
     b: Binding,
     q: QuestionDelivery,
+    i: PendingInteraction,
     text: string,
+    trying: (answer: unknown) => void,
   ) {
-    if (q.threadId !== b.threadId || q.revision !== b.revision) {
-      this.enqueue(
-        b.topicId,
-        this.tr("Вопрос относится к прежнему подключению. Открой /menu."),
-      );
-      return;
-    }
-    const i = await this.d.sdk.threads.interactions.get({
-      threadId: q.threadId,
-      interactionId: q.interactionId,
-    });
-    if (!interactionOpen(i) || !this.questionRouteCurrent(q)) {
-      this.enqueue(b.topicId, this.tr("Этот вопрос уже закрыт."));
-      return;
-    }
     const asyncQuestions = q.turnId && codexAsyncQuestions(i);
     if (asyncQuestions) {
       const value = codexAsyncAnswer(asyncQuestions, {text});
       if (value) {
+        trying({kind: "request_answer", value});
         await this.d.sdk.threads.interactions.respond({threadId:q.threadId, interactionId:q.interactionId, value});
         this.routes.questionAnswered(q.threadId, q.turnId!);
         this.enqueue(b.topicId, this.tr("Ответ принят."));
@@ -3153,11 +3168,12 @@ export class ChatBridge {
         return [qq.id, option ? {selected: [option.value]} : qq.allowFreeText ? {selected: [], freeText: text} : {selected: []}];
       }));
       try {
+        trying({kind: "user_answer", answers});
         await this.d.sdk.threads.interactions.resolve({threadId: q.threadId, interactionId: q.interactionId,
           resolution: {kind: "user_answer", answers} as never});
         this.enqueue(b.topicId, this.tr("Ответ принят."));
         return;
-      } catch { /* the form does not take free words: ask for a button below */ }
+      } catch (e) { if (passing(e)) throw e; trying(undefined); /* the form does not take free words: ask for a button below */ }
     }
     if (
       i.payload.kind !== "user_question" ||
@@ -3171,15 +3187,59 @@ export class ChatBridge {
       return;
     }
     const question = i.payload.questions[0];
-    await this.d.sdk.threads.interactions.resolve({
-      threadId: q.threadId,
-      interactionId: q.interactionId,
-      resolution: {
-        kind: "user_answer",
-        answers: { [question.id]: { selected: [], freeText: text } },
-      },
-    });
+    const resolution = {kind: "user_answer" as const, answers: {[question.id]: {selected: [], freeText: text}}};
+    trying(resolution);
+    await this.d.sdk.threads.interactions.resolve({threadId: q.threadId, interactionId: q.interactionId, resolution});
     this.enqueue(b.topicId, this.tr("Ответ принят."));
+  }
+  /**
+   * Gives the words to the question of the agent they were written for, and to no other however long they waited. Undefined —
+   * they were dealt with there; otherwise they go to the agent as a message, with this note.
+   */
+  private async answered(b: Binding, input: ChatInput, asked: Asked, text: string, own?: string): Promise<{about: string; note: string; tell?: string} | undefined> {
+    const row = this.s.get<Inbox>("chat:in:" + input.updateId), waited = !!row?.waited, about = asked.interactionId;
+    if (row?.asked?.interactionId === about) asked = row.asked;
+    if (asked.threadId !== b.threadId || asked.reply && asked.revision !== b.revision) {
+      if (waited) return {about, note: asked.answer ? maybeNote("") : closedNote("", false)};
+      this.enqueue(b.topicId, this.tr("Вопрос относится к прежнему подключению. Открой /menu."));
+      return;
+    }
+    const keep = (more: Partial<Asked>) => this.mark(input.updateId, {asked: asked = {...asked, ...more}});
+    keep({});
+    const i = await this.d.sdk.threads.interactions.get({threadId: asked.threadId, interactionId: about})
+      .catch(e => { if ((e as {status?: number})?.status === 404 && !threadMissing(e)) return undefined; throw e; });
+    const title = i ? ` «${questionTitle(i)}»` : "", kind = (i as any)?.payload?.kind;
+    const closed = (answered: boolean) => ({about, note: closedNote(title, answered),
+      tell: this.tr("Вопрос агента уже закрыт, поэтому эти слова ответом на него не стали. Передал их агенту обычным сообщением.")});
+    if (!i) return asked.answer ? {about, note: maybeNote("")} : closed(false);
+    if (interactionOpen(i) && (!asked.reply || this.questionRouteCurrent(asked))) {
+      if (kind === "approval" && waited) return {about, note: openQuestionsNote([i], false)};
+      const trying = (answer: unknown) => keep({answer, at: Date.now()});
+      if (asked.reply) await this.answerText(b, asked, i, text, trying);
+      else if (!await this.answerInWords(asked.threadId, i, text, own, trying)) {
+        this.release(about);
+        return {about, note: openQuestionsNote([i], kind !== "approval")};
+      }
+      this.release(about);
+      return;
+    }
+    if (i.status === "resolving") {
+      if (!asked.at) keep({at: Date.now()});
+      if (Date.now() - asked.at! < SETTLING) throw new Settling("question_settling");
+      return asked.answer ? {about, note: maybeNote(title)} : closed(false);
+    }
+    if ((asked.answer as {cancel?: true} | undefined)?.cancel && i.status !== "resolved") return {about, note: openQuestionsNote([i], true)};
+    if (asked.answer && i.status === "resolved" && sameAnswer((i as any).resolution, asked.answer)) {
+      if (asked.turnId && codexAsyncQuestions(i)) this.routes.questionAnswered(asked.threadId, asked.turnId);
+      this.release(about);
+      return;
+    }
+    return closed(i.status === "resolved");
+  }
+  /** The files that waited for this question go now. */
+  private release(interactionId: string) {
+    for (const {key, value} of this.s.list<Inbox>("chat:in:")) if (value.behind === interactionId && value.state === "uncertain") this.s.put(key, {...value, checkAt: 0});
+    this.d.wake?.();
   }
   private questionRouteCurrent(delivery: QuestionDelivery) {
     return !delivery.turnId || this.routes.sameTask(delivery.route,

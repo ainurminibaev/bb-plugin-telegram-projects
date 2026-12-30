@@ -4054,3 +4054,26 @@ test("«Не отправлять» while BB is silent: the saved copy goes from
     assert.deepEqual(readdirSync(project), []); assert.equal(f.store.get<any>("chat:in:" + file.updateId).files, undefined);
   } finally { f.cleanup(); rmSync(root, {recursive: true, force: true}); }
 });
+
+for (const by of ["words", "button"]) test(`a file while the agent waits for an answer: kept, the answer in ${by} goes past it, then the file`, async () => {
+  const f = fixture(async () => ({path: "/inbox/a.pdf", name: "a.pdf", bytes: 3, sha256: "0".repeat(64)}));
+  try {
+    await f.bridge.handle(f.input("start"));
+    const q = {id: "int_1", threadId: "thr_one", status: "pending", createdAt: Date.now(), payload: {kind: "user_question", questions: [{id: "q", question: "Сколько?", allowFreeText: true, options: []}]}} as any;
+    f.sdk.threads.interactions.list = async () => q.status === "pending" ? [q] : [];
+    f.sdk.threads.interactions.get = async () => q;
+    f.sdk.threads.interactions.resolve = async (a: any) => { q.status = "resolved"; q.resolution = a.resolution; };
+    const file = {...f.input("смета"), attachment: {kind: "document", fileId: "d", name: "a.pdf", mime: "application/pdf", size: 3}} as ChatInput, key = "chat:in:" + file.updateId;
+    const sends = () => f.calls.filter(c => c[0] === "send" && /a\.pdf/.test(JSON.stringify(c[1].input)));
+    const turn = async () => { for (let i = 0; i < 4; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 30)); } await f.bridge.flush(); };
+    f.bridge.accept(file); await turn();
+    assert.equal(f.store.get<any>(key).behind, "int_1"); assert.equal(sends().length, 0);
+    assert.equal(f.sent.filter(m => /Ответь ему, и файл уйдёт сам/.test(String(m.text))).length, 1);
+    const before = f.calls.filter(c => c[0] === "send").length;
+    if (by === "words") f.bridge.accept(f.input("двадцать")); else { q.status = "resolved"; (f.bridge as any).release("int_1"); }
+    await turn(); await turn();
+    if (by === "words") assert.equal(q.resolution.answers.q.freeText, "двадцать");
+    assert.equal(sends().length, 1); assert.equal(f.calls.filter(c => c[0] === "send").length - before, 1, "the answer has no turn of its own");
+    assert.equal(f.store.get<any>(key).state, "done"); assert.ok(!f.sent.some(m => /ещё раз/.test(String(m.text))));
+  } finally { f.cleanup(); }
+});

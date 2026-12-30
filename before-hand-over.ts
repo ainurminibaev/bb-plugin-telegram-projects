@@ -72,6 +72,32 @@ export async function notHanded(e: unknown, gone: () => Promise<"thread" | "proj
   return {kind: "later", why: status ? whyWords(why) : "нет связи с BB"};
 }
 
+/** The call may do better later: BB did not say «no» to what was asked of it. */
+export const passing = (e: unknown) => {
+  const status = Number((e as {status?: number})?.status) || 0;
+  return bbFailed(e) && (!status || status >= 500 || [408, 409, 429].includes(status));
+};
+
+/** A question of the agent that a message was given to as an answer. */
+export type Asked = {
+  threadId: string; interactionId: string; revision: string; turnId?: string; route?: any;
+  /** By a reply to it, not by words while it was the only one open. */ reply?: true;
+  /** What BB was asked to take, and since when; `cancel` — to close it. */ answer?: unknown; at?: number;
+};
+/** BB is still taking an answer to the question. */
+export class Settling extends Error {}
+/** A file waits until the agent's question is answered. */
+export class Behind extends Error {}
+/** An answer BB takes longer is not waited for: whether it got there is not known. */
+export const SETTLING = 10 * 60_000;
+const plain = (v: any): any => Array.isArray(v) ? v.map(plain) : v && typeof v === "object"
+  ? Object.fromEntries(Object.keys(v).sort().map(k => [k, plain(v[k])]).filter(([, x]) => x !== undefined && x !== null && x !== "")) : v;
+/** The whole answer, field by field; an empty field and none are the same. */
+export const sameAnswer = (a: unknown, b: unknown) => JSON.stringify(plain(a)) === JSON.stringify(plain(b));
+export const closedNote = (title: string, answered: boolean) => `[Служебно: эти слова человек писал в ответ на твой вопрос${title}, но вопрос уже закрыт${
+  answered ? " другим ответом" : ""}. Ответом или разрешением они не считаются, прими их как сведения.]`;
+export const maybeNote = (title: string) => `[Служебно: возможно, ты уже получил эти слова как ответ на вопрос${title}. Сначала проверь, что уже сделано; второй раз не выполняй.]`;
+
 /** The person wrote it long before the agent reads it: «tomorrow» and «in an hour» count from then. */
 export const LONG_WAIT = 5 * 60_000;
 export function writtenNote(sentAt: number | undefined, now: number, zone: string) {
