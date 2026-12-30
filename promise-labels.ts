@@ -157,21 +157,25 @@ export function promisedWords(store: Store, threadId: string, message: { chatId:
 
 /**
  * Where the last message of the turn goes: "chat" — to the person's message, "child" — to the chat, the thread's own
- * subthread began the turn (С142), "nowhere" — stays in BB, "unsure" — BB did not say who began it.
+ * subthread began the turn (С142), "kept" — its own subthread began it, but the answer stays in BB, "nowhere" — stays in
+ * BB, "unsure" — BB did not say who began it.
  */
-export type TurnGoes = "chat" | "child" | "nowhere" | "unsure";
+export type TurnGoes = "chat" | "child" | "kept" | "nowhere" | "unsure";
+/** Said in every such turn, recent messages or not: the standing rule alone would let the agent believe something else. */
+export const mustHear = (goes: TurnGoes | undefined): goes is "child" | "kept" | "unsure" => goes === "child" || goes === "kept" || goes === "unsure";
 const GOES: Record<TurnGoes, string> = {
   chat: "Обычный итог этого хода, как всегда, уйдёт в чат ответом на последнее сообщение, без метки. " +
     "Метки ниже — для ответа на другое недавнее обращение. ",
   child: "Этот ход начал твой подтред: последнее сообщение хода уйдёт в чат людям. Промежуточное, что людям не нужно, — ответь ровно NO_REPLY. " +
     "Когда подтред завершится, уже сказанное не повторяй. ",
+  kept: "Этот ход начал твой подтред, но его итог в чат не уйдёт. Нужно людям — отправь командой. ",
   nowhere: "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уйдёт. Нужно людям — отправь командой. ",
   unsure: "Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно. Нужно людям — проверь чат и, если итога там нет, отправь командой. ",
 };
 /** turn — not given for a turn whose answer goes by a rule of its own (a schedule, BB's word that a subthread ended). */
 export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: TurnGoes): string {
   // Said without recent messages as well; a late "understood" would go to the people.
-  const alone = turn === "child" || turn === "unsure", last = alone ? "На эту записку не отвечай." : undefined;
+  const alone = mustHear(turn), last = alone ? "На эту записку не отвечай." : undefined;
   if (!labels.length) return alone ? PROMISE_NOTE_MARKER + "\n" + GOES[turn] + last : "";
   const lines = labels.slice(0, MAX_RECENT_LABELS).map(l => {
     const who = l.senderName ? ` от ${l.senderName}` : "";

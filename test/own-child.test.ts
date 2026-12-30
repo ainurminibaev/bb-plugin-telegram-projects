@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
 import {forgetUsage} from "../limit-wait";
 import {turnAskers} from "../turn-askers";
+import {recordAddress} from "../schedule-delivery";
 
 beforeEach(forgetUsage);
 const TOPIC = 3, KID = "thr_kid", NOTE = "[bb-telegram-promise-note]";
@@ -158,6 +159,32 @@ every("no recent messages in the chat: the note to its own turn comes all the sa
   replies(b, {after: 4000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(30_000);
   assert.equal(notes(b, p).length, 1); assert.doesNotMatch(notes(b, p)[0], /метка/); assert.deepEqual(answers(b, p), ["Досок 40."]);
 });
+const KEPT = /Этот ход начал твой подтред, но его итог в чат не уйдёт\. Нужно людям — отправь командой\. На эту записку не отвечай\.$/;
+/** Its own subthread writes, nobody wrote in the chat lately, and the answer stays in BB: the note says so, again until BB takes it. */
+const kept = async (b: Bridge, p: Place) => {
+  assert.deepEqual(b.rows("promise:label:").filter(r => r.value.threadId === p.thread), [], "no recent messages");
+  b.seen["агент " + p.thread] = []; const before = answers(b, p).length;
+  let refuse = 1; b.refuse = words => words.includes(NOTE) && refuse-- > 0;
+  replies(b, {after: 12_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(60_000); b.refuse = undefined;
+  assert.deepEqual(answers(b, p).slice(before), []); assert.equal(notes(b, p).length, 2, "refused once, then taken"); for (const note of notes(b, p)) assert.match(note, KEPT);
+  b.thread("thr_other"); b.seen["агент " + p.thread] = [];
+  replies(b, {after: 4000, say: "Кому-то."}); await tell(b, "thr_other", p.thread, "привет"); await b.pass(30_000);
+  assert.deepEqual(notes(b, p), []); assert.deepEqual(answers(b, p).slice(before), []);
+};
+every("its own subthread was started from BB: the answer stays there, and the agent is told", async (b, p) => {
+  b.thread(KID, {parentThreadId: p.thread}); b.agent = () => [{after: 100 * 3600_000}];
+  await b.begin(KID, [{type: "text", text: "посчитай"}], {initiator: "user"}); await b.pass(2000);
+  await kept(b, p);
+}, [OWN]);
+every("its own subthread works for a schedule with another place: the answer stays in BB, and the agent is told", async (b, p) => {
+  const store = {get: (k: string) => b.rows(k).find(r => r.key === k)?.value, list: (k: string) => b.rows(k), put: (k: string, v: unknown) => b.put(k, v), del: (k: string) => b.del(k), atomic: (f: () => void) => f()} as any;
+  b.schedules.push({id: "auto_x", name: "Отчёт", thread: p.thread, enabled: true});
+  recordAddress(store, BOT, "auto_x", {by: MIRA, home: p.chat < 0 ? {kind: "group", chat: p.chat, topic: TOPIC} : {kind: "person", subject: p.chat}, thread: p.thread, place: {channel: "telegram", chat: GROUP, topic: 0}} as any);
+  b.thread(KID, {parentThreadId: p.thread});
+  b.agent = (_words, thread) => thread === KID ? [{after: 100 * 3600_000}] : [{after: 2000, run: () => b.begin(KID, [{type: "text", text: "посчитай"}], {initiator: "agent", senderThreadId: p.thread})}, {after: 2000, say: "NO_REPLY"}];
+  await b.due(p.thread, "auto_x"); await b.pass(30_000); assert.ok(b.threads.get(KID)!.turn); assert.equal(b.rows("schedule:run:").length, 1, "the run is known by its place");
+  await kept(b, p);
+}, [PERSON, GROUPS]);
 every("BB does not take the note: told again while the turn goes on; over before that — the result still goes and the log says so", async (b, p) => {
   await working(b, p);
   let refuse = 3; b.refuse = words => words.includes(NOTE) && refuse-- > 0;

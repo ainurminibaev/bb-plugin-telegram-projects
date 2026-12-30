@@ -158,8 +158,9 @@ test("the note tells the truth about the turn it joins", () => {
   assert.match(said("unsure"), /Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно[\s\S]*На эту записку не отвечай\.$/);
   // A turn with a rule of its own: nothing is claimed about it.
   assert.doesNotMatch(said(), /итог этого хода|уйдёт|без этой отметки/);
-  for (const goes of ["chat", "nowhere", "child", "unsure", undefined] as const) assert.match(said(goes), /№7: «вопрос» — метка: abc/);
+  for (const goes of ["chat", "nowhere", "child", "kept", "unsure", undefined] as const) assert.match(said(goes), /№7: «вопрос» — метка: abc/);
   // Without recent messages only what must be known is said.
   assert.deepEqual(["chat", "nowhere", undefined].map(goes => formatRecentLabelsNote([], goes as never)), ["", "", ""]);
-  for (const goes of ["child", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка/);
+  assert.match(said("kept"), /начал твой подтред, но его итог в чат не уйдёт\. Нужно людям — отправь командой[\s\S]*На эту записку не отвечай\.$/);
+  for (const goes of ["child", "kept", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка/);
 });

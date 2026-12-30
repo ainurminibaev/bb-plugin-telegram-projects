@@ -128,8 +128,8 @@ import {
 import {WaitingMarks,type WaitingConfig} from "./waiting-mark";
 import {acceptWhatICanCallback,sendPresentation,type IntroMode} from "./group-presentation";
 import {acceptActionButtonCallback,buildActionKeyboard,newActionButtonToken,parseActionButtons,rememberActionButtons} from "./action-buttons";
-import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,promiseWatchKey,recentPromiseLabels,type PromiseWatch,type TurnGoes} from "./promise-labels";
-import {childMessage,type AgentRequest} from "./own-child";
+import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,mustHear,promiseWatchKey,recentPromiseLabels,type PromiseWatch,type TurnGoes} from "./promise-labels";
+import {childMessage,fromOwnChild,type AgentRequest} from "./own-child";
 import {fastDecideEnabledKey} from "./fast-decide";
 import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from "./bot-rights";
 import {knowledgeCommand,knowledgeUsage} from "./knowledge-command";
@@ -891,10 +891,12 @@ export default async function plugin(rawBb: BbPluginApi) {
       return (home.policy ? childAsked(home.store, threadId, d.retryOfRequestId) : bridge?.childAsked(threadId, d.retryOfRequestId)) ? "child" : undefined;
     if (d.initiator === "agent") try {
       const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(4_500)]), {policy} = home;
+      // The turn of its own subthread that stays in BB is named so: the rule the agent keeps says such turns go to the chat.
+      if (!await fromOwnChild(bb.sdk.threads, threadId, d, signal)) return "nowhere";
       const mine = policy ? await childMessage({threads: bb.sdk.threads, signal, elsewhere: async child => home.main ?
           await scheduleDelivery?.elsewhere(threadId, child, {chat: policy.chatId, topic: policy.privateChat ? 0 : policy.topicId}) ?? false : false}, threadId, d, at)
         : await bridge?.childAddress(threadId, d, at);
-      return mine ? "child" : "nowhere";
+      return mine ? "child" : "kept";
     } catch { return "unsure"; }
     if (d.requestId && new ReplyRoutes(home.store).requestedRoute(threadId, d as never)?.kind === "telegram") return "chat";
     return !d.originPluginId && d.initiator !== "system" ? "nowhere" : undefined;
@@ -921,7 +923,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       let goes = starts ? await whereTurnGoes(threadId, home, {initiator: ctx.initiator ?? undefined, originPluginId: ctx.originPluginId,
         senderThreadId: ctx.senderThreadId, ...(retried && {retryOfRequestId: retried})}, at) : undefined;
       // A turn whose words go to the people must hear it (С142): told again while this very turn goes on. The rest is a help only.
-      const must = goes === "child" || goes === "unsure", delays = [120, 250, 500, 1000, 2000];
+      const must = mustHear(goes), delays = [120, 250, 500, 1000, 2000];
       let turnId: string | undefined, failed = "";
       for (let i = 0; i < delays.length || must; i++) {
         await new Promise(r => setTimeout(r, delays[i] ?? 5000));
