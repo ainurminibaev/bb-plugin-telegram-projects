@@ -389,6 +389,12 @@ export class ReplyRoutes {
     const requestId = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId))?.requestIds[0];
     return requestId ? this.store.get<ChildResult[]>(this.nativeOutcomesKey(threadId, requestId)) ?? [] : [];
   }
+  /** The same for every notice taken into the turn before its last message was written. */
+  outcomesBefore(threadId: string, turnId: string, seq: number) {
+    const turn = this.store.get<TurnRoutes>(this.turnKey(threadId, turnId));
+    return (turn?.requestIds ?? []).filter(id => (turn!.at?.[id] ?? Infinity) < seq)
+      .flatMap(id => this.store.get<ChildResult[]>(this.nativeOutcomesKey(threadId, id)) ?? []);
+  }
   bindIngress(marker: {text: string}, threadId: string) {
     const id = /^\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(marker.text)?.[1];
     if (!id) throw Error("invalid_ingress_marker");
@@ -546,8 +552,11 @@ export class ReplyRoutes {
   // make the turn ambiguous: its first request still identifies the destination.
   private owningRequests(threadId: string, turn: TurnRoutes) {
     const delegatedBy = turn.requestIds.length ? this.parentOf(threadId, turn.requestIds[0]) : undefined;
+    // С142: a subthread's word began the turn, and BB tells in it of the end of the same task: one answer for both.
+    const word = this.spokenBy(threadId, turn.requestIds[0]);
     return turn.requestIds.filter((id, i) => {
       if (i === 0) return true;
+      if (word && this.sameTask(word.route, this.routeOf(threadId, id))) return false;
       const aux = this.store.get<{kind: string; senderThreadId?: string}>(this.auxiliaryKey(threadId, id));
       // "busy-reply" — how a message that joined was kept before the one common way (turn-entry.ts).
       if (aux?.kind === "joined" || aux?.kind === "busy-reply") {
@@ -670,6 +679,18 @@ export class ReplyRoutes {
    * Only for what the agent says; the rights of the turn stay with `destination`.
    */
   outlet(threadId: string, turnId: string): ReplyRoute | undefined {
-    return this.destination(threadId, turnId) ?? (this.stoppedRoute(threadId, turnId) && this.askedIn(threadId, turnId).at(-1));
+    const to = this.destination(threadId, turnId);
+    if (to?.kind === "bb") return this.spokenBy(threadId, this.requestIds(threadId, turnId)[0])?.route ?? to;
+    return to ?? (this.stoppedRoute(threadId, turnId) && this.askedIn(threadId, turnId).at(-1));
+  }
+  private childWordsKey(threadId: string, requestId: string) { return "reply:child-words:" + JSON.stringify([threadId, requestId]); }
+  /** С142: this message was written by the thread's own subthread while it worked on the task with this address. */
+  spoken(threadId: string, requestId: string, by: {route: ReplyRoute; child: ChildResult}) { this.store.put(this.childWordsKey(threadId, requestId), by); }
+  /** The subthread's message this request brought, also through the repeats of a broken turn; nothing for a cancelled task. */
+  spokenBy(threadId: string, requestId: string | undefined) {
+    for (let id = requestId, left = 20; id && left > 0; id = this.repeatOf(threadId, id), left--) {
+      const by = this.store.get<{route: ReplyRoute; child: ChildResult}>(this.childWordsKey(threadId, id));
+      if (by) return this.cancelled(by.route) ? undefined : by;
+    }
   }
 }

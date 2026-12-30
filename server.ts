@@ -5,9 +5,9 @@ import {ensureConversationProject,foldersTrouble,moveConversation,ownFolderProje
 import {agentNameKey,curators,addressedToAgent,leadRefusal,leadsByDefault,leadsByDefaultKey,LEAD_NOTE,leadsChat,NO_LEADER_LINE,noLeaderToldKey,setChatMode,canAssignLead,chatAgentsCheckedKey,curatorsKey,noteAgentsLeaving,refreshChatAgents,modeLine,otherAgentsInChat,setTopicMode,topicMode,type TopicMode} from "./topic-mode";
 import {topicAuthority,topicOwnerWord,topicRouter} from "./topic-routing";
 import {TOPIC_ACTIONS,topicRefusal,type TopicAction} from "./topic-command";
-import {activeTurn, automationOfRequest, automationIdPattern, automationInThread, automationStartingTurn, requestsOfTurn, startingRequest} from "./schedule-requester";
+import {activeTurn, automationOfRequest, automationIdPattern, automationInThread, automationStartingTurn, requestsOfTurn, startingEvent, startingRequest} from "./schedule-requester";
 import {noteScheduleHomes,expectScheduleMove,movedScheduleProject,permissionThreads,recoverSchedulePermissions,moveSchedulePermissions,legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
-import {deliverScheduledResults} from "./group-schedule";
+import {childAsked,deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
 import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy,inheritableForumTopic,forumDefaults,forumDefaultsKey,forumOptOutKey,forumAutoOffKey,forumAutoKey,reviveArchivedForumTopic,type ForumDefaults} from "./forum-defaults";
 import {handleDelegatedForumCommand} from "./forum-delegation";
@@ -128,7 +128,8 @@ import {
 import {WaitingMarks,type WaitingConfig} from "./waiting-mark";
 import {acceptWhatICanCallback,sendPresentation,type IntroMode} from "./group-presentation";
 import {acceptActionButtonCallback,buildActionKeyboard,newActionButtonToken,parseActionButtons,rememberActionButtons} from "./action-buttons";
-import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,promiseWatchKey,recentPromiseLabels,type PromiseWatch} from "./promise-labels";
+import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,promiseWatchKey,recentPromiseLabels,type PromiseWatch,type TurnGoes} from "./promise-labels";
+import {childMessage,type AgentRequest} from "./own-child";
 import {fastDecideEnabledKey} from "./fast-decide";
 import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from "./bot-rights";
 import {knowledgeCommand,knowledgeUsage} from "./knowledge-command";
@@ -872,54 +873,84 @@ export default async function plugin(rawBb: BbPluginApi) {
   const isPromiseNoteInput = (ctx: Parameters<typeof handoffDispatch>[1]) =>
     ctx.originPluginId === "telegram-projects" &&
     ctx.input.blocks.some(b => b.type === "text" && typeof b.text === "string" && b.text.startsWith(PROMISE_NOTE_MARKER));
-  const steerPromiseNote = (threadId: string, note: (turn?: "chat" | "nowhere") => string) => {
-    const now = Date.now();
-    if (now - (promiseNoteSteered.get(threadId) ?? 0) < 3000) return;
-    promiseNoteSteered.set(threadId, now);
-    void (async () => {
-      for (const delay of [120, 250, 500]) {
-        if (lifetime.signal.aborted) return;
-        await new Promise(r => setTimeout(r, delay));
-        if (lifetime.signal.aborted) return;
-        try {
-          const t = await bb.sdk.threads.get({threadId, signal: lifetime.signal}) as {status?: string};
-          if (t.status !== "active") continue;
-          const turn = await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal).catch(() => undefined);
-          const request = turn && await startingRequest(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
-          // A subthread's outcome or an answered question continues a person's task; a group's schedule writes to the group.
-          const goes = request && (new ReplyRoutes(store).requestedRoute(threadId, request as never)?.kind === "telegram" ? "chat" as const
-            : !request.originPluginId && !(request as {retryOfRequestId?: string}).retryOfRequestId && request.initiator !== "system" ? "nowhere" as const : undefined);
-          await bb.sdk.threads.send({
-            threadId, mode: "steer",
-            input: [{type: "text", visibility: "agent-only", mentions: [],
-              text: note(goes)}],
-          });
-          return;
-        } catch { /* thread idle or rejected start-turn; never start a new turn */ }
-      }
-    })();
+  type ChatOfThread = {store: Store; policy?: GroupTopicPolicy; ownerDm?: true; main?: true};
+  /** The conversation this thread is, in Telegram or in another channel: only there does a turn have a chat to answer in. */
+  const chatOfThread = (threadId: string): ChatOfThread | undefined => {
+    const bot = botId(), owner = ownerId();
+    const policyIn = (from: Store) => { const key = from.get<string>("group:thread:" + threadId); return key ? from.get<GroupTopicPolicy>(key) : undefined; };
+    if (bot && owner) {
+      const policy = policyIn(store);
+      if (policy && policy.botId === bot && (policy.ownerId === undefined || policy.ownerId === owner)) return {store, policy, main: true};
+      if (store.list<{threadId?: string}>("chat:binding:").some(r => r.value?.threadId === threadId)) return {store, ownerDm: true, main: true};
+    }
+    for (const port of channels?.ports() ?? []) { const policy = policyIn(port.store); if (policy) return {store: port.store, policy}; }
+  };
+  /** С142: where a turn begun by this request is answered, by the very checks its delivery makes. */
+  const whereTurnGoes = async (threadId: string, home: ChatOfThread, d: AgentRequest & {requestId?: string; retryOfRequestId?: string}, at: number): Promise<TurnGoes | undefined> => {
+    if (d.retryOfRequestId)
+      return (home.policy ? childAsked(home.store, threadId, d.retryOfRequestId) : bridge?.childAsked(threadId, d.retryOfRequestId)) ? "child" : undefined;
+    if (d.initiator === "agent") try {
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(4_500)]), {policy} = home;
+      const mine = policy ? await childMessage({threads: bb.sdk.threads, signal, elsewhere: async child => home.main ?
+          await scheduleDelivery?.elsewhere(threadId, child, {chat: policy.chatId, topic: policy.privateChat ? 0 : policy.topicId}) ?? false : false}, threadId, d, at)
+        : await bridge?.childAddress(threadId, d, at);
+      return mine ? "child" : "nowhere";
+    } catch { return "unsure"; }
+    if (d.requestId && new ReplyRoutes(home.store).requestedRoute(threadId, d as never)?.kind === "telegram") return "chat";
+    return !d.originPluginId && d.initiator !== "system" ? "nowhere" : undefined;
   };
   const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1]) => {
     if (ctx.originPluginId === "telegram-projects" || (ctx.originPluginId === "personal-assistant" &&
         ctx.input.blocks.some(b=>b.type==="text" && b.visibility==="agent-only" && b.text.startsWith("[platform conversation refresh: ")))) return;
-    const threadId = ctx.thread.id;
-    const labels = recentPromiseLabels(store, threadId);
-    if (!labels.length) return;
-    const bot = botId(), owner = ownerId();
-    if (!bot || !owner) return;
-    const policyKey = store.get<string>("group:thread:" + threadId);
-    const policy = policyKey ? store.get<GroupTopicPolicy>(policyKey) : undefined;
-    const isGroup = !!policy && policy.botId === bot && (policy.ownerId === undefined || policy.ownerId === owner);
-    const isOwnerDm = !isGroup && store.list<{threadId?: string}>("chat:binding:").some(r => r.value?.threadId === threadId);
-    if (!isGroup && !isOwnerDm) return;
-    if (isGroup && !store.get(promiseWatchKey(bot, threadId))) {
+    const threadId = ctx.thread.id, home = chatOfThread(threadId);
+    if (!home) return;
+    const labels = home.main ? recentPromiseLabels(store, threadId) : [];
+    const starts = ctx.attempt !== "join-turn", retried = (ctx.queuedMessages ?? []).flatMap(({payload}) => payload?.kind === "retry" ? [payload.retryOfTurnRequestId] : [])[0];
+    if (!labels.length && !(starts && (ctx.initiator === "agent" || retried))) return;
+    const bot = botId(), owner = ownerId(), {policy} = home;
+    if (labels.length && policy && bot && owner && !store.get(promiseWatchKey(bot, threadId))) {
       const cursor = store.get<number>("group:last-seq:" + threadId) ?? 0;
       store.put(promiseWatchKey(bot, threadId), {
         threadId, chatId: policy.chatId, topicId: policy.topicId, botId: bot, ownerId: owner, cursor, at: Date.now(),
       } satisfies PromiseWatch);
       wake?.();
     }
-    steerPromiseNote(threadId, turn => formatRecentLabelsNote(labels, turn));
+    const at = Date.now();
+    void (async () => {
+      // Who begins a turn BB says here and now: a moment later its record may not be written yet.
+      let goes = starts ? await whereTurnGoes(threadId, home, {initiator: ctx.initiator ?? undefined, originPluginId: ctx.originPluginId,
+        senderThreadId: ctx.senderThreadId, ...(retried && {retryOfRequestId: retried})}, at) : undefined;
+      // A turn whose words go to the people must hear it (С142): told again while this very turn goes on. The rest is a help only.
+      const must = goes === "child" || goes === "unsure", delays = [120, 250, 500, 1000, 2000];
+      let turnId: string | undefined, failed = "";
+      for (let i = 0; i < delays.length || must; i++) {
+        await new Promise(r => setTimeout(r, delays[i] ?? 5000));
+        if (lifetime.signal.aborted) return;
+        try {
+          const turn = await activeTurn(bb.sdk.threads.events, threadId, lifetime.signal);
+          const over = turnId !== undefined && turn?.id !== turnId;
+          // A turn that was there before this message is not the one it begins; one that never came needs no note.
+          if (over || !turn || starts && turn.at < at - 1000) {
+            if (over && must) bb.log.warn(`Thread ${threadId}: the note about where turn ${turnId} is answered was not delivered${failed && ": " + failed}; its result goes as usual`);
+            if (over || i >= 20) return;
+            continue;
+          }
+          turnId = turn.id;
+          if (!starts) {
+            const began = await startingEvent(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
+            goes = began && await whereTurnGoes(threadId, home, began.data as never, began.at);
+          }
+          const text = formatRecentLabelsNote(labels, goes);
+          if (!text) return;
+          const key = threadId + ":" + goes, now = Date.now();
+          if (now - (promiseNoteSteered.get(key) ?? 0) < 3000) return;
+          promiseNoteSteered.set(key, now);
+          try { await bb.sdk.threads.send({threadId, mode: "steer", input: [{type: "text", visibility: "agent-only", mentions: [], text}]}); }
+          catch (error) { promiseNoteSteered.delete(key); throw error; }
+          return;
+        } catch (error) { failed = String((error as Error)?.message ?? error).slice(0, 200); /* rejected or not answered; never start a new turn */ }
+      }
+    })();
   };
   bb.experimental_hooks.on("message.dispatch", async ctx => {
     if (isPromiseNoteInput(ctx)) {

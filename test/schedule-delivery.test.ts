@@ -47,7 +47,7 @@ function fixture() {
     placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),queued:async()=>f.queue,schedules:async()=>f.known,
     read:async x=>{ const data=new Blob(["data"]); return {name:x.name,kind:x.photo ? "photo" : "document",data,sha256:"0",bytes:data.size}; }});
   f.d=make(); f.restart=()=>{f.d=make();};
-  f.read=()=>deliverScheduledResults(store,{threads:{events:{list}}} as any,tg,signal,()=>true,undefined,f.d);
+  f.read=()=>deliverScheduledResults(store,{threads:{events:{list},get:async()=>({id:"child",parentThreadId:"t"})}} as any,tg,signal,()=>true,undefined,f.d);
   f.pass=async()=>{ await f.read(); await f.d.pump(signal,()=>true); };
   f.ev=ev;
   f.start=(turn:string,o:any={})=>{ f.time+=1; const thread=o.thread ?? "t";
@@ -249,6 +249,16 @@ test("the outcome of work the run handed to a subthread goes to the same place; 
   f.time+=1000; f.ev("child","client/turn/requested",{requestId:"c2",senderThreadId:"t"}); f.ev("child","turn/input/accepted",{clientRequestId:"c2"},"ct2");
   f.ev("t","client/turn/requested",notice("n2","ct2")); f.ev("t","turn/input/accepted",{clientRequestId:"n2"},"tn2"); f.end("tn2","По просьбе в теме"); await f.pass();
   assert.deepEqual(f.brief().at(-1),[GROUP,7,"По просьбе в теме"]);
+});
+test("С142: a subthread working for a schedule with another place writes on the way: not said in the topic; ordinary work is",async()=>{
+  for (const [places,ordinary,want] of [[[{chat:OTHER}],false,[]],[[{chat:GROUP,topic:7}],false,[[GROUP,7,"Посчитал"]]],[[{chat:OTHER}],true,[[GROUP,7,"Посчитал"]]]] as const) {
+    const f=fixture(); f.to(places); await f.pass(); f.start("a"); await f.pass();
+    if (!ordinary) { f.time+=1000; f.ev("child","client/turn/requested",{requestId:"c1",senderThreadId:"t"}); f.ev("child","turn/input/accepted",{clientRequestId:"c1"},"ct"); }
+    f.end("a","NO_REPLY"); await f.pass(); f.time+=1000;
+    if (ordinary) { f.ev("child","client/turn/requested",{requestId:"c1",senderThreadId:"t"}); f.ev("child","turn/input/accepted",{clientRequestId:"c1"},"ct"); f.time+=1000; }
+    f.ev("t","client/turn/requested",{requestId:"w1",initiator:"agent",senderThreadId:"child"}); f.ev("t","turn/input/accepted",{clientRequestId:"w1"},"tw"); f.end("tw","Посчитал"); await f.pass();
+    assert.deepEqual(f.brief(),want);
+  }
 });
 test("a retry of the run after a provider failure is delivered to the same place",async()=>{
   const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); f.end("a","обрыв","t","failed"); await f.pass();

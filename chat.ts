@@ -9,6 +9,7 @@ import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBegin
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
+import { childWork, fromOwnChild, writtenBy, type AgentRequest } from "./own-child";
 import { markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
@@ -785,6 +786,21 @@ export class ChatBridge {
       }
     }
   }
+  /**
+   * С142: the task whose chat a turn begun by this message is answered in: the owner's task the thread's own subthread was
+   * working on when it wrote. undefined — another thread wrote, or the subthread was not started from Telegram: stays in BB.
+   * The note to the agent asks here too.
+   */
+  async childAddress(threadId: string, data: AgentRequest, at: number) {
+    const child = writtenBy(data), b = child && this.bindings().find(one => one.threadId === threadId);
+    if (!b || !await fromOwnChild(this.d.sdk.threads, threadId, data, this.d.signal)) return;
+    const work = await childWork(this.d.sdk.threads, child, at, this.d.signal);
+    const route = work && (this.routes.outlet(child, work.turn) ?? this.routes.requestedRoute(child, work.request));
+    if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
+    return {route, child: {threadId: child, turnId: work!.turn}};
+  }
+  /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
+  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId); }
   private async observeChildRoutes(parent: Binding) {
     let caughtUp = true;
     const parents = [parent.threadId!];
@@ -3649,7 +3665,13 @@ export class ChatBridge {
               if (!this.routes.inheritOutcomes(b.threadId,event.data.requestId,outcomes))
                 this.routes.unroutedNotice(b.threadId,event.data.requestId);
               this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
-            } else this.routes.requested(b.threadId,event.data);
+            } else {
+              this.routes.requested(b.threadId,event.data);
+              const by = await this.childAddress(b.threadId, event.data, event.createdAt);
+              if (by) this.routes.spoken(b.threadId, event.data.requestId, by);
+              if (by || this.routes.spokenBy(b.threadId, event.data.requestId))
+                this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
+            }
             b.cursor = event.seq;
             continue;
           }
@@ -3799,9 +3821,15 @@ export class ChatBridge {
             const route = this.routes.outlet(b.threadId,event.scope.turnId);
             const legacyKey = "chat:out:event:" + b.revision + ":" + event.seq;
             if (text?.trim() && route?.kind === "telegram" && !this.s.get(legacyKey)) {
-              const {body, claims, broken} = splitChildResultClaims(text);
+              const {body, claims: named, broken} = splitChildResultClaims(text);
               const turnId = event.scope.turnId;
-              const native = this.routes.nativeOutcomes(b.threadId, turnId);
+              // A subthread's word on the way is not its result: the result still comes, whatever the agent named here.
+              const word = this.routes.spokenBy(b.threadId, this.routes.requestIds(b.threadId, turnId)[0])?.child;
+              const claims = word ? named.filter(one => one.threadId !== word.threadId || one.turnId !== word.turnId) : named;
+              const wordKey = "reply:child-said:" + b.threadId;
+              const said = this.s.get<{child: {threadId: string; turnId: string}; words: string}>(wordKey);
+              // The subthread may end inside the turn its word began: the answer written after that tells of the end too.
+              const native = word ? this.routes.outcomesBefore(b.threadId, turnId, final!.seq) : this.routes.nativeOutcomes(b.threadId, turnId);
               const quote = answerTo(this.s, this.routes, b.threadId, turnId, {before: final!.seq, since: b.turnStartedAt, skip: to => this.albumIsChanged({taskRoute: to})});
               const id = "event:" + b.revision + ":turn-" + turnId;
               const outboxKey = "chat:out:" + id;
@@ -3809,7 +3837,8 @@ export class ChatBridge {
               // command in it, its final (a report about that send) does not go — the command's message is the delivery.
               // The same words already went to this chat in this turn, by command or as a promised answer: not a second time.
               const words = sameWords(cleanAssistantText(body));
-              const given = !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
+              const again = !!words && said?.words === words && native.some(one => one.threadId === said.child.threadId && one.turnId === said.child.turnId);
+              const given = again || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
                 (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
                   sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
               if (given || this.noticeTurnSentHere(b.threadId, turnId, route)) {
@@ -3823,6 +3852,7 @@ export class ChatBridge {
                   this.routes.claimBroken(b.threadId!, turnId, broken, {route, outboxKey, writtenAt});
                   this.routes.claimFinal(b.threadId!, turnId, native, {route, outboxKey, native:true});
                   this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length),quote);
+                  if (word) this.s.put(wordKey, {child: word, words});
                 });
               }
             }
@@ -3841,7 +3871,9 @@ export class ChatBridge {
         // the child completion itself can wake the parent even without a notice.
         if (events.length < 100) {
           const observing = this.s.get<string>(observingKey);
-          const activeRoute = observing ? this.routes.destination(b.threadId, observing) : undefined;
+          const begun = observing ? this.routes.destination(b.threadId, observing) : undefined;
+          // A turn a subthread's word began works on that subthread's task as well (С142).
+          const activeRoute = observing && begun?.kind === "bb" ? this.routes.outlet(b.threadId, observing) : begun;
           await this.submitChildReports(b, activeRoute);
         }
         const pending = await this.d.sdk.threads.interactions.list({

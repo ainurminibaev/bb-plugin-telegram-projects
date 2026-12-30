@@ -5,19 +5,33 @@ import type {GroupTopicPolicy} from "./ingress";
 import {NO_REPLY} from "./group-result";
 import {finalOf,follow,type Said} from "./turn-entry";
 import {ofTurn} from "./colleague-ask";
+import {childMessage,gone,type Child} from "./own-child";
+import {sameWords} from "./own-send";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
-// outcome wakes it the same way. The result goes back to the same topic or private chat. NO_REPLY stays silent.
+// outcome wakes it the same way, and so does a message its own subthread writes before it is done (С142). The result goes
+// back to the same topic or private chat. NO_REPLY stays silent. A turn another thread began is answered to that thread.
 
-type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;said?:Said;/** Before 0.9.120: its last words. */text?:string;automation?:string};
+type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;said?:Said;/** Before 0.9.120: its last words. */text?:string;automation?:string;/** С142: its own subthread wrote it. */told?:true;/** The subthreads it tells of. */about?:Child[]};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
 /** A result being sent, or refused and waiting for the next pass: how many of its parts are already posted. */
 const partKey=(threadId:string,turnId:string)=>`group:schedule-part:${threadId}:${turnId}`;
+
+/** A message of this thread's own subthread, by the request that brought it: a repeat of a broken turn is found by it. */
+const childKey=(threadId:string,request:string)=>`group:child-asked:${threadId}:${request}`;
+/** Whether this request brought a subthread's message that is answered in the chat: for the note to a repeated turn. */
+export const childAsked=(store:Store,threadId:string,request:string)=>!!store.get(childKey(threadId,request));
+/** What the last turn begun by a subthread's message said here: the same words are not said again when that subthread ends. */
+const childSaidKey=(threadId:string)=>"group:child-said:"+threadId;
+type ChildSaid={about?:Child[];words:string;at:number};
+const childrenIn=(subject:any):Child[]=>(subject?.outcomes ?? (subject?.threadId ? [subject] : []))
+  .flatMap((one:any)=>one?.threadId ? [{id:one.threadId,...(one.turnId && {turn:one.turnId})}] : []);
+const CHILD_KEEP_MS=7*24*60*60_000, CHILD_SAID_MS=60*60_000;
 
 export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["sdk"],"threads">,
   transport:(chatId:number)=>Telegram,signal:AbortSignal,allowed:()=>boolean,only?:ReadonlySet<string>,delivery?:ScheduleDelivery) {
@@ -44,7 +58,6 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
     if (only && !only.has(threadId) && store.get(cursorKey(threadId)) && (policy || !delivery?.behind(threadId))) return;
     let cursor=store.get<Cursor>(cursorKey(threadId));
     // A thread deleted in BB while its topic stays bound: skip it, never stop the pass for the other threads.
-    const gone=(error:unknown)=>/\b404\b|not found/i.test(String((error as Error)?.message ?? error));
     if (!cursor) {
       // Start at the present: earlier runs are not replayed.
       let latest;
@@ -76,12 +89,16 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
     const byTurn=(turnId:string)=>Object.entries(runs).find(([,r])=>r.turnId===turnId);
     for (const e of events) {
       // Turns no Telegram message started: a schedule's run, or BB waking the thread with its subthread's outcome.
-      const d=e.data as {originPluginId?:string;initiator?:string;systemMessageKind?:string;requestId:string};
+      const d=e.data as {originPluginId?:string;initiator?:string;systemMessageKind?:string;requestId:string;senderThreadId?:string|null;retryOfRequestId?:string};
+      if (policy && e.type==="client/turn/requested") {
+        const child=await fromChild(threadId,policy,d,e.createdAt);
+        if (child) runs[d.requestId]={told:true,about:[child]};
+      }
       if (e.type==="client/turn/requested" && (d.originPluginId==="automations" ||
           (d.initiator==="system" && d.systemMessageKind?.startsWith("child-")) || (delivery && (d as {retryOfRequestId?:string}).retryOfRequestId))) {
         const automation=await delivery?.requested(threadId,d);
         // A retry of anything but a schedule's run is delivered by its own task.
-        if (automation || !(d as {retryOfRequestId?:string}).retryOfRequestId) runs[d.requestId]={...(automation && {automation})};
+        if (automation || !(d as {retryOfRequestId?:string}).retryOfRequestId) runs[d.requestId]={...(automation && {automation}),...(d.initiator==="system" && {about:childrenIn((d as {systemMessageSubject?:unknown}).systemMessageSubject)})};
       }
       if (e.scope.kind==="turn") {
         const turnId=e.scope.turnId;
@@ -89,7 +106,9 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const run=runs[e.data.clientRequestId];
           const [before]=await sdk.threads.events.list({threadId,order:"desc",limit:"1",beforeSeq:String(e.seq),types:["turn/input/accepted"],signal});
           if (!(before?.scope.kind==="turn" && before.scope.turnId===turnId)) run.began=true;
-          if (delivery && run.automation && delivery.addressed(run.automation)) {
+          // It joined a turn that something else began: that turn's own rule says where its answer goes.
+          if (run.told && !run.began) delete runs[e.data.clientRequestId];
+          else if (delivery && run.automation && delivery.addressed(run.automation)) {
             if (await delivery.took(threadId,e,turnId,run.automation)) run.turnId=turnId;
             else delete runs[e.data.clientRequestId];
           } else {
@@ -129,7 +148,8 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const place={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
           if (automation && (telegramTask || !text || text===NO_REPLY || e.data.status!=="completed"))
             delivery?.own(threadId,turnId,place,{state:e.data.status!=="completed" ? "failed" : telegramTask ? "with_answer" : "silent",text});
-          const own=!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !store.get(sentKey(threadId,turnId));
+          const again=!trying && !automation && alreadySaid(threadId,run[1],text);
+          const own=!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !again && !store.get(sentKey(threadId,turnId));
           // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
           const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;
           if (wrote==="busy") return;
@@ -163,6 +183,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
             }
             if (ids) {
               store.del(partKey(threadId,turnId));
+              if (run[1].told) store.put(childSaidKey(threadId),{about:run[1].about,words:sameWords(text),at:now()} satisfies ChildSaid);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
             }
@@ -173,5 +194,22 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
       store.put(cursorKey(threadId),cursor);
     }
     if (!policy && events.length>=100) return "more";
+  }
+
+  /** The subthread of this conversation whose message this request is, or whose broken turn it repeats. */
+  async function fromChild(threadId:string,policy:GroupTopicPolicy,d:Parameters<typeof childMessage>[2] & {requestId:string;retryOfRequestId?:string},at:number) {
+    const here={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
+    const child=d.retryOfRequestId ? store.get<{child:Child}>(childKey(threadId,d.retryOfRequestId))?.child
+      : await childMessage({threads:sdk.threads,signal,elsewhere:async one=>await delivery?.elsewhere(threadId,one,here) ?? false},threadId,d,at);
+    if (!child) return;
+    for (const {key,value} of store.list<{at:number}>(childKey(threadId,""))) if (now()-value.at>CHILD_KEEP_MS) store.del(key);
+    store.put(childKey(threadId,d.requestId),{child,at:now()});
+    return child;
+  }
+  /** The subthread's message was answered here in these very words while it was still in the turn it now ended. */
+  function alreadySaid(threadId:string,run:Run,text:string) {
+    const last=store.get<ChildSaid>(childSaidKey(threadId));
+    return !!last && !!text && last.words===sameWords(text) && now()-last.at<CHILD_SAID_MS &&
+      !!run.about?.some(one=>last.about?.some(said=>said.id===one.id && (!said.turn || !one.turn || said.turn===one.turn)));
   }
 }

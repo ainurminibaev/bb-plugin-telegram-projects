@@ -26,6 +26,11 @@ export function automationOfRequest(data: Requested): string | undefined {
 /** Correlate with the first BB input accepted into this exact turn, not the most recently queued request. */
 export async function startingRequest(events: EventApi, threadId: string,
   turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, signal?: AbortSignal) {
+  return (await startingEvent(events, threadId, turn, signal))?.data;
+}
+/** The same with when it was asked. */
+export async function startingEvent(events: EventApi, threadId: string,
+  turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, signal?: AbortSignal) {
   const accepted = await events.list({threadId, order:"asc", limit:"100", types:["turn/input/accepted"], signal,
     ...(turn.afterSeq !== undefined && {afterSeq:String(turn.afterSeq)})});
   const first = accepted.find(e => e.type === "turn/input/accepted" && e.scope.kind === "turn" && e.scope.turnId === turn.id);
@@ -36,7 +41,7 @@ export async function startingRequest(events: EventApi, threadId: string,
       types:["client/turn/requested"], signal});
     const request = requests.find(e => e.type === "client/turn/requested" && e.seq < before
       && e.data.requestId === first.data.clientRequestId);
-    if (request?.type === "client/turn/requested") return request.data;
+    if (request?.type === "client/turn/requested") return {data: request.data, at: request.createdAt};
     if (requests.length < 100 || requests.at(-1)!.seq >= before) return undefined;
     before = requests.at(-1)!.seq;
   }

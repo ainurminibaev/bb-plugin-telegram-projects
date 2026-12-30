@@ -155,9 +155,24 @@ export function promisedWords(store: Store, threadId: string, message: { chatId:
     .find(l => l?.lastDeliveredWords && since !== undefined && (l.lastDeliveredAt ?? 0) >= since && l.chatId === message.chatId && l.messageId === message.messageId)?.lastDeliveredWords;
 }
 
-/** turn — where the last message of the turn the note joins goes; not given when the bridge does not know yet. */
-export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: "chat" | "nowhere"): string {
-  if (!labels.length) return "";
+/**
+ * Where the last message of the turn goes: "chat" — to the person's message, "child" — to the chat, the thread's own
+ * subthread began the turn (С142), "nowhere" — stays in BB, "unsure" — BB did not say who began it.
+ */
+export type TurnGoes = "chat" | "child" | "nowhere" | "unsure";
+const GOES: Record<TurnGoes, string> = {
+  chat: "Обычный итог этого хода, как всегда, уйдёт в чат ответом на последнее сообщение, без метки. " +
+    "Метки ниже — для ответа на другое недавнее обращение. ",
+  child: "Этот ход начал твой подтред: последнее сообщение хода уйдёт в чат людям. Промежуточное, что людям не нужно, — ответь ровно NO_REPLY. " +
+    "Когда подтред завершится, уже сказанное не повторяй. ",
+  nowhere: "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уйдёт. Нужно людям — отправь командой. ",
+  unsure: "Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно. Нужно людям — проверь чат и, если итога там нет, отправь командой. ",
+};
+/** turn — not given for a turn whose answer goes by a rule of its own (a schedule, BB's word that a subthread ended). */
+export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: TurnGoes): string {
+  // Said without recent messages as well; a late "understood" would go to the people.
+  const alone = turn === "child" || turn === "unsure", last = alone ? "На эту записку не отвечай." : undefined;
+  if (!labels.length) return alone ? PROMISE_NOTE_MARKER + "\n" + GOES[turn] + last : "";
   const lines = labels.slice(0, MAX_RECENT_LABELS).map(l => {
     const who = l.senderName ? ` от ${l.senderName}` : "";
     const text = l.excerpt ? `: «${l.excerpt}»` : "";
@@ -165,13 +180,11 @@ export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: "
   });
   return [
     PROMISE_NOTE_MARKER,
-    (turn === "chat" ? "Обычный итог этого хода, как всегда, уйдёт в чат ответом на последнее сообщение, без метки. " +
-        "Метки ниже — для ответа на другое недавнее обращение. "
-      : turn === "nowhere" ? "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уходит. "
-      : "Обычный итог этого хода идёт туда же, куда и без этой отметки; повторять его в блоке с меткой не нужно. ") +
+    (turn ? GOES[turn] : "") +
       "Если нужно доставить обещанный ответ человеку по недавнему обращению (действует 24 ч), напиши отдельное сообщение строго в формате:\n" +
       "[telegram-answer:<метка>]\n<текст ответа>\n[/telegram-answer]\n" +
       "Недавние обращения людей в этом чате:",
     ...lines,
+    ...(last ? [last] : []),
   ].join("\n");
 }

@@ -184,6 +184,10 @@ person's private chat, start a subthread natively with
 `bb thread spawn --parent-self --prompt …`: its result comes back to the calling
 thread, which answers in its chat as usual.
 
+What you answer to a message your own subthread writes before it is done goes to
+the chat as well; reply exactly NO_REPLY when people do not need it. The answer to
+a message of any other thread stays in BB: use `send` when people need it.
+
 These methods attach delivery metadata to native send/spawn. BB owns execution,
 queue and retries. Successful submission is not completion: wait for the native
 child result and verify it. Never bypass an uncertain delivery error by changing

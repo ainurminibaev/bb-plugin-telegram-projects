@@ -354,10 +354,24 @@ export class ScheduleDelivery {
     const request=await startingRequest({list:this.d.events} as never,thread,turn);
     return request && this.requested(thread,request as Requested);
   }
+  /** С142: this subthread works for a schedule whose results go to other places than this one: its words are not said here. */
+  async elsewhere(thread:string,child:{id:string;turn?:string},here:{chat:number;topic:number}) {
+    const bot=this.d.bot(); if (!bot) return false;
+    const work=await this.workOf(bot,thread,[{threadId:child.id,turnId:child.turn}]);
+    return [...work?.found ?? []].some(one=>!scheduleAddress(this.s,bot,one)?.places.some(place=>samePlace(place,here)));
+  }
   private async handedOver(thread:string,subject:any,request?:string):Promise<string|undefined> {
     const bot=this.d.bot(); if (!bot) return;
     // A notice such as «needs attention» names the subthread only: its latest request counts.
     const outcomes:{threadId?:string;turnId?:string|null}[]=subject?.outcomes?.length ? subject.outcomes : subject?.threadId ? [{threadId:subject.threadId}] : [];
+    const work=await this.workOf(bot,thread,outcomes);
+    if (!work) return;
+    const {found,foreign}=work;
+    if (found.size===1 && !foreign) return [...found][0];
+    if (request) for (const automation of found) this.mixedOutcome(bot,thread,request,automation);
+  }
+  /** Which schedules with a place these subthreads worked for, and whether for anybody else as well. */
+  private async workOf(bot:number,thread:string,outcomes:{threadId?:string;turnId?:string|null}[]) {
     const runs=this.runs(runPrefix(bot)+thread+":").map(r=>r.value).filter(r=>this.addressed(r.automation));
     if (!runs.length || !outcomes.length) return;
     const found=new Set<string>(); let foreign=false;
@@ -372,8 +386,7 @@ export class ScheduleDelivery {
         runs.find(r=>r.at<=given.createdAt && given.createdAt<=(r.ended ?? Infinity));
       if (run) found.add(run.automation); else foreign=true;
     }
-    if (found.size===1 && !foreign) return [...found][0];
-    if (request) for (const automation of found) this.mixedOutcome(bot,thread,request,automation);
+    return {found,foreign};
   }
   /** BB brought this run's work together with somebody else's in one message: sent to the place, it would show the other. */
   private mixedOutcome(bot:number,thread:string,request:string,automation:string) {

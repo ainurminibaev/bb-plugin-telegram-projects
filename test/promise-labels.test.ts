@@ -150,10 +150,16 @@ test("0.9.81: extractPromiseAnswer rejects nested markers", () => {
 
 test("the note tells the truth about the turn it joins", () => {
   const label = {label:"abc",threadId:"t",chatId:1,topicId:0,messageId:7,updateId:7,botId:0,ownerId:1,excerpt:"вопрос",afterSeq:0,createdAt:1,expiresAt:2,kind:"owner" as const};
-  const person = formatRecentLabelsNote([label], "chat"), other = formatRecentLabelsNote([label], "nowhere"), unknown = formatRecentLabelsNote([label]);
-  assert.match(person, /Обычный итог этого хода, как всегда, уйдёт в чат ответом на последнее сообщение, без метки/);
-  assert.doesNotMatch(person, /не уходит|не из Telegram/);
-  assert.match(other, /начат не из Telegram, поэтому его обычный итог в чат не уходит/);
-  assert.match(unknown, /^\[bb-telegram-promise-note\]\nОбычный итог этого хода идёт туда же, куда и без этой отметки/);
-  for (const note of [person, other, unknown]) assert.match(note, /№7: «вопрос» — метка: abc/);
+  const said = (goes?: Parameters<typeof formatRecentLabelsNote>[1]) => formatRecentLabelsNote([label], goes);
+  assert.match(said("chat"), /Обычный итог этого хода, как всегда, уйдёт в чат ответом на последнее сообщение, без метки/);
+  assert.doesNotMatch(said("chat"), /не уйдёт|не из Telegram/);
+  assert.match(said("nowhere"), /начат не из Telegram, поэтому его обычный итог в чат не уйдёт\. Нужно людям — отправь командой/);
+  assert.match(said("child"), /начал твой подтред: последнее сообщение хода уйдёт в чат людям[\s\S]*NO_REPLY[\s\S]*На эту записку не отвечай\.$/);
+  assert.match(said("unsure"), /Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно[\s\S]*На эту записку не отвечай\.$/);
+  // A turn with a rule of its own: nothing is claimed about it.
+  assert.doesNotMatch(said(), /итог этого хода|уйдёт|без этой отметки/);
+  for (const goes of ["chat", "nowhere", "child", "unsure", undefined] as const) assert.match(said(goes), /№7: «вопрос» — метка: abc/);
+  // Without recent messages only what must be known is said.
+  assert.deepEqual(["chat", "nowhere", undefined].map(goes => formatRecentLabelsNote([], goes as never)), ["", "", ""]);
+  for (const goes of ["child", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка/);
 });

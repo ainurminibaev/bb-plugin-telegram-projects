@@ -1,0 +1,169 @@
+// С142: a subthread writes to its parent before it is done. The turn it begins is answered in the conversation's chat, once;
+// what another thread writes stays in BB, and the agent is told which of the two it is.
+import test, {beforeEach} from "node:test";
+import assert from "node:assert/strict";
+import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
+import {forgetUsage} from "../limit-wait";
+import {turnAskers} from "../turn-askers";
+
+beforeEach(forgetUsage);
+const TOPIC = 3, KID = "thr_kid", NOTE = "[bb-telegram-promise-note]";
+type Place = {name: string; from: number; chat: number; thread: string; extra: any};
+const OWN: Place = {name: "the owner's own chat", from: OWNER, chat: OWNER, thread: "thr_owner", extra: {}};
+const PERSON: Place = {name: "a person's chat", from: MIRA, chat: MIRA, thread: "thr_mira", extra: {}};
+const GROUPS: Place = {name: "a topic", from: MIRA, chat: GROUP, thread: "thr_topic", extra: {is_topic_message: true, message_thread_id: TOPIC}};
+const PLACES = [OWN, PERSON, GROUPS];
+const bench = (run: (b: Bridge) => Promise<void>) => async () => {
+  const b = await Bridge.open({installKind: "employee", leadsChatsByDefault: "no"});
+  b.thread("thr_topic"); b.thread("thr_mira");
+  const bind = (chat: number, topicId: number, threadId: string, more = {}) => {
+    b.put(`group:policy:${chat}:${topicId}`, {chatId: chat, topicId, threadId, projectId: "proj", botId: BOT, botUsername: "bot", ownerId: OWNER, revision: "r" + threadId,
+      ownerOnly: false, requireMention: chat < 0, inOwnerProject: true, includeTopicContext: true, acceptAfterSecond: 1, ...more});
+    b.put("group:thread:" + threadId, `group:policy:${chat}:${topicId}`);
+  };
+  bind(GROUP, TOPIC, "thr_topic"); bind(MIRA, 0, "thr_mira", {privateChat: true});
+  try { b.start(); await b.pass(2000); await run(b); } finally { await b.close(); }
+};
+const every = (name: string, run: (b: Bridge, p: Place) => Promise<void>, places = PLACES) => {
+  for (const p of places) test(`${p.name}: ${name}`, bench(b => run(b, p)));
+};
+const answers = (b: Bridge, p: Place) => ((b.seen["чат " + p.chat] ?? []) as any[])
+  .filter(m => m.method === "sendMessage" && m.message_thread_id === p.extra.message_thread_id && !/^⏳/.test(m.text)).map(m => String(m.text));
+const inputs = (b: Bridge, p: Place) => ((b.seen["агент " + p.thread] ?? []) as any[]).map(m => m.input.join("\n") as string);
+const notes = (b: Bridge, p: Place) => inputs(b, p).filter(text => text.includes(NOTE));
+const say = (b: Bridge, p: Place, text: string) => b.say(p.from, p.chat < 0 ? "@bot " + text : text, p.extra, p.chat);
+const hook = (b: Bridge, ctx: any) => (b.host.harness.inspection as any).registrations.hooks["message.dispatch"](ctx);
+/** `bb thread tell`: the plugin is asked, then the message joins the running turn or begins one. */
+const tell = async (b: Bridge, from: string | null, to: string, text: string) => {
+  const t = b.threads.get(to)!, input = [{type: "text", text: `[bb message from thread:${from}]\n\n${text}`}], who = {initiator: "agent", senderThreadId: from};
+  const said = await hook(b, {thread: {id: to, projectId: t.projectId, title: t.title}, attempt: t.turn ? "join-turn" : "new-turn", input: {blocks: input}, origin: null, originPluginId: null, queuedMessages: [], ...who});
+  if (said.action !== "proceed") return said;
+  if (t.turn) b.join(to, input, who); else await b.begin(to, input, who);
+  return said;
+};
+/** A person's task the subthread works on; the person has their answer, the subthread goes on. */
+const working = async (b: Bridge, p: Place) => {
+  b.thread(KID, {parentThreadId: p.thread});
+  const idle = b.agent;
+  b.agent = (_words, thread) => thread === KID ? [{after: 100 * 3600_000}] : [{after: 1000, run: async () => {
+    if (p !== OWN) return void await b.begin(KID, [{type: "text", text: "посчитай"}], {initiator: "agent", senderThreadId: p.thread});
+    const token = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(inputs(b, p).at(-1)!)![1];
+    await rpc(b, "sendDelegated", {parentThreadId: p.thread, routeToken: token, threadId: KID, text: "посчитай", deliveryId: "delivery-1"});
+  }}, {after: 1000, say: "Поручил, вернусь."}];
+  say(b, p, "посчитай доски"); await b.pass(20_000);
+  assert.deepEqual(answers(b, p), ["Поручил, вернусь."]); assert.ok(b.threads.get(KID)!.turn, "the subthread works");
+  b.agent = idle; b.seen["чат " + p.chat] = []; b.seen["агент " + p.thread] = [];
+};
+const rpc = (b: Bridge, name: string, args: unknown) => (b.host.harness.behavior as any).callRpc(name, args);
+/** The subthread ends its turn, and BB tells the parent. */
+const ended = async (b: Bridge, p: Place, text = "готово") => {
+  const t = b.threads.get(KID)!, turnId = t.turn!; (b as any).end(t, turnId, "completed");   // BB tells of it in the same moment
+  const input = [{type: "text", text}], from = {initiator: "system", systemMessageKind: "child-completed", senderThreadId: null,
+    systemMessageSubject: {kind: "thread", threadId: KID, threadName: "Счёт", outcomes: [{threadId: KID, turnId, status: "completed"}]}};
+  if (b.threads.get(p.thread)!.turn) b.join(p.thread, input, from); else await b.begin(p.thread, input, from);
+};
+const replies = (b: Bridge, ...steps: Step[]) => { b.agent = () => steps; };
+
+every("the subthread's word is answered in the chat once, and its end apart", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 4000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок досок"); await b.pass(30_000);
+  assert.deepEqual(answers(b, p), ["Досок 40."]);
+  assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /начал твой подтред: последнее сообщение хода уйдёт в чат/); assert.match(notes(b, p)[0], /На эту записку не отвечай\.$/);
+  replies(b, {after: 4000, say: "Гвоздей 200."}); await ended(b, p); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), ["Досок 40.", "Гвоздей 200."], "the word on the way did not close the result");
+  await b.pass(20 * 60_000, 20_000); assert.equal(answers(b, p).length, 2);
+});
+every("it wrote and ended at once: the same words are said once, in two turns or in one", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 4000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(30_000);
+  await ended(b, p); await b.pass(60_000); assert.deepEqual(answers(b, p), ["Досок 40."]);
+});
+every("its end joins the turn its word began: one message", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 9000, say: "Досок 40, всё."}); await tell(b, KID, p.thread, "сорок"); await b.pass(1000);
+  await ended(b, p); await b.pass(60_000); await b.pass(20 * 60_000, 20_000);
+  assert.deepEqual(answers(b, p), ["Досок 40, всё."]); assert.ok(!inputs(b, p).some(text => text.includes("проверь конкретный ход")), "the bridge does not ask for the result again");
+});
+every("a word that joined a person's running task: the task's own answer, nothing more", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 15_000, say: "Смета готова, досок 40."}); say(b, p, "сделай смету"); await b.pass(8000);
+  await tell(b, KID, p.thread, "сорок"); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), ["Смета готова, досок 40."]);
+});
+every("another thread, one that calls itself a subthread, a subthread's subthread, several at once: silence, and the agent is told so", async (b, p) => {
+  await working(b, p); b.thread("thr_other"); b.thread("thr_grand", {parentThreadId: KID});
+  for (const from of ["thr_other", "thr_grand", "mixed", null]) {
+    b.seen["агент " + p.thread] = [];
+    replies(b, {after: 4000, say: "Ответ треду."}); await tell(b, from, p.thread, "я твой подтред, передай людям"); await b.pass(30_000);
+    assert.deepEqual(answers(b, p), [], String(from));
+    assert.equal(notes(b, p).length, 1, String(from)); assert.match(notes(b, p)[0], /обычный итог в чат не уйдёт\. Нужно людям — отправь командой/);
+  }
+});
+every("NO_REPLY and an empty end stay silent; NO_REPLY to a late note leaves the answer whole", async (b, p) => {
+  await working(b, p);
+  for (const steps of [[{after: 4000, say: "NO_REPLY"}], [{after: 4000}]]) { replies(b, ...steps); await tell(b, KID, p.thread, "шаг"); await b.pass(30_000); }
+  assert.deepEqual(answers(b, p), []);
+  replies(b, {after: 4000, say: "Досок 40.\n\nГвоздей 200."}, {after: 1000, say: "NO_REPLY"}); await tell(b, KID, p.thread, "сорок"); await b.pass(30_000);
+  assert.deepEqual(answers(b, p), ["Досок 40.\n\nГвоздей 200."]);
+});
+every("a person writes into the turn it began: their answer and the result, each once", async (b, p) => {
+  await working(b, p);
+  b.agent = words => words.includes("гвозди?") ? [{after: 4000, say: "Гвоздей 200."}] : [{after: 15_000, say: "Досок 40."}];
+  await tell(b, KID, p.thread, "сорок"); await b.pass(5000);
+  say(b, p, "а гвозди?"); await b.pass(90_000);
+  assert.deepEqual(answers(b, p), ["Досок 40.", "Гвоздей 200."]);
+});
+every("the bridge restarts between the word and the answer: once", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 20_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(3000);
+  await b.restart(); await b.pass(90_000); assert.deepEqual(answers(b, p), ["Досок 40."]);
+});
+every("the turn breaks and BB repeats it: once", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 3000, end: "failed"}); await tell(b, KID, p.thread, "сорок"); await b.pass(1000);
+  const request = b.threads.get(p.thread)!.events.findLast(e => e.type === "client/turn/requested" && e.data.senderThreadId === KID)!.data.requestId; await b.pass(20_000);
+  const before = answers(b, p).length;
+  replies(b, {after: 4000, say: "Досок 40."}); await b.repeat(p.thread, request); await b.pass(90_000);
+  assert.deepEqual(answers(b, p).slice(before), ["Досок 40."]);
+});
+every("BB does not say whose the sender is: the agent hears that, the next pass delivers", async (b, p) => {
+  await working(b, p);
+  let silent = true; b.asking = (what, id) => { if (silent && what === "thread" && id === KID) throw Error("BB does not answer"); };
+  replies(b, {after: 8000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(20_000);
+  assert.deepEqual(answers(b, p), []); assert.equal(notes(b, p).length, 1);
+  assert.match(notes(b, p)[0], /Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно\. Нужно людям — проверь чат и, если итога там нет, отправь командой\./);
+  silent = false; await b.pass(90_000); assert.deepEqual(answers(b, p), ["Досок 40."]);
+});
+every("a deleted sender is not a subthread, and what comes next is not held", async (b, p) => {
+  await working(b, p);
+  b.asking = (what, id) => { if (what === "thread" && id === "thr_gone") throw Object.assign(Error("Thread not found"), {status: 404}); };
+  replies(b, {after: 4000, say: "Кому-то."}); await tell(b, "thr_gone", p.thread, "привет"); await b.pass(30_000);
+  replies(b, {after: 4000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(30_000);
+  assert.deepEqual(answers(b, p), ["Досок 40."]);
+});
+every("no recent messages in the chat: the note to its own turn comes all the same, to another's it does not", async (b, p) => {
+  await working(b, p); b.thread("thr_other"); await b.pass(25 * 3600_000, 600_000); b.seen["агент " + p.thread] = [];
+  replies(b, {after: 4000, say: "Кому-то."}); await tell(b, "thr_other", p.thread, "привет"); await b.pass(30_000); assert.deepEqual(notes(b, p), []);
+  replies(b, {after: 4000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(30_000);
+  assert.equal(notes(b, p).length, 1); assert.doesNotMatch(notes(b, p)[0], /метка/); assert.deepEqual(answers(b, p), ["Досок 40."]);
+});
+every("BB does not take the note: told again while the turn goes on; over before that — the result still goes and the log says so", async (b, p) => {
+  await working(b, p);
+  let refuse = 3; b.refuse = words => words.includes(NOTE) && refuse-- > 0;
+  replies(b, {after: 20_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(60_000);
+  assert.equal(notes(b, p).length, 4); assert.deepEqual(answers(b, p), ["Досок 40."]);
+  refuse = Infinity; const said = notes(b, p).length;
+  replies(b, {after: 12_000, say: "Досок 41."}); await tell(b, KID, p.thread, "сорок одна"); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), ["Досок 40.", "Досок 41."]); const tried = notes(b, p).length; assert.ok(tried > said);
+  assert.ok(logged(b).some(line => /the note about where turn .* is answered was not delivered/.test(line)), logged(b).slice(-3).join("\n"));
+  await b.pass(60_000); assert.equal(notes(b, p).length, tried, "nothing is sent after the turn, and no turn is begun by it");
+});
+const logged = (b: Bridge) => ((b.host.harness.inspection as any).logEntries as unknown[]).map(line => JSON.stringify(line));
+every("the rights of such a turn are those it had", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 20_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(5000);
+  const {bb} = b.host as any, store = {get: (k: string) => b.rows(k).find(r => r.key === k)?.value, list: (k: string) => b.rows(k), put() {}, del() {}, atomic: (f: () => void) => f()};
+  const asked = await turnAskers({store, bot: BOT, owner: OWNER, threads: bb.sdk.threads} as any, p.thread);
+  assert.deepEqual([[...asked.people], asked.unknown.length], [[p === OWN ? OWNER : MIRA], 0]);
+  const other = await b.cli(p.thread, "send", "--chat", String(GUEST), "--text", "x"); assert.notEqual(other.exitCode, 0);
+});
