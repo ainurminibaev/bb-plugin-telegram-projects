@@ -22,7 +22,7 @@ import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedCaption} from "./routed-message";
-import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, openQuestionsNote } from "./codex-async-question";
+import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote } from "./codex-async-question";
 import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
@@ -2562,14 +2562,19 @@ export class ChatBridge {
       const open = pending.filter(i => interactionOpen(i) && !codexAsyncQuestions(i));
       // The person's own words (not a forward, no attachment) — only those may decide a permission request.
       const ownWords = (parts ?? [input]).every(p => !p.forwarded && !p.attachment) ? (parts ?? [input]).map(p => p.text ?? "").join("\n").trim() : undefined;
-      // After a wait the question may be a newer one, which the person has not seen: old words neither answer nor close it, and grant nothing.
-      const waited = this.s.get<Inbox>("chat:in:" + input.updateId)?.waited, asks = open.length === 1 && (open[0] as any).payload?.kind !== "approval";
-      if (open.length === 1 && waited !== "refused" && (!waited || asks && (open[0] as any).createdAt < ((messages.at(-1)!.sentAt ?? 0) + 1) * 1000)) {
+      // Words written before a question neither answer nor close it and permit nothing. Telegram's time is in whole seconds, rounded down.
+      const written = messages.at(-1)!.sentAt, askedAt = (i: unknown) => (i as {createdAt?: number}).createdAt;
+      const later = open.filter(i => written !== undefined && askedAt(i) !== undefined && askedAt(i)! >= (written + 1) * 1000), seen = open.filter(i => !later.includes(i));
+      const approval = (open[0] as any)?.payload?.kind === "approval", waited = this.s.get<Inbox>("chat:in:" + input.updateId)?.waited;
+      // A permission is not decided by words when either time is not known, nor by words that waited.
+      const theirs = open.length === 1 && !later.length && (!approval || !waited && written !== undefined && askedAt(open[0]) !== undefined) && waited !== "refused";
+      if (theirs) {
         this.mark(input.updateId, {before: "question"});
         if (waited) throw Error("question_after_wait");
         if (await this.answerInWords(b.threadId, open[0], text, ownWords)) { settleChatLines(this.s, input.chatId, input.updateId, true); return; }
       }
-      if (open.length) text = text + "\n\n" + openQuestionsNote(open, asks && !waited);
+      if (seen.length) text = text + "\n\n" + openQuestionsNote(seen, theirs && !approval);
+      if (later.length) text = text + "\n\n" + laterQuestionsNote(later);
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
