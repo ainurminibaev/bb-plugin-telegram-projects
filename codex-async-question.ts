@@ -72,7 +72,7 @@ export async function codexAsyncQuestionTurn(threads: Threads, threadId: string,
   return undefined;
 }
 
-export const questionTitle = (i: any) => String(i.payload?.questions?.[0]?.question ?? i.payload?.questions?.[0]?.title ??
+export const questionTitle = (i: any) => String(i.payload?.questions?.[0]?.prompt ?? i.payload?.questions?.[0]?.question ?? i.payload?.questions?.[0]?.title ??
     i.payload?.title ?? i.payload?.reason ?? i.payload?.description ?? i.payload?.kind ?? "вопрос").replace(/\s+/g, " ").slice(0, 120);
 /** The note to the agent about questions still open (or just closed) when the person wrote in words. */
 export function openQuestionsNote(open: readonly Interaction[], closedOne: boolean) {

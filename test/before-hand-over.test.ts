@@ -86,7 +86,7 @@ test("somebody else's correction, or one of a message that has gone, changes not
 }));
 
 const question = (id: string, at: number, kind = "user_question") => ({id, threadId: "thr_owner", status: "pending", createdAt: at, turnId: "t1",
-  payload: kind === "approval" ? {kind, reason: "удалить файл", subject: {kind: "command"}} : {kind, questions: [{id: "q", question: "Сколько?", allowFreeText: true, options: []}]}});
+  payload: kind === "approval" ? {kind, reason: "удалить файл", subject: {kind: "command"}} : {kind, questions: [{id: "q", prompt: "Сколько?", allowFreeText: true, options: []}]}});
 const settled = (b: Bridge) => b.interactions.filter(i => i.status !== "pending").length;
 
 test("a question asked after the message was written: old words neither answer nor close it", bench(async b => {
@@ -165,7 +165,7 @@ test("its question is closed and another is open: the words go to neither, the n
   b.deaf = () => { const row = b.interactions[0]; row.status = "resolved"; row.resolution = other(); return true; };
   b.say(OWNER, "двадцать"); await b.pass(9000); b.deaf = () => false; b.interactions.push(question("two", Date.now())); await b.pass(200_000, 500);
   assert.equal(b.interactions[1].status, "pending"); const got = JSON.stringify([asked(b), b.threads.get("thr_owner")!.queue]);
-  assert.match(got, /закрыт другим ответом/); assert.match(got, /написано раньше твоего вопроса/);
+  assert.match(got, /закрыт другим ответом/); assert.match(got, /написано раньше твоего вопроса или запроса «Сколько\?»/);
 }));
 
 for (const taken of [true, false]) test(`an answer by a reply to the question, and the connection broke: ${taken ? "BB took it" : "closed by another answer"}`, bench(async b => {
