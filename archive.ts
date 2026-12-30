@@ -1,3 +1,4 @@
+import type {BranchLine,TopicArchive} from "./turn-window";
 import {entitiesToMarkdown} from "./entities-markdown";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
@@ -205,6 +206,36 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       db.prepare("UPDATE archive SET transcript=?, search=? WHERE bot=? AND chat=? AND message=?")
         .run(transcript,searchText(row.text+" "+transcript+" "+(row.file_name??""),row.sender_name),bot,chat,message);
       return true;
+    },
+    /**
+     * One topic of a chat for the lines of a turn (turn-window.ts). The caller has checked that the conversation may read
+     * this chat. Imported history (negative numbers) is searched, not counted: it lies before the bot.
+     */
+    topic(bot:number,chat:number,topic:number):TopicArchive {
+      const marks=(ids:number[])=>ids.map(()=>"?").join(",");
+      return {
+        covers:id=>!!db.prepare("SELECT 1 FROM archive WHERE bot=? AND chat=? AND message>0 AND message<=? LIMIT 1").get(bot,chat,id),
+        count:(after,before,except)=>Number((db.prepare(`SELECT count(*) n FROM archive WHERE bot=? AND chat=? AND topic=? AND message>? AND message<? AND sender<>?
+          AND message>0 AND message NOT IN (${marks(except)})`).get(bot,chat,topic,after,before,bot,...except) as {n:number}).n),
+        missing:ids=>{
+          if (!ids.length) return [];
+          const have=new Set((db.prepare(`SELECT message FROM archive WHERE bot=? AND chat=? AND message IN (${marks(ids)})`).all(bot,chat,...ids) as {message:number}[]).map(r=>r.message));
+          return ids.filter(id=>!have.has(id));
+        },
+        transcripts:ids=>new Map((db.prepare(`SELECT message,transcript FROM archive WHERE bot=? AND chat=? AND topic=? AND transcript IS NOT NULL AND message IN (${marks(ids)})`)
+          .all(bot,chat,topic,...ids) as {message:number;transcript:string}[]).map(r=>[r.message,r.transcript])),
+        branch:(message,limit)=>{
+          const lines:BranchLine[]=[], next=db.prepare("SELECT * FROM archive WHERE bot=? AND chat=? AND topic=? AND message=?");
+          for (let id:number|null=message;id!==null && lines.length<limit && !lines.some(l=>l.id===id);) {
+            const r=next.get(bot,chat,topic,id) as any;
+            if (!r) break;
+            lines.push({id:r.message,sender:r.sender,name:String(r.sender_name).slice(0,80),date:r.date,...(r.reply_to && {replyTo:r.reply_to}),
+              text:r.text || r.transcript || (r.file_name ? `[Файл: ${r.file_name}]` : "[Вложение]"),own:r.sender===bot});
+            id=r.reply_to ?? null;
+          }
+          return lines;
+        },
+      };
     },
     /** A basic group that became a supergroup keeps its archive under the new chat ID. */
     moveChat(bot:number,from:number,to:number) { moveChat.run(to,bot,from); moveReactions.run(to,bot,from); moveEdits.run(to,bot,from); },

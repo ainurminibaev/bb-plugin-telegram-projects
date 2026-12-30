@@ -62,6 +62,8 @@ export interface Store {
    * an ordinary conversation, like any person's: ChatBridge serves only the one in Telegram. */
   readonly channel?: {name: string; title: string; ownerChat: "conversation"; folders?: string;
     /** Was this message deleted by its author? A channel tells of it; Telegram does not. */ deleted?: (chat: number, message: number) => boolean};
+  /** The archive of one topic for the conversation of this thread; absent — there is none, or it may not read this chat. */
+  topicArchive?:(threadId:string,chat:number,topic:number)=>import("./turn-window").TopicArchive|undefined;
   findTopicHistory?:(prefix:string,query:string,before:number)=>import("./topic-search").TopicRecord[];
   get<T>(key: string): T | undefined;
   put(key: string, value: unknown): void;

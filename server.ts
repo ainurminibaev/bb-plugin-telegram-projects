@@ -808,6 +808,14 @@ export default async function plugin(rawBb: BbPluginApi) {
   const historyTimer=setInterval(purgeHistory,3600_000);
   const telegramStore: Store = {
     findTopicHistory:history?.find,
+    // The same bounds as the conversation's own search; whatever is unclear is «no archive», never a wider one.
+    topicArchive(threadId,chat,topic) {
+      try {
+        const bot=botId(), owner=ownerId(), who=conversationOfThread(store,threadId);
+        if (!archive || !bot || !owner || !who || !readableChats(store,archive,bot,owner,who)(chat)) return undefined;
+        return archive.topic(bot,chat,topic);
+      } catch { return undefined; }
+    },
     get<T>(key: string) {
       const r = db.prepare("SELECT value FROM state WHERE key=?").get(key) as
         { value: string } | undefined;

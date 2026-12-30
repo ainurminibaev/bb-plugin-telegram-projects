@@ -10,7 +10,7 @@ import {agentNameKey,chatModeKey,curators,otherAgentsInChat,topicMode,topicNote,
 import {DELETED,LATER,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
-import {markHanded} from "./turn-window";
+import {handover,markHanded,markHandover,type TopicLine} from "./turn-window";
 import {albumCaption,albumChanged,albumKind,deliverAlbumWarnings,sendAlbum,type AlbumMedia} from "./media-album";
 import {beginTopicSend,isTopicPaused} from "./topic-lifecycle";
 import {lineKey,lineOf,notHeld,startLine,takeLine} from "./late-line";
@@ -834,6 +834,11 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     if (examples.length>maxGroupAttachments) r.text+=`\n\n[Последние вложения не поместились: ${examples.length-maxGroupAttachments}. Нужны — попроси прислать их ещё раз.]`;
     for (const {value:{route:m,resume}} of same) {
       if (m.forwarded && !r.forwarded) {r.forwarded=true; r.typedComment=true;}
+      if (m.window) {
+        // Of those given to this thread before, the earliest beginning: all their lines come again.
+        const begun=[r.window,m.window].flatMap(w=>w?.after!==undefined && w.thread===r.threadId ? [w.after] : []);
+        r.window={own:[...r.window?.own ?? [r.messageId],...m.window.own],...(begun.length && {after:Math.min(...begun),thread:r.threadId})};
+      }
       if (r.windowUpTo!==undefined || m.windowUpTo!==undefined) r.windowUpTo=Math.max(r.windowUpTo ?? 0,m.windowUpTo ?? 0,m.messageId);
       if (resume) job.resume=true;
       if (m.added) r.added=[...r.added ?? [],...m.added];
@@ -1170,6 +1175,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         if (mr.replied?.length) r.replied=[...(r.replied ?? []),...mr.replied];
         // Topic window: the merged messages are in this turn — the next turn does not bring them again as new.
         if (r.windowUpTo!==undefined) r.windowUpTo=Math.max(r.windowUpTo,mr.messageId);
+        if (r.window) r.window.own.push(mr.messageId);
         store.put(m.key,{...m.job,state:"ready",answer:NO_REPLY,mergedInto:r.updateId});
         job.replyTo=Math.max(job.replyTo ?? 0,mr.messageId); alsoFor(job,asksOf(m.job));   // one answer for all of them, under the latest
       }
@@ -1396,13 +1402,20 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         messageId:r.messageId,updateId:r.updateId,botId,ownerId:owner,revision:job.revision,
         senderName,excerpt:String(r.ownText ?? r.text ?? ""),afterSeq:job.cursor,kind:"group",
       }) : undefined;
+      // The topic's lines are put together only now (0.9.128): what earlier messages of the queue have brought is not brought again.
+      // A turn given again because the first giving was lost or cut off begins where that one began.
+      const lines=r.window && handover(store,r.threadId,r.window.own,store.get<TopicLine[]>(`group:context:${r.chatId}:${r.topicId}`) ?? [],{
+        archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
+        ...((job.resendLost || job.resume) && r.window.thread===r.threadId && {after:r.window.after}),deleted:message=>!!store.channel?.deleted?.(r.chatId,message)});
+      if (lines) Object.assign(r.window!,{after:lines.handed.after,thread:r.threadId});
+      const words=lines?.text ? `${lines.text}Текущее обращение от пользователя ${r.senderId}:\n${r.text}` : r.text;
       // The attachments stay until the turn begins: a message BB does not take goes again with them.
       job.state="submitted"; job.submittedAt=Date.now();
       store.put(key,job);
       probing(store,r.threadId);
       // The mode persists for later messages of the thread, so every group message sets it.
       await sdk.threads.send({threadId:r.threadId,mode:joins ? "steer-if-active" : "queue-if-active",permissionMode,
-        input:[{type:"text",text:r.text,mentions:[]},...localInputs,marker,
+        input:[{type:"text",text:words,mentions:[]},...localInputs,marker,
           ...(repliedLines.length ? [{type:"text" as const,visibility:"agent-only" as const,text:repliedLines.join("\n"),mentions:[]}] : []),{type:"text" as const,visibility:"agent-only" as const,text:rules,mentions:[]},
           ...(rulesInForce ? [{type:"text" as const,visibility:"agent-only" as const,text:rulesInForce,mentions:[]}] : []),
           ...(taskNote ? [{type:"text" as const,visibility:"agent-only" as const,text:taskNote,mentions:[]}] : []),
@@ -1415,6 +1428,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (job.voiceFeedback) await updateProgress();
       if (changedRules) store.put(rulesVersionKey,rulesVersion);
       markHanded(store,r.threadId,r.windowUpTo);
+      markHandover(store,r.threadId,lines?.handed);
     }
     if (job.state==="submitted") {
       const events=await sdk.threads.events.list({threadId:r.threadId,afterSeq:String(job.cursor??0),limit:"100",signal,

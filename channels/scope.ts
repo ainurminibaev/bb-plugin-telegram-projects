@@ -20,6 +20,7 @@ export function scopedStore(base: Store): Store {
     get waiting() { return at().waiting; },
     set waiting(value) { base.waiting = value; },   // the waiting marks are Telegram's only
     get findTopicHistory() { return at().findTopicHistory; },
+    get topicArchive() { return base.topicArchive; },   // one archive for all channels; it asks this store whose thread it is
     get channel() { return at().channel; },
     get: key => at().get(key),
     put: (key, value) => at().put(key, value),

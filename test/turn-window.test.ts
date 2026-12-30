@@ -108,8 +108,9 @@ for (const sinceLast of [false,true]) test(`snapshot of the plain path, setting 
   const lines=structuredClone(s.rows.get("group:context:-1001:3"));
   s.post(3,8,"@bot вопрос");
   const route=s.store.list<any>("group:in:").at(-1)!.value.route;
-  assert.equal(route.text,oldText(lines,8,"@bot вопрос"));
-  assert.equal(route.windowUpTo,sinceLast ? 3 : undefined);
+  // 0.9.128: with the setting on the intake only marks the message, the lines are put together at the hand-over (window-handover.test.ts).
+  assert.equal(route.text,sinceLast ? "@bot вопрос" : oldText(lines,8,"@bot вопрос"));
+  assert.deepEqual(route.window,sinceLast ? {own:[3]} : undefined);
 });
 
 for (const sinceLast of [false,true]) test(`snapshot of the album path, setting ${sinceLast?"on, first turn":"off"}`,()=>{
@@ -120,6 +121,11 @@ for (const sinceLast of [false,true]) test(`snapshot of the album path, setting 
     chat:{id:-1001,type:"supergroup"},message_thread_id:3,is_topic_message:true,media_group_id:"album-1",caption:"@bot посмотри",
     caption_entities:[{type:"mention",offset:0,length:4}],
     photo:[{file_id:"p1",file_unique_id:"u1",file_size:1000,width:10,height:10}]}},8,5);
+  if (sinceLast) {
+    assert.ok([...s.rows.values()].some(v=>JSON.stringify(v).includes('"window":{"own":[3]}')));
+    assert.doesNotMatch(JSON.stringify([...s.rows].filter(([k])=>!k.startsWith("group:context:")).map(([,v])=>v)),/первая/);
+    return;
+  }
   const routes=[...s.rows.values()].flatMap(v=>JSON.stringify(v).includes("Реплики участников") ? [v] : []);
   const texts=JSON.stringify(routes);
   assert.ok(routes.length>0,"the album item carries the window");

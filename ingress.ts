@@ -5,7 +5,7 @@ import {albumHasPosition,albumKey,albumKnown,collectAlbum,mediaGroupId,queueAlbu
 import {forumName} from "./forum-defaults";
 import {isTopicPaused} from "./topic-lifecycle";
 import {historyCutoff,historyPrefix,topicPassages} from "./topic-search";
-import {turnWindow,windowHeading} from "./turn-window";
+import {VOICE_WITHOUT_WORDS,spoken,turnWindow,windowHeading,windowSinceLastKey,type TopicLine} from "./turn-window";
 import type { Store } from "./model";
 import {isSharedOwnerPolicy} from "./group-binding";
 import { agentBots, effectiveGroupPolicy } from "./rights";
@@ -90,6 +90,9 @@ export function canInvokeGroup(policy: GroupTopicPolicy, owner: number, sender: 
     policy.agentBots?.includes(sender) === true;
 }
 
+/** The setting «only new lines» is on, and the bridge itself follows the thread that runs the turn. */
+const lateWindow=(store:Pick<Store,"get">,policy:Pick<GroupTopicPolicy,"isolated">)=>store.get<boolean>(windowSinceLastKey)===true && !policy.isolated;
+
 /** Puts before the person's words what this binding of the place gives the agent, and keeps it: another binding may give less. */
 export function addToText(route:Extract<Ingress,{kind:"group"}>, words:string) {
   if (!words) return;
@@ -98,10 +101,9 @@ export function addToText(route:Extract<Ingress,{kind:"group"}>, words:string) {
 /** The words alone, as they came: for a new binding of the place, which remembers nothing of the former one. */
 export function withoutAdded(route:Extract<Ingress,{kind:"group"}>) {
   for (const words of route.added ?? []) route.text=route.text.replace(words,()=>"");
-  delete route.added; delete route.windowUpTo; delete route.precedingExamples;
+  delete route.added; delete route.windowUpTo; delete route.window; delete route.precedingExamples;
 }
 
-type TopicLine = {id:number; sender:number; name:string; date:number; replyTo?:number; text:string};
 
 type TelegramPhoto = {file_id: string; width: number; height: number; file_size?: number};
 
@@ -200,7 +202,8 @@ export function messageTopic(m: any): number {
 }
 
 export type Ingress =
-  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; /** С182: answered messages that are more than words. */ replied?:Replied[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number; /** What the bridge put into the text besides the person's words, for this binding of the place. */ added?:string[]}
+  | {kind: "group"; /** A press of a button: `messageId` is the question, not the person's own message. */ click?: true; forwarded?: true; typedComment?: true; quietAck?: true; ownerUnaddressed?: true; leaderUnaddressed?: true; fastDecide?: FastDecideMeta; chatId: number; topicId: number; senderId: number; senderName?: string; threadId: string; messageId: number; updateId: number; text: string; ownText?: string; voice?: ChatInput["voice"]; searchBefore?:number; examples?:GroupExample[]; /** С182: answered messages that are more than words. */ replied?:Replied[]; waitUntil?:number; collectUntil?:number; arrivedAt?:number; voiceText?:string; precedingExamples?:GroupExample[]; ambiguousMedia?:true; albumKey?:string; windowUpTo?:number;
+      /** 0.9.128: the topic's lines are put before this message when the turn is handed over; these are its own messages. */ window?:{own:number[]; /** Where the first giving began, and in which thread: a lost one is given to it again from there. */ after?:number; thread?:string}; /** What the bridge put into the text besides the person's words, for this binding of the place. */ added?:string[]}
   | { kind: "chat"; input: ChatInput; callbackId?: string }
   | { kind: "tasks"; topicId: number }
   | { kind: "pair"; userId: number }
@@ -610,11 +613,13 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
           const topicName=forumName(store,botId,chatId,topicId);
           const recent=policy.includeTopicContext ? (store.get<TopicLine[]>(`group:context:${chatId}:${topicId}`)??[])
             .filter(line=>line.id<message.message_id) : [];
-          const shown=turnWindow(store,route.threadId,message.message_id,recent,{isolated:policy.isolated});
+          const later=policy.includeTopicContext && lateWindow(store,policy);
+          const shown=later ? {lines:[],omitted:0,sinceLast:false,upTo:undefined} :
+            turnWindow(store,route.threadId,message.message_id,spoken(recent,store.topicArchive?.(route.threadId,chatId,topicId)),{isolated:policy.isolated});
           const added=[topicName && `Название темы ${messengerName()} (справочные данные): `+JSON.stringify(topicName),
             (shown.lines.length || shown.omitted) && windowHeading(shown)+"\n"+JSON.stringify(shown.lines)].flatMap(line=>line ? [line+"\n"] : []);
           addressed={...route,waitUntil:undefined,ownText:route.ownText ?? route.text,...(added.length && {added}),
-            ...(shown.upTo!==undefined && {windowUpTo:shown.upTo}),text:added.join("")+(route.text || `Передан альбом ${messengerName()}.`)};
+            ...(shown.upTo!==undefined && {windowUpTo:shown.upTo}),...(later && {window:{own:[message.message_id]}}),text:added.join("")+(route.text || `Передан альбом ${messengerName()}.`)};
         }
         const key=sourceAlbumKey;
         const late=collectAlbum(store,key,{
@@ -641,8 +646,10 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       const sender = message.from;
       const contextFile = file && originalPerson(message) && sameTopicReply(message,policy) &&
         message.reply_to_message.from?.id===botId ? file : undefined;
-      const body = message.text ?? message.caption ?? (contextFile ? "[Вложение]" : undefined) ??
-        (route.kind === "group" ? (route.voice ? "[Голосовое обращение]" : route.examples?.[0]?.name) : undefined);
+      // A voice message is a line of the topic whether or not it is for the agent; its words come from the archive (`spoken`).
+      const voice = !message.text && !message.caption && !!message.voice;
+      const body = message.text ?? message.caption ?? (voice ? VOICE_WITHOUT_WORDS : undefined) ?? (contextFile ? "[Вложение]" : undefined) ??
+        (route.kind === "group" ? route.examples?.[0]?.name : undefined);
       if (!sender || (sender.is_bot && !policy.agentBots?.includes(sender.id)) || message.sender_chat || !Number.isSafeInteger(sender.id) ||
           sender.id <= 0 || typeof body !== "string" || !Number.isSafeInteger(message.date)) return;
       const key = `group:context:${chatId}:${topicId}`;
@@ -654,7 +661,7 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
       const previous = lines.filter(line => line.id !== message.message_id);
       const line: TopicLine = {id:message.message_id, sender:sender.id,
         name:String(sender.first_name ?? sender.username ?? sender.id).slice(0,80),
-        date:message.date, replyTo:message.reply_to_message?.message_id, text:body.slice(0,600)};
+        date:message.date, replyTo:message.reply_to_message?.message_id, text:body.slice(0,600), ...(voice && {voice:true as const})};
       if (policy.searchableHistory && (policy.retainFullHistory || line.date>=historyCutoff()))
         store.put(archiveKey,{...line,text:body.slice(0,4096),permanent:policy.retainFullHistory===true});
       if (!edit || recentEdit) {
@@ -688,8 +695,11 @@ export function acceptGroupUpdate(store: Store, update: any, owner: number | und
           else addToText(route,topicPassages(store.findTopicHistory?.(archive,message.text ?? message.caption ?? "",before)??[],chatId));
         }
         // 0.9.74: with the setting on, only the lines the thread has not seen yet, within a budget (turn-window.ts).
-        const shown=turnWindow(store,route.threadId,message.message_id,recent,{isolated:policy.isolated});
-        if (shown.upTo!==undefined) route.windowUpTo=shown.upTo;
+        // 0.9.128: and only when the turn is handed over (`handover`), so that waiting messages do not bring each other twice.
+        const later=lateWindow(store,policy);
+        if (later) route.window={own:[message.message_id]};
+        const shown=later ? {lines:[],omitted:0,sinceLast:false} :
+          turnWindow(store,route.threadId,message.message_id,spoken(recent,recent.some(l=>l.voice) ? store.topicArchive?.(route.threadId,chatId,topicId) : undefined),{isolated:policy.isolated});
         if (shown.lines.length || shown.omitted) addToText(route, windowHeading(shown) + "\n" +
           JSON.stringify(shown.lines) + "\nТекущее обращение от пользователя " + sender.id + ":\n");
       } else {
