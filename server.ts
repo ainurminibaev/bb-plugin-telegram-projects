@@ -4633,7 +4633,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
           return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(back && {back}),...(note && {note}),...(remembered && {ask:remembered}),
             ...(remembered && (ownerAsk || topicAsk) && {notNeeded:`Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask ${remembered}`}),
-            ...(remembered && {status:`Ответил ли человек: bb telegram-projects ask-outcome --status --ask ${remembered}. Спроси это до того, как писать, что ответа нет.`}),
+            ...(remembered && {status:`Ответил ли человек: bb telegram-projects ask-outcome --status --ask ${remembered}. Спроси это до того, как писать, что ответа нет. Ставишь проверку к сроку — не пиши в её задании «сообщи и закрой дело»: нет ответа — называешь следующий шаг и новую дату.`}),
             ...(waits && {hint:"Похоже на вопрос, а отправлен он без --ask: ответ человека сюда не вернётся. Этот вопрос не повторяй; следующий, на который ждёшь ответа, отправляй с --ask (срок — --until 24h)."}),
             ...(command && {schedule:"Это сообщение и есть итог запуска для этого места: последнее сообщение хода сюда не уйдёт. Есть что добавить — отправь этой же командой."}),
             ...(day && {firstToday:day.firstToday,localTime:day.localTime,todayNote:`До этой отправки: ${todayLine(day)}`})})};

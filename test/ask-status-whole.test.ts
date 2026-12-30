@@ -45,7 +45,7 @@ async function answer(b: Bridge, id: string, words: string) {
 inBench("no answer yet, then the term passes, then the answer: each is told as it is", async b => {
   const sent = await ask(b, "thr_group", "--until", "1h"); assert.equal(sent.exitCode, 0, sent.stderr);
   const {ask: id, status: hint} = JSON.parse(sent.stdout!);
-  assert.match(hint, new RegExp(`ask-outcome --status --ask ${id}`));
+  assert.match(hint, new RegExp(`ask-outcome --status --ask ${id}`)); assert.match(hint, /не пиши в её задании «сообщи и закрой дело»/);
   const first = await statusFor(b, "thr_group", GROUP, MIRA);
   assert.deepEqual(first.questions.map((q: any) => [q.ask, q.to, q.question, q.delivered, q.state, q.termPassed]), [[id, "Мира", "Когда отчёт?", "yes", "waiting", undefined]]);
   assert.match(first.questions[0].says, /Мира, спрошено сегодня в .*ответа пока нет, вопрос доставлен, ждём до/);
@@ -53,7 +53,7 @@ inBench("no answer yet, then the term passes, then the answer: each is told as i
   await b.pass(3700_000, 5000);
   const late = await status(b, "thr_group", "--ask", id);
   assert.equal(late.questions[0].state, "waiting"); assert.equal(late.questions[0].termPassed, true);
-  assert.match(late.questions[0].says, /ответа пока нет.*срок прошёл/); assert.match(late.note, /новый срок/);
+  assert.match(late.questions[0].says, /ответа пока нет.*срок прошёл/); assert.match(late.note, /что сделаешь дальше и когда посмотришь снова.*перенеси проверку.*Дело не закрывай/);
   assert.equal((await answer(b, id, "В среду")).exitCode, 0);
   const done = await status(b, "thr_group");
   assert.equal(done.questions[0].state, "answered"); assert.ok(done.questions[0].answered);
