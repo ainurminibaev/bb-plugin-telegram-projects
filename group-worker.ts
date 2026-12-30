@@ -208,6 +208,7 @@ type Job = {
   /** When this message was first seen here. */ seenAt?:number;
   /** The bridge's line that the limit is used up: no answer to the message. 0 — sent, its number is not known. */ limitLine?:number;
   /** Its «⏳» lines of attempts the limit ended, and earlier lines about the limit: no answer either. */ oldProgress?:number[];
+  /** The turn was cut off while Telegram was still taking its «⏳» line: the number, when it comes, goes to oldProgress. */ lateLine?:true;
   /** Kept back: not looked at again before this. */ checkAt?:number;
   /** The mark of this message in BB: found in its queue, the message is waiting there, not lost. */
   token?:string; queuedAt?:number;
@@ -468,8 +469,11 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   type Asked={chatId:number;topicId:number;messageId:number;updateId:number;click?:true};
   const replies=(r:Asked)=>botMessagesAfter!(r.chatId,r.topicId,r.messageId).filter(m=>m.replyTo===r.messageId);
   // A press carries the number of the question, and what stood under the question before the press is no answer to it.
+  // The number of a «⏳» line is in its record before the archive knows the message, so the line is never taken for an answer.
+  const lateLine=(r:Asked)=>lineOf(store,lineKey(botId,r.updateId))?.id;
   const own=(r:Asked,job:Job|undefined)=>{
-    const all=(r.click || job?.late || job?.held ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r)).filter(m=>!job?.oldProgress?.includes(m.message));
+    const late=lateLine(r);
+    const all=(r.click || job?.late || job?.held ? replies(r).filter(m=>job?.repliedBefore!==undefined && m.message>job.repliedBefore) : replies(r)).filter(m=>!job?.oldProgress?.includes(m.message) && m.message!==late);
     if (job?.limitLine===undefined) return all;
     const line=job.limitLine || Math.min(...all.map(m=>m.message));
     return all.filter(m=>m.message!==line);
@@ -492,8 +496,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
       if (r.click && job?.untaken && !job.turnId) return false;
       // Nor is what the bridge heard in a voice message.
-      const late=lineOf(store,lineKey(botId,r.updateId))?.id;
-      return own(r,job).some(m=>m.message!==progressId && m.message!==late && m.message!==job?.voiceEchoId);
+      return own(r,job).some(m=>m.message!==progressId && m.message!==job?.voiceEchoId);
     } catch {return false;}
   };
   // A press carries the number of the question, not of the person's own message.
@@ -585,7 +588,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     store.put(lineKey,{at:now,until:until ?? now+6*3600_000});
     // An earlier line under this message stays no answer to it.
     if (job.limitLine!==undefined) {
-      const was=job.limitLine || Math.min(...replies(r).map(m=>m.message).filter(m=>!job.oldProgress?.includes(m)));
+      const was=job.limitLine || Math.min(...replies(r).map(m=>m.message).filter(m=>!job.oldProgress?.includes(m) && m!==job.progressId && m!==lateLine(r)));
       if (Number.isFinite(was)) job.oldProgress=[...job.oldProgress ?? [],was];
     }
     job.limitLine=0; store.put(key,job);
@@ -612,6 +615,18 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     if (job.progressId!==null) delete job.progressId;
     delete job.progressText; delete job.progressAt;
+    if (lineOf(store,lineKey(botId,r.updateId))) {job.lateLine=true; delete job.progressId; oldLine(job);}
+  }
+  /** The «⏳» line of a turn that was cut off: its number has come — it is removed and is no answer. */
+  function oldLine(job:Job) {
+    const r=job.route, way=lineKey(botId,r.updateId);
+    if (!job.lateLine) return;
+    const id=takeLine(store,way);
+    if (id) {
+      store.put(`group:cleanup:${botId}:${r.updateId}:${id}`,{chatId:r.chatId,messageId:id});
+      job.oldProgress=[...job.oldProgress ?? [],id];
+    }
+    if (!lineOf(store,way)) delete job.lateLine;
   }
   /** Its thread's session was lost and another thread leads the conversation: what was not begun goes there. */
   function rehome(key:string,job:Job) {
@@ -934,6 +949,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       finish(job.state);
       continue;
     }
+    if (job.lateLine) store.atomic(()=>{oldLine(job); store.put(key,job);});
     if (job.verifyRetryAt!==undefined && job.verifyRetryAt>Date.now()) continue;
     if (waitsForThread(store,r.threadId,job.state==="pending",passAt)) continue;
     if (job.state==="ready" && (job.sendRetryAt ?? 0)>Date.now()) continue;
@@ -1083,6 +1099,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     // С46: one live status message: the agent's first line and the current step; guests see the step only.
     const updateProgress=async()=>{
+      if (job.lateLine) store.atomic(()=>{oldLine(job); store.put(key,job);});
       const way=lineKey(botId,r.updateId), came=takeLine(store,way);
       if (came) {job.progressId=came; store.put(key,job);}
       // A message nobody addressed to the agent shows nothing while it works: its answer (if any) is the only sign.
