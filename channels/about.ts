@@ -32,6 +32,6 @@ export function aboutNote(store: Store, chat: number): string {
   const lines = about ? [`Этот чат в «${messengerName()}» — ${about.kind ? `${plainTitle(about.kind)} № ${plainTitle(about.id)}` : `${plainTitle(about.type)} ${plainTitle(about.id)}`}` +
     `${about.title && plainTitle(about.title) ? `, «${plainTitle(about.title)}» — так его назвали люди` : ""} (вид ${plainTitle(about.type)}, номер ${plainTitle(about.id)}).`] : [];
   if (store.get(sinceOf(chat)))
-    lines.push("Сообщения этого чата, написанные до того, как тебя сюда позвали, в твоей переписке не хранятся. Нужны для ответа — прочитай: `bb telegram-projects earlier [--last N]`.");
+    lines.push("Сообщения этого чата, написанные до того, как тебя сюда позвали, в твоей переписке не хранятся и среди непоказанных не посчитаны: сколько их, неизвестно. Нужны для ответа — прочитай: `bb telegram-projects earlier [--last N]`.");
   return lines.join("\n");
 }

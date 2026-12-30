@@ -21,7 +21,7 @@ import {checkEventEdit,eventTurn,eventVerbs,forgetEventPause,scheduleStalled,sta
 import {askTopic,goneTopic,markDeletedBefore,pauseRetired,retireTopic,topicMissing,topicQuestion,topicSeen} from "./topic-gone";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
-import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,withinChars,type Archive,type FindTold} from "./archive";
+import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,readingLine,withinChars,type Archive,type FindTold} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,markNothing,NOTHING_YET,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
@@ -1287,17 +1287,20 @@ export default async function plugin(rawBb: BbPluginApi) {
       }
       const zone=safeTimeZone(cfg.timeZone);
       const told:FindTold={}, found=archive.find(bot,readable,query,zone,told);
-      const {rows:messages,hidden}=withinChars(found);
-      given(messages);
+      // One chat read one after another, without words: short lines, so that much more of the talk fits.
+      const inARow=!query.words?.trim() && !query.author && !query.files && found.length>0 && found.every(m=>m.chat===found[0].chat);
+      const {rows:messages,hidden}=inARow ? withinChars<unknown>(found.map(readingLine)) : withinChars<unknown>(found);
+      given(found.slice(hidden));
+      const earlier=found[hidden]?.date;
       // What was left out is said: an empty or a short answer must not look like the whole.
-      const cut=[hidden ? `Не поместилось в выдачу более старых из найденных: ${hidden}. Сузь слова или период (--from, --to).` : "",
-        found.length>=(query.last ?? 30) ? `Показаны последние ${found.length}; более старые подходящие могут быть: --last N больше или --to раньше.` : "",
+      const cut=[hidden ? `Не поместилось в выдачу более старых из найденных: ${hidden}. Прочитай их следующим вызовом: то же и --to ${earlier}.` : "",
+        found.length>=(query.last ?? 30) ? `Найдены последние ${found.length}; более старые могут быть ещё: то же и --to ${found[0]?.date}.` : "",
         told.exactBefore!==undefined ? `Похожих сообщений очень много: с опечатками проверены только новее ${new Date(told.exactBefore*1000).toISOString()}, более старые — по точному написанию слов. Не нашлось — попробуй другое слово или период.` : ""].filter(Boolean);
       // Mycelium step 1: every search says where it looked and whether places are closed here — a chat named too.
       // The owner sees the closed places of this query; anyone else only that some exist (see searchCoverage).
       const chats=coverageScope((q:{from?:string;to?:string;timeZone?:string})=>archive.chatsIn(bot,q,zone),conversation,query);
       const coverage=searchCoverage(chats,readable,conversation,messages.length);
-      return JSON.stringify({messages,...(hidden && {notShown:hidden}),...(cut.length && {cut:cut.join(" ")}),coverage,...(whereSearched && {whereSearched})});
+      return JSON.stringify({...(inARow && {chat:found[0].chat,chatTitle:found[0].chatTitle}),messages,...(hidden && {notShown:hidden}),...(cut.length && {cut:cut.join(" ")}),coverage,...(whereSearched && {whereSearched})});
   }
   bb.agents.registerTool({
     name:"telegram_conversation_archive",

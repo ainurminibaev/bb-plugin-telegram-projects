@@ -121,7 +121,7 @@ test("a week of a big group: the newest within the budget, and the number that i
   assert.ok(shown>5 && shown<30,String(shown)); assert.match(text,/последняя реплика 3530/);
   assert.match(text,new RegExp(`после твоего прошлого хода, которых здесь нет: ${3499+30-shown}\\.`));
   assert.match(text,/Первое из них — №2 от \d{4}-\d\d-\d\d \d\d:\d\d UTC\./);
-  assert.match(text,/search-history СЛОВА --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z; [\s\S]*--replies-to -1001:НОМЕР[\s\S]*Не дочитал — скажи, что видел не всё/);
+  assert.match(text,/Их много: найди решение словами — bb telegram-projects search-history СЛОВА --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z, — а всё, что было после него, прочитай подряд, без слов: bb telegram-projects search-history --chat -1001 --topic 3 --from ДАТА_РЕШЕНИЯ --last 200\.[\s\S]*--replies-to -1001:НОМЕР[\s\S]*Не дочитал — скажи, что видел не всё/);
   assert.ok(text.length<3200,String(text.length));
   s.post(3541,OWNER,"@bot ещё"); await s.work();
   assert.equal(s.text(),"@bot ещё");
@@ -145,10 +145,30 @@ test("an archive that began later, or lacks a line, is not believed",async()=>{
   s.post(1,OWNER,"@bot начало"); await s.work(); s.archive.erase(BOT,CHAT,1);
   for (let i=2;i<=40;i++) s.post(i,VERA,"реплика "+i);
   s.setReadable(true); s.post(41,OWNER,"@bot раз"); await s.work();
-  assert.match(s.text(),/неизвестно\. Ответ зависит от них/);
+  assert.match(s.text(),/неизвестно\.\n[\s\S]*Ответ зависит от непоказанного/);
   for (let i=42;i<=80;i++) s.post(i,VERA,"реплика "+i);
   s.archive.erase(BOT,CHAT,79); s.post(81,OWNER,"@bot два"); await s.work();
   assert.match(s.text(),/неизвестно/); assert.doesNotMatch(s.text(),/здесь нет: \d/);
+});
+
+test("a decision changed by an ordinary message outside the branch: the turn says what came after the answered message and how to read it",async()=>{
+  const s=setup({chars:1500});
+  s.post(1,OWNER,"@bot начало"); await s.work();
+  s.post(10,VERA,"сколько закладываем?"); s.post(11,VERA,"думаю, сто",s.answerTo(10,VERA,"сколько закладываем?")); s.post(12,VERA,"решили: 100 тысяч",s.answerTo(11,VERA,"думаю, сто"));
+  for (let i=13;i<=50;i++) s.post(i,VERA,"о другом "+i);
+  s.post(51,VERA,"нет, давайте 120");
+  for (let i=52;i<=100;i++) s.post(i,VERA,"о третьем "+i);
+  // A turn about something else in between: it was told that lines are not shown, and has not read them.
+  s.post(101,OWNER,"@bot как дела?"); await s.work();
+  s.post(102,VERA,"новое"); s.post(103,OWNER,"@bot сколько решили?",s.answerTo(12,VERA,"решили: 100 тысяч")); await s.work();
+  const text=s.text();
+  assert.match(text,/Ветка ответов[\s\S]*думаю, сто/); assert.doesNotMatch(text,/120|здесь нет/);
+  const shownBefore=(s.text(1).match(/о третьем \d+/g) ?? []).length;
+  assert.match(text,new RegExp(`После сообщения, на которое отвечают \\(№12\\), в теме есть сообщения, которых ты не видел: ${88-shownBefore}\\.`));
+  assert.match(text,/без «Ответить» и другими словами[\s\S]*Подряд, без слов: bb telegram-projects search-history --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z --last 200\./);
+  // Answered is what came last, all of it seen: nothing to read on.
+  s.post(104,OWNER,"@bot а это?",s.answerTo(102,VERA,"новое")); await s.work();
+  assert.doesNotMatch(s.text(),/не видел|дочитай/);
 });
 
 test("a voice message stands with the transcript the archive has, or says there is none; nothing is transcribed for it",async()=>{
