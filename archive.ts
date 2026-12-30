@@ -139,12 +139,6 @@ function toResult(r:any,full:boolean,edit?:{at:number;text:string}) {
         link:String(r.chat).startsWith("-100") && r.message>0 ? `https://t.me/c/${String(r.chat).slice(4)}/${r.topic ? r.topic+"/" : ""}${r.message}` : undefined};
 }
 
-/** One chat read one message after another: what is the same in every line is said once, so more of them fit. */
-export function readingLine(r:ReturnType<typeof toResult>) {
-  const {chat:_,chatTitle:_t,authorId:_a,album:_b,markdown:_m,...line}=r;
-  return line;
-}
-
 /** What a search says besides what it found: before this moment (seconds) only exact spelling was looked for. */
 export type FindTold={exactBefore?:number};
 /** So many messages, the newest first, are checked for words with a typo. */

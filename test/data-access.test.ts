@@ -136,6 +136,17 @@ test("check-data-access lets a turn use data only when everyone writing in it ha
     const long = JSON.parse(String((await harness.behavior.runCli(["search-history", "дыня"], { threadId: thread, projectId } as any)).stdout));
     assert.equal(long.messages.length + long.notShown, 10); assert.ok(long.notShown > 0);
     assert.match(long.cut, /Не поместилось в выдачу более старых из найденных: \d+/);
+    // A long talk read one after another by what the answer says: every message, none passed over.
+    const N = 700, seen = new Set<number>(); const kept = openArchive(db);
+    for (let i = 1; i <= N; i++) kept.record(bot, { message: { chat: { id: chat, type: "supergroup", title: "Эта" }, message_thread_id: 9, is_topic_message: true, from: { id: owner }, message_id: 5000 + i, date: 1_700_000_000 + i * 60, text: "сообщение " + i + " " + "ф".repeat(i % 90) } });
+    let to: string | undefined, calls = 0;
+    do {
+      const page = JSON.parse(String((await harness.behavior.runCli(["search-history", "--chat", String(chat), "--topic", "9", "--last", "200", ...(to ? ["--to", to] : [])], { threadId: thread, projectId } as any)).stdout));
+      for (const m of page.messages) seen.add(m.message);
+      const ways: string[] = [...String(page.cut ?? "").matchAll(/--to (\d{4}-[\dT:.-]+Z)/g)].map(m => m[1]); assert.ok(ways.length <= 1);
+      to = ways[0]; calls++;
+    } while (to && calls < 60);
+    assert.equal(seen.size, N); assert.ok(calls > 3);
   } finally { await harness.lifecycle.dispose(); }
 });
 

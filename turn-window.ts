@@ -186,7 +186,7 @@ function readOn({chat,topic}:TopicArchive["place"],o:{count?:number;first?:{date
   const start=o.answered ?? o.first, place=`--chat ${chat}${topic ? " --topic "+topic : ""}`;
   const all=(from:string)=>`bb telegram-projects search-history ${place}${from ? " --from "+from : ""} --last ${AT_ONCE}`;
   const many=o.count!==undefined && o.count>AT_ONCE;
-  return (o.answered ? `После сообщения, на которое отвечают (№${o.answered.id}), в теме есть сообщения, которых ты не видел: ${o.atLeast ? "не меньше " : ""}${o.count}. ` : "")+
+  return (o.answered ? `После сообщения, на которое отвечают (№${o.answered.id}), в теме есть сообщения, которых тебе здесь не показывали: ${o.atLeast ? "не меньше " : ""}${o.count}. Читал их раньше сам — второй раз не нужно. ` : "")+
     "Ответ зависит от непоказанного (что решили, что изменилось, кто что обещал) — сначала дочитай. Решение меняют и обычным сообщением, без «Ответить» и другими словами, поэтому ветки ответов и поиска по словам мало. "+
     (many ? `Их много: найди решение словами — bb telegram-projects search-history СЛОВА ${place}${start ? ` --from ${minute(start.date)}Z` : ""}, — а всё, что было после него, прочитай подряд, без слов: ${all("ДАТА_РЕШЕНИЯ")}. `
       : `Подряд, без слов: ${all(start ? minute(start.date)+"Z" : "")}. `)+

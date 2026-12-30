@@ -362,7 +362,7 @@ When a turn says that messages are not shown, or a person asks what was agreed, 
 `search-history --around <chat>:<message> [--near N]` shows its neighbours, `search-history --replies-to <chat>:<message>` shows the
 answers to it and the answers to those, by time. A decision is changed by an ordinary message too, without «Reply» and in other words:
 after you have found it, or your own earlier answer about it, read what came after its date one after another, without words
-(`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again. If
+(`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again, or go on with the `--to` it names (always so when you read one after another). If
 you have not read everything the answer depends on, say so; do not speak as if you had.
 
 ## What was said in a chat before you were called (С138)

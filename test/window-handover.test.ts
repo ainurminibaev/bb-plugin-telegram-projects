@@ -164,11 +164,11 @@ test("a decision changed by an ordinary message outside the branch: the turn say
   const text=s.text();
   assert.match(text,/Ветка ответов[\s\S]*думаю, сто/); assert.doesNotMatch(text,/120|здесь нет/);
   const shownBefore=(s.text(1).match(/о третьем \d+/g) ?? []).length;
-  assert.match(text,new RegExp(`После сообщения, на которое отвечают \\(№12\\), в теме есть сообщения, которых ты не видел: ${88-shownBefore}\\.`));
+  assert.match(text,new RegExp(`После сообщения, на которое отвечают \\(№12\\), в теме есть сообщения, которых тебе здесь не показывали: ${88-shownBefore}\\.`));
   assert.match(text,/без «Ответить» и другими словами[\s\S]*Подряд, без слов: bb telegram-projects search-history --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z --last 200\./);
   // Answered is what came last, all of it seen: nothing to read on.
   s.post(104,OWNER,"@bot а это?",s.answerTo(102,VERA,"новое")); await s.work();
-  assert.doesNotMatch(s.text(),/не видел|дочитай/);
+  assert.doesNotMatch(s.text(),/не показывали|дочитай/);
 });
 
 test("a voice message stands with the transcript the archive has, or says there is none; nothing is transcribed for it",async()=>{
