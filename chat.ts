@@ -48,7 +48,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { join, basename, extname, sep, resolve } from "node:path";
+import { join, basename, dirname, extname, sep, resolve } from "node:path";
 import {
   type Store,
   projectTopics,
@@ -190,6 +190,8 @@ type Inbox = {
   notices?: {id: string; text: string}[];
   /** Its author called it off while BB might have had it already: it does not go again. */
   drop?: true;
+  /** The folders its files were saved under, by message. */
+  files?: Record<number, string>;
   /** How it ended, when not with BB. */
   end?: "dropped" | "failed";
   attachmentThreadId?: string;
@@ -401,8 +403,8 @@ export class ChatBridge {
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
-      /** Removes the saved copy of a file whose message was called off. */
-      forgetAttachment?: (input: ChatInput, threadId: string) => Promise<void>;
+      /** Removes the saved copy of a file whose message was called off, from the folder it was saved under: BB may be away and not name it. */
+      forgetAttachment?: (input: ChatInput, threadId: string, root?: string) => Promise<void>;
       /** The time zone people here live by. */
       zone?: () => string;
       todayOf?: (chatId: number, topicId: number) => string;
@@ -1092,7 +1094,9 @@ export class ChatBridge {
    */
   private async checkUncertain() {
     this.remindWaiting();
-    for (const { key, value: r } of this.s.list<Inbox>("chat:in:")) {
+    for (const {key} of this.s.list<Inbox>("chat:in:")) {
+      let r = this.s.get<Inbox>(key);   // read anew after every wait for BB: a correction may have come meanwhile
+      if (!r) continue;
       const moved = (r.returning || r.held) && (r.returning ?? r.held) !== placeOf(r.input.topicId, this.binding(r.input.topicId)?.threadId);   // the chat goes on elsewhere
       if (r.state !== "uncertain" || !moved && (r.checkAt ?? 0) > Date.now()) continue;
       const sent = this.s.get<{token: string; threadId: string; at?: number}>(dispatchKey(r.input.updateId));
@@ -1100,6 +1104,9 @@ export class ChatBridge {
       if (sent) {
         const has = !!this.s.get<{requestId?: string}>("reply:ingress:" + sent.token)?.requestId ||
           await tookIt(this.d.sdk.threads, sent.threadId, sent.token, sent.at ?? 0, {signal: this.d.signal, pages: 20});
+        const now = this.s.get<Inbox>(key);
+        if (now?.state !== "uncertain") continue;
+        r = now;
         // BB is busy, or not everything since then could be read: asked again later, nothing is given twice.
         if (typeof has !== "boolean") { this.s.put(key, {...r, checkAt: Date.now() + (r.failed?.said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS)}); continue; }
         taken = has;
@@ -1140,6 +1147,7 @@ export class ChatBridge {
       if (b?.projectId) try { await this.d.sdk.projects.get({projectId: b.projectId}); } catch (x) { if ((x as {status?: number})?.status === 404) return "project"; }
       return undefined;
     });
+    r = {...r, edits: this.s.get<Inbox>(key)?.edits};
     settleChatLines(this.s, chatId, updateId, false);
     const route = messageId ? {kind: "telegram" as const, chatId, topicId, updateId, messageId} : undefined;
     const ownTries = (r.ownTries ?? 0) + (verdict.kind === "own" ? 1 : 0);
@@ -1204,7 +1212,7 @@ export class ChatBridge {
     this.s.put(key, {input: {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined}, state: "done", at: Date.now(), end: "dropped"});
     this.s.del(dispatchKey(updateId));
     const thread = r.attachmentThreadId ?? this.binding(topicId)?.threadId;
-    if (thread) for (const part of parts) if (part.attachment) void this.d.forgetAttachment?.(part, thread)
+    if (thread) for (const part of parts) if (part.attachment) void this.d.forgetAttachment?.(part, thread, r.files?.[part.messageId])
       .catch(e => this.d.log?.(`file of a message called off stays: topic=${topicId} message=${part.messageId}: ${cleanWhy(String(e?.message ?? e))}`));
     if (said) this.enqueue(topicId, said, undefined, "dropped:" + updateId, false, undefined, messageId ? {kind: "telegram", chatId, topicId, updateId, messageId} : undefined);
   }
@@ -1453,7 +1461,7 @@ export class ChatBridge {
       const p = (parts.length === 1 ? this.handle(r.input) : this.handleInput(r.input, parts))
         .catch((e): void | Promise<void> => {
           const now = this.s.get<Inbox>(key);
-          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before};
+          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before, files: now?.files};
           if (e instanceof ThreadReturning) {
             this.s.put(key, { ...r, before: undefined, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: e.message,
               checkAt: threadAway(this.s, e.message)?.at ?? Date.now() });
@@ -2198,6 +2206,7 @@ export class ChatBridge {
         if (this.d.signal.aborted) return;
         // From here onward the outcome may include agent dispatch; never replay it.
         if (inbox && !batched) this.mark(input.updateId, {phase: undefined});
+        this.mark(row, {files: {...this.s.get<Inbox>("chat:in:" + row)?.files, [input.messageId]: dirname(dirname(saved.path))}});
         if (input.attachment.kind === "voice")
           this.enqueue(input.topicId, this.tr(
             "Голосовое сохранено целиком как файл. Автоматическое распознавание доступно для записей до 10 минут и 15 МБ.",

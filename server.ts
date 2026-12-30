@@ -5390,8 +5390,9 @@ export default async function plugin(rawBb: BbPluginApi) {
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),
                 todayOf,
                 zone:()=>orgZone(),
-                forgetAttachment:async (input,threadId)=>{
-                  await removeLocalTelegramFile({inboxRoot:await inboxOf(threadId,await settings.get()),threadId,updateId:input.updateId,fileId:input.attachment!.fileId});
+                forgetAttachment:async (input,threadId,root)=>{
+                  const gone=await removeLocalTelegramFile({inboxRoot:root ?? await inboxOf(threadId,await settings.get()),threadId,updateId:input.updateId,fileId:input.attachment!.fileId});
+                  if (root && !gone) throw Error("saved_file_not_found");
                 },
                 wake: wakeChat,
                 reactions: () => currentReactions,

@@ -9,7 +9,8 @@ import { ReplyRoutes } from "../reply-routing";
 import { routeUpdate } from "../ingress";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { removeLocalTelegramFile, saveLocalTelegramFile } from "../telegram-files";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatBridge, inputSchema, setFollowupStartWait, splitText, type ChatInput } from "../chat";
@@ -4034,4 +4035,22 @@ for (const [name, error, tries, words] of [
     const lines = f.sent.map(m => String(m.text)).filter(t => /файл/i.test(t));
     if (words) { assert.equal(lines.length, 1, JSON.stringify(lines)); assert.match(lines[0], words); } else assert.deepEqual(lines, []);
   } finally { f.cleanup(); }
+});
+
+test("«Не отправлять» while BB is silent: the saved copy goes from the project's own folder", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bb-inbox-")), api = join(root, "api"), project = join(root, "project"), common = join(root, "common");
+  for (const d of [api, project, common]) mkdirSync(d);
+  writeFileSync(join(api, "a"), "pdf");
+  const f = fixture(async (input, threadId) => saveLocalTelegramFile({sourcePath: join(api, "a"), localRoot: api, inboxRoot: project, threadId, updateId: input.updateId, fileId: "d", name: "a.pdf", signal: new AbortController().signal}));
+  try {
+    // As server.ts: without the folder it would have to ask BB, which is silent, and look in the common one.
+    (f.bridge as any).d.forgetAttachment = async (part: any, threadId: string, at?: string) => { await removeLocalTelegramFile({inboxRoot: at ?? common, threadId, updateId: part.updateId, fileId: "d"}); };
+    await f.bridge.handle(f.input("start"));
+    let asks = 0; f.sdk.threads.interactions.list = async () => { if (asks++) throw noBb(); return []; };
+    const file = {...f.input("смета"), attachment: {kind: "document", fileId: "d", name: "a.pdf", mime: "application/pdf", size: 3}} as ChatInput;
+    f.bridge.accept(file); for (let i = 0; i < 8 && !f.store.get<any>("chat:in:" + file.updateId).held; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 40)); }
+    assert.equal(f.store.get<any>("chat:in:" + file.updateId).held, "thr_one"); assert.equal(readdirSync(project).length, 1);
+    (f.bridge as any).dropWaiting(100, file.updateId); await new Promise(r => setTimeout(r, 60));
+    assert.deepEqual(readdirSync(project), []); assert.equal(f.store.get<any>("chat:in:" + file.updateId).files, undefined);
+  } finally { f.cleanup(); rmSync(root, {recursive: true, force: true}); }
 });

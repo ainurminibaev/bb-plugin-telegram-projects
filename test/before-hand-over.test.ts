@@ -95,6 +95,27 @@ test("a question asked after the message was written: old words neither answer n
   assert.equal(settled(b), 0); assert.equal(asked(b).length + b.threads.get("thr_owner")!.queue.length, 1); assert.ok(!own(b).some(t => /овторите/.test(t)));
 }));
 
+for (const [words, kind] of [["Разрешить один раз", "approval"], ["двадцать", "user_question"]] as const)
+  test(`a message behind the one that failed has waited too: «${words}» neither answers nor closes what was asked later`, bench(async b => {
+    failing(b, "questions", away); b.say(OWNER, "привези доски"); await b.pass(7000); b.say(OWNER, words); await b.pass(30_000, 500);
+    b.interactions.push(question("newer", Date.now(), kind)); b.asking = undefined; await b.pass(200_000, 500);
+    assert.equal(settled(b), 0); assert.ok(!own(b).some(t => /овторите/.test(t)), JSON.stringify(own(b)));
+  }));
+
+for (const [words, kind] of [["Разрешить один раз", "approval"], ["двадцать", "user_question"]] as const)
+  test(`an answer in words right after the question works as before: ${kind}`, bench(async b => {
+    b.interactions.push(question("now", Date.now() - 1000, kind)); b.say(OWNER, words); await b.pass(9000);
+    assert.equal(settled(b), 1); assert.equal(asked(b).length, 0);
+  }));
+
+test("a correction while the bridge asks BB whether it has the message: the last version goes", bench(async b => {
+  let first = true, id = 0;
+  b.sending = async (a, give) => { if (!first) return give(a); first = false; throw Object.assign(Error("HTTP 504"), {status: 504}); };
+  b.reading = async () => { if (!id) return; const at = id; id = 0; b.edit(OWNER, at, "привези двести"); await new Promise(r => setTimeout(r, 5000)); };
+  const said = b.say(OWNER, "привези сто"); await b.pass(8000); id = said; await b.pass(400_000, 500);
+  assert.equal(id, 0, "asked meanwhile"); assert.equal(asked(b).length, 1); assert.match(asked(b)[0], /привези двести/);
+}));
+
 test("a request for permission is never granted by words that waited", bench(async b => {
   b.interactions.push(question("asks", Date.now() - 60_000, "approval"));
   failing(b, "questions", away); b.say(OWNER, "Разрешить один раз"); await b.pass(7000); b.asking = undefined; await b.pass(120_000, 500);
