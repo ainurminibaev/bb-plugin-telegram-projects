@@ -1,6 +1,7 @@
 import { channelScope } from "./channels/scope";
 import { forColleagues, sentToColleagues } from "./colleague-ask";
 import {imageAttachment,maxImageBytes} from "./group-attachments";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -90,6 +91,10 @@ export function neverConnected(cause:any):boolean {
 /** Sent bot messages, for the conversation archive. Set once by the bridge. */
 export const sentMessages: { observe?: (message: any) => void; /** Telegram knows no such topic. */ noTopic?: (chat: number, topic: number) => void } = {};
 
+/** A line nobody waits for: a longer wait, and its number is told before the archive or anyone else sees the message. */
+const patience=new AsyncLocalStorage<{waitMs:number;sent:(id:number)=>void}>();
+export const unhurried=<T>(waitMs:number,sent:(id:number)=>void,run:()=>Promise<T>)=>patience.run({waitMs,sent},run);
+
 /** BB gives a stopping plugin five seconds. A send that has started is let finish in them: cut off, nobody would know
  * whether it arrived (22.12: an answer lost at an update of the bridge). One that has not started never leaves. */
 const SEND_GRACE_MS=4_000;
@@ -137,7 +142,7 @@ export function telegram(
       else if (!key.endsWith("_filename")) form.append(key, typeof value === "object" ? JSON.stringify(value) : String(value));
     }
     if (sends && signal.aborted) throw new TelegramFailure("telegram_network", 1, true, undefined, true);
-    const life = sends ? settling(signal) : undefined;
+    const life = sends ? settling(signal) : undefined, patient = sends ? patience.getStore() : undefined;
     let r: Response;
     let data: any;
     try {
@@ -146,7 +151,7 @@ export function telegram(
         method: "POST",
         headers: multipart ? undefined : { "content-type": "application/json" },
         body: multipart ? form : JSON.stringify(payload),
-        signal: AbortSignal.any([life?.signal ?? signal, AbortSignal.timeout(timeoutMs)]),
+        signal: AbortSignal.any([life?.signal ?? signal, AbortSignal.timeout(patient?.waitMs ?? timeoutMs)]),
       });
     } catch (error) {
       // No connection was made: the request did not leave, so it is not «possibly delivered».
@@ -183,6 +188,7 @@ export function telegram(
         false, d.slice(0,200),
       );
     }
+    if (patient && Number.isSafeInteger(data.result?.message_id)) patient.sent(data.result.message_id);
     if (sentMessages.observe && (method.startsWith("send") || method.startsWith("edit")))
       for (const message of Array.isArray(data.result) ? data.result : [data.result])
         if (message && typeof message === "object" && "message_id" in message) {

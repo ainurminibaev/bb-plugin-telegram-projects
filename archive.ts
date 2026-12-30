@@ -342,6 +342,13 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
     lastIn(bot:number,chat:number) {
       return (db.prepare("SELECT max(date) AS d FROM archive WHERE bot=? AND chat=?").get(bot,chat) as {d:number|null}|undefined)?.d ?? undefined;
     },
+    latest(bot:number,chat:number) {
+      return (db.prepare("SELECT max(message) AS m FROM archive WHERE bot=? AND chat=?").get(bot,chat) as {m:number|null}|undefined)?.m ?? undefined;
+    },
+    /** The messages of a chat that are known here, from this number on. */
+    numbersFrom(bot:number,chat:number,from:number) {
+      return (db.prepare("SELECT message FROM archive WHERE bot=? AND chat=? AND message>=? ORDER BY message LIMIT 500").all(bot,chat,from) as {message:number}[]).map(r=>r.message);
+    },
     /** С105: the bot itself wrote in this chat and topic after message N (a final, send, reply or a subthread's message). */
     wroteAfter(bot:number,chat:number,topic:number,message:number) {
       return (db.prepare("SELECT message,reply_to FROM archive WHERE bot=? AND chat=? AND topic=? AND sender=? AND message>? ORDER BY message LIMIT 50")

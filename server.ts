@@ -26,6 +26,7 @@ import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,convers
 import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
+import {settleLines} from "./late-line";
 import {REPLIED_FILE_MAX,repliedLine,type Replied,type RepliedFile} from "./replied";
 import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
@@ -4941,6 +4942,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
   });
   /** One pass over the conversations of groups and people: results due, then the messages — the same for every channel. */
+  const settlingLines=new Set<number>();
   async function groupPass(p:{cfg:Awaited<ReturnType<typeof settings.get>>;owner:number;bot:number;transport:(chatId:number)=>import("./model").Telegram;
     verifyOwnerForum:Parameters<typeof deliverGroupResults>[5];signal:AbortSignal;progress:boolean;
     transcribe:NonNullable<Parameters<typeof processGroupInputs>[6]>;receive:NonNullable<Parameters<typeof processGroupInputs>[8]>}) {
@@ -4953,6 +4955,12 @@ export default async function plugin(rawBb: BbPluginApi) {
     await deliverGroupResults(store,bb.sdk,o=>o.owner===ownerId() && o.bot===botId() && !stateTransferBusy,
       p.transport,signal,verifyOwnerForum);
     reactionsFrom(cfg);
+    // Not awaited: the line of a finished message must not hold the messages of today.
+    if (!settlingLines.has(bot)) {
+      settlingLines.add(bot);
+      void settleLines({store,bot,tg:p.transport,signal,...(archive && bot===botId() && {known:(chat:number,from:number)=>archive!.numbersFrom(bot,chat,from)})})
+        .catch(error=>{ if (!signal.aborted) bb.log.warn("Telegram Projects: a late «⏳» line: "+safeError(error)); }).finally(()=>settlingLines.delete(bot));
+    }
     if (chainWaits(store,bot)) await chainPass({store,bot,owner,tg:p.transport,signal,log:line=>bb.log.warn("Telegram Projects: "+line),
       accept:(update,note)=>acceptGroupUpdate(store,update,owner,bot,true,undefined,note)});
     await processGroupInputs(store,bb.sdk,owner,bot,
@@ -5247,6 +5255,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                     voiceRouterPath ? audio => transcribeWithVoiceRouter(voiceRouterPath, audio, bridgeSignal) : undefined, language);
                 },
                 repliedNote:(threadId,chat,r)=>repliedNote(threadId,chat,r,bridgeSignal),
+                latestMessage:()=>archive && botId() && ownerId() ? archive.latest(botId()!,ownerId()!) : undefined,
                 receiveAttachment: async (input, threadId) => {
                   return receiveLocalFile(input.attachment!,input.updateId,threadId,bridgeSignal);
                 },

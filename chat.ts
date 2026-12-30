@@ -13,6 +13,7 @@ import { markPromiseDelivered, normalizePromiseWords, promisedWords, resolveProm
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
+import {endLines, lineAwaited, lineKey, notHeld, startLine} from "./late-line";
 import {maxEncodedImages,readSavedImage,type ImageAttachment} from "./group-attachments";
 import {albumCaption,albumKind,albumKey,albumChanged,albumChangedNotice,collectAlbum,copyAlbum,releaseAlbums,sendAlbum, type AlbumMedia} from "./media-album";
 import {sendOutcome} from "./send-outcome";
@@ -328,6 +329,8 @@ export class ChatBridge {
   private pairTicking = false;
   constructor(
     private d: {
+      /** The last message of the owner's chat the bridge knows. */
+      latestMessage?: () => number | undefined;
       store: Store;
       sdk: BbPluginApi["sdk"];
       tg: Telegram;
@@ -3581,12 +3584,36 @@ export class ChatBridge {
   }
   /** The live lines being removed now: the final's sending and the look at the thread may both come to it. */
   private clearing = new Set<string>();
+  /** The «⏳» line holds neither the answer nor the rest of the queue: Telegram may take it for longer than an answer takes. */
+  private async sendProgress(key: string, o: Outbox) {
+    const at = "chat:progress:" + o.topicId + ":" + o.revision, bot = this.s.get<number>("bot:id") ?? 0;
+    const done = (id?: number) => this.s.put(key, {...o, sentId: id ?? -1, text: "", keys: undefined, error: undefined});
+    const text = splitText(stripTelegramMarkers(o.text), 1800)[0], shown = o.editId ?? this.s.get<number>(at);
+    if (!text) return done();
+    const common = {message_thread_id: o.topicId || undefined, disable_notification: true, link_preview_options: {is_disabled: true}, text};
+    if (shown) try {
+      await notHeld(this.d.tg("editMessageText", {...common, message_id: shown}));
+      this.s.atomic(() => { done(shown); this.s.put(at, shown); });
+      return;
+    } catch (error) {
+      // The line is not there any more: a new one is sent.
+      if (!(error instanceof TelegramFailure && error.code === "telegram_400")) throw error;
+      this.s.del(at);
+    }
+    if (lineAwaited(this.s, bot, at)) return done();
+    const source = this.replyTarget(o)?.replyTo;
+    const refused = await notHeld(startLine(this.s, lineKey(bot, key), {chat: this.d.owner()!, text, from: this.d.latestMessage?.() ?? 0, into: at},
+      () => this.d.tg("sendMessage", {...common, ...(source && {reply_parameters: {message_id: source, allow_sending_without_reply: true}})})));
+    if (refused) throw refused;
+    done(this.s.get<number>(at));
+  }
   private async clearProgress(topicId: number, revision: string) {
     for (const { key, value } of this.s.list<Outbox>("chat:out:progress:")) {
       if (value.topicId === topicId && value.revision === revision && !value.sentId)
         this.s.put(key, { ...value, sentId: -1, text: "", keys: undefined });
     }
     const key = "chat:progress:" + topicId + ":" + revision;
+    endLines(this.s, this.s.get<number>("bot:id") ?? 0, key);
     const id = this.s.get<number>(key);
     if (!id || this.clearing.has(key)) return;
     this.clearing.add(key);
@@ -3908,6 +3935,7 @@ export class ChatBridge {
       }
       count++;
       try {
+        if (key.startsWith("chat:out:progress:") && o.revision) { await this.sendProgress(key, o); continue; }
         const question = this.s.get<QuestionDelivery>(
           "chat:question-out:" + key.slice("chat:out:".length),
         );
@@ -3951,13 +3979,7 @@ export class ChatBridge {
               ? { reply_markup: { inline_keyboard: o.keys } }
               : {}),
           };
-          const editId =
-            o.editId ??
-            (key.startsWith("chat:out:progress:") && o.revision
-              ? this.s.get<number>(
-                  "chat:progress:" + o.topicId + ":" + o.revision,
-                )
-              : undefined);
+          const editId = o.editId;
           let result: any;
           let edited = Boolean(editId);
           // An answer whose fate is not known (the connection broke, the bridge stopped in the middle) is not sent twice:
@@ -4015,8 +4037,6 @@ export class ChatBridge {
         // A delivery to the conversation where the last error was clears it.
         if (last > 0 && this.lastError && (this.lastError.topicId === undefined || this.lastError.topicId === o.topicId))
           this.lastError = null;
-        if (key.startsWith("chat:out:progress:") && o.revision)
-          this.s.put("chat:progress:" + o.topicId + ":" + o.revision, last);
         if ((key.startsWith("chat:out:event:") || key.startsWith("chat:out:end:")) && o.revision)
           await this.clearProgress(o.topicId, o.revision);
         if (question && last > 0)

@@ -13,6 +13,7 @@ import {conversationMoved} from "./conversation-address";
 import {markHanded} from "./turn-window";
 import {albumCaption,albumChanged,albumKind,deliverAlbumWarnings,sendAlbum,type AlbumMedia} from "./media-album";
 import {beginTopicSend,isTopicPaused} from "./topic-lifecycle";
+import {lineKey,lineOf,notHeld,startLine,takeLine} from "./late-line";
 import {groupThreadMatches,isSharedOwnerPolicy,sharedGroupScopeKey,sharedGroupThreadKey} from "./group-binding";
 import {isolatedFile,localFileInput,maxEncodedImages,maxGroupAttachments,readSavedImage,opaqueAttachmentInput,opaqueFileReference,readOpaqueAttachment,type ImageAttachment,type IsolatedAttachment} from "./group-attachments";
 import {awaitProjectProposal} from "./owner-selection";
@@ -491,7 +492,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const job=store.get<Job>(`group:in:${botId}:${r.updateId}`);
       if (r.click && job?.untaken && !job.turnId) return false;
       // Nor is what the bridge heard in a voice message.
-      return own(r,job).some(m=>m.message!==progressId && m.message!==job?.voiceEchoId);
+      const late=lineOf(store,lineKey(botId,r.updateId))?.id;
+      return own(r,job).some(m=>m.message!==progressId && m.message!==late && m.message!==job?.voiceEchoId);
     } catch {return false;}
   };
   // A press carries the number of the question, not of the person's own message.
@@ -1076,27 +1078,31 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     }
     // С46: one live status message: the agent's first line and the current step; guests see the step only.
     const updateProgress=async()=>{
+      const way=lineKey(botId,r.updateId), came=takeLine(store,way);
+      if (came) {job.progressId=came; store.put(key,job);}
       // A message nobody addressed to the agent shows nothing while it works: its answer (if any) is the only sign.
       if ((!job.voiceFeedback && (!visibleProgress || policy.ownerSharedProject || r.ownerUnaddressed ||
-          r.leaderUnaddressed || r.quietAck)) || r.updateId<=0 || job.progressId===null || job.joined) return;
+          r.leaderUnaddressed || r.quietAck)) || r.updateId<=0 || job.progressId===null || job.joined || lineOf(store,way)) return;
       const text=progressText({agentLine:job.agentLine,step:job.step,guest:job.guest,
         startedAt:job.startedAt ?? Date.now(),...(job.voiceFeedback && {quietMs:0})});
       if (!text || text===job.progressText || Date.now()-(job.progressAt ?? 0)<5000) return;
       try {
         if (job.voiceFeedback && await checkSafeToSend()!=="ok") return;
-        const end=beginTopicSend(store,botId,r.chatId,r.topicId);
+        const end=beginTopicSend(store,botId,r.chatId,r.topicId), tg=spoken(r,job);
+        let going:Promise<unknown>=Promise.resolve();
         try {
-          const tg=spoken(r,job);
-          if (job.progressId) await tg("editMessageText",{chat_id:r.chatId,message_id:job.progressId,text});
+          if (job.progressId) going=tg("editMessageText",{chat_id:r.chatId,message_id:job.progressId,text});
           else {
             // A lost Telegram acknowledgement must not create a second status on restart.
             job.progressId=null; store.put(key,job);
-            const sent=await tg("sendMessage",{chat_id:r.chatId,message_thread_id:r.topicId||undefined,
-              reply_parameters:{message_id:r.messageId},text,disable_notification:true});
-            if (Number.isSafeInteger(sent?.message_id)) job.progressId=sent.message_id;
+            going=startLine(store,way,{chat:r.chatId,text,from:r.messageId,job:key},()=>tg("sendMessage",{chat_id:r.chatId,
+              message_thread_id:r.topicId||undefined,reply_parameters:{message_id:r.messageId},text,disable_notification:true}));
           }
+          // The answer does not wait for the line: late, it is taken here on a later pass or removed by settleLines.
+          await notHeld(going);
+          job.progressId=takeLine(store,way) ?? job.progressId;
           job.progressText=text; job.progressAt=Date.now(); store.put(key,job);
-        } finally { end(); }
+        } finally { void notHeld(going,15_000).catch(()=>{}).finally(end); }
       } catch { /* A status failure must not stop the actual reply. */ }
     };
     if (job.state==="pending" && r.voice) {

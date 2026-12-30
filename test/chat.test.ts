@@ -1,3 +1,4 @@
+import {settleLines} from "../late-line";
 import {rememberOwnSend} from "../own-send";
 import {tellUnsure} from "../unsure";
 import {recordPromiseLabel} from "../promise-labels";
@@ -719,6 +720,44 @@ test("progress is transient, final is clean and acknowledgement is a reaction", 
     assert.equal(final.text.includes("<b>Проверено</b>"),true);
     assert.equal(JSON.stringify(f.sent).includes("PRIVATE THOUGHT"),false);
     assert.equal(f.sent.filter(x=>x.text?.startsWith("Готово:")).length,1);
+  } finally { f.cleanup(); }
+});
+for (const [name, restarted] of [["comes after the answer", false], ["was lost when the bridge stopped", true]] as const)
+test("private chat: a «⏳» line that Telegram takes for long holds nothing, is not sent twice and is removed: it " + name, async () => {
+  const f = fixture(), d = (f.bridge as any).d, tg = d.tg, gone: number[] = [];
+  let bring = () => {}, lose = () => {};
+  d.latestMessage = () => 10;
+  d.tg = (method: string, p: any) => {
+    if (method === "deleteMessage") gone.push(p.message_id);
+    if (method !== "sendMessage" || !p.text?.startsWith("⏳")) return tg(method, p);
+    f.sent.push({method, ...p});
+    return new Promise((yes, no) => { bring = () => yes({message_id: 900}); lose = () => no(new TelegramFailure("telegram_network", 30, true)); });
+  };
+  const lines = () => f.sent.filter(x => x.method === "sendMessage" && x.text?.startsWith("⏳")).length;
+  const settle = () => settleLines({store: f.store as any, bot: f.store.get<number>("bot:id") ?? 0, signal: new AbortController().signal, known: () => [10],
+    tg: () => (async (method: string, p: any) => {
+      if (method === "deleteMessage") { gone.push(p.message_id); return true; }
+      if (p.message_id !== 13) throw new TelegramFailure("telegram_400", 30);
+      return {message_id: 13, text: f.sent.find(x => x.text?.startsWith("⏳"))!.text};
+    }) as any});
+  try {
+    f.thread.status = "active";
+    await f.bridge.handle(f.input("Run")); f.acceptTelegramTurn("t");
+    const began = performance.now();
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.equal(lines(), 1); assert.ok(performance.now() - began < 3_000);
+    if (restarted) { lose(); await new Promise(done => setTimeout(done, 5)); }
+    f.setEvents([{seq:1,type:"item/completed",scope:{kind:"turn",turnId:"t"},data:{item:{type:"agentMessage",text:"Готово."}}},
+      {seq:2,type:"turn/completed",scope:{kind:"turn",turnId:"t"},data:{status:"completed"}}]);
+    f.thread.status = "idle";
+    await f.bridge.observe(); await f.bridge.flush(); await f.bridge.observe(); await f.bridge.flush();
+    assert.equal(f.sent.filter(x => x.text?.startsWith("Готово")).length, 1);
+    if (!restarted) { await settle(); assert.deepEqual(gone, []); bring(); await new Promise(done => setTimeout(done, 5)); }
+    await settle();
+    assert.deepEqual(gone, [restarted ? 13 : 900]);
+    assert.equal(f.store.list("line:way:").length, 0);
+    await f.bridge.observe(); await f.bridge.flush();
+    assert.equal(lines(), 1); assert.equal(f.sent.filter(x => x.text?.startsWith("Готово")).length, 1);
   } finally { f.cleanup(); }
 });
 test("a final cancels progress still waiting later in the same flush", async () => {
