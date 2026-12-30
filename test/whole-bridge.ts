@@ -242,7 +242,7 @@ export class Bridge {
     if (method === "createForumTopic") return ok({message_thread_id: ++this.message, name: body.name});
     if (!sends) return ok(true);
     const one = (message_id: number, extra: any = {}) => ({message_id, date: Math.floor(Date.now() / 1000), chat: {id: chat_id}, from: {id: BOT, is_bot: true, first_name: "Бот"},
-      ...(body.message_thread_id && {message_thread_id: body.message_thread_id}), ...(body.reply_parameters && {reply_to_message: {message_id: body.reply_parameters.message_id}}), ...extra});
+      ...(body.message_thread_id && {message_thread_id: body.message_thread_id, is_topic_message: true}), ...(body.reply_parameters && {reply_to_message: {message_id: body.reply_parameters.message_id}}), ...extra});
     if (method === "sendMediaGroup") return ok(body.media.map((m: any, i: number) => one(i ? ++this.message : id!, {media_group_id: "g" + id, ...(m.type === "photo" ? {photo: [{file_id: "p" + i}]} : {document: {file_id: "d" + i}})})));
     // Telegram gives back the words without the markup, and the file by its name and size.
     const plain = (t: unknown) => typeof t === "string" ? (body.parse_mode === "HTML" ? t.replace(/<[^>]+>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&") : t) : undefined;

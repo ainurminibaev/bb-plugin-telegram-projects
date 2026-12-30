@@ -23,7 +23,7 @@ async function threadLine(threads: Threads, threadId: string, signal?: AbortSign
   return line;
 }
 
-type Deps = {store: Store; bot: number; owner: number; caller: Conversation | undefined; threadId: string; threads: Threads; signal?: AbortSignal;
+export type Deps = {store: Store; bot: number; owner: number; caller: Conversation | undefined; threadId: string; threads: Threads; signal?: AbortSignal;
   /** May this turn see the words of the question? */
   words: boolean; arriving: (ask: string) => boolean;
   /** The reaction the person asked has now on a message of the bot. */
@@ -33,7 +33,7 @@ type Deps = {store: Store; bot: number; owner: number; caller: Conversation | un
  * Which questions did this conversation ask? A group and a person's chat are known by their place; the owner's threads by
  * themselves, with what a subthread asked for them and they for a subthread.
  */
-async function ownQuestions({store, owner, caller, threadId, threads, signal}: Deps, rows: ClosedAsk[]) {
+export async function ownQuestions({store, owner, caller, threadId, threads, signal}: Pick<Deps, "store" | "owner" | "caller" | "threadId" | "threads" | "signal">, rows: ClosedAsk[]) {
   if (caller?.kind === "group") return rows.filter(({ask}) => currentGroup(store, ask.origin.chat) === caller.chat && ask.origin.topic === (caller.topic ?? 0));
   if (caller?.kind === "person") return rows.filter(({ask}) => ask.origin.chat === caller.subject);
   const asked = rows.filter(({ask}) => ask.origin.chat === owner).map(row => ({row, asker: askingNow(store, row.ask)}));
@@ -56,7 +56,7 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
   // Another conversation's question and one that never was look the same from here.
   if (id && !rows.length) return {exitCode: 1, stderr: "not_your_question: такого вопроса этот разговор не задавал. Свои вопросы: bb telegram-projects ask-outcome --status"};
   const questions = rows.slice(0, SHOWN).map(({ask, at: closed, withdrawn, kept}) => {
-    const to = ask.target === owner ? "владелец" : accessList(store, bot).find(p => p.id === ask.target)?.name ?? "собеседник";
+    const to = ask.whom ? ask.whom.name : ask.target === owner ? "владелец" : accessList(store, bot).find(p => p.id === ask.target)?.name ?? "собеседник";
     const reached = closed || ask.delivered === true || ask.message !== undefined ? "yes" : ask.delivered ?? "unknown";
     const state = withdrawn ? "withdrawn" : closed ? "answered" : d.arriving(ask.id) ? "answer_arriving" : ask.nothing ? "nothing_to_tell" : reached === "no" ? "not_delivered"
       : now >= openUntil(ask) ? "closed_without_answer" : "waiting";

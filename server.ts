@@ -23,6 +23,7 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePoli
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,withinChars,type Archive,type FindTold} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
+import {askNews,knownPeople,whomAsked} from "./ask-news";
 import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,markNothing,NOTHING_YET,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
@@ -368,6 +369,14 @@ export const rpcContract = defineRpcContract({
       message:z.object({chat:z.number().int().safe().optional(),message:z.number().int().positive()}).strict().optional(),
     }).strict(),
     output:z.object({json:z.string()}),
+  },
+  // С183: was something written where a question in a group was asked, after it. Numbers only, for the platform's check at the term.
+  askNews:{
+    input:z.object({threadId:z.string().min(1).max(160),asks:z.array(z.object({id:z.string().min(1).max(40),after:z.number().int().positive().safe().optional()}).strict()).min(1).max(50)}).strict(),
+    output:z.record(z.string(),z.union([
+      z.object({state:z.literal("new"),count:z.number(),messages:z.array(z.number()),last:z.number(),more:z.literal(true).optional()}),
+      z.object({state:z.enum(["none","not_visible","closed","unknown","not_yours"])}),
+    ])),
   },
   // Is message N of a person's private chat a question this bot sent, and does its answer come back by itself. No text is given.
   sentByBot:{
@@ -1157,6 +1166,8 @@ export default async function plugin(rawBb: BbPluginApi) {
   }).strict();
   // The same reading for the agent tool and for the plugin command: a thread started before an
   // update does not get new agent tools, but every thread can run the command.
+  /** Does the bot get messages of a group that are not to it? */
+  const seesOrdinary=(bot:number,chat:number)=>store.get<{administrator?:boolean}>(`visibility:${bot}:group:${chat}`)?.administrator===true || store.get<boolean>(privacyKey(bot))===false;
   const archiveMemberCache=createMembershipCache(60_000);
   const archiveMemberLookup=(signal:AbortSignal)=>(chat:number,person:number)=>
     telegram(botToken,signal,5_000,()=>chat,apiRoot)<{status:string;is_member?:boolean}>("getChatMember",{chat_id:chat,user_id:person});
@@ -3378,6 +3389,17 @@ export default async function plugin(rawBb: BbPluginApi) {
       },threadId,lifetime.signal);
       return {json};
     },
+    askNews: async ({threadId,asks},ctx)=>{
+      if (ctx?.experimental_caller?.kind!=="plugin" || ctx.experimental_caller.pluginId!=="personal-assistant")
+        throw Error("personal_assistant_plugin_required");
+      const owner=ownerId(),bot=botId(),kept=archive,signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(10_000)]);
+      if (store.channel || stateTransferBusy || !owner || !bot || !kept) throw Error("bridge_not_ready");
+      const caller=await conversationOf(store,bb.sdk.threads,threadId,signal);
+      return askNews({store,bot,owner,caller,threadId,threads:bb.sdk.threads as never,signal,archive:kept,
+        arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`),
+        readable:async(who,chat)=>(await resolveReadableChats(store,kept,bot,owner,who,archiveMemberLookup(signal),undefined,[chat]))(chat),
+        seesAll:chat=>seesOrdinary(bot,chat)},asks);
+    },
     sentByBot: async ({threadId,chat,message}):Promise<{sent:boolean;until?:number;late?:true;elsewhere?:true}>=>{
       const owner=ownerId(),bot=botId();
       if (!owner || !bot || !archive) throw Error("bridge_not_ready");
@@ -4042,7 +4064,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (!bot || caller?.kind!=="group" || argv.length!==1 || groupOnModeration(store,bot,caller.chat))
           return {exitCode:1,stderr:"intro_only_in_a_group_conversation"};
         const s=activeGroupSettings(store,bot,caller.chat) ?? defaultGroupSettings(), cfg=await settings.get();
-        const seesAll=store.get<{administrator?:boolean}>(`visibility:${bot}:group:${caller.chat}`)?.administrator===true || store.get<boolean>(privacyKey(bot))===false;
+        const seesAll=seesOrdinary(bot,caller.chat);
         const policy=store.get<{addressName?:string}>(`group:policy:${caller.chat}:${caller.topic ?? 0}`);
         const sent=await sendPresentation(telegram(botToken,lifetime.signal,30_000,()=>caller.chat,apiRoot),{chatId:caller.chat,topicId:caller.topic ?? 0,
           dir:String(cfg.presentationDir ?? ""),mode:s.data==="chat" ? "general" : "work",data:s.data,seesAll,reply:s.reply,
@@ -4251,6 +4273,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (words.labels && !ask) return {exitCode:2,stderr:"button_labels_only_with_ask: --yes и --no — подписи кнопок вопроса владельцу, вместе с --ask"};
         const term=opt.until===undefined ? undefined : askTerm(opt.until);
         if (opt.until!==undefined && (!ask || !term)) return {exitCode:2,stderr:"until: только вместе с --ask; срок ожидания ответа — 24h, 90m, 3d или ГГГГ-ММ-ДДTчч:ммZ, не дальше 7 дней"};
+        if (opt.whom!==undefined && (!ask || opt.person!==undefined || opt.answer!==undefined || !opt.whom.trim()))
+          return {exitCode:2,stderr:"whom_only_with_a_group_question: --whom <человек> — кому из группы вопрос, вместе с --ask и местом в группе, без --person и --answer"};
         for (let i=0;i<files.length;i++) files[i]=await agentPath(files[i],ctx.cwd,threadId);
         if (opt.file) opt.file=files[0] ?? await agentPath(opt.file,ctx.cwd,threadId);
         if (opt["text-file"] && opt["text-file"]!=="-") opt["text-file"]=await agentPath(opt["text-file"],ctx.cwd,threadId);
@@ -4504,6 +4528,16 @@ export default async function plugin(rawBb: BbPluginApi) {
             caller.topic===target.topic && !!store.waiting?.own(target.chat,target.topic) && target.topic>=2));
           if (words.labels && (opt.answer || !(ownerAsk || topicAsk)))
             return {exitCode:2,stderr:"button_labels_only_for_the_owner: кнопки бывают только под вопросом владельцу с текстом; здесь отправь вопрос без --yes и --no, человек ответит словами"};
+          let whom:{id:number;name:string}|undefined;
+          if (opt.whom!==undefined) {
+            if (!caller || topicAsk || target.chat>0)
+              return {exitCode:2,stderr:"whom_only_with_a_group_question: здесь вопрос уходит одному человеку, отправь без --whom"};
+            // Who wrote there is known only to a conversation that reads that chat itself.
+            const reads=!!archive && (await resolveReadableChats(store,archive,bot,owner,caller,archiveMemberLookup(lifetime.signal),archiveMemberCache,[target.chat]))(target.chat);
+            const found=whomAsked(knownPeople(store,bot,reads ? archive!.writersOf(bot,target.chat) : []),opt.whom);
+            if ("refusal" in found) return {exitCode:1,stderr:found.refusal};
+            whom=found;
+          }
           if (ask && !caller && ownerAsk?.thread && !opt.answer) {
             const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "",{originThread:ownerAsk.thread,...words,
               ...(handedBy && {postedChat:handedBy.chat,postedTopic:handedBy.topic})});
@@ -4512,7 +4546,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (ask && caller && !opt.answer) {
             const origin=caller.kind==="owner" ? {chat:owner,topic:0} : caller.kind==="group" ? {chat:caller.chat,topic:caller.topic ?? 0} : {chat:caller.subject,topic:0};
             const asked=rememberAsk(store,bot,topicAsk ? owner : target.chat,origin,text ?? opt.file ?? "",{
-              ...words,...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),// A schedule's run asked somebody else: nobody waits for it in the owner's chat, the answer goes back to the run's thread.
+              ...words,...(whom && {whom}),...(topicAsk && {postedChat:target.chat,postedTopic:target.topic}),// A schedule's run asked somebody else: nobody waits for it in the owner's chat, the answer goes back to the run's thread.
               // The owner's chat too: an answer only posted there would start nothing, the agent that asked would not know it.
               ...(caller.kind==="owner" && {originThread:threadId}),
               ...(caller.kind==="owner" && !ownerThreadAsk && !scheduledTurn && !othersAnswer && {tellOwner:true as const})});
@@ -4648,6 +4682,12 @@ export default async function plugin(rawBb: BbPluginApi) {
             const asked=store.get<import("./send-command").Ask>(`send:ask:${bot}:${remembered}`);
             // Asked again in the same words: a new message and a new term.
             if (asked) store.put(`send:ask:${bot}:${remembered}`,{...asked,message:messageId,until:term ?? asked.at+ASK_DAYS*86400_000,late:undefined,lateTries:undefined,lateNext:undefined});
+          }
+          if (remembered && target.chat<0 && !topicAsk && !ownerAsk && messageId && !unverified) {
+            // The topic is the one Telegram named in its answer (the archive has it), not the one the agent asked for.
+            const asked=store.get<import("./send-command").Ask>(`send:ask:${bot}:${remembered}`), stands=archive?.placed(bot,target.chat,messageId);
+            if (asked) store.put(`send:ask:${bot}:${remembered}`,{...asked,posted:{chat:target.chat,...(typeof stands?.topic==="number" && {topic:stands.topic}),
+              messages:[...new Set([...messageIds,messageId])],...(!seesOrdinary(bot,target.chat) && {blind:true as const})}} satisfies import("./send-command").Ask);
           }
           if ((ownerAsk || topicAsk) && remembered && messageId && !unverified)
             rememberOwnerCard(store,bot,owner,{...target,message:messageId},remembered,

@@ -447,6 +447,13 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
     placed(bot:number,chat:number,message:number) {
       return db.prepare("SELECT topic,sender,date FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as {topic:number|null;sender:number;date:number}|undefined;
     },
+    /** С183: what was written in a topic after message N by one person, or by anybody in reply to these messages; the earliest first. */
+    writtenAfter(bot:number,chat:number,topic:number,after:number,by:{sender:number}|{repliesTo:number[]},limit:number) {
+      const [cond,args]="sender" in by ? ["sender=?",[by.sender]] : [`sender<>? AND reply_to IN (${by.repliesTo.map(()=>"?").join(",")})`,[bot,...by.repliesTo]];
+      const where=`FROM archive WHERE bot=? AND chat=? AND topic=? AND message>? AND ${cond}`, given=[bot,chat,topic,after,...args as number[]];
+      return {count:Number((db.prepare("SELECT count(*) n "+where).get(...given) as {n:number}).n),
+        messages:(db.prepare("SELECT message "+where+" ORDER BY message LIMIT ?").all(...given,limit) as {message:number}[]).map(r=>r.message)};
+    },
     /** С181: the first thing somebody wrote to this bot in a topic after its message N: a reply to it or its @name. */
     answerFrom(bot:number,chat:number,topic:number,message:number,sender:number,me?:string) {
       const rows=db.prepare(`SELECT a.message,a.date,a.text,o.sender AS replied FROM archive a LEFT JOIN archive o ON o.bot=a.bot AND o.chat=a.chat AND o.message=a.reply_to

@@ -35,6 +35,10 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   postedTopic?:number;
   /** The question's own message in the target chat: the record of where it was asked. */
   message?:number;
+  /** `--whom`: the one person a question in a group is for. It only tells whose later message there may be an answer; it gives them no right. */
+  whom?:{id:number;name:string};
+  /** Where a question in a group stands, by Telegram's own answer to the sending. `blind` — the bot did not get ordinary messages there then. */
+  posted?:{chat:number;topic?:number;messages:number[];blind?:true};
   /** Asked in an ordinary turn of the owner's chat: the answer's turn tells him what was answered and what comes next. */
   tellOwner?:true;
   /** When the asking conversation hears that there is no answer yet, once (`late` — it has heard). */
@@ -80,15 +84,20 @@ export function openAsks(store:Store,bot:number,target:number,now=Date.now()) {
 /** A person, by Telegram ID or part of a name, among people with access. */
 export function findPerson(store:Store,bot:number,who:string) {
   if (/^\d+$/.test(who.trim())) return Number(who.trim());
+  const hits=matchPeople(accessList(store,bot),who);
+  if (hits.length===1) return hits[0].id;
+  throw Error(hits.length ? "person_ambiguous: "+hits.map(p=>p.name).join(", ") :
+    "person_unknown; people with access: "+accessList(store,bot).map(p=>p.name).join(", "));
+}
+/** By part of a name; `every` — each word of what was asked is in the name, so «Анна Белова» is not any other Анна. */
+export function matchPeople<P extends {name:string}>(people:readonly P[],who:string,every=false):P[] {
   const q=norm(who);
   // Names come in any case form ("Виктору", "Алисе"): a query word matches the stem of a name word.
   const stem=(w:string)=>w.length>4 ? w.slice(0,-2) : w.length>3 ? w.slice(0,-1) : w;
   const words=q.split(" ").filter(w=>w.length>2);
-  const hits=accessList(store,bot).filter(p=>norm(p.name).includes(q) ||
-    norm(p.name).split(" ").some(w=>w.length>2 && words.some(x=>x.startsWith(stem(w)))));
-  if (hits.length===1) return hits[0].id;
-  throw Error(hits.length ? "person_ambiguous: "+hits.map(p=>p.name).join(", ") :
-    "person_unknown; people with access: "+accessList(store,bot).map(p=>p.name).join(", "));
+  const fits=(name:string,x:string)=>name.split(" ").some(w=>w.length>2 && x.startsWith(stem(w)));
+  return !q ? [] : people.filter(p=>norm(p.name).includes(q) ||
+    !!words.length && (every ? words.every(x=>fits(norm(p.name),x)) : words.some(x=>fits(norm(p.name),x))));
 }
 
 /** A group the bot is in, by chat ID or part of its title. */
@@ -275,10 +284,10 @@ export async function sendTargets(store:Store,bot:number,owner:number,caller:Con
 }
 
 export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarget,question:string,
-  route:Pick<Ask,"originThread" | "postedChat" | "postedTopic" | "labels"> = {}) {
+  route:Pick<Ask,"originThread" | "postedChat" | "postedTopic" | "labels" | "whom"> = {}) {
   // The same question to the same person from the same place stays one open question: one answer comes back once.
   const same=openAsks(store,bot,target).find(a=>a.origin.chat===origin.chat && a.origin.topic===origin.topic &&
-    a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic &&
+    a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic && a.whom?.id===route.whom?.id &&
     a.labels?.yes===route.labels?.yes && a.labels?.no===route.labels?.no);   // other buttons may mean another thing by «да»
   if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,nothing:undefined,at:Date.now()}); return same; }
   const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};

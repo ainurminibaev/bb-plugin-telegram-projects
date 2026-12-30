@@ -54,6 +54,8 @@ export function topicMissing(store:Store,bot:number,chat:number,topic:number) {
   if (chat>=0 || !(topic>1) || !store.get(policyKey(t)) || store.get(missingKey(bot,t))) return;
   store.atomic(()=>{store.put(missingKey(bot,t),Date.now()); retireTopic(store,bot,t);});
 }
+export const topicGone=(store:Store,bot:number,chat:number,topic:number)=>
+  topic>1 && (store.get(missingKey(bot,{chat,topic}))!==undefined || store.get(retireKey(bot,{chat,topic}))!==undefined);
 /** Something was written in the topic: it is there. */
 export function topicSeen(store:Store,bot:number,update:any) {
   const m=update.message ?? update.edited_message;
