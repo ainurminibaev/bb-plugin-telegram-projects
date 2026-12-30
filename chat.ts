@@ -5,7 +5,7 @@ import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
-import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, ownerDue, probing, refusal, refusalOver, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
+import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
@@ -161,10 +161,14 @@ type Action = {
 };
 type Inbox = {
   input: ChatInput;
-  /** uncertain — handing the message to the agent failed or was not confirmed; it is checked, then given again once. */
+  /** uncertain — handing the message to the agent failed or was not confirmed; it is checked, then given again. */
   state: "pending" | "claimed" | "done" | "uncertain";
   attempts?: number;
   checkAt?: number;
+  /** The call that gave it to BB failed: why, and whether BB itself said so. */
+  failed?: {why: string; said?: true};
+  /** BB did not take it, the thread it was for: it goes again after that thread's growing pauses, the later ones of the chat after it. */
+  held?: string;
   /** The conversation on its way back from the archive: the message waits, and the later ones of the chat after it. */
   returning?: string;
   parts?: ChatInput[];
@@ -1042,7 +1046,7 @@ export class ChatBridge {
    */
   private async checkUncertain() {
     for (const { key, value: r } of this.s.list<Inbox>("chat:in:")) {
-      const moved = r.returning && r.returning !== this.binding(r.input.topicId)?.threadId;   // the chat goes on elsewhere
+      const moved = (r.returning || r.held) && (r.returning ?? r.held) !== this.binding(r.input.topicId)?.threadId;   // the chat goes on elsewhere
       if (r.state !== "uncertain" || !moved && (r.checkAt ?? 0) > Date.now()) continue;
       const sent = this.s.get<{token: string; threadId: string}>(dispatchKey(r.input.updateId));
       let taken = false;
@@ -1062,6 +1066,17 @@ export class ChatBridge {
       }
       const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined};
       if (taken) { this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
+      // С179: BB has neither its request nor the message in the queue. It is kept and goes again by itself; nobody is asked to repeat it.
+      if (sent && (r.failed || (r.attempts ?? 1) >= 2)) {
+        const why = r.failed?.why ?? "", row = noteRefusal(this.s, sent.threadId, why), owner = this.d.owner();
+        this.s.put(key, {...r, attempts: 0, failed: undefined, held: sent.threadId, checkAt: row.next});
+        this.s.del(dispatchKey(r.input.updateId));
+        this.d.log?.(`message not taken: topic=${r.input.topicId} message=${r.input.messageId} thread=${sent.threadId}: ${cleanWhy(why)}`);
+        this.tellHeld(r.input.topicId, sent.threadId, row, why, owner && r.input.messageId
+          ? {kind: "telegram", chatId: owner, topicId: r.input.topicId, updateId: r.input.updateId, messageId: r.input.messageId} : undefined);
+        continue;
+      }
+      if (r.held) { this.s.put(key, {...r, state: "pending", checkAt: undefined, held: undefined}); continue; }
       if ((r.attempts ?? 1) < 2) {
         this.s.del(dispatchKey(r.input.updateId));
         this.s.put(key, {...r, state: "pending", checkAt: undefined, returning: undefined});
@@ -1118,9 +1133,13 @@ export class ChatBridge {
       this.d.log?.(`no new thread in place of ${threadId}: ${cleanWhy(String((error as Error)?.message ?? error))}`);
     }
     const row = noteRefusal(this.s, threadId, why, lostIn(this.s, threadId, why) && !mayBeginAnew(this.s, threadId));
+    this.tellHeld(b.topicId, threadId, row, why, mine);
+  }
+  /** The owner hears once per outage why their message waits. */
+  private tellHeld(topicId: number, threadId: string, row: ReturnType<typeof noteRefusal>, why: string, route: Parameters<ChatBridge["enqueue"]>[6]) {
     if (!ownerDue(row)) return;
-    this.enqueue(b.topicId, this.tr("Пока не могу взяться за это:") + " " + whyWords(why, true, leftAsIs(this.s, threadId)) + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
-      undefined, `refused:${threadId}:${row.since}:${row.tries}`, false, undefined, mine);
+    this.enqueue(topicId, this.tr("Пока не могу взяться за это:") + " " + whyWords(why, true, leftAsIs(this.s, threadId)) + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
+      undefined, `refused:${threadId}:${row.since}:${row.tries}`, false, undefined, route);
     keepRefusal(this.s, threadId, {...row, ownerAt: Date.now()});
   }
   /** The conversation of a lost session goes on: in the same thread with a new session, else in a new thread of the same project and model. False: not now. */
@@ -1227,7 +1246,7 @@ export class ChatBridge {
     const pending = this.s.list<Inbox>("chat:in:").filter(row => row.value.state === "pending")
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
     const waiting = new Set<number>();
-    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning).map(row => row.value.input.topicId));
+    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held || row.value.failed?.said).map(row => row.value.input.topicId));
     for (const [index, {key, value:r}] of pending.entries()) {
       if (returning.has(r.input.topicId) && !r.input.callback &&
         (r.input.forwarded || r.input.albumId || !/^\s*\/(?!say\b)/i.test(r.input.text ?? ""))) continue;
@@ -1289,10 +1308,12 @@ export class ChatBridge {
             return;
           }
           this.setError(e instanceof Error ? e.name : "operation_failed", { topicId: r.input.topicId });
+          const given = !!this.s.get(dispatchKey(r.input.updateId)), said = given && saidNo(e);
           // A failed call is not a failed message: BB may have taken it (a slow server answers late). The message is
           // kept and checked later; the person hears nothing unless it really could not be handed over (0.9.74).
           this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain",
-            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + UNCERTAIN_CHECK_MS });
+            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS),
+            failed: given ? {why: String((e as Error)?.message ?? e), ...(said && {said: true as const})} : undefined });
         })
         .finally(() => {
           const current = this.s.get<Inbox>(key);

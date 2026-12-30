@@ -87,3 +87,44 @@ for (const status of [504, 408]) test(`${status}: BB was only waited for too lon
     assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(given(b).length, 1);
   } finally { await b.close(); }
 });
+
+const own = (b: Bridge) => answers(b, OWNER).map(a => a.text);
+test("the owner's private chat, the machine is away for 40 seconds: the message and the one after it are answered in their order, nobody is asked to repeat", async () => {
+  const b = await open();
+  try {
+    const back = Date.now() + 40_000, tries: number[] = [];
+    b.refuse = () => { tries.push(Date.now()); if (Date.now() < back) throw away(); return false; };
+    b.say(OWNER, "первый вопрос"); await b.pass(8_000, 500);
+    b.say(OWNER, "второй вопрос"); await b.pass(150_000, 500);
+    const got = b.threads.get("thr_owner")!.events.filter((e: any) => e.type === "client/turn/requested").map((e: any) => JSON.stringify(e.data));
+    assert.equal(got.length, 2, "requests: " + got.length); assert.match(got[0], /первый вопрос/); assert.match(got[1], /второй вопрос/);
+    assert.ok(tries.find(t => t >= back)! - back < 75_000, "soon after the machine is back: " + tries.map(t => t - back));
+    await b.pass(20 * 60_000, 1000);
+    assert.equal(tries.filter(t => t >= back).length, 2); assert.equal(own(b).filter(t => t === "Ответ.").length, 1, "the second joined the turn of the first: " + JSON.stringify(own(b)));
+    assert.ok(!own(b).some(t => /повторите/.test(t)), JSON.stringify(own(b)));
+  } finally { await b.close(); }
+});
+
+test("the owner's private chat, 10 minutes: ever longer pauses, the reason once, one answer", async () => {
+  const b = await open();
+  try {
+    const from = Date.now(), tries: number[] = [];
+    b.refuse = () => { tries.push(Date.now() - from); if (Date.now() - from < 600_000) throw away(); return false; };
+    b.say(OWNER, "вопрос"); await b.pass(30 * 60_000, 1000);
+    const pauses = tries.slice(1).map((t, i) => t - tries[i]);
+    assert.ok(tries.length >= 4 && tries.length <= 7, "tries: " + tries); assert.ok(pauses.every((p, i) => !i || p > pauses[i - 1]), "ever longer: " + pauses);
+    assert.ok(pauses[0] < 60_000);
+    assert.equal(own(b).filter(t => t === "Ответ.").length, 1, JSON.stringify(own(b)));
+    assert.equal(own(b).filter(t => /Сообщение сохранил, пробую снова сам/.test(t)).length, 1); assert.equal(own(b).length, 2, JSON.stringify(own(b)));
+  } finally { await b.close(); }
+});
+
+for (const status of [502, 504, undefined]) test(`the owner's private chat, BB took the message though the call failed (${status ?? "no code"}): one turn`, async () => {
+  const b = await open();
+  try {
+    let lost = true;
+    b.sending = async (a, give) => { await give(a); if (lost) { lost = false; throw Object.assign(Error("lost"), {status}); } };
+    b.say(OWNER, "вопрос"); await b.pass(30 * 60_000, 1000);
+    assert.equal(given(b, "thr_owner").length, 1); assert.deepEqual(own(b), ["Ответ."]); assert.ok(!lost);
+  } finally { await b.close(); }
+});
