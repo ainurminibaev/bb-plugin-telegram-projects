@@ -148,9 +148,11 @@ test("only an authorized voice reply is transcribed and queued with the chosen T
   return acceptGroupUpdate(store,{update_id:id,message:{chat,date:20,message_id:id,is_topic_message:true,message_thread_id:3,
    from:{id:user},reply_to_message:target,voice:{file_id:"audio",duration:3,file_size:30}}},8,5);
  }
- assert.equal(voice(20,9,reply),false);
- assert.equal(voice(21,8),false);
- assert.ok(voice(22,8,reply));
+ // Not addressed to the agent: a line of the topic, like words would be, and no turn (0.9.128).
+ const turns=()=>[...rows.keys()].filter(k=>k.startsWith("group:in:")).length;
+ voice(20,9,reply); voice(21,8);
+ assert.equal(turns(),0); assert.deepEqual(rows.get("group:context:-111:3").map((l:any)=>[l.id,l.voice]),[[20,true],[21,true]]);
+ assert.ok(voice(22,8,reply)); assert.equal(turns(),1);
  let calls=0;const sent:any[]=[];
  const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),events:{list:async()=>[]},send:async(q:any)=>{sent.push(q);}}};
  for(let i=0;i<2;i++)await processGroupInputs(store,sdk as any,8,5,()=>async()=>{throw Error("unexpected delivery");},
