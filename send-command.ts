@@ -350,9 +350,13 @@ export function ownerForumPolicy(store: Store, bot: number, chat: number, topic:
 export function askNotes(store:Store,bot:number,target:number,topic=0) {
   // Owner cards are resolved by ingress; an ordinary topic turn never inherits an open question.
   if (ownerForumPolicy(store,bot,target,topic)) return "";
-  return openAsks(store,bot,target).map(a=>
+  const asks=openAsks(store,bot,target);
+  // С183: an answer that is kept here must not look like silence there.
+  return [...asks.map(a=>
     `Открытый вопрос по просьбе другого разговора: «${a.question}». Когда получишь ответ, передай его туда: `+
-    `bb telegram-projects send --answer ${a.id} --text "…"`).join("\n");
+    `bb telegram-projects send --answer ${a.id} --text "…"`),
+    ...(asks.length ? ["Ответил, но просил содержание туда не передавать — передай той же командой только «Ответ получен. Решение уточните у <имя ответившего>», "+
+      "без причины и без намёка на просьбу: иначе там решат, что ответа нет. Просил не говорить и о самом ответе — не передавай ничего."] : [])].join("\n");
 }
 
 /** A group conversation's plain report to the owner: at most one per this gap per conversation. */
