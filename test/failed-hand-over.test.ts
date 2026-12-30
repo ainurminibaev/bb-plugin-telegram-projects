@@ -1,0 +1,75 @@
+// С179: the machine of the agents does not answer when a message is given to BB. The message goes again soon, then ever more
+// rarely; when BB has it after all, there is no second turn.
+import test, {beforeEach} from "node:test";
+import assert from "node:assert/strict";
+import {Bridge, GROUP, MIRA, OWNER} from "./whole-bridge";
+import {forgetUsage} from "../limit-wait";
+
+beforeEach(forgetUsage);
+const away = () => Object.assign(Error("Host is not connected"), {status: 502});
+const answers = (b: Bridge, chat = GROUP) => ((b.seen["чат " + chat] ?? []) as any[]).filter(m => m.method === "sendMessage" && !/^⏳/.test(m.text)).map(m => ({text: String(m.text), to: m.reply_parameters?.message_id}));
+const given = (b: Bridge) => ((b.seen["агент thr_group"] ?? []) as any[]).map(g => JSON.stringify(g.input));
+async function open() {
+  const b = await Bridge.open({installKind: "employee", leadsChatsByDefault: "no"});
+  b.agent = () => [{after: 2000, say: "Ответ."}];
+  b.start(); await b.pass(2000);
+  return b;
+}
+
+test("the machine is away for 40 seconds: the answer comes soon after it is back, once, and no line of the chat is lost", async () => {
+  const b = await open();
+  try {
+    const back = Date.now() + 40_000; let tries: number[] = [];
+    b.refuse = () => { tries.push(Date.now()); if (Date.now() < back) throw away(); return false; };
+    b.say(MIRA, "насос увезли в ремонт", {}, GROUP); await b.pass(500);
+    const asked = b.say(MIRA, "@bot что с насосом?", {}, GROUP);
+    await b.pass(115_000, 500);
+    const got = answers(b);
+    assert.equal(got.length, 2, JSON.stringify(got)); assert.match(got[0].text, /отвечу на него позже сам, повторять не нужно/);
+    assert.deepEqual(got[1], {text: "Ответ.", to: asked});
+    assert.ok(tries.at(-1)! - back < 75_000, "given again about a minute after the machine is back");
+    assert.match(given(b).at(-1)!, /насос увезли в ремонт/);
+    await b.pass(20 * 60_000, 1000);
+    assert.equal(answers(b).length, 2, "nothing is said twice"); assert.equal(b.threads.get("thr_group")!.events.filter((e: any) => e.type === "turn/started").length, 1);
+  } finally { await b.close(); }
+});
+
+test("the machine is away for 10 minutes: the pauses grow, the person is told once, the owner hears the reason, then one answer", async () => {
+  const b = await open();
+  try {
+    const from = Date.now(), tries: number[] = [];
+    b.refuse = () => { tries.push(Date.now() - from); if (Date.now() - from < 600_000) throw away(); return false; };
+    const asked = b.say(MIRA, "@bot первый вопрос", {}, GROUP);
+    await b.pass(30 * 60_000, 1000);
+    const pauses = tries.slice(1).map((t, i) => t - tries[i]);
+    assert.ok(tries.length >= 4 && tries.length <= 7, "tries: " + tries); assert.ok(pauses.every((p, i) => !i || p > pauses[i - 1]), "ever longer: " + pauses);
+    assert.ok(pauses[0] < 60_000);
+    const got = answers(b);
+    assert.equal(got.filter(a => a.text === "Ответ." && a.to === asked).length, 1); assert.equal(got.length, 2, JSON.stringify(got));
+    assert.equal(answers(b, OWNER).length, 1, JSON.stringify(answers(b, OWNER)));
+  } finally { await b.close(); }
+});
+
+for (const said of [true, false]) test(`BB took the message and only its answer was lost${said ? "" : " on the way"}: one turn, one answer`, async () => {
+  const b = await open();
+  try {
+    const threads = (b as any).host.bb.sdk.threads, send = threads.send; let lost = true;
+    threads.send = async (a: any) => { await send(a); if (lost) { lost = false; throw said ? away() : Error("fetch failed"); } };
+    b.agent = () => [{after: 200_000, say: "Ответ."}];
+    const asked = b.say(MIRA, "@bot вопрос", {}, GROUP);
+    await b.pass(30 * 60_000, 1000);
+    assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(given(b).length, 1);
+  } finally { await b.close(); }
+});
+
+test("the call broke off without a word of BB: the message goes again only after two minutes", async () => {
+  const b = await open();
+  try {
+    const from = Date.now(), tries: number[] = [];
+    b.refuse = () => { tries.push(Date.now() - from); return tries.length === 1; };
+    const asked = b.say(MIRA, "@bot вопрос", {}, GROUP);
+    await b.pass(6 * 60_000, 1000);
+    assert.deepEqual(answers(b), [{text: "Ответ.", to: asked}]); assert.equal(tries.length, 2);
+    assert.ok(tries[1] > 120_000 && tries[1] < 200_000, String(tries));
+  } finally { await b.close(); }
+});

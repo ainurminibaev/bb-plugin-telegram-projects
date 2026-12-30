@@ -55,6 +55,8 @@ type GroupInput = Extract<Ingress,{kind:"group"}>;
 const CUT_OFF="Работа по этому сообщению началась и оборвалась, а разговор пришлось начать новый. Что успело сделаться, я не вижу: проверьте и, если ещё нужно, напишите снова.";
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
 export const LOST_SUBMIT_MS=15*60_000;
+/** The call that gave the message failed: BB is asked this soon whether it has it. Without an answer of BB itself the call may still be on its way. */
+const FAILED_CHECK_MS=10_000, UNSURE_CHECK_MS=2*60_000;
 /** A message lost longer ago than this is closed silently, with a line in the log: nobody is told about it in the chat. */
 export const LOST_OLD_MS=24*3600_000;
 /** The agent's own message into its conversation's chat during a turn (send): the final answer is then not repeated. */
@@ -186,6 +188,7 @@ type Job = {
    * its author's access: the last of the bridge's own lines under it. */ repliedBefore?:number;
   /** Asked before its author had access (access-ask.ts): when it was written. */ late?:number;
   /** A colleague agent's message that waited for a person's decision (agent-chain.ts). */ held?:true;
+  /** The call that gave it to BB failed: when, why, and whether BB itself said so. */ giveFailed?:{at:number;why:string;said?:true;next?:number};
   submittedAt?:number; resubmitted?:boolean; started?:boolean; refusedNotified?:boolean;
   executionToken?:string; executorRetryAt?:number; verifyRetryAt?:number; verifyFailures?:number; verifyFirstAt?:number;
   /** The answer certainly did not leave: when to send it again, and since when it is being tried. */
@@ -604,7 +607,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
   /** The message is given to the thread anew: its turn was cut off, and BB will not repeat it. */
   const again=(job:Job)=>{
     for (const field of ["broken","carried","token","submittedAt","turnSeen","turnId","answer","joined","entryAt",
-      "started","untaken","queuedAt","openAt","checkAt"] as const) delete job[field];
+      "started","untaken","queuedAt","openAt","checkAt","giveFailed"] as const) delete job[field];
     job.state="pending"; job.waited=true; job.resume=true;
   };
   function dropProgress(job:Job) {
@@ -689,12 +692,20 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     } else rehome(key,job);
     return true;
   }
+  /** Does BB have the request of this message? "perhaps": not all since then was read. Undefined: BB does not say. */
+  async function requestIn(job:Job):Promise<boolean|"perhaps"|undefined> {
+    const asked=await sdk.threads.events.list({threadId:job.route.threadId,order:"desc",limit:"100",signal,types:["client/turn/requested"]}).catch(()=>undefined);
+    if (!asked) return undefined;
+    if (asked.some(e=>JSON.stringify(e.data ?? null).includes(job.token!))) return true;
+    // Claimed only when everything asked since the message was given has been read.
+    return asked.length<100 || (asked.at(-1)!.createdAt ?? Infinity)<(job.submittedAt ?? 0) ? false : "perhaps";
+  }
   /** BB refused the message before any turn: the agent never saw it, and it goes again — in a new thread when this one is lost, else later. */
   async function notTaken(key:string,job:Job,policy:GroupTopicPolicy,why:string,sure=false,at=Date.now()) {
     const r=job.route;
     if (job.broken) again(job);
     else {
-      for (const field of ["token","submittedAt","turnSeen","turnId","answer","joined","entryAt","started","queuedAt","checkAt"] as const) delete job[field];
+      for (const field of ["token","submittedAt","turnSeen","turnId","answer","joined","entryAt","started","queuedAt","checkAt","giveFailed"] as const) delete job[field];
       job.state="pending"; job.untaken=true;
     }
     store.put(key,job);
@@ -1447,7 +1458,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           ...(job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:RESEND_LOST_NOTE,mentions:[]}] : []),
           ...(job.resume || job.waited ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],
             text:job.resume ? RESUME_NOTE : WAITED_NOTE}] : []),
-          ...(job.late ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:lateNote(job.late)}] : [])]});
+          ...(job.late ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:lateNote(job.late)}] : [])]}).catch(error=>{
+        if (!signal.aborted) {
+          job.giveFailed={at:Date.now(),why:String((error as Error)?.message ?? error),...(Number((error as {status?:number})?.status)>=400 && {said:true as const})};
+          store.put(key,job);
+        }
+        throw error;
+      });
       if (job.voiceFeedback) await updateProgress();
       if (changedRules) store.put(rulesVersionKey,rulesVersion);
       markHanded(store,r.threadId,r.windowUpTo);
@@ -1574,6 +1591,16 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         store.put(key,job);
         if (job.state==="submitted") continue;
       }
+      // The call that gave it failed, and BB has neither the request nor the message in its queue: it goes again after the thread's growing pauses.
+      if (job.giveFailed && (job.turnId || job.broken)) delete job.giveFailed;
+      if (job.state==="submitted" && job.giveFailed && job.token && events.length<100 &&
+          Date.now()>=(job.giveFailed.next ?? job.giveFailed.at+(job.giveFailed.said ? FAILED_CHECK_MS : UNSURE_CHECK_MS))) {
+        const failed=job.giveFailed, queue=await sdk.threads.queuedMessages?.list({threadId:r.threadId}).catch(()=>null);
+        const has=queue===null ? undefined : queue?.some(row=>JSON.stringify(row).includes(job.token!)) || await requestIn(job);
+        if (has===false) {await notTaken(key,job,policy,failed.why); continue;}
+        if (has===undefined) job.giveFailed={...failed,next:Date.now()+5_000}; else delete job.giveFailed;
+        store.put(key,job);
+      }
       // A message the thread never took up (no turn, the thread idle) is given once more, then closed honestly.
       const quietSince=Math.max(job.submittedAt ?? 0,job.queuedAt ?? 0);
       if (job.state==="submitted" && events.length<100 && Date.now()-quietSince>LOST_SUBMIT_MS) {
@@ -1594,11 +1621,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           // Given into a running turn, a message has no turn of its own: BB is asked whether it has the request at all.
           if (job.untaken) {delete job.untaken; store.put(key,job);}
           if (!job.turnId && job.token) {
-            const asked=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"100",signal,types:["client/turn/requested"]}).catch(()=>null);
-            if (!asked) continue;   // not known: asked again on the next pass
-            // Claimed only when everything asked since the message was given has been read.
-            const oldest=asked.at(-1), whole=asked.length<100 || (oldest!.createdAt ?? Infinity)<(job.submittedAt ?? 0);
-            if (whole && !asked.some(e=>JSON.stringify(e.data ?? null).includes(job.token!))) {job.untaken=true; store.put(key,job);}
+            const has=await requestIn(job);
+            if (has===undefined) continue;   // not known: asked again on the next pass
+            if (has===false) {job.untaken=true; store.put(key,job);}
           }
           // The bot's own «⏳» line under the message is not an answer to it.
           if (answeredBeyond(r,job.progressId)) {job.answer=NO_REPLY; job.state="ready";}
