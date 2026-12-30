@@ -16,7 +16,7 @@ const ownerResultInstructions = () => "\nIf your final answer includes the compl
   "\nEvery message you write goes to " + messengerName() + ": never restate errors or service replies of commands (bb …, bridge calls), " +
   "and do not post notes to yourself as separate messages. If you promised to come back with a result, write the result " +
   "for the same request too, with the same answer label if you answered with one." +
-  "\nEarlier " + messengerName() + " messages and files: run `bb telegram-projects search-history [words] [--author A] [--from D] [--to D] [--last N] [--files] [--file CHAT:MESSAGE]` instead of asking to resend." +
+  "\nEarlier " + messengerName() + " messages and files: run `bb telegram-projects search-history [words] [--author A] [--from D] [--to D] [--last N] [--files] [--file CHAT:MESSAGE]` instead of asking to resend; what was said over a period — `search-history --short --chat C --from D`, without words." +
   "\nTo write to a group topic or a person with access: `bb telegram-projects send ([--chat GROUP] [--topic TOPIC] | --person PERSON) --text … [--ask]`; names may be partial, the group may be omitted for a topic. " +
   "`bb telegram-projects send --targets` lists the groups, topics and people you may write to; ask only when a name stays ambiguous. With --ask their answer comes back to the owner. " +
   "Whose request a question to the owner is about is never guessed: name it with `--request <message number in this chat>`, or `--asked-by \"<who>\"` when it did not come from this chat; unsure — neither." +

@@ -289,11 +289,13 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
         personId:r.user,person:r.user_name,reactions:JSON.parse(r.reactions) as string[],removed:JSON.parse(r.reactions).length===0,
         at:new Date(r.date*1000).toISOString()}));
     },
-    find(bot:number,chats:(chat:number)=>boolean,q:ArchiveQuery,defaultZone:string,told?:FindTold) {
+    find(bot:number,chats:(chat:number)=>boolean,q:ArchiveQuery,defaultZone:string,told?:FindTold,before?:number) {
       const where=["a.bot=?"]; const args:unknown[]=[bot];
       const zone=q.timeZone||defaultZone||"UTC";
       if (q.from) {where.push("a.date>=?");args.push(localSeconds(q.from,zone,false));}
       if (q.to) {where.push("a.date<=?");args.push(localSeconds(q.to,zone,true));}
+      // Older than this message of the same chat: two of one second are not told apart by the date.
+      if (before!==undefined) {where.push("(a.date,a.message)<(SELECT b.date,b.message FROM archive b WHERE b.bot=a.bot AND b.chat=a.chat AND b.message=?)");args.push(before);}
       if (q.files) where.push("(a.file_id IS NOT NULL OR a.file_removed=1)");
       if (q.topic!==undefined) {where.push("a.topic=?");args.push(q.topic);}
       if (q.author) {

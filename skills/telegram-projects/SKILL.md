@@ -365,6 +365,10 @@ after you have found it, or your own earlier answer about it, read what came aft
 (`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again, or go on with the `--to` it names (always so when you read one after another). If
 you have not read everything the answer depends on, say so; do not speak as if you had.
 
+What was said over a period («что было за неделю») is read in a row: `bb telegram-projects search-history --short --chat C [--topic T]
+--from D`, without words, one chat at a time. A line is number, time, who, `↩` the message it answers, and the words. `cut` names the
+number to go on from: the same command with `--to <number>`, until it names none; if you stop earlier, say up to which day you read.
+
 ## What was said in a chat before you were called (С138)
 
 In a group, task or meeting chat of another messenger `bb telegram-projects earlier [--last 1–50] [--before MESSAGE]` reads what
