@@ -71,6 +71,18 @@ export type SavedTelegramFile = {
  * Paths returned by Bot API are untrusted until confined to the mounted root.
  * Secrets and raw source paths must not be included in caller error messages.
  */
+/** Removes what saveLocalTelegramFile kept of one message's file for this thread; anything else is left alone. */
+export async function removeLocalTelegramFile(input: {inboxRoot: string; threadId: string; updateId: number; fileId: string}) {
+  const inbox = await realpath(input.inboxRoot).catch(() => undefined);
+  if (!inbox || !Number.isSafeInteger(input.updateId) || input.updateId < 0 || !input.fileId) return false;
+  const directory = join(inbox, `${input.updateId}-${createHash("sha256").update(input.fileId).digest("hex").slice(0, 20)}`);
+  const real = await realpath(directory).catch(() => undefined);
+  if (real !== directory) return false;
+  const receipt = await readFile(join(directory, ".complete.json"), "utf8").then(t => JSON.parse(t)).catch(() => undefined);
+  if (receipt?.threadId !== input.threadId) return false;
+  await rm(directory, {recursive: true});
+  return true;
+}
 export async function saveLocalTelegramFile(input: {
   sourcePath: string;
   localRoot: string;

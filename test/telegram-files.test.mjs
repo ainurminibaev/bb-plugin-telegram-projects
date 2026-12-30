@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, readdir } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { telegramApiRoot, saveLocalTelegramFile } from '../telegram-files.ts';
+import { removeLocalTelegramFile, telegramApiRoot, saveLocalTelegramFile } from '../telegram-files.ts';
 
 async function fixture(run) {
   const root = await mkdtemp(join(tmpdir(), 'telegram-file-test-'));
@@ -77,5 +77,18 @@ test('a filename cannot overwrite the durable receipt', async () => {
     const saved = await saveLocalTelegramFile({ ...input, name: '.complete.json' });
     assert.equal(saved.name, 'file_.complete.json');
     assert.equal(await readFile(saved.path, 'utf8'), 'payload');
+  });
+});
+
+test('the copy of a message called off is removed, and nothing else', async () => {
+  await fixture(async input => {
+    const mine = await saveLocalTelegramFile({ ...input, threadId: 'thr_one' }), other = await saveLocalTelegramFile({ ...input, threadId: 'thr_one', updateId: 8 });
+    const at = { inboxRoot: input.inboxRoot, threadId: 'thr_one', updateId: 7, fileId: 'fixture' };
+    assert.equal(await removeLocalTelegramFile({ ...at, threadId: 'thr_two' }), false);
+    assert.equal(await removeLocalTelegramFile({ ...at, fileId: 'another' }), false);
+    assert.equal(await readFile(mine.path, 'utf8'), 'payload');
+    assert.equal(await removeLocalTelegramFile(at), true);
+    await assert.rejects(readFile(mine.path)); assert.equal(await readFile(other.path, 'utf8'), 'payload');
+    assert.equal(await removeLocalTelegramFile(at), false);
   });
 });

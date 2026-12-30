@@ -186,6 +186,12 @@ type Inbox = {
   why?: string; remindedAt?: number;
   /** Transcripts already made and later corrections, by message. */
   heard?: Record<number, string>; edits?: Record<number, string>;
+  /** Lines under which its author may call it off. */
+  notices?: {id: string; text: string}[];
+  /** Its author called it off while BB might have had it already: it does not go again. */
+  drop?: true;
+  /** How it ended, when not with BB. */
+  end?: "dropped" | "failed";
   attachmentThreadId?: string;
   at: number;
 };
@@ -207,6 +213,8 @@ function withEdits(r: Inbox): Inbox {
 /** Where a message without a thread waits. */
 const placeOf = (topicId: number, threadId?: string | null) => threadId ?? "topic:" + topicId;
 const DAY = 86400_000;
+/** Lines of the /stop question that call off a waiting message, at most. */
+const DROPS = 5;
 /** A message BB refused before any turn. Its words stay in BB: the refused request is read again when the message is given anew. */
 type Refused = {topicId: number; threadId: string; requestId: string; seq: number;
   /** None: an answer to a question of the agent, given to it by the bridge. */ route?: Extract<ReplyRoute, {kind: "telegram"}>;
@@ -393,6 +401,8 @@ export class ChatBridge {
       /** С102: what only those who set the installation up must see (a journal line). */
       setupNote?: (text: string) => void;
       /** С103: one line — whether the agent has written in this chat and topic today, and the local time. */
+      /** Removes the saved copy of a file whose message was called off. */
+      forgetAttachment?: (input: ChatInput, threadId: string) => Promise<void>;
       /** The time zone people here live by. */
       zone?: () => string;
       todayOf?: (chatId: number, topicId: number) => string;
@@ -1096,7 +1106,8 @@ export class ChatBridge {
       }
       const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined};
       if (sent) settleChatLines(this.s, r.input.chatId, r.input.updateId, taken);
-      if (taken) { this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
+      if (taken) { this.closeNotices(r); this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
+      if (r.drop) { this.callOff(key, r, sent ? this.tr("Проверил: агент это сообщение не получил. Не отправляю.") : ""); continue; }
       // С179: BB has neither its request nor the message in the queue. It is kept and goes again by itself; nobody is asked to repeat it.
       if (sent && (r.failed || (r.attempts ?? 1) >= 2)) {
         const why = r.failed?.why ?? "", row = noteRefusal(this.s, sent.threadId, why), owner = this.d.owner();
@@ -1104,7 +1115,7 @@ export class ChatBridge {
         this.s.del(dispatchKey(r.input.updateId));
         this.d.log?.(`message not taken: topic=${r.input.topicId} message=${r.input.messageId} thread=${sent.threadId}: ${cleanWhy(why)}`);
         if (Date.now() - r.at < DAY) this.tellHeld(r.input.topicId, sent.threadId, row, whyWords(why, true, leftAsIs(this.s, sent.threadId)), owner && r.input.messageId
-          ? {kind: "telegram", chatId: owner, topicId: r.input.topicId, updateId: r.input.updateId, messageId: r.input.messageId} : undefined);
+          ? {kind: "telegram", chatId: owner, topicId: r.input.topicId, updateId: r.input.updateId, messageId: r.input.messageId} : undefined, r.input.updateId);
         continue;
       }
       if (r.held) { this.s.put(key, {...r, state: "pending", checkAt: undefined, held: undefined, waited: r.waited ?? "refused"}); continue; }
@@ -1116,7 +1127,8 @@ export class ChatBridge {
       settleChatLines(this.s, r.input.chatId, r.input.updateId, false);
       this.enqueue(r.input.topicId, this.tr("Не получилось передать ваше сообщение — повторите его, пожалуйста."),
         undefined, "error:" + r.input.updateId);
-      this.s.put(key, {input: wiped, state: "done", at: Date.now()});
+      this.closeNotices(r);
+      this.s.put(key, {input: wiped, state: "done", at: Date.now(), end: "failed"});
       this.s.del(dispatchKey(r.input.updateId));
     }
   }
@@ -1135,14 +1147,15 @@ export class ChatBridge {
     if (verdict.kind === "never" || ownTries >= OWN_TRIES) {
       this.enqueue(topicId, this.tr("Не смог передать это сообщение:") + " " + (verdict.kind === "never" ? verdict.why : ownFault(verdict.why)) + ".",
         undefined, "error:" + updateId, false, undefined, route);
-      this.s.put(key, {input: {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined}, state: "done", at: Date.now()});
+      this.s.put(key, {input: {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined}, state: "done", at: Date.now(), end: "failed"});
+      this.closeNotices(r);
       return;
     }
     const waits: Inbox = {...r, state: "uncertain", attempts: 0, failed: undefined, before: undefined, held: place, waited: "kept", ownTries};
     if (verdict.kind === "own") { this.s.put(key, {...waits, checkAt: Date.now() + (ownTries === 1 ? 15_000 : 60_000)}); return; }
     const row = noteRefusal(this.s, place, String((e as Error)?.message ?? e));
     this.s.put(key, {...waits, checkAt: row.next, why: verdict.why});
-    if (Date.now() - r.at < DAY) this.tellHeld(topicId, place, row, verdict.why, route);
+    if (Date.now() - r.at < DAY) this.tellHeld(topicId, place, row, verdict.why, route, updateId);
   }
   /** A day has passed and a message still waits: its author hears it again, one line for the topic, and what can be done. */
   private remindWaiting(now = Date.now()) {
@@ -1157,13 +1170,58 @@ export class ChatBridge {
       const more = waiting.filter(({value: x}) => x.input.topicId === topic).length - 1, zone = this.d.zone?.() || "Europe/Moscow";
       const day = when(r.input.sentAt ? r.input.sentAt * 1000 : r.at, zone);
       this.s.put(key, {...r, remindedAt: now});
-      this.enqueue(topic, (r.held || r.returning
+      const id = `waits:${r.input.updateId}:${now}`, text = (r.held || r.returning
         ? this.tr("Это сообщение так и не ушло агенту, написано") + ` ${day}${r.why ? ": " + r.why : ""}. ` + this.tr("Оно сохранено, пробую дальше. Можно не ждать: начни новый разговор в /menu, и оно уйдёт туда.")
         : this.tr("Так и не узнал, дошло ли до агента это сообщение, написано") + ` ${day}. ` + this.tr("Второй раз сам не отправляю. Если ответа нет, отправь его ещё раз.")) +
-        (more > 0 ? " " + this.tr("За ним в этой теме ждут ещё:") + ` ${more}.` : ""),
-        undefined, `waits:${r.input.updateId}:${now}`, false, undefined,
+        (more > 0 ? " " + this.tr("За ним в этой теме ждут ещё:") + ` ${more}.` : "");
+      this.enqueue(topic, text, this.dropKeys(topic, r.input.updateId, id, text), id, false, undefined,
         r.input.messageId ? {kind: "telegram", chatId: r.input.chatId, topicId: topic, updateId: r.input.updateId, messageId: r.input.messageId} : undefined);
     }
+  }
+  /** The button under a line about a waiting message; the line is remembered, to take the button away when the message is gone. */
+  private dropKeys(topicId: number, updateId: number, id: string, text: string): Key[][] | undefined {
+    const row = this.s.get<Inbox>("chat:in:" + updateId);
+    if (!row || row.state === "done") return;
+    this.mark(updateId, {notices: [...(row.notices ?? []), {id, text}].slice(-5)});
+    return [[this.dropButton(topicId, updateId, this.tr("Не отправлять"))]];
+  }
+  private dropButton(topicId: number, updateId: number, text: string) {
+    return this.button(this.binding(topicId) ?? {topicId, revision: "lobby"} as Binding, "dropWaiting", text, String(updateId));
+  }
+  private closeNotices(r: Inbox) {
+    for (const {id, text} of r.notices ?? []) {
+      const key = "chat:out:" + id, sent = this.s.get<Outbox>(key);
+      if (!sent) continue;
+      if (!sent.sentId) this.s.put(key, {...sent, keys: undefined});
+      else if (sent.sentId > 0) this.enqueue(r.input.topicId, text, undefined, "unkey:" + id, false, sent.sentId);
+    }
+  }
+  /** The message ends here: nothing of it is kept, the later ones of the topic go on. */
+  private callOff(key: string, r: Inbox, said: string) {
+    const {chatId, topicId, updateId, messageId} = r.input, parts = r.parts ?? [r.input];
+    settleChatLines(this.s, chatId, updateId, false);
+    this.closeNotices(r);
+    this.s.put(key, {input: {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined}, state: "done", at: Date.now(), end: "dropped"});
+    this.s.del(dispatchKey(updateId));
+    const thread = r.attachmentThreadId ?? this.binding(topicId)?.threadId;
+    if (thread) for (const part of parts) if (part.attachment) void this.d.forgetAttachment?.(part, thread)
+      .catch(e => this.d.log?.(`file of a message called off stays: topic=${topicId} message=${part.messageId}: ${cleanWhy(String(e?.message ?? e))}`));
+    if (said) this.enqueue(topicId, said, undefined, "dropped:" + updateId, false, undefined, messageId ? {kind: "telegram", chatId, topicId, updateId, messageId} : undefined);
+  }
+  /** «Не отправлять»: true words only — it is called off when BB certainly has not got it. */
+  private dropWaiting(topicId: number, updateId: number) {
+    const key = "chat:in:" + updateId, r = this.s.get<Inbox>(key), say = (text: string) => this.enqueue(topicId, this.tr(text));
+    if (!r || r.input.topicId !== topicId) return say("Это сообщение уже не ждёт.");
+    if (r.state === "done") return say(r.end === "dropped" ? "Это сообщение уже отменено." : r.end === "failed" ? "Это сообщение уже не ждёт: передать его не вышло." : "Оно уже передано агенту. Остановить работу — /stop.");
+    const never = !this.s.get(dispatchKey(updateId)) && (r.state === "pending" ? !r.attempts || !!r.waited : r.state === "uncertain" && !!(r.held || r.returning));
+    if (never) return this.callOff(key, r, this.tr("Хорошо, это сообщение не отправлю."));
+    this.s.put(key, {...r, drop: true});
+    say("Не знаю, взял ли агент это сообщение: связь оборвалась при передаче. Сам второй раз не отправлю. Если агент его взял, останови работу через /stop.");
+  }
+  /** The person's messages of a topic that have not gone yet, oldest first. */
+  private waitingOf(topicId: number) {
+    return this.s.list<Inbox>("chat:in:").map(row => row.value).filter(r => r.state !== "done" && r.state !== "claimed" && r.input.topicId === topicId && !r.drop && !r.input.callback && !isCommand(r.input))
+      .sort((a, b) => a.input.updateId - b.input.updateId);
   }
   /** The owner corrected a message that has not gone yet: the last version goes, once. One BB may have already keeps its text until that is known. */
   corrected(m: any) {
@@ -1226,10 +1284,10 @@ export class ChatBridge {
     this.tellHeld(b.topicId, threadId, row, whyWords(why, true, leftAsIs(this.s, threadId)), mine);
   }
   /** The owner hears once per outage why their message waits. */
-  private tellHeld(topicId: number, threadId: string, row: ReturnType<typeof noteRefusal>, why: string, route: Parameters<ChatBridge["enqueue"]>[6]) {
+  private tellHeld(topicId: number, threadId: string, row: ReturnType<typeof noteRefusal>, why: string, route: Parameters<ChatBridge["enqueue"]>[6], waits?: number) {
     if (!ownerDue(row)) return;
-    this.enqueue(topicId, this.tr("Пока не могу взяться за это:") + " " + why + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится."),
-      undefined, `refused:${threadId}:${row.since}:${row.tries}`, false, undefined, route);
+    const id = `refused:${threadId}:${row.since}:${row.tries}`, text = this.tr("Пока не могу взяться за это:") + " " + why + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится.");
+    this.enqueue(topicId, text, waits === undefined ? undefined : this.dropKeys(topicId, waits, id, text), id, false, undefined, route);
     keepRefusal(this.s, threadId, {...row, ownerAt: Date.now()});
   }
   /** The conversation of a lost session goes on: in the same thread with a new session, else in a new thread of the same project and model. False: not now. */
@@ -1340,6 +1398,7 @@ export class ChatBridge {
     const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held || row.value.failed?.said).map(row => row.value.input.topicId));
     for (const [index, {key, value}] of pending.entries()) {
       let r = value;
+      if (r.drop) { this.callOff(key, r, ""); continue; }
       if (returning.has(r.input.topicId) && !r.input.callback && !isCommand(r.input)) continue;
       if (
         r.state !== "pending" ||
@@ -1420,6 +1479,7 @@ export class ChatBridge {
               !(this.d.signal.aborted && (current?.phase === "attachment-download" || current?.phase === "preparing" ||
                 current?.before === "safe" && !this.s.get(dispatchKey(r.input.updateId))))) {
             settleChatLines(this.s, r.input.chatId, r.input.updateId, false);   // taken ones are gone by now
+            this.closeNotices(current ?? r);
             this.s.put(key, {
               input: { ...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined },
               state: "done",
@@ -2261,12 +2321,13 @@ export class ChatBridge {
         a.used ||
         a.expires < Date.now() ||
         a.topicId !== input.topicId ||
-        a.revision !== (b?.revision ?? "lobby")
+        a.kind !== "dropWaiting" && a.revision !== (b?.revision ?? "lobby")
       ) {
         this.enqueue(input.topicId, this.tr("Кнопка устарела. Открой /menu."));
         return;
       }
       this.s.put("chat:button:" + id, { ...a, used: true });
+      if (a.kind === "dropWaiting") return this.dropWaiting(input.topicId, Number(a.arg));
       if (a.kind === "project") {
         await this.d.sdk.projects.get({ projectId: a.arg! });
         if (this.s.get("group:project:"+a.arg)) {
@@ -2898,18 +2959,28 @@ export class ChatBridge {
         );
         return;
       }
-      case "stopConfirm":
+      case "stopConfirm": {
+        const waiting = this.waitingOf(b.topicId), shown = waiting.slice(-DROPS), more = waiting.length - shown.length;
+        const drops = shown.map(r => {
+          const i = r.parts?.at(-1) ?? r.input, what = i.text?.trim() || (i.voice ? this.tr("голосовое") : i.attachment?.name) || "№ " + i.messageId;
+          return [this.dropButton(b.topicId, r.input.updateId, this.tr("Не отправлять:") + " " + label(what, 40))];
+        });
+        const waits = waiting.length ? "\n\n" + this.tr("Ждут отправки агенту:") + ` ${waiting.length}. ` + this.tr("Остановка их не отменяет, для этого кнопка у каждого.") +
+          (more > 0 ? " " + this.tr("Показаны последние, без кнопки ещё:") + ` ${more}.` : "") : "";
         if (b.threadId)
           this.enqueue(
             b.topicId,
-            this.tr("Остановить текущий запуск? Чат и история сохранятся."),
+            this.tr("Остановить текущий запуск? Чат и история сохранятся.") + waits,
             [
+              ...drops,
               [this.button(b, "stop", this.tr("Да, остановить"), b.threadId, this.s.get<string>("reply:active-turn:" + b.threadId))],
               [this.button(b, "menu", this.tr("Назад"))],
             ],
           );
+        else if (drops.length) this.enqueue(b.topicId, waits.trim(), drops);
         else await this.menu(b);
         return;
+      }
       case "stop": {
         if (a.arg !== b.threadId) throw Error("binding_changed");
         await this.validThread(b, b.threadId!);

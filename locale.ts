@@ -93,6 +93,32 @@ export const english: Record<string, string> = {
     "I don't send it twice on my own. If there is no answer, send it again.",
   "За ним в этой теме ждут ещё:":
     "Waiting after it in this topic:",
+  "Не отправлять":
+    "Don't send",
+  "Не отправлять:":
+    "Don't send:",
+  "голосовое":
+    "voice message",
+  "Ждут отправки агенту:":
+    "Waiting to be sent to the agent:",
+  "Остановка их не отменяет, для этого кнопка у каждого.":
+    "Stopping does not call them off; each has its own button for that.",
+  "Показаны последние, без кнопки ещё:":
+    "The latest are shown; without a button:",
+  "Проверил: агент это сообщение не получил. Не отправляю.":
+    "Checked: the agent did not get this message. I am not sending it.",
+  "Хорошо, это сообщение не отправлю.":
+    "All right, I won't send this message.",
+  "Это сообщение уже не ждёт.":
+    "This message is no longer waiting.",
+  "Это сообщение уже отменено.":
+    "This message has already been called off.",
+  "Это сообщение уже не ждёт: передать его не вышло.":
+    "This message is no longer waiting: it could not be passed on.",
+  "Оно уже передано агенту. Остановить работу — /stop.":
+    "The agent already has it. To stop the work use /stop.",
+  "Не знаю, взял ли агент это сообщение: связь оборвалась при передаче. Сам второй раз не отправлю. Если агент его взял, останови работу через /stop.":
+    "I don't know whether the agent got this message: the connection broke while passing it on. I won't send it again on my own. If the agent has it, stop the work with /stop.",
   "Не получилось передать ваше сообщение — повторите его, пожалуйста.":
     "I couldn't pass your message on — please send it again.",
   "Разговор этого чата был в архиве и ещё не вернулся. Сообщение не потеряно: передам его, как только разговор вернётся.":

@@ -57,7 +57,7 @@ import {openTopicSearch,historyPrefix,topicPassages} from "./topic-search";
 import {confinedAttachment, downloadIntegrationAttachment, MAX_INTEGRATION_ATTACHMENT_BYTES, workspaceAttachment} from "./integration-attachment";
 import {resolveThreadCaller,sendIntegrationDm} from "./caller-identity";
 import { transcribeWithVoiceRouter } from "./voice-router";
-import {MAX_INCOMING_BYTES, maxRoutedDocumentBytes, openInboxDirs, safeTelegramFilename, saveLocalTelegramFile, setUploadLimit, telegramApiRoot as checkedApiRoot, uploadLimit } from "./telegram-files";
+import {MAX_INCOMING_BYTES, maxRoutedDocumentBytes, openInboxDirs, safeTelegramFilename, removeLocalTelegramFile, saveLocalTelegramFile, setUploadLimit, telegramApiRoot as checkedApiRoot, uploadLimit } from "./telegram-files";
 import { agencyIntegration, agencyDeliverySchema, agencyCapabilitySchema, agencyReceiptSchema } from "./agency-integration";
 import { translate } from "./locale";
 import {markdownLinks} from "./entities-markdown";
@@ -5390,6 +5390,9 @@ export default async function plugin(rawBb: BbPluginApi) {
                 setupNote: (text) => bb.log.warn("Telegram setup: " + text),
                 todayOf,
                 zone:()=>orgZone(),
+                forgetAttachment:async (input,threadId)=>{
+                  await removeLocalTelegramFile({inboxRoot:await inboxOf(threadId,await settings.get()),threadId,updateId:input.updateId,fileId:input.attachment!.fileId});
+                },
                 wake: wakeChat,
                 reactions: () => currentReactions,
                 transcribe: async (v) => {

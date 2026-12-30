@@ -134,3 +134,43 @@ test("whose failure it is, is told by where it happened", async () => {
   assert.equal((await notHanded(Error("host_offline"), never)).kind, "later"); assert.equal((await notHanded(Error("section_missing"), never)).kind, "never");
   const at = 1_800_000_000; assert.equal(writtenNote(at, at * 1000 + 300_000, "UTC"), ""); assert.match(writtenNote(at, at * 1000 + 300_001, "Europe/Moscow"), /15\.01 в 11:00/);
 });
+
+// «Не отправлять»: calls one waiting message off, and says so only when BB certainly has not got it.
+const lines = (b: Bridge) => ((b.seen["чат " + OWNER] ?? []) as any[]).filter(m => m.method === "sendMessage" || m.method === "editMessageText");
+const buttons = (m: any) => (m?.reply_markup?.inline_keyboard ?? []).flat() as {text: string; callback_data: string}[];
+const dropKey = (b: Bridge, words = /^Не отправлять/) => lines(b).flatMap(buttons).filter(k => words.test(k.text)).at(-1)!;
+const press = async (b: Bridge, words = "Не отправлять") => { b.press(OWNER, words); await b.pass(3000); };
+
+test("the button under «Пока не могу» calls off that message alone; the next one goes", bench(async b => {
+  failing(b, "questions", away); b.say(OWNER, "первый вопрос"); await b.pass(7000); b.say(OWNER, "второй вопрос"); await b.pass(60_000, 500);
+  await press(b); assert.equal(own(b).at(-1), "Хорошо, это сообщение не отправлю.");
+  const gone = b.rows("chat:in:").map((r: any) => r.value).find((r: any) => r.end === "dropped"); assert.equal(gone.input.text, undefined);
+  assert.deepEqual(buttons(lines(b).filter(m => HELD.test(m.text)).at(-1)), [], "the button is taken away");
+  b.asking = undefined; await b.pass(200_000, 500);
+  assert.equal(asked(b).length, 1); assert.match(asked(b)[0], /второй вопрос/); assert.ok(!/первый вопрос/.test(asked(b)[0]));
+  await press(b); assert.equal(asked(b).length, 1);
+}));
+
+test("it has gone meanwhile: the button is taken away, and an old press does nothing", bench(async b => {
+  failing(b, "questions", away); b.say(OWNER, "вопрос"); await b.pass(60_000, 500); assert.ok(dropKey(b));
+  b.asking = undefined; await b.pass(200_000, 500); assert.equal(asked(b).length, 1);
+  assert.deepEqual(buttons(lines(b).filter(m => HELD.test(m.text)).at(-1)), []);
+  await press(b); assert.match(own(b).at(-1)!, /уже передано агенту/); assert.equal(asked(b).length, 1);
+}));
+
+for (const taken of [true, false]) test(`/stop shows what waits; not known whether BB has it: said so, not sent again (${taken ? "it has" : "it has not"})`, bench(async b => {
+  let first = true;
+  b.sending = async (a, give) => { if (!first) return give(a); first = false; if (taken) await give(a); throw Object.assign(Error("HTTP 504"), {status: 504}); };
+  b.say(OWNER, "привези доски"); await b.pass(8000); b.say(OWNER, "/stop"); await b.pass(3000);
+  assert.match(lines(b).at(-1)!.text, /Ждут отправки агенту: 1\./); assert.match(dropKey(b).text, /привези доски/);
+  await press(b); assert.match(own(b).at(-1)!, /^Не знаю, взял ли агент/);
+  await b.pass(600_000, 1000);
+  assert.equal(asked(b).length, taken ? 1 : 0); assert.equal(own(b).some(t => /^Проверил: агент это сообщение не получил/.test(t)), !taken); assert.deepEqual(inbox(b), []);
+}));
+
+test("/stop calls nothing off by itself and names how many wait beyond the buttons", bench(async b => {
+  failing(b, "questions", away); for (let i = 1; i <= 7; i++) { b.say(OWNER, "просьба " + i); await b.pass(7000); }
+  b.say(OWNER, "/stop"); await b.pass(3000);
+  const m = lines(b).at(-1)!; assert.match(m.text, /Ждут отправки агенту: 7\..*без кнопки ещё: 2\./s);
+  assert.equal(buttons(m).filter(k => /^Не отправлять: просьба/.test(k.text)).length, 5); assert.equal(inbox(b).length, 7);
+}));
