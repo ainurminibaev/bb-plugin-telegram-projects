@@ -119,7 +119,7 @@ export async function settleLines(d: Deps) {
 const refused = (error: unknown) => error instanceof TelegramFailure && !error.ambiguous && !/^telegram_(429|401|404)$/.test(error.code);
 
 async function remove(d: Deps, key: string, line: LineOnWay, id: number) {
-  try { await d.tg(line.chat)("deleteMessage", {chlookid: line.chat, message_id: id}); d.store.del(key); }
+  try { await d.tg(line.chat)("deleteMessage", {chat_id: line.chat, message_id: id}); d.store.del(key); }
   catch (error) {
     if (refused(error)) d.store.del(key);
     else d.store.put(key, {...line, id, next: Date.now() + 1000 * (error instanceof TelegramFailure ? error.retryAfter : 30)});
@@ -137,12 +137,12 @@ async function seek(d: Deps, line: LineOnWay, numbers: number[]): Promise<{id?: 
     if (d.signal.aborted) return {cut: Error("stopped"), stop: id};
     looked++;
     try {
-      let message: any = await tg("editMessageReplyMarkup", {chlookid: line.chat, message_id: id,
+      let message: any = await tg("editMessageReplyMarkup", {chat_id: line.chat, message_id: id,
         reply_markup: {inline_keyboard: [[{text: "·", callback_data: "line:way"}]]}});
       const ours = () => typeof message?.text === "string" && message.text.trim() === line.text.trim();
       if (ours()) return {id};
       // No message in the reply: an earlier look was cut off and the button is still there. Taking it off shows the words as well.
-      message = await tg("editMessageReplyMarkup", {chlookid: line.chat, message_id: id});
+      message = await tg("editMessageReplyMarkup", {chat_id: line.chat, message_id: id});
       if (ours()) return {id};
     } catch (error) { if (!refused(error)) return {cut: error, stop: id}; }
   }

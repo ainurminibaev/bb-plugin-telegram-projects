@@ -28,6 +28,7 @@ function chat(people: number[] = []) {
   const refuse = (words: string) => { throw new TelegramFailure("telegram_400", 30, false, undefined, false, words); };
   const tg = async (method: string, p: any): Promise<any> => {
     if (method === "setMessageReaction" || method === "sendChatAction") return true;
+    if (p.chat_id !== CHAT) throw Error(`${method}: another chat, ${JSON.stringify(Object.keys(p))}`);
     calls.push(method + ":" + (p.message_id ?? p.text));
     const old = messages.get(p.message_id);
     if (method === "deleteMessage") { if (!old) refuse("message to delete not found"); messages.delete(p.message_id); return true; }
