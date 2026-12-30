@@ -22,8 +22,9 @@ import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedCaption} from "./routed-message";
+import {MAKING_MS, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
-import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, type ReplyRoute } from "./reply-routing";
+import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, routeMarker, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
 import { TelegramHandoff, type HandoffJob } from "./handoff";
@@ -33,12 +34,12 @@ import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
 import { answerOfRequest, closedCardNote, settleChatLines, takeChatLines } from "./owner-ask";
-import { Behind, FILE_NOT_SAVED, OWN_TRIES, SETTLING, Settling, bbFailed, closedNote, markCalls, maybeNote, notHanded, ownFault, passes, passing, sameAnswer, when, writtenNote, type Asked } from "./before-hand-over";
+import { Behind, FILE_NOT_SAVED, OWN_TRIES, SETTLING, Settling, bbFailed, closedNote, fromBb, markCalls, maybeNote, notHanded, ownFault, passes, passing, sameAnswer, when, writtenNote, type Asked } from "./before-hand-over";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   mkdirSync,
   readdirSync,
@@ -194,6 +195,8 @@ type Inbox = {
   notices?: {id: string; text: string}[];
   /** Its author called it off while BB might have had it already: it does not go again. */
   drop?: true;
+  /** The first message of a conversation: by this its thread is found when the call that makes it breaks off. */
+  making?: Making;
   /** The folders its files were saved under, by message. */
   files?: Record<number, string>;
   /** How it ended, when not with BB. */
@@ -1115,6 +1118,30 @@ export class ChatBridge {
         if (typeof has !== "boolean") { this.s.put(key, {...r, checkAt: Date.now() + (r.failed?.said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS)}); continue; }
         taken = has;
       }
+      if (!sent && r.making?.open) {
+        const m = r.making, since = Date.now() - m.open!.at, ids = await madeFor(this.d.sdk.threads, m, this.d.signal);
+        const now = this.s.get<Inbox>(key);
+        if (now?.state !== "uncertain" || now.making?.mark !== m.mark) continue;
+        r = now;
+        if (!ids || !ids.length && since < MAKING_MS && !refusedMaking(m)) {   // not known yet: neither another thread nor silence for long
+          const tell = !ids && !m.told && since >= MAKING_MS;
+          this.s.put(key, {...r, checkAt: Date.now() + (ids ? 20_000 : 60_000), ...(tell && {making: {...m, told: true as const}})});
+          if (tell) {
+            const id = "making:" + r.input.updateId, text = this.tr("Пока не знаю, создал ли BB новый чат для этого сообщения. Проверяю сам, второй раз не отправляю.");
+            this.enqueue(r.input.topicId, text, this.dropKeys(r.input.topicId, r.input.updateId, id, text), id, false, undefined, this.routeOf(r.input));
+          }
+          continue;
+        }
+        if (ids.length) {
+          try { this.adopt(r, ids); taken = true; }
+          catch (e) { this.d.log?.(`the thread made for a message was not joined: topic=${r.input.topicId}: ${cleanWhy(String((e as Error)?.message ?? e))}`); this.s.put(key, {...r, checkAt: Date.now() + 60_000}); continue; }
+        } else {
+          r = {...r, making: {...m, open: undefined}};
+          if (r.drop) this.callOff(key, r, this.tr("Проверил: агент это сообщение не получил. Не отправляю."));
+          else await this.notGiven(key, r, fromBb(m.open!.why ?? "fetch failed", m.open!.status));
+          continue;
+        }
+      }
       const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined};
       if (sent) settleChatLines(this.s, r.input.chatId, r.input.updateId, taken);
       if (taken) { this.closeNotices(r); this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
@@ -1260,6 +1287,27 @@ export class ChatBridge {
   private mark(updateId: number, change: Partial<Inbox>) {
     const key = "chat:in:" + updateId, row = this.s.get<Inbox>(key);
     if (row) this.s.put(key, {...row, ...change});
+  }
+  private routeOf(i: ChatInput) {
+    return i.messageId ? {kind: "telegram" as const, chatId: i.chatId, topicId: i.topicId, updateId: i.updateId, messageId: i.messageId} : undefined;
+  }
+  /** BB made the thread of this message though the call broke off: the message is in it, the chat goes on there. Nothing is sent again. */
+  private adopt(r: Inbox, ids: string[]) {
+    const {topicId, chatId, updateId} = r.input, b = this.binding(topicId), id = ids[0];
+    const taken = this.bindings().some(x => x.threadId === id && x.topicId !== topicId) || !!this.s.get("group:thread:" + id);
+    const why = ids.length > 1 ? this.tr("BB создал для этого сообщения несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.")
+      : b?.threadId !== id && (!b || b.threadId || b.projectId !== r.making!.projectId || taken)
+        ? this.tr("Это сообщение агент получил в новом чате, но в теме уже идёт другой разговор. Открыть тот чат можно в /menu.") : undefined;
+    if (!why && b!.threadId !== id) {
+      this.routes.bindIngress(routeMarker(r.making!.route), id);
+      const now: Binding = {...b!, threadId: id, cursor: 0, ready: false};
+      this.save(now);
+      this.watchInput(now);
+    }
+    settleChatLines(this.s, chatId, updateId, true);
+    if (why) { this.enqueue(topicId, why, undefined, "error:" + updateId, false, undefined, this.routeOf(r.input)); return; }
+    refusalOver(this.s, placeOf(topicId));
+    for (const part of r.parts ?? [r.input]) this.acknowledgeInput(part, id, part.text || "");
   }
   /** Did BB take the submission with this mark? Undefined — not known now. */
   private async taken(token: string, threadId: string, r: Refused): Promise<boolean | undefined> {
@@ -1418,7 +1466,7 @@ export class ChatBridge {
       .map(row => ({key: row.key, value: withEdits(row.value)}))
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
     const waiting = new Set<number>();
-    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held && !row.value.behind || row.value.failed?.said).map(row => row.value.input.topicId));
+    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held && !row.value.behind || row.value.failed?.said || row.value.state === "uncertain" && row.value.making?.open).map(row => row.value.input.topicId));
     for (const [index, {key, value}] of pending.entries()) {
       let r = value;
       if (r.drop) { this.callOff(key, r, ""); continue; }
@@ -1477,7 +1525,7 @@ export class ChatBridge {
       const p = (parts.length === 1 ? this.handle(r.input) : this.handleInput(r.input, parts))
         .catch((e): void | Promise<void> => {
           const now = this.s.get<Inbox>(key);
-          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before, files: now?.files, asked: now?.asked, notices: now?.notices};
+          r = {...r, heard: now?.heard, edits: now?.edits, before: now?.before, files: now?.files, asked: now?.asked, notices: now?.notices, making: now?.making};
           if (e instanceof ThreadReturning) {
             this.s.put(key, { ...r, before: undefined, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain", returning: e.message,
               checkAt: threadAway(this.s, e.message)?.at ?? Date.now() });
@@ -1490,10 +1538,12 @@ export class ChatBridge {
             if (this.d.signal.aborted) { this.s.put(key, {...kept, state: "pending", before: undefined, waited: "kept"}); return; }
             return this.notGiven(key, kept, e);
           }
+          const making: Making | undefined = !given && r.making?.open ? {...r.making, open: {at: Date.now(), status: Number((e as {status?: number})?.status) || undefined, why: String((e as Error)?.message ?? e)}} : undefined;
           // A failed call is not a failed message: BB may have taken it (a slow server answers late). The message is
           // kept and checked later; the person hears nothing unless it really could not be handed over (0.9.74).
           this.s.put(key, { ...r, parts: parts.length > 1 || r.input.albumId ? parts : undefined, state: "uncertain",
-            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS),
+            attempts: (r.attempts ?? 0) + 1, checkAt: Date.now() + (said ? FAILED_CHECK_MS : making ? refusedMaking(making) ? 0 : 15_000 : UNCERTAIN_CHECK_MS),
+            ...(making && {making}),
             failed: given ? {why: String((e as Error)?.message ?? e), ...(said && {said: true as const})} : undefined });
         })
         .finally(() => {
@@ -2683,15 +2733,23 @@ export class ChatBridge {
         });
         prompt = "[cli-agents-selection:" + selection.token + "]\n" + text;
       }
-      const marker = this.routes.ingress(null, ownRoute);
+      const old = this.s.get<Inbox>("chat:in:" + input.updateId)?.making, was = old?.projectId === b.projectId ? old : undefined;
+      if (was) {   // it is made a second time only when BB says there is none
+        const ids = await madeFor(this.d.sdk.threads, was, this.d.signal);
+        if (!ids) throw fromBb("fetch failed");
+        if (ids.length) { this.adopt(this.s.get<Inbox>("chat:in:" + input.updateId)!, ids); return; }
+      }
+      const making: Making | undefined = !canMark(this.d.sdk.threads) ? undefined : {mark: was?.mark ?? randomUUID(), route: was?.route ?? randomUUID(), projectId: b.projectId, at: was?.at ?? Date.now(), open: {at: Date.now()}, told: was?.told};
+      const marker = this.routes.ingress(null, ownRoute, undefined, undefined, undefined, making?.route as ReturnType<typeof randomUUID>);
       if (albumChanged(this.s,input.albumKey)) return;
-      this.mark(input.updateId, {before: undefined});   // whether a thread was made is not known after a failure
+      this.mark(input.updateId, {before: undefined, making});   // whether a thread was made is not known after a failure
       const t = await this.d.sdk.threads.spawn({
         projectId: b.projectId,
         environment,
         input: [{type: "text", text: prompt, mentions: []}, ...late(), ...(albumImages??[]),marker],
         title: label(text, 85),
         visibility: "visible",
+        ...(making && {pluginMetadata: markOf(making)}),
         ...(b.providerId ? { providerId: b.providerId } : {}),
         ...(b.model ? { model: b.model } : {}),
       });

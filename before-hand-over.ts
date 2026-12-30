@@ -33,6 +33,8 @@ export function markCalls<T extends object>(sdk: T): T {
   faces.set(sdk, face as object);
   return face as T;
 }
+/** An error of BB's that is not at hand any more, as it was. */
+export const fromBb = (why: string, status?: number) => { const e = Object.assign(Error(why), status ? {status} : {}); failed.add(e); return e; };
 /** The call to BB failed, not the bridge's own code. An answer BB gave but the bridge could not read is the bridge's own. */
 export const bbFailed = (e: unknown) => typeof e === "object" && !!e && failed.has(e) && (e as Error).name !== "ZodError";
 

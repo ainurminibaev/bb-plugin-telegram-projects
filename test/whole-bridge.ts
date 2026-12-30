@@ -57,7 +57,7 @@ export class Bridge {
   /** Before the bridge reads a thread's queue or its requests: it may fail. */
   reading: ((what: "queue" | "requests", thread: string) => unknown) | undefined;
   /** Before BB is asked about a thread, its questions or its project: it may fail. */
-  asking: ((what: "thread" | "questions" | "project", id: string) => unknown) | undefined;
+  asking: ((what: "thread" | "questions" | "project" | "threads" | "mark", id: string) => unknown) | undefined;
   /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
   sending: ((a: any, give: (a: any) => Promise<any>) => Promise<any>) | undefined;
   /** BB takes a message and refuses it before any turn, with these words. */
@@ -73,6 +73,10 @@ export class Bridge {
   archived = new Set<string>();
   /** …before BB begins it: it may refuse. */
   spawning: () => void = () => {};
+  /** The thread is made and has its first message; what is thrown here is the answer that did not come back. */
+  made: (id: string) => unknown = () => {};
+  /** Plugin metadata of threads, and when each was made. */
+  metadata = new Map<string, any>(); born = new Map<string, number>();
   /** BB does not answer when asked about a thread. */
   silent = false;
   /** BB does not take an answer to a question. */
@@ -431,7 +435,7 @@ export class Bridge {
       if (t.starting) void t.starting.then(() => setTimeout(takes, 0)); else takes();
     };
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: this.provider, visibility: "visible", environmentId: "env",
-      parentThreadId: t.parentThreadId ?? null, archivedAt: this.archived.has(t.id) ? START : null, deletedAt: null, createdAt: START});
+      parentThreadId: t.parentThreadId ?? null, archivedAt: this.archived.has(t.id) ? START : null, deletedAt: null, createdAt: this.born.get(t.id) ?? START, originPluginId: this.born.has(t.id) ? "telegram-projects" : null});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
     const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; row.resolution = how; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
@@ -462,10 +466,11 @@ export class Bridge {
         experimental_listDescendants: async ({threadIds}: any) => { if (this.blind) throw Error("no tree"); if (threadIds.length > 200) throw Error("too many"); return ({threads: threadIds.map((id: string) => {
           const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
           return {threadId: id, descendantIds: below(id)}; })}); },
-        list: async () => [...this.threads.values()].map(shown),
+        list: async (a: any = {}) => { if (a.originPluginId) await this.asking?.("threads", a.projectId); return [...this.threads.values()].map(shown).filter(t => !a.originPluginId || t.originPluginId === a.originPluginId && t.projectId === a.projectId); },
+        getPluginMetadata: async ({threadId}: any) => { await this.asking?.("mark", threadId); return {metadata: this.metadata.get(threadId) ?? {}}; },
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
-        spawn: async (a: any) => { this.spawning(); const t = this.thread("thr_new" + ++this.n, {title: a.title, ...(a.projectId && {projectId: a.projectId})}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.whileSpawning();
-          await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
+        spawn: async (a: any) => { this.spawning(); const t = this.thread("thr_new" + ++this.n, {title: a.title, ...(a.projectId && {projectId: a.projectId})}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.born.set(t.id, Date.now()); this.metadata.set(t.id, a.pluginMetadata); this.whileSpawning();
+          await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); await this.made(t.id); return shown(t); },
         clearContext: async ({threadId}: any) => { const t = find(threadId); if (t.turn) throw Object.assign(Error("Context can only be cleared when the thread is idle or failed"), {status: 409});
           this.clear(threadId); this.note("BB", {очищен: threadId}); t.status = "idle"; return {}; },
         unarchive: async ({threadId}: any) => { find(threadId); this.archived.delete(threadId); this.note("BB", {"из архива": threadId}); return {}; },

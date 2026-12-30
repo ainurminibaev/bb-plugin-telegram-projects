@@ -4055,6 +4055,19 @@ test("«Не отправлять» while BB is silent: the saved copy goes from
   } finally { f.cleanup(); rmSync(root, {recursive: true, force: true}); }
 });
 
+test("a BB that does not give the mark back: no mark, and after a failure the person is asked to repeat, as before", async () => {
+  const f = fixture();
+  try {
+    assert.equal(f.sdk.threads.getPluginMetadata, undefined);
+    f.store.put("chat:binding:0", {topicId: 0, projectId: "p", ready: true, revision: "r", cursor: 0}); let given: any;
+    f.sdk.threads.spawn = async (a: any) => { given = a; throw noBb(); };
+    const said = f.input("сделай смету"), key = "chat:in:" + said.updateId; f.bridge.accept(said);
+    for (let i = 0; i < 12 && f.store.get<any>(key).state !== "done"; i++) { const row = f.store.get<any>(key); if (row.checkAt) f.store.put(key, {...row, checkAt: 0}); await f.bridge.tick(); await new Promise(r => setTimeout(r, 20)); }
+    await f.bridge.flush(); assert.ok(given); assert.equal("pluginMetadata" in given, false); assert.equal(f.store.get<any>(key).making, undefined);
+    assert.equal(f.sent.filter(m => /повторите его, пожалуйста/.test(String(m.text))).length, 1, JSON.stringify(f.sent.map(m => m.text)));
+  } finally { f.cleanup(); }
+});
+
 test("a file that waited for BB and then for the agent's question: both lines come", async () => {
   const f = fixture(async () => ({path: "/inbox/a.pdf", name: "a.pdf", bytes: 3, sha256: "0".repeat(64)}));
   try {
