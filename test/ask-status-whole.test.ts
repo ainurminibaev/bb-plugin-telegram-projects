@@ -96,7 +96,7 @@ inBench("asked to keep even that they answered: neither «answered» nor «no an
   assert.deepEqual(wrong, [2]); assert.equal(done.exitCode, 0, done.stderr);
   assert.equal(got, "", "the asking conversation is not told at that moment");
   const seen = await status(b, "thr_group");
-  assert.equal(seen.questions[0].state, "nothing_to_tell"); assert.match(seen.note, /ровно «По этому вопросу сообщить пока нечего».*он ответил.*дело не закрывай/);
+  assert.equal(seen.questions[0].state, "nothing_to_tell"); assert.match(seen.note, /ровно «По этому вопросу сообщить пока нечего».*он ответил.*чего ждём.*какой статус.*не «ждём…».*из карточки дела не повторяй.*дело не закрывай/);
   assert.doesNotMatch(JSON.stringify(seen.questions[0]), /среду|ответ|kept|nothing"/i);
   await b.pass(3700_000, 5000);
   assert.match(got, /Срок вопроса прошёл.*По этому вопросу сообщить пока нечего/); assert.doesNotMatch(got, /Ответа пока нет|среду/);
