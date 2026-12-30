@@ -10,6 +10,9 @@ import {topicGone} from "./topic-gone";
 // С183: a person asked in a group may answer there with an ordinary message: not a reply to the question and without the bot's
 // name, so no turn begins. The platform asks, at the term of an assignment, whether something was written since the question.
 // Numbers only: the words are read by the conversation itself with search-history. An ordinary message is never a consent.
+// Two limits. «none» means «nothing new in the bridge's records», not «the person has not answered»: what was written while the
+// group was closed or the bot did not get ordinary messages is not there; on «none» nobody is woken and nobody is told anything.
+// A question to the owner in a topic of a group is «not_visible», though its place is known.
 
 export const NEWS_LIMIT = 20;
 export type AskNews =

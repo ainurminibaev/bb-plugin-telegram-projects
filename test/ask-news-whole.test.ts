@@ -88,15 +88,16 @@ inBench("access is asked at the call: a chat closed after the question is not vi
   share("separate"); assert.deepEqual(await one(b, q.ask), {state: "not_visible"}, "its own memory only");
   const of = () => one(b, own.ask, undefined, "thr_owner"); assert.deepEqual(await of(), seen);
   b.put(pendingGroupKey(BOT, OTHER), {}); assert.deepEqual(await of(), {state: "not_visible"}, "the group waits for the owner's word");
+  b.del(pendingGroupKey(BOT, OTHER)); assert.deepEqual(await of(), seen, "open again");
 });
 
 inBench("a question of another shape is unknown, never none; an answered one is closed", async b => {
   await write(b, MIRA, "утро");
   const q = await inGroup(b, "--whom", "Мира"), key = `send:ask:${BOT}:${q.ask}`, kept = b.rows(key)[0].value as any;
   assert.deepEqual(kept.posted, {chat: GROUP, topic: 0, messages: [q.messageId]}); assert.deepEqual(kept.whom, {id: MIRA, name: "Мира"});
+  b.put("group:moved:-77", GROUP);
   for (const posted of [undefined, {chat: GROUP, messages: [q.messageId]}, {chat: GROUP, topic: 0, messages: []}, {chat: -77, topic: 0, messages: [5]}]) {
-    if (posted?.chat === -77) b.put("group:migrated:-77", GROUP);
-    b.put(key, {...kept, posted}); assert.equal((await one(b, q.ask)).state, posted?.chat === -77 ? "none" : "unknown", JSON.stringify(posted));
+    b.put(key, {...kept, posted}); assert.deepEqual(await one(b, q.ask), {state: "unknown"}, JSON.stringify(posted));
   }
   b.put(key, {...kept, posted: {...kept.posted, topic: 40}}); b.put(`group:topic-missing:${BOT}:${GROUP}:40`, 1); assert.deepEqual(await one(b, q.ask), {state: "unknown"}, "a deleted topic");
   b.put(key, {...kept, posted: {...kept.posted, blind: true}}); assert.deepEqual(await one(b, q.ask), {state: "not_visible"});
