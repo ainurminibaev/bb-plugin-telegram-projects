@@ -37,7 +37,11 @@ async function ownQuestions({store, owner, caller, threadId, threads, signal}: D
   const asked = rows.filter(({ask}) => ask.origin.chat === owner).map(row => ({row, asker: askingNow(store, row.ask)}));
   const mine = new Map((await threadLine(threads, threadId, signal)).map(id => [id, true]));
   for (const {asker} of asked) if (asker && !mine.has(asker))
-    mine.set(asker, await threadLine(threads, asker, signal).then(line => line.includes(threadId), () => false));   // a deleted thread has no line
+    mine.set(asker, await threadLine(threads, asker, signal).then(line => line.includes(threadId), error => {
+      // A deleted thread has no line. Any other failure is not «not yours»: the command says that it could not read.
+      if (error?.status === 404 || /not.?found/i.test(String(error?.message))) return false;
+      throw error;
+    }));
   return asked.filter(({asker}) => asker && mine.get(asker)).map(({row}) => row);
 }
 

@@ -2,22 +2,27 @@ import type {Store,Telegram} from "./model";
 import type {decideChoice} from "./turn-feedback";
 
 type Choose=ReturnType<typeof decideChoice>;
-/** Whose icon a topic wears, as far as this bridge knows. Telegram has no method that tells a topic's icon. */
-export type TopicIcon={by:"person"|"bot"|"none";emoji?:string};
+/**
+ * Whose icon a topic wears, as far as this bridge knows. Telegram has no method that tells a topic's icon, and of a changed
+ * one it tells only when the name was changed with it (seen on the real Telegram, 30.12.2026). So what the bridge put
+ * itself (`at`) is sure for a while only; that a person put theirs is sure for good.
+ */
+export type TopicIcon={by:"person"|"bot"|"none";emoji?:string;at?:number};
+const SURE_MS=10*60_000;
 
 export const topicIconKey=(bot:number,chat:number,topic:number)=>`group:topic-icon:${bot}:${chat}:${topic}`;
 const read=(store:Store,bot:number,chat:number,topic:number)=>store.get<TopicIcon>(topicIconKey(bot,chat,topic));
 
 /** A new topic made by the bot (no update tells of it): it has no icon, or the one it was created with. */
 export function rememberTopicIcon(store:Store,bot:number,chat:number,topic:number,emoji?:string) {
-  store.put(topicIconKey(bot,chat,topic),(emoji ? {by:"bot",emoji} : {by:"none"}) satisfies TopicIcon);
+  store.put(topicIconKey(bot,chat,topic),{...(emoji ? {by:"bot" as const,emoji} : {by:"none" as const}),at:Date.now()} satisfies TopicIcon);
 }
 
 /** People's icons, from the service messages of a topic: created with one, set, changed or taken off. */
 export function learnTopicIcon(store:Store,bot:number,update:any) {
   const m=update?.message,chat=m?.chat?.id,topic=m?.message_thread_id;
   if (!Number.isSafeInteger(chat) || !Number.isSafeInteger(topic) || topic<2) return;
-  const put=(icon:unknown)=>store.put(topicIconKey(bot,chat,topic),{by:icon ? "person" : "none"} satisfies TopicIcon);
+  const put=(icon:unknown)=>store.put(topicIconKey(bot,chat,topic),{by:icon ? "person" : "none",at:Date.now()} satisfies TopicIcon);
   if (m.from?.id!==bot) {
     if (m.forum_topic_created) return put(m.forum_topic_created.icon_custom_emoji_id);
     if (m.forum_topic_edited) {
@@ -92,11 +97,11 @@ export function topicIconQueue() {
 }
 
 /** The reason a topic's icon may not be changed by a command, or undefined. */
-export function topicIconRefusal(store:Store,bot:number,chat:number,topic:number,looked:boolean) {
+export function topicIconRefusal(store:Store,bot:number,chat:number,topic:number,agreed:boolean,now=Date.now()) {
   const known=read(store,bot,chat,topic);
   if (known?.by==="person") return "topic_icon_set_by_a_person: значок этой теме поставил человек, бот его не меняет. Другой значок человек ставит сам: тема → Изменить";
-  if (!known && !looked) return "topic_icon_unknown: Telegram не сообщает боту, есть ли у этой темы значок, а поставленный человеком менять нельзя. "+
-    "Узнай у того, кто видит тему; значка нет — повтори команду с --was-empty";
+  if (!agreed && !(now-(known?.at ?? 0)<SURE_MS)) return "topic_icon_unknown: Telegram не сообщает боту, какой значок у темы сейчас, а поставленный человеком без его слова не меняют. "+
+    "Человек сам просит сменить значок этой темы или видит, что своего там нет, — повтори команду с --agreed; иначе сначала спроси";
 }
 
 /** `topic icon` and `topic rename --icon`: the named emoji, or without one the icon that fits the name. */

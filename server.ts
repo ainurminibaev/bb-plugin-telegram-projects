@@ -3651,7 +3651,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       {
         name:"topic",
         summary:"Create, rename, close, reopen or delete a forum topic by its name, or set its icon; a group may manage its own topics, deleting is for the owner",
-        usage:"bb telegram-projects topic (create --chat GROUP --name NAME [--icon EMOJI] [--text FIRST] | rename --topic TOPIC --name NAME [--icon EMOJI] | icon --topic TOPIC [--icon EMOJI] [--was-empty] | close|reopen|delete --topic TOPIC) [--chat GROUP]",
+        usage:"bb telegram-projects topic (create --chat GROUP --name NAME [--icon EMOJI] [--text FIRST] | rename --topic TOPIC --name NAME [--icon EMOJI] | icon --topic TOPIC [--icon EMOJI] [--agreed] | close|reopen|delete --topic TOPIC) [--chat GROUP]",
       },
       {
         name:"edit",
@@ -3814,10 +3814,10 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (!TOPIC_ACTIONS.includes(action)) return {exitCode:2,stderr:"usage: topic create|bind|rename|icon|close|reopen|delete"};
         const opt:Record<string,string>={};
         const rest=argv.slice(2);
-        let wasEmpty=false;
+        let agreed=false;
         for (let i=0;i<rest.length;i++) {
           if (rest[i]==="--json") continue;
-          if (rest[i]==="--was-empty" && (action==="icon" || action==="rename")) {wasEmpty=true;continue;}
+          if (rest[i]==="--agreed" && (action==="icon" || action==="rename")) {agreed=true;continue;}
           if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
@@ -3859,7 +3859,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             const rename=action==="rename" ? (opt.name ?? "").trim().slice(0,128) : undefined;
             if (rename==="") return {exitCode:2,stderr:"name_required: --name"};
             if (target.topic<2) return {exitCode:1,stderr:"topic_icon_not_for_general: у General свой значок, бот его не меняет"};
-            const kept=topicIconRefusal(store,bot,target.chat,target.topic,wasEmpty);
+            const kept=topicIconRefusal(store,bot,target.chat,target.topic,agreed);
             if (kept) return {exitCode:1,stderr:kept+(rename ? ". Название не менялось: переименовать без значка — та же команда без --icon" : "")};
             const icon=await setTopicIcon({store,tg,bot,chat:target.chat,topic:target.topic,emoji:opt.icon,rename,
               name:forumName(store,bot,target.chat,target.topic),choose:currentIconChooser,signal:lifetime.signal});
@@ -4433,8 +4433,9 @@ export default async function plugin(rawBb: BbPluginApi) {
           // Any answer to a question asked from a group or a person's chat comes back there as a turn (the agent there carries on);
           // an answer to the owner's own question is posted to the owner's chat as before.
           if (opt.answer && answer && (answer.origin.chat!==owner || answer.originThread)) {
-            // С183: what the person wrote before the question reached them is no answer to it.
-            if (caller?.kind==="person" && caller.subject===answer.target && answer.message && archive && !archive.anySenderWroteAfter(bot,answer.target,0,answer.message,[answer.target]) &&
+            // С183: what the person wrote before the question reached them is no answer to it. Only when it is seen: their last message is an earlier one.
+            const wroteAfter=(message:number)=>!!archive?.anySenderWroteAfter(bot,answer.target,0,message,[answer.target]);
+            if (caller?.kind==="person" && caller.subject===answer.target && answer.message && wroteAfter(0) && !wroteAfter(answer.message) &&
                 !(Number(((turn ? new ReplyRoutes(store).destination(threadId,turn) : undefined) as {messageId?:number}|undefined)?.messageId)>answer.message))   // a contact or a place is not in the archive
               return {exitCode:1,stderr:"no_answer_yet: после этого вопроса человек ещё ничего не написал, прежние его слова — не ответ. Напишет — передай"};
             const who=answer.target===owner ? "Владелец" : (accessList(store,bot).find(p=>p.id===answer.target)?.name ?? "Собеседник");

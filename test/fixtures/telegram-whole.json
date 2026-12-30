@@ -246,8 +246,8 @@
      "link_preview_options": {
       "is_disabled": true
      },
-     "message_id": 1002,
-     "text": "⏳ Думаю над ответом…\nИщу в интернете…"
+     "text": "⏳ Думаю над ответом…\nИщу в интернете…",
+     "message_id": 1002
     },
     {
      "method": "sendMessage",
@@ -1268,8 +1268,8 @@
      "link_preview_options": {
       "is_disabled": true
      },
-     "message_id": 1003,
-     "text": "⏳ Думаю над ответом…"
+     "text": "⏳ Думаю над ответом…",
+     "message_id": 1003
     },
     {
      "method": "sendMessage",
@@ -2348,7 +2348,7 @@
   {
    "итог": {
     "код": 0,
-    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex2>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
+    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex2>\",\"status\":\"Ответил ли человек: bb telegram-projects ask-outcome --status --ask <hex2>. Спроси это до того, как писать, что ответа нет.\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
    }
   }
  ],
@@ -2459,7 +2459,7 @@
   {
    "итог": {
     "код": 0,
-    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex4>\",\"notNeeded\":\"Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask <hex4>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
+    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex4>\",\"notNeeded\":\"Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask <hex4>\",\"status\":\"Ответил ли человек: bb telegram-projects ask-outcome --status --ask <hex4>. Спроси это до того, как писать, что ответа нет.\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
    }
   }
  ],
@@ -2570,7 +2570,7 @@
   {
    "итог": {
     "код": 0,
-    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex4>\",\"notNeeded\":\"Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask <hex4>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
+    "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex4>\",\"notNeeded\":\"Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask <hex4>\",\"status\":\"Ответил ли человек: bb telegram-projects ask-outcome --status --ask <hex4>. Спроси это до того, как писать, что ответа нет.\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
    }
   }
  ],
@@ -2675,7 +2675,7 @@
    "итог": [
     {
      "код": 0,
-     "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex8>\",\"notNeeded\":\"Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask <hex8>\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
+     "вывод": "{\"sent\":true,\"messageId\":1002,\"messageIds\":[1002],\"ask\":\"<hex8>\",\"notNeeded\":\"Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask <hex8>\",\"status\":\"Ответил ли человек: bb telegram-projects ask-outcome --status --ask <hex8>. Спроси это до того, как писать, что ответа нет.\",\"firstToday\":true,\"localTime\":\"12:00\",\"todayNote\":\"До этой отправки: Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).\"}"
     },
     {
      "код": 0,

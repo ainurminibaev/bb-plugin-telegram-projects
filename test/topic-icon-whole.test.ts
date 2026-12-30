@@ -18,7 +18,7 @@ async function bench(settings: Record<string, unknown> = {}) {
 }
 const calls = (b: Bridge, method: string, chat = GROUP) => ((b.seen["чат " + chat] ?? []) as any[]).filter(m => m.method === method);
 const icons = (b: Bridge, chat = GROUP) => calls(b, "editForumTopic", chat).map(m => m.icon_custom_emoji_id);
-const known = (b: Bridge, topic: number, chat = GROUP) => b.rows(`group:topic-icon:${BOT}:${chat}:${topic}`)[0]?.value as any;
+const known = (b: Bridge, topic: number, chat = GROUP) => { const v = b.rows(`group:topic-icon:${BOT}:${chat}:${topic}`)[0]?.value as any; if (v) delete v.at; return v; };
 const service = (b: Bridge, topic: number, what: any, from = MIRA) => b.say(from, undefined, {message_thread_id: topic, is_topic_message: true,
   chat: {id: GROUP, type: "supergroup", title: "Стройка", is_forum: true}, ...what}, GROUP);
 const inBench = (name: string, run: (b: Bridge) => Promise<void>, settings?: Record<string, unknown>) =>
@@ -121,32 +121,32 @@ inBench("topic icon and topic rename --icon: by the name, by an emoji, the name 
 inBench("a person's icon is changed by no command; taken off by the person — it may be set again", async b => {
   const topic = await create(b), run = (...a: string[]) => b.cli("thr_owner", "topic", a[0], "--chat", "Стройка", "--topic", String(topic), ...a.slice(1));
   await b.pass(3000);
-  service(b, topic, {forum_topic_edited: {icon_custom_emoji_id: "own"}}); await b.pass(500);
+  service(b, topic, {forum_topic_edited: {name: "Ремонт", icon_custom_emoji_id: "own"}}); await b.pass(500);
   const before = calls(b, "editForumTopic").length;
-  for (const a of [["icon"], ["icon", "--icon", "💰"], ["icon", "--icon", "💰", "--was-empty"], ["rename", "--name", "Иначе", "--icon", "💰"]]) {
+  for (const a of [["icon"], ["icon", "--icon", "💰"], ["icon", "--icon", "💰", "--agreed"], ["rename", "--name", "Иначе", "--icon", "💰"]]) {
     const r = await run(...a); assert.equal(r.exitCode, 1); assert.match(r.stderr!, /поставил человек/);
   }
   service(b, topic, {forum_topic_edited: {name: "Новое имя"}}); await b.pass(500);
   assert.deepEqual(known(b, topic), {by: "person"});   // only the name was changed
   assert.equal(calls(b, "editForumTopic").length, before);
-  service(b, topic, {forum_topic_edited: {icon_custom_emoji_id: ""}}); await b.pass(500);
+  service(b, topic, {forum_topic_edited: {name: "Ремонт", icon_custom_emoji_id: ""}}); await b.pass(500);
   assert.equal((await run("icon", "--icon", "💰")).exitCode, 0);
 });
 
 inBench("a person sets an icon while the bot is choosing: theirs stays", async b => {
   b.program("decide", "sleep 1; " + CHOOSES);
   const topic = await create(b);
-  service(b, topic, {forum_topic_edited: {icon_custom_emoji_id: "own"}});
+  service(b, topic, {forum_topic_edited: {name: "Ремонт", icon_custom_emoji_id: "own"}});
   await b.pass(5000);
   assert.deepEqual(icons(b), []); assert.deepEqual(known(b, topic), {by: "person"});
 });
 
-inBench("a topic from before: the bot does not know its icon and says so; --was-empty sets it", async b => {
+inBench("a topic from before: the bot does not know its icon and says so; --agreed sets it", async b => {
   b.put(`group:topic-name:${BOT}:${GROUP}:77`, {name: "Ремонт", updateId: 1});
   const run = (...a: string[]) => b.cli("thr_owner", "topic", "icon", "--chat", "Стройка", "--topic", "Ремонт", ...a);
-  const first = await run(); assert.equal(first.exitCode, 1); assert.match(first.stderr!, /не сообщает боту.*--was-empty/);
+  const first = await run(); assert.equal(first.exitCode, 1); assert.match(first.stderr!, /какой значок у темы сейчас.*--agreed/);
   assert.deepEqual(icons(b), []);
-  assert.deepEqual(JSON.parse((await run("--was-empty")).stdout!), {icon: "🛠", topic: 77});
+  assert.deepEqual(JSON.parse((await run("--agreed")).stdout!), {icon: "🛠", topic: 77});
 });
 
 inBench("rights are those of renaming: a group — its own topics, a person's private chat — none", async b => {
@@ -155,4 +155,14 @@ inBench("rights are those of renaming: a group — its own topics, a person's pr
   assert.match((await b.cli("thr_other", "topic", "icon", "--chat", "Стройка", "--topic", topic, "--icon", "🛠")).stderr!, /another_group/);
   assert.equal((await b.cli("thr_stranger", "topic", "icon", "--chat", "Стройка", "--topic", topic, "--icon", "🛠")).exitCode, 1);
   assert.deepEqual(icons(b), ["tools"]); void GUEST;
+});
+
+inBench("what the bot put is sure for ten minutes only: Telegram does not tell of an icon a person changed alone", async b => {
+  const topic = String(await create(b)), run = (...a: string[]) => b.cli("thr_owner", "topic", "icon", "--chat", "Стройка", "--topic", topic, ...a);
+  await b.pass(3000);
+  assert.equal((await run("--icon", "💰")).exitCode, 0);
+  await b.pass(601_000, 5000);
+  const later = await run("--icon", "❤️"); assert.equal(later.exitCode, 1); assert.match(later.stderr!, /--agreed/);
+  assert.equal((await run("--icon", "❤️", "--agreed")).exitCode, 0);
+  assert.deepEqual(icons(b), ["tools", "money", "heart"]);
 });
