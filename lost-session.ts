@@ -97,6 +97,10 @@ async function beginOnce(store: Store, threads: Threads, from: string, how: () =
   if (journal && Date.now() - journal.at < UNKNOWN_MS) return undefined;
   const made = await how();
   signal?.throwIfAborted();
+  // Two passes may have come here together while the settings were read: the first one begins it.
+  const now = store.get<{ at: number; threadId?: string }>(startKey(from));
+  if (now?.threadId) return now.threadId;
+  if (now && now.at !== journal?.at) return undefined;
   store.put(startKey(from), { at: Date.now() });
   try {
     const child = await threads.spawn({ ...made, visibility: "visible",

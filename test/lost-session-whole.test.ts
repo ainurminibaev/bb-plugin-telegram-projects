@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, PIXEL} from "./whole-bridge";
-import {sessionLost, whyWords} from "../lost-session";
+import {beginAnew, sessionLost, whyWords} from "../lost-session";
 import {withoutDeleted} from "../deleted";
 import {withoutAdded} from "../ingress";
 
@@ -320,3 +320,13 @@ test("the thread passed to a provider BB does clear: the mark of the former one 
   b.provider = "claude-code"; helps(b); await b.pass(100 * MIN, 1000);
   assert.equal(cleared(b), 1); assert.equal(texts(b, GROUP).at(-1), "Готово."); assert.deepEqual(b.rows("thread:left-as-is:"), []);
 }));
+
+test("two passes find the session lost in one moment: one new thread", async () => {
+  const kept = new Map<string, any>(), store: any = {get: (k: string) => kept.get(k), put: (k: string, v: any) => kept.set(k, v), del: (k: string) => kept.delete(k), list: () => [], atomic: (f: () => void) => f()};
+  let spawned = 0;
+  const threads: any = {defaultExecutionOptions: async () => null, spawn: async () => ({id: "thr_new" + ++spawned, projectId: "proj"})};
+  const lost: any = {id: "thr_lost", projectId: "proj", environmentId: "env", providerId: "codex"};
+  const got = await Promise.all([beginAnew(store, threads, lost), beginAnew(store, threads, lost)]);
+  assert.equal(spawned, 1); assert.deepEqual(got.filter(Boolean), ["thr_new1"]);
+  assert.equal(await beginAnew(store, threads, lost), "thr_new1"); assert.equal(spawned, 1);
+});
