@@ -5,6 +5,7 @@ import {TelegramFailure,type Store,type Telegram} from "./model";
 import {historyPrefix} from "./topic-search";
 import {contextMediaPrefix,type GroupTopicPolicy} from "./ingress";
 import {markDeletedTopic,retireTopic} from "./topic-gone";
+import {topicIconKey} from "./topic-icon";
 import {topicHasWork,topicStateKey,type TopicState} from "./topic-lifecycle";
 
 export type ForumAction="create"|"close"|"reopen"|"delete";
@@ -166,6 +167,7 @@ export async function applyForumTopicChange(store:Store,bot:number,chatId:number
       store.del(`group:policy:${chatId}:${topic}`);
       store.del(`group:context:${chatId}:${topic}`);
       store.del(forumNameKey(bot,chatId,topic));
+      store.del(topicIconKey(bot,chatId,topic));
       for (const scope of [historyPrefix(chatId,topic),contextMediaPrefix(bot,chatId,topic),
         `group:recent-files:${bot}:${chatId}:${topic}:`,`group:pdf:${bot}:${chatId}:${topic}:`]) {
         for (const {key:entry} of store.list(scope)) store.del(entry);
@@ -176,7 +178,7 @@ export async function applyForumTopicChange(store:Store,bot:number,chatId:number
 }
 
 const RIGHTS:Record<string,string>={
-  create:"«Управление темами»", rename:"«Управление темами»", close:"«Управление темами»", reopen:"«Управление темами»",
+  create:"«Управление темами»", rename:"«Управление темами»", close:"«Управление темами»", reopen:"«Управление темами»", icon:"«Управление темами»",
   delete:"«Удаление сообщений» и «Управление темами»", pin:"«Закрепление сообщений»", deleteMessage:"«Удаление сообщений»"};
 
 /** С77: Telegram refused for want of an admin right — the reason in words and how to ask the owner for it. */

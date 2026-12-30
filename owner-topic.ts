@@ -10,6 +10,7 @@ import type { GroupTopicPolicy, Ingress } from "./ingress";
 import { TelegramFailure, type Store, type Telegram } from "./model";
 import { stripTelegramMarkers } from "./reply-routing";
 import { sourcesVisible } from "./source-access";
+import { rememberTopicIcon } from "./topic-icon";
 
 export const ownerTopicInput = z.object({
   confirm: z.literal(true),
@@ -38,6 +39,8 @@ type Dependencies = {
   store:Store; sdk:BbPluginApi["sdk"];
   identity:()=>Promise<{owner:number; bot:number}>;
   transport:(chatId:number, signal:AbortSignal)=>Telegram;
+  /** A topic was made: called once, nobody waits for it. */
+  created?:(chatId:number,topicId:number,title:string)=>void;
   routeTopic?:(args:{chatId:number;title:string;callerThreadId:string;threadId:string;signal:AbortSignal})=>Promise<{topicId:number;threadId:string}>;
   /** One door for every topic action (as `topic create`): the current turn was started by the owner's own message. */
   ownerWord?:(threadId:string,owner:number,signal:AbortSignal)=>Promise<boolean>;
@@ -272,6 +275,8 @@ export function ownerTopicTool(d: Dependencies) {
             result.message_thread_id===source.topicId)
           throw Error("owner_topic_creation_unconfirmed");
         save({phase:"topic",topicId:result.message_thread_id});
+        rememberTopicIcon(store,bot,chatId,result.message_thread_id);
+        d.created?.(chatId,result.message_thread_id,args.title);
       }
       // Re-read the durable receipt after each save. Unknown mutations are
       // deliberately held for manual reconciliation instead of replayed.

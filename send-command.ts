@@ -1,3 +1,4 @@
+import {successor} from "./successor";
 import {randomUUID} from "node:crypto";
 import {basename} from "node:path";
 import type {Store} from "./model";
@@ -41,13 +42,19 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   late?:true;
   /** Telling it did not work: how many times, and when to try again. */
   lateTries?:number;
-  lateNext?:number};
+  lateNext?:number;
+  /** С183: did it reach the person; absent — a question from before this was kept. */
+  delivered?:true|"no"|"unknown"};
+/** С183: a question that takes no answer any more: answered or taken back, and when. */
+export type ClosedAsk={ask:Ask;at:number;answer?:string;withdrawn?:true};
 export const ASK_DAYS=7;
 /** After its term a question still takes an answer for this long: the asking conversation was told that a later one comes back too. */
 export const LATE_ANSWER_DAYS=3;
 /** Until when a question takes an answer. */
-const openUntil=(a:Ask)=>Math.max(a.at+ASK_DAYS*86400_000,a.until===undefined ? 0 : a.until+LATE_ANSWER_DAYS*86400_000);
-const askPrefix=(bot:number)=>`send:ask:${bot}:`;
+export const openUntil=(a:Ask)=>Math.max(a.at+ASK_DAYS*86400_000,a.until===undefined ? 0 : a.until+LATE_ANSWER_DAYS*86400_000);
+export const askPrefix=(bot:number)=>`send:ask:${bot}:`;
+export const closedAskPrefix=(bot:number)=>`ask:closed:${bot}:`;
+const CLOSED_ASK_DAYS=30;
 
 export function openAsks(store:Store,bot:number,target:number,now=Date.now()) {
   return store.list<Ask>(askPrefix(bot)).map(r=>r.value).filter(a=>a.target===target && now<openUntil(a));
@@ -300,7 +307,25 @@ export function looksLikeQuestion(text:string) {
   return /\?/.test(words) || /(?<!\p{L})(уточни|подскажи|ответь|сообщи|напиши|скажи|подтверди|пришли|выбери|дай знать)(те)?(?!\p{L})/iu.test(words);
 }
 
-export function closeAsk(store:Store,bot:number,id:string) { store.del(askPrefix(bot)+id); }
+/** The question is over. What became of it is kept for the conversation that asked (С183). */
+export function closeAsk(store:Store,bot:number,id:string,how:{answer:string}|{withdrawn:true},now=Date.now()) {
+  const ask=store.get<Ask>(askPrefix(bot)+id);
+  store.del(askPrefix(bot)+id);
+  if (!ask) return;
+  for (const {key,value} of store.list<ClosedAsk>(closedAskPrefix(bot))) if (now-value.at>=CLOSED_ASK_DAYS*86400_000) store.del(key);
+  store.put(closedAskPrefix(bot)+id,{ask,at:now,...("answer" in how ? {answer:how.answer.trim().slice(0,1500)} : how)} satisfies ClosedAsk);
+}
+/** Whether the question reached the person. A later failure to send it again does not undo that it did. */
+export function askDelivered(store:Store,bot:number,id:string,delivered:NonNullable<Ask["delivered"]>) {
+  const ask=store.get<Ask>(askPrefix(bot)+id);
+  if (ask && ask.delivered!==true) store.put(askPrefix(bot)+id,{...ask,delivered} satisfies Ask);
+}
+/** С168: the thread of the conversation that asked, also after that conversation got a new one. */
+export const askingNow=(store:Store,ask:Ask)=>ask.asker ?? askingThread(store,ask);
+/** The conversation that asked and gets the answer as a turn. */
+export function askingThread(store:Store,ask:Ask) {
+  return ask.originThread ? successor(store,ask.originThread) : store.get<{threadId?:string}>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
+}
 
 /** One line per open question for this conversation's turn notes. */
 /** Questions to the owner from other conversations, for the owner's own turn: the answer goes back with --answer. */

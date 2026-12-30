@@ -98,10 +98,11 @@ async function fixture(message = `Создай тему ${title} и напиши
     await new Promise(resolve=>setImmediate(resolve));
     await processGroupInputs(store,sdk as never,owner,bot,transport,scope.signal,transcribe);
   }
+  const made:unknown[][]=[];
   const makeTool=(ownerWord?:Parameters<typeof ownerTopicTool>[0]["ownerWord"])=>
-    ownerTopicTool({store,sdk:sdk as never,identity:async()=>({owner,bot}),transport,ownerWord});
+    ownerTopicTool({store,sdk:sdk as never,identity:async()=>({owner,bot}),transport,ownerWord,created:(...a)=>{made.push(a);}});
   const mutations=()=>calls.filter(c=>["createForumTopic","spawn","sendMessage"].includes(c.method));
-  return {store,start,config,record,makeTool,mutations,forums,workForums};
+  return {store,start,config,record,makeTool,mutations,made,forums,workForums};
 }
 
 test("a proven owner request creates a topic, binds a separate thread and posts once",async()=>{
@@ -112,6 +113,7 @@ test("a proven owner request creates a topic, binds a separate thread and posts 
   assert.deepEqual(await f.makeTool()(explicit,scope),receipt);
   assert.deepEqual(f.mutations().map(c=>c.method),["createForumTopic","spawn","sendMessage"]);
   assert.deepEqual(f.mutations()[0].payload,{chat_id:chatId,name:title});
+  assert.deepEqual(f.made,[[chatId,22,title]]);   // С58: told once, a repeat of the request makes no topic and no icon
   const spawn=f.mutations()[1].payload;
   assert.equal(spawn.projectId,"team");
   assert.deepEqual(spawn.environment,{type:"reuse",environmentId:"env"});

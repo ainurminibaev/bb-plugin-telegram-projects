@@ -215,28 +215,3 @@ export function decideChoice(command = "vallis-decide", timeoutMs = 6000) {
       child.stdin?.end(JSON.stringify({ input, questions: [{ type: "choice", name: "choice", instructions, choices }] }));
     });
 }
-
-type IconSticker = { emoji?: string; custom_emoji_id?: string };
-
-/**
- * С58: a topic picked up or created by the bridge gets a standard topic icon that fits its name. An icon a person
- * already set is kept; no quick decision service or no right to manage topics — nothing changes, silently.
- */
-export async function chooseTopicIcon(tg: Tg, chatId: number, topicId: number, name: string, existingIcon: string | undefined,
-  choose: ReturnType<typeof decideChoice> | undefined, signal?: AbortSignal) {
-  if (existingIcon || !choose || !name.trim()) return undefined;
-  try {
-    const stickers = await tg("getForumTopicIconStickers", {}) as IconSticker[];
-    // The emoji itself is the choice (one or two tokens); its long custom_emoji_id is looked up here, not sent.
-    const ids = new Map<string, string>();
-    for (const s of Array.isArray(stickers) ? stickers : [])
-      if (s.custom_emoji_id && s.emoji && !ids.has(s.emoji) && ids.size < 255) ids.set(s.emoji, s.custom_emoji_id);
-    if (ids.size < 2) return undefined;
-    const emoji = await choose("Название темы: «" + name.slice(0, 128) + "»",
-      "Выбери значок темы, который лучше всего подходит к её названию.", [...ids.keys()].map(value => ({ value })), signal);
-    const icon = emoji && ids.get(emoji);
-    if (!icon) return undefined;
-    await tg("editForumTopic", { chat_id: chatId, message_thread_id: topicId, icon_custom_emoji_id: icon });
-    return icon;
-  } catch { return undefined; }   // no right to manage topics, a gone topic: leave it as it is
-}

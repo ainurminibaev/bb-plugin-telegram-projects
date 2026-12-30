@@ -1,12 +1,12 @@
 import type {Conversation} from "./archive-access";
 
-// The agent's ordinary work with forum topics, by request in words: create, rename, close, reopen, delete.
+// The agent's ordinary work with forum topics, by request in words: create, rename, close, reopen, delete, set the icon.
 // Who may do what follows the calling conversation:
 // - the owner's conversation: any group the bot is in;
 // - a group: its own topics; deleting stays with the owner;
 // - a person's private chat: nothing.
-export type TopicAction="create"|"bind"|"rename"|"close"|"reopen"|"delete";
-export const TOPIC_ACTIONS:TopicAction[]=["create","bind","rename","close","reopen","delete"];
+export type TopicAction="create"|"bind"|"rename"|"close"|"reopen"|"delete"|"icon";
+export const TOPIC_ACTIONS:TopicAction[]=["create","bind","rename","close","reopen","delete","icon"];
 
 /** Undefined when allowed, otherwise the reason. */
 export function topicRefusal(caller:Conversation|undefined,action:TopicAction,chat:number):string|undefined {

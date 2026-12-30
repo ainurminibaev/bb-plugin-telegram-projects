@@ -23,7 +23,7 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePoli
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
-import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
+import {askDelivered,closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
 import {keysUnsure,settleLines} from "./late-line";
@@ -69,7 +69,9 @@ import {
 import {channelPost,channelPostSchema,inspectChannelRights} from "./channel-post";
 import {rememberSentFiles,recentlySentFiles,sendOutcome,unsettledSendText} from "./send-outcome";
 import { bindGroupTopic, groupCliRestricted, groupTyping, leaveLost, placeWords, processGroupInputs, replaceDeleted, tellKeepers } from "./group-worker";
-import {decideChooser,decideChoice,chooseTopicIcon,parseReactionOptions,type ReactionChooser,type ReactionOption} from "./turn-feedback";
+import {askStates,threadLine} from "./ask-state";
+import {chooseTopicIcon,learnTopicIcon,namedTopicIcon,rememberTopicIcon,setTopicIcon,topicIconQueue,topicIconRefusal} from "./topic-icon";
+import {decideChooser,decideChoice,parseReactionOptions,type ReactionChooser,type ReactionOption} from "./turn-feedback";
 /** С45: reaction choice from the settings, refreshed with them; the chat bridge and the group worker read it. */
 let currentReactions:{chooser?:ReactionChooser;options:ReactionOption[]}={options:parseReactionOptions(),chooser:decideChooser()};
 /** С58: the topic icon chooser (the same quick decision service); off with the topicIcons setting. */
@@ -1368,6 +1370,19 @@ export default async function plugin(rawBb: BbPluginApi) {
     },
   });
   const routeTopic=topicRouter(store);
+  // С58: every new topic, whoever asked for it, gets an icon by its name; nothing waits for that and nothing fails on it.
+  const nextIcon=topicIconQueue();
+  const topicMade=(chat:number,topic:number,name:string)=>{
+    const bot=botId();
+    void nextIcon(async()=>{
+      if (!bot || bot!==botId() || stateTransferBusy || lifetime.signal.aborted) return;
+      activeTelegramWrites++;
+      try {
+        await chooseTopicIcon({store,bot,chat,topic,name,choose:currentIconChooser,signal:lifetime.signal,
+          tg:telegram(botToken,lifetime.signal,15_000,()=>chat,apiRoot)});
+      } finally {activeTelegramWrites--;}
+    });
+  };
   async function changeTopicRoute(owner:number,bot:number,signal:AbortSignal,r:Parameters<typeof routeTopic>[1]) {
     const cfg=await settings.get();
     const current=()=>!!bridge && owner===ownerId() && bot===botId() && !stateTransferBusy;
@@ -1375,6 +1390,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     activeTelegramWrites++;
     try {
       const result=await routeTopic({threads:bb.sdk.threads,bot,owner,signal,current,
+        created:(topic,name)=>topicMade(r.chat,topic,name),
         tg:telegram(botToken,signal,30_000,()=>r.chat,apiRoot),isolated:(chat,topic)=>!!groupExecutor(chat,topic)},r);
       if (result.changed) chatWake?.();
       return result;
@@ -1390,6 +1406,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       return {owner,bot};
     },
     transport: (chatId,signal) => telegram(botToken,AbortSignal.any([signal,lifetime.signal]),15000,()=>chatId,apiRoot),
+    created:topicMade,
     routeTopic:async ({chatId,title,callerThreadId,threadId,signal})=>{
       const owner=ownerId(),bot=botId();
       if (!owner || !bot) throw Error("bot_unavailable");
@@ -1469,8 +1486,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       void applyThreadTitles(store,bb.sdk,bot,chat).catch(()=>{});   // С66: «<тема> — группа «…»»
       // С58: only on the topic's creation message, and only when it has no icon yet — a person's icon is kept.
       const created=(update as {message?:{forum_topic_created?:{name?:string;icon_custom_emoji_id?:string}}})?.message?.forum_topic_created;
-      if (created) void chooseTopicIcon(telegram(botToken,signal,15_000,()=>chat,apiRoot),chat,topicId,
-        created.name ?? metadata.name,created.icon_custom_emoji_id,currentIconChooser,signal);
+      if (created) topicMade(chat,topicId,created.name ?? metadata.name);
     }
     return topic.service;
   }
@@ -1736,14 +1752,14 @@ export default async function plugin(rawBb: BbPluginApi) {
       await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
         text:threadAnswerText(ask,answer,via,who,ask.target===owner,topic)},
         {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
-      closeAsk(store,bot,ask.id);
+      closeAsk(store,bot,ask.id,{answer});
       return true;
     }
     const sender=ask.target===owner ? {id:owner,name:"Владелец"} : {id:ask.target,name:who ?? "Собеседник"};
     let queued=false;
     store.atomic(()=>{
       queued=queueAnswerTurn(store,bot,owner,ask,answerTurnText(ask,answer,via,who),sender);
-      if (queued) closeAsk(store,bot,ask.id);
+      if (queued) closeAsk(store,bot,ask.id,{answer});
     });
     if (queued) { chatWake?.(); return true; }
     // The place has no binding of this bot any more: the answer still reaches its conversation as a turn.
@@ -1754,7 +1770,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
       text:answerTurnText(ask,answer,via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."},
       {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
-    closeAsk(store,bot,ask.id);
+    closeAsk(store,bot,ask.id,{answer});
     return true;
   }
   /** The thread that asked; when it is gone, the one that leads the owner's chat now. */
@@ -2432,8 +2448,9 @@ export default async function plugin(rawBb: BbPluginApi) {
       await publishProjection(cfg.companionDir, allTasks);
       return;
     }
-    await ensureTopic(store, tg, "navigation", tr("🧭 Навигация"));
-    if (cfg.smsTopic) await ensureTopic(store, tg, "sms", "📱 SMS");
+    const made = (topic: number, name: string) => { const chat = ownerId(), bot = botId(); if (chat && bot) { rememberTopicIcon(store, bot, chat, topic); topicMade(chat, topic, name); } };
+    await ensureTopic(store, tg, "navigation", tr("🧭 Навигация"), made);
+    if (cfg.smsTopic) await ensureTopic(store, tg, "sms", "📱 SMS", made);
     // Telegram cannot hide a topic in a private chat: hiding removes it; showing creates a new one.
     for (const b of store.list<{ topicId: number; projectId: string; folderId?: string }>("chat:binding:").map((x) => x.value)) {
       const main = store.get<Topic>("topic:" + b.projectId)?.threadId === b.topicId;
@@ -2455,7 +2472,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       store.del("chat:binding:" + topic.threadId);
       store.del("topic:" + p.id);
     }
-    await reconcileProjects(store, tg, visible, cfg.deleteTopics);
+    await reconcileProjects(store, tg, visible, cfg.deleteTopics, Date.now(), made);
     await collectThreadEvents(ev, visible, folders.folders, hidden);
     const base = new URL(cfg.appUrl);
     if (base.protocol !== "https:")
@@ -3633,8 +3650,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       },
       {
         name:"topic",
-        summary:"Create, rename, close, reopen or delete a forum topic by its name; a group may manage its own topics, deleting is for the owner",
-        usage:"bb telegram-projects topic (create --chat GROUP --name NAME [--text FIRST] | rename --topic TOPIC --name NAME | close|reopen|delete --topic TOPIC) [--chat GROUP]",
+        summary:"Create, rename, close, reopen or delete a forum topic by its name, or set its icon; a group may manage its own topics, deleting is for the owner",
+        usage:"bb telegram-projects topic (create --chat GROUP --name NAME [--icon EMOJI] [--text FIRST] | rename --topic TOPIC --name NAME [--icon EMOJI] | icon --topic TOPIC [--icon EMOJI] [--was-empty] | close|reopen|delete --topic TOPIC) [--chat GROUP]",
       },
       {
         name:"edit",
@@ -3708,7 +3725,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       {name:"intro", summary:"Send this chat's introduction (what I can do here, by the chat's data access) into this chat",
         usage:"bb telegram-projects intro"},
       {name:"ask-outcome", summary:"Say under the owner's answered question how it went: done, failed (and what next), after «нет» what next, or whom the work waits for (the outcome comes later); --withdraw takes back your own question to the owner that needs no answer any more",
-        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM | --withdraw) [--ask ID]"},
+        usage:"bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM | --withdraw | --status) [--ask ID]"},
       {name:"check-data-access", summary:"Check whether the working tools serve this turn of a group: people with access asked for it",
         usage:"bb telegram-projects check-data-access"},
       {name:"allow-schedule", summary:"The owner's word for one schedule set before the bridge recorded who sets them: it works with the owner's rights",
@@ -3794,14 +3811,18 @@ export default async function plugin(rawBb: BbPluginApi) {
         if ((action as string)==="pin" || (action as string)==="unpin")
           return {exitCode:1,stderr:"topic_pin_not_available_to_bots: Telegram не даёт боту закрепить саму тему — это может только человек (владелец закрепит сам). "+
             "Ближайшее: закрепи в General сообщение со ссылкой на тему — bb telegram-projects message pin --message N --chat <группа>"};
-        if (!TOPIC_ACTIONS.includes(action)) return {exitCode:2,stderr:"usage: topic create|bind|rename|close|reopen|delete"};
+        if (!TOPIC_ACTIONS.includes(action)) return {exitCode:2,stderr:"usage: topic create|bind|rename|icon|close|reopen|delete"};
         const opt:Record<string,string>={};
         const rest=argv.slice(2);
+        let wasEmpty=false;
         for (let i=0;i<rest.length;i++) {
           if (rest[i]==="--json") continue;
+          if (rest[i]==="--was-empty" && (action==="icon" || action==="rename")) {wasEmpty=true;continue;}
           if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
+        if (opt.icon!==undefined && (!opt.icon.trim() || !["create","rename","icon"].includes(action)))
+          return {exitCode:2,stderr:"usage: --icon EMOJI — for topic create, rename and icon"};
         let rightsChat:number|undefined;
         try {
           const caller=await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal);
@@ -3821,7 +3842,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             const common={caller,callerId:ctx.threadId,threadId,ownerWord,chat:target.chat};
             const name=(opt.name ?? "").trim().slice(0,128);
             if (action==="create" && !name) return {exitCode:2,stderr:"name_required: --name"};
-            const result=await changeTopicRoute(owner,bot,lifetime.signal,action==="create" ? {...common,action,name} : {...common,action,topic:target.topic});
+            const result=await changeTopicRoute(owner,bot,lifetime.signal,action==="create" ?
+              {...common,action,name,...(opt.icon && {icon:await namedTopicIcon(tg,opt.icon)})} : {...common,action,topic:target.topic});
             const url=/^-100[1-9]\d*$/.test(String(target.chat)) ? `https://t.me/c/${String(target.chat).slice(4)}/${result.topic}` : undefined;
             if (action==="create" && opt.text) {
               try {await sendFormattedText(tg,{chatId:target.chat,topicId:result.topic,markdown:opt.text});}
@@ -3832,6 +3854,18 @@ export default async function plugin(rawBb: BbPluginApi) {
           }
           const refusal=topicRefusal(caller,action,target.chat);
           if (refusal) return {exitCode:1,stderr:refusal};
+          if (action==="icon" || (action==="rename" && opt.icon)) {
+            // С58: a named emoji, or the one that fits the topic's name; a person's icon is never changed.
+            const rename=action==="rename" ? (opt.name ?? "").trim().slice(0,128) : undefined;
+            if (rename==="") return {exitCode:2,stderr:"name_required: --name"};
+            if (target.topic<2) return {exitCode:1,stderr:"topic_icon_not_for_general: у General свой значок, бот его не меняет"};
+            const kept=topicIconRefusal(store,bot,target.chat,target.topic,wasEmpty);
+            if (kept) return {exitCode:1,stderr:kept+(rename ? ". Название не менялось: переименовать без значка — та же команда без --icon" : "")};
+            const icon=await setTopicIcon({store,tg,bot,chat:target.chat,topic:target.topic,emoji:opt.icon,rename,
+              name:forumName(store,bot,target.chat,target.topic),choose:currentIconChooser,signal:lifetime.signal});
+            if (rename) rememberForumName(store,bot,target.chat,target.topic,rename,store.get<number>("ingress:offset") ?? 0);
+            return {exitCode:0,stdout:JSON.stringify({...(rename && {renamed:true,name:rename}),icon,topic:target.topic})};
+          }
           if (action==="rename") {
             const name=(opt.name ?? "").trim().slice(0,128);
             if (!name) return {exitCode:2,stderr:"name_required: --name"};
@@ -3989,6 +4023,19 @@ export default async function plugin(rawBb: BbPluginApi) {
       }
       if (argv[0]==="ask-outcome") {
         // С137: the outcome of the work the owner allowed (or refused) with a button, under his question.
+        const status=parseWithdraw(argv.slice(1),"--status");
+        if (status) {
+          // С183: what became of this conversation's questions. Read only; another conversation's questions are not told of.
+          const bot=botId(),owner=ownerId(),threadId=ctx.threadId;
+          if (stateTransferBusy || !bot || !owner || !threadId) return {exitCode:1,stderr:"ask_outcome_unavailable"};
+          const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(10_000)]);
+          try {
+            const caller=await conversationOf(store,bb.sdk.threads,threadId,signal);
+            if (!caller && await movedConversationOf(store,bb.sdk.threads,threadId,signal)) return {exitCode:1,stderr:"conversation_moved: этот разговор ведёт другой тред, вопросы видны там"};
+            return askStates({store,bot,owner,caller,line:await threadLine(bb.sdk.threads as never,threadId,signal),timeZone:orgZone(),
+              arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`)},status.ask);
+          } catch { return {exitCode:1,stderr:"ask_status_unavailable: сейчас прочитать не вышло, повтори команду; ответа нет — отсюда не следует"}; }
+        }
         const taken=parseWithdraw(argv.slice(1));
         if (taken) {
           const bot=botId(),owner=ownerId();
@@ -4138,6 +4185,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         // С147: without a named place a schedule's run writes to its recorded places, one after another.
         /** С181: what became of the sending itself, for whoever has to find another place. */
         const went:{some?:true;error?:unknown}={};
+        let askSent:string|undefined;   // С183: the question of this command, to write down whether it arrived
         const sendTo=async(toPlace?:Place):Promise<{exitCode:number;stdout?:string;stderr?:string}>=>{
         let command:ReturnType<ScheduleDelivery["command"]>|undefined;
         let unprefixed:string|undefined;   // the agent's own words, without the line the bridge puts before them
@@ -4381,6 +4429,9 @@ export default async function plugin(rawBb: BbPluginApi) {
           // Any answer to a question asked from a group or a person's chat comes back there as a turn (the agent there carries on);
           // an answer to the owner's own question is posted to the owner's chat as before.
           if (opt.answer && answer && (answer.origin.chat!==owner || answer.originThread)) {
+            // С183: what the person wrote before the question reached them is no answer to it.
+            if (caller?.kind==="person" && caller.subject===answer.target && answer.message && archive && !archive.anySenderWroteAfter(bot,answer.target,0,answer.message,[answer.target]))
+              return {exitCode:1,stderr:"no_answer_yet: после этого вопроса человек ещё ничего не написал, прежние его слова — не ответ. Напишет — передай"};
             const who=answer.target===owner ? "Владелец" : (accessList(store,bot).find(p=>p.id===answer.target)?.name ?? "Собеседник");
             const delivered=await deliverOwnerAnswer(answer,text ?? "","text",who);
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
@@ -4426,6 +4477,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             const sourceMessage=source && source.chat===origin.chat && source.topic===origin.topic ? source.message : undefined;
             if (sourceMessage) store.put(`send:ask:${bot}:${asked.id}`,{...asked,replyTo:sourceMessage});
           }
+          askSent=remembered;
           // A person's own message goes to the owner as it is, before the question (С67).
           if (ownerAsk?.turn && ownerAsk.turn.chat>0) await forwardOriginal(chat=>telegram(botToken,lifetime.signal,60_000,()=>chat,apiRoot),owner,ownerAsk.turn,store);
           if (rawButtons.length && (ask || opt.answer)) return {exitCode:2,stderr:"buttons_cannot_combine_with_ask_or_answer"};
@@ -4558,7 +4610,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (actionButtons && actionToken && messageId) rememberActionButtons(store,{token:actionToken,botId:bot,ownerId:owner,chatId:target.chat,topicId:target.topic,messageId,buttons:actionButtons,text:text || opt.file || ""});
           if (turn && caller?.kind==="person" && opt.answer && target.chat===owner && target.topic===0 && !file && messageId && !unverified)
             rememberOwnerRelay(store,bot,threadId,turn,messageId);
-          if (opt.answer) closeAsk(store,bot,opt.answer);
+          if (opt.answer) closeAsk(store,bot,opt.answer,{answer:text ?? ""});
           // A group conversation wrote into its own chat during the turn: the turn's final answer is not posted again.
           if (caller?.kind==="group" && caller.chat===target.chat && (caller.topic ?? 0)===target.topic && !ask && text?.trim()) {
             const prev=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(threadId));
@@ -4575,6 +4627,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             : unverified ? "Telegram принял отправку, но его ответ не совпал с ожидаемым: считай доставленным, не повторяй" : undefined;
           return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(back && {back}),...(note && {note}),...(remembered && {ask:remembered}),
             ...(remembered && (ownerAsk || topicAsk) && {notNeeded:`Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask ${remembered}`}),
+            ...(remembered && {status:`Ответил ли человек: bb telegram-projects ask-outcome --status --ask ${remembered}. Спроси это до того, как писать, что ответа нет.`}),
             ...(waits && {hint:"Похоже на вопрос, а отправлен он без --ask: ответ человека сюда не вернётся. Этот вопрос не повторяй; следующий, на который ждёшь ответа, отправляй с --ask (срок — --until 24h)."}),
             ...(command && {schedule:"Это сообщение и есть итог запуска для этого места: последнее сообщение хода сюда не уйдёт. Есть что добавить — отправь этой же командой."}),
             ...(day && {firstToday:day.firstToday,localTime:day.localTime,todayNote:`До этой отправки: ${todayLine(day)}`})})};
@@ -4582,6 +4635,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         finally { command?.done(); }
         };
         const result=await sendTo();
+        if (askSent && bot) askDelivered(store,bot,askSent,(result.stdout && JSON.parse(result.stdout).sent===true) ? true
+          : went.some || went.error && sendOutcome(went.error)!=="rejected" ? "unknown" : "no");
         // A part that has arrived is not to be sent elsewhere: the words of the refusal say what is left.
         const place=result.exitCode && !result.stdout && !went.some ? went.error ? troubleOf(went.error) : result.stderr?.startsWith("bot_is_not_in_this_group") ? "gone" : undefined : undefined;
         return place ? {...result,stdout:JSON.stringify({sent:false,place})} : result;
@@ -5506,7 +5561,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (store.waiting) clearWaitingOnUpdate(store,u,ownerId());
             const moved=groupMigration(u);
             if (moved && botId()) {migrateGroupChat(store,botId()!,moved.from,moved.to);archive?.moveChat(botId()!,moved.from,moved.to);}
-            try { if (botId()) { archive?.record(botId()!,u); learnTopicName(store,botId()!,u); topicSeen(store,botId()!,u); } } catch { /* the archive never blocks a message */ }
+            try { if (botId()) { archive?.record(botId()!,u); learnTopicName(store,botId()!,u); learnTopicIcon(store,botId()!,u); topicSeen(store,botId()!,u); } } catch { /* the archive never blocks a message */ }
             // С119: a person's reaction to a message is only written down next to it — no turn, no model, nothing else.
             if (u.message_reaction || u.message_reaction_count) {
               try { if (botId()) archive?.reaction(botId()!,u); } catch { /* never blocks the intake */ }

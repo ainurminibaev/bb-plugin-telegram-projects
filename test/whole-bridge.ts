@@ -91,6 +91,10 @@ export class Bridge {
   reason = "Rate limited";
   /** Used-up numbers of the provider differ from what the turns meet. */
   numbers: (() => any) | undefined;
+  /** Groups with topics; the bot runs their topics. The owner's private chat has topics too when it is here. */
+  forums = new Set<number>();
+  /** Telegram's standard topic icons. */
+  icons: {emoji: string; custom_emoji_id: string}[] = [];
   /** How many are in a group. */
   people = 4;
   /** Rights of people in chats, as Telegram tells them. */
@@ -210,9 +214,11 @@ export class Bridge {
       init.signal?.throwIfAborted();
       return ok(ready());
     }
-    if (method === "getMe") return ok({id: BOT, username: "bot", has_topics_enabled: false, can_read_all_group_messages: true});
+    if (method === "getMe") return ok({id: BOT, username: "bot", ...(this.forums.size && {is_bot: true}), has_topics_enabled: this.forums.has(OWNER), can_read_all_group_messages: true});
+    if (method === "getChatMember" && body.user_id === BOT && this.forums.has(body.chat_id)) return ok({status: "administrator", can_manage_topics: true, can_delete_messages: true, user: {id: BOT, is_bot: true, first_name: "Бот"}});
+    if (method === "getForumTopicIconStickers") return ok(this.icons);
     if (method === "getChatMember") return ok({status: this.member(body.chat_id, body.user_id), user: {id: body.user_id, first_name: people[body.user_id] ?? "Бот"}});
-    if (method === "getChat") return ok({id: body.chat_id, type: body.chat_id < 0 ? "supergroup" : "private", title: "Стройка"});
+    if (method === "getChat") return ok({id: body.chat_id, type: body.chat_id < 0 ? "supergroup" : "private", title: "Стройка", ...(this.forums.has(body.chat_id) && {is_forum: true})});
     if (method === "getChatMemberCount") return ok(this.people);
     if (method === "getChatAdministrators") return ok([{status: "creator", user: {id: OWNER}}]);
     if (method === "getFile") return ok({file_id: body.file_id, file_size: this.files.get(body.file_id)?.length, file_path: "files/" + body.file_id});
@@ -229,6 +235,7 @@ export class Bridge {
     const sends = /^(send|copy|forward)/.test(method), id = sends ? ++this.message : undefined;
     if (!READS.has(method)) this.note(who, {method, ...(id && {id}), ...rest, ...(failure && {обрыв: true})});
     if (failure) throw new TypeError("fetch failed");
+    if (method === "createForumTopic") return ok({message_thread_id: ++this.message, name: body.name});
     if (!sends) return ok(true);
     const one = (message_id: number, extra: any = {}) => ({message_id, date: Math.floor(Date.now() / 1000), chat: {id: chat_id}, from: {id: BOT, is_bot: true, first_name: "Бот"},
       ...(body.message_thread_id && {message_thread_id: body.message_thread_id}), ...(body.reply_parameters && {reply_to_message: {message_id: body.reply_parameters.message_id}}), ...extra});
@@ -435,7 +442,7 @@ export class Bridge {
           return {threadId: id, descendantIds: below(id)}; })}); },
         list: async () => [...this.threads.values()].map(shown),
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
-        spawn: async (a: any) => { this.spawning(); const t = this.thread("thr_new" + ++this.n, {title: a.title}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.whileSpawning();
+        spawn: async (a: any) => { this.spawning(); const t = this.thread("thr_new" + ++this.n, {title: a.title, ...(a.projectId && {projectId: a.projectId})}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.whileSpawning();
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); return shown(t); },
         clearContext: async ({threadId}: any) => { const t = find(threadId); if (t.turn) throw Object.assign(Error("Context can only be cleared when the thread is idle or failed"), {status: 409});
           this.clear(threadId); this.note("BB", {очищен: threadId}); t.status = "idle"; return {}; },

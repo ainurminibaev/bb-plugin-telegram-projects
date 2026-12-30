@@ -245,6 +245,7 @@ export async function ensureTopic(
   tg: Telegram,
   key: string,
   name: string,
+  created?: (topic: number, name: string) => void,
 ): Promise<Topic> {
   let topic = store.get<Topic>("topic:" + key);
   if (topic?.creating) throw new Error("topic_creation_uncertain:" + key);
@@ -264,6 +265,7 @@ export async function ensureTopic(
       topic.threadId = r.message_thread_id;
       topic.creating = false;
       store.put("topic:" + key, topic);
+      created?.(topic.threadId, name);
     } catch (e) {
       if (e instanceof TelegramFailure && !e.ambiguous) {
         topic.creating = false;
@@ -289,8 +291,9 @@ export async function reconcileProjects(
   projects: Project[],
   deleteRemoved: boolean,
   now = Date.now(),
+  created?: (topic: number, name: string) => void,
 ) {
-  for (const p of projects) await ensureTopic(store, tg, p.id, topicName(p));
+  for (const p of projects) await ensureTopic(store, tg, p.id, topicName(p), created);
   const live = new Set(projects.map((p) => p.id));
   for (const { value: topic } of store.list<Topic>("topic:proj_")) {
     if (live.has(topic.key)) continue;

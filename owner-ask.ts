@@ -1,7 +1,6 @@
-import {successor} from "./successor";
 import {channelScope, messengerName} from "./channels/scope";
 import {TelegramFailure, type Store, type Telegram} from "./model";
-import {closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask, type AskLabels} from "./send-command";
+import {askingNow as askerNow, askingThread, closeAsk, LATE_ANSWER_DAYS, ownerForumPolicy, type Ask, type AskLabels, type ClosedAsk} from "./send-command";
 import {accessList, authorStatus} from "./rights";
 import {cleanAssistantText, renderTelegramParts} from "./telegram-ux";
 import {saidAt} from "./today";
@@ -343,7 +342,7 @@ export async function withdrawAsk(d: {store: Store; bot: number; owner: number; 
   if (ask) {
     if (d.arriving(ask.id)) return {error: "answer_arriving: владелец уже ответил, ответ сейчас придёт сюда — действуй по нему"};
     store.atomic(() => {
-      closeAsk(store, bot, ask.id);
+      closeAsk(store, bot, ask.id, {withdrawn: true}, now);
       for (const {key, value} of cardsOf(store, bot, ask.id)) store.put(key, {...value, thread, withdrawn: now} satisfies OwnerCard);
     });
     if (!own.some(a => a.id !== ask.id && a.origin.chat === ask.origin.chat && a.origin.topic === ask.origin.topic)) store.waiting?.clear(ask.origin.chat, ask.origin.topic);
@@ -479,8 +478,6 @@ export const OUTCOME = {done: "Готово", failed: "Не вышло", next: "
 export const NO_OUTCOME = "Не вышло: агент не сообщил итог. Спросите его там, где просили.";
 export const WAITED_OUT = "Прошло две недели, итога нет. Спросите агента там, где просили.";
 
-/** С168: the thread of the conversation that asked, also after that conversation got a new one. */
-const askerNow = (store: Store, ask: Ask) => ask.asker ?? askingThread(store, ask);
 /**
  * The owner's chat or topic got another thread: the questions asked there until then are that conversation's still, and the new
  * thread may take them back. Where the answer goes does not change. For the owner's own places only: elsewhere the thread
@@ -489,14 +486,12 @@ const askerNow = (store: Store, ask: Ask) => ask.asker ?? askingThread(store, as
 export function moveAsks(store: Store, previous: string, current: string, since: number) {
   for (const {key, value} of store.list<Ask>("send:ask:"))
     if (value.originThread && (value.asker ?? value.originThread) === previous && value.at <= since) store.put(key, {...value, asker: current} satisfies Ask);
+  for (const {key, value} of store.list<ClosedAsk>("ask:closed:"))
+    if (value.ask.originThread && (value.ask.asker ?? value.ask.originThread) === previous && value.ask.at <= since)
+      store.put(key, {...value, ask: {...value.ask, asker: current}} satisfies ClosedAsk);
   for (const {key, value} of store.list<OwnerCard>("ask:owner-card:"))
     if (value.thread === previous && value.at <= since) store.put(key, {...value, thread: current} satisfies OwnerCard);
 }
-/** The conversation that asked and gets the answer as a turn. */
-export function askingThread(store: Store, ask: Ask) {
-  return ask.originThread ? successor(store, ask.originThread) : store.get<{threadId?: string}>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
-}
-
 async function acknowledgeAnswer(store: Store, bot: number, ask: Ask, answer: string, message: any, tg: Telegram) {
   if (answer !== "да" && answer !== "нет") return;
   const chat = Number(message?.chat?.id), id = Number(message?.message_id);
@@ -515,11 +510,11 @@ function replyUnder(tg: Telegram, card: {chat: number; message: number; topic?: 
 }
 
 export type OutcomeKind = keyof typeof OUTCOME | "waiting";
-export const OUTCOME_USAGE = "usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM | --withdraw) [--ask ID]";
-/** `ask-outcome --withdraw [--ask ID]`; undefined — not these words. */
-export function parseWithdraw(words: string[]): {ask?: string} | undefined {
+export const OUTCOME_USAGE = "usage: bb telegram-projects ask-outcome (--done TEXT | --failed TEXT | --next TEXT | --waiting WHOM | --withdraw | --status) [--ask ID]";
+/** `ask-outcome --withdraw [--ask ID]`, `--status [--ask ID]`; undefined — not these words. */
+export function parseWithdraw(words: string[], key = "--withdraw"): {ask?: string} | undefined {
   const [first, flag, id, more] = words.flatMap(word => word.startsWith("--ask=") ? ["--ask", word.slice(6)] : [word]);
-  return first !== "--withdraw" || more !== undefined ? undefined : flag === undefined ? {} : flag === "--ask" && id && !id.startsWith("--") ? {ask: id} : undefined;
+  return first !== key || more !== undefined ? undefined : flag === undefined ? {} : flag === "--ask" && id && !id.startsWith("--") ? {ask: id} : undefined;
 }
 /** The words of `ask-outcome`: one outcome with its text and the question's id; anything else is not guessed at. */
 export function parseOutcome(words: string[]): {kind: OutcomeKind; text: string; ask?: string} | undefined {

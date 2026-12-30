@@ -11,6 +11,7 @@ import {PROMISE_NOTE_MARKER} from "./promise-labels";
 import {ReplyRoutes} from "./reply-routing";
 import {sourcesVisible} from "./source-access";
 import {isTopicPaused,topicHasSends} from "./topic-lifecycle";
+import {rememberTopicIcon} from "./topic-icon";
 
 const scopeKey=(chat:number,topic:number)=>`group:policy:${chat}:${topic}`;
 const alreadyBound="thread_already_has_telegram_conversation: у разговора уже есть тема или личка — заведи подтред и привяжи тему к нему";
@@ -92,10 +93,12 @@ export async function topicAuthority(store:Store,threads:Pick<BbPluginApi["sdk"]
 }
 
 type Request={caller?:Conversation;callerId:string;threadId:string;ownerWord:boolean;chat:number} &
-  ({action:"create";name:string;ownerOnly?:true}|{action:"bind";topic:number});
+  ({action:"create";name:string;icon?:{emoji:string;id:string};ownerOnly?:true}|{action:"bind";topic:number});
 
 type Dependencies={store:Store;threads:Pick<BbPluginApi["sdk"]["threads"],"get">;bot:number;owner:number;
-  signal:AbortSignal;tg:Telegram;current:()=>boolean;isolated:(chat:number,topic:number)=>boolean};
+  signal:AbortSignal;tg:Telegram;current:()=>boolean;isolated:(chat:number,topic:number)=>boolean;
+  /** A topic was made without an icon: called once, nobody waits for it. */
+  created?:(topic:number,name:string)=>void};
 
 // Both the CLI and the owner tools change the same route. A different thread requires verified owner authority.
 export function topicRouter(store:Store) {
@@ -169,7 +172,7 @@ export function topicRouter(store:Store) {
       const now=Math.floor(Date.now()/1000);
       store.put(journal,{chat,name:r.name,at:now});
       let made:{message_thread_id:number};
-      try { made=await tg("createForumTopic",{chat_id:chat,name:r.name}); }
+      try { made=await tg("createForumTopic",{chat_id:chat,name:r.name,...(r.icon && {icon_custom_emoji_id:r.icon.id})}); }
       catch (error) {
         if (error instanceof TelegramFailure && !error.ambiguous) store.del(journal);
         throw error;
@@ -178,6 +181,8 @@ export function topicRouter(store:Store) {
       if (!Number.isSafeInteger(id) || id<2) throw Error("topic_creation_unconfirmed");
       store.put(journal,{chat,topic:id,name:r.name,at:now});
       rememberForumName(store,bot,chat,id,r.name,store.get<number>("ingress:offset") ?? 0,true,now);
+      rememberTopicIcon(store,bot,chat,id,r.icon?.emoji);
+      if (!r.icon) d.created?.(id,r.name);
       current();
       assertTopicThreadFree(store,threadId,chat,id);
       if (store.get(scopeKey(chat,id))) throw Error("topic_binding_changed");
