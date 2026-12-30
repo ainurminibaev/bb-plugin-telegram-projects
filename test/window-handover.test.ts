@@ -36,11 +36,14 @@ function setup(o:{archive?:boolean;on?:boolean;chars?:number}={}) {
   const sdk={threads:{get:async({threadId}:{threadId:string})=>({id:threadId,projectId:"group-project",visibility:"visible"}),
     events:{list:async()=>[]},send:async(q:any)=>{if (fail) throw Error("send failed");sent.push(q);}}};
   const work=async(times=1)=>{ for (let i=0;i<times;i++) await processGroupInputs(store,sdk as any,OWNER,BOT,()=>async()=>{throw Error("unexpected delivery");},
-    new AbortController().signal,(async()=>{transcribed++;return "расшифровано";}) as any).catch(()=>{}); };
+    new AbortController().signal,(async()=>{transcribed++;return "расшифровано";}) as any,...Array(12).fill(undefined) as [],
+    {tail:(chat:number,topic:number,before:number)=>archive.tail(BOT,chat,topic,before,24)} as any).catch(()=>{}); };
   const text=(i=-1)=>String(sent.at(i)?.input[0].text ?? "");
   /** How many times a word came to the thread in all its turns. */
   const times=(word:string)=>sent.reduce((n,q)=>n+q.input[0].text.split(word).length-1,0);
-  return {rows,store,archive,post,keep,answerTo,sent,work,text,times,bind,setFail:(v:boolean)=>{fail=v;},setReadable:(v:boolean)=>{readable=v;},transcribed:()=>transcribed};
+  /** Everything the thread was given in a turn, the note for a new conversation too. */
+  const whole=(i=-1)=>(sent.at(i)?.input ?? []).map((p:any)=>String(p.text ?? "")).join("\n");
+  return {rows,store,archive,post,keep,answerTo,sent,work,text,whole,times,bind,setFail:(v:boolean)=>{fail=v;},setReadable:(v:boolean)=>{readable=v;},transcribed:()=>transcribed};
 }
 
 test("seven messages that wait one after another: each comes once, somebody else's line between them once too",async()=>{
@@ -87,6 +90,24 @@ test("another thread of the topic begins with the recent lines, whatever the for
   assert.equal(s.sent.at(-1).threadId,"second");
   assert.match(s.text(),/вторая/);
   assert.match(s.text(),/этой темы, более ранних, которых здесь нет: 2\./);   // the archive has them, the bridge's own lines went with the binding
+});
+
+test("a new conversation in place of a lost one: the window and the note bring each line once, and the number not shown is true",async()=>{
+  for (const chars of [undefined,1200]) {
+    const s=setup({...(chars && {chars})});
+    const pad=chars ? "ф".repeat(450) : "";
+    s.post(1,VERA,"первая "+pad); s.keep(2,BOT,"слова бота"); s.post(3,VERA,"вторая "+pad); s.post(4,OWNER,"@bot раз"); await s.work();
+    s.bind("second"); s.store.put("thread:handover:second","group");
+    s.post(5,VERA,"третья "+pad); s.post(6,OWNER,"@bot два"); await s.work();
+    assert.equal(s.sent.at(-1).threadId,"second");
+    const text=s.whole(), of=(w:string)=>text.split(w).length-1;
+    assert.match(text,/Это новый разговор/);
+    for (const word of ["первая","вторая","третья","слова бота","@bot раз"]) assert.ok(of(word)<=1,`${word}: ${of(word)}`);
+    assert.equal(of("третья"),1); assert.equal(of("слова бота"),1);
+    const lines=["первая","вторая","третья","@bot раз"].filter(w=>of(w)).length;
+    if (chars) { assert.ok(lines<4); assert.match(text,new RegExp(`которых здесь нет: ${4-lines}\\.`)); }
+    else { assert.equal(lines,4); assert.doesNotMatch(text,/здесь нет/); }
+  }
 });
 
 test("a week of a big group: the newest within the budget, and the number that is not shown is the archive's",async()=>{

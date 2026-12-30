@@ -130,6 +130,8 @@ export function succeed(store: Store, from: string, to: string, now = Date.now()
   store.put(nextKey(from), to); store.put(bornKey(to), now); store.put(noteKey(to), from); store.del(startKey(from));
   moveAnswers(store, from, to);
 }
+/** The first turn of a new session is still ahead: it is told where the conversation was. */
+export const handoverWaits = (store: Store, threadId: string) => !!store.get(noteKey(threadId));
 /** The first turn of the new session has begun: it has read where the conversation was. */
 export const handoverRead = (store: Store, threadId: string) => { if (store.get(noteKey(threadId))) store.del(noteKey(threadId)); };
 

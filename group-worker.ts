@@ -7,7 +7,7 @@ import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillA
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,otherAgentsInChat,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
-import {DELETED,LATER,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
+import {DELETED,LATER,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverWaits,TAIL_CHARS,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {handover,markHanded,markHandover,type TopicLine} from "./turn-window";
@@ -1380,8 +1380,6 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         inForce ? `Правила организации без изменений (версия ${inForce.version}).` : "";
       const permissionMode=permissionModeFor(role,provider,store.get<PermissionMode>(accessModeKey));
       const latest=await sdk.threads.events.list({threadId:r.threadId,order:"desc",limit:"1",signal});
-      const before=handoverNote(store,r.threadId,{tail:carryOn.tail?.(r.chatId,r.topicId,r.messageId>0 ? r.messageId : Number.MAX_SAFE_INTEGER),people:!!policy.includeTopicContext || !!policy.privateChat,
-        named:!!policy.ownerSharedProject || !!policy.ownerTopic,known:r.text});
       {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");continue;} if (safe==="retry") {deferVerify();continue;} clearVerify();}
       // Deleted by its author while this was being prepared: the question is dropped, a line of it goes out of the question.
       if (store.channel?.deleted) {
@@ -1404,11 +1402,19 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }) : undefined;
       // The topic's lines are put together only now (0.9.128): what earlier messages of the queue have brought is not brought again.
       // A turn given again because the first giving was lost or cut off begins where that one began.
-      const lines=r.window && handover(store,r.threadId,r.window.own,store.get<TopicLine[]>(`group:context:${r.chatId}:${r.topicId}`) ?? [],{
+      // A new conversation: the lines the bridge kept went away with the former one, so they come from the chat itself.
+      const tail=handoverWaits(store,r.threadId) ? carryOn.tail?.(r.chatId,r.topicId,r.messageId>0 ? r.messageId : Number.MAX_SAFE_INTEGER) ?? [] : [];
+      const kept=store.get<TopicLine[]>(`group:context:${r.chatId}:${r.topicId}`) ?? [];
+      const stood=tail.filter(l=>!l.own && l.text.trim() && !kept.some(k=>k.id===l.id))
+        .map(l=>({id:l.id,sender:l.sender ?? 0,name:l.name,date:l.date,text:l.text.slice(0,TAIL_CHARS)}));
+      const lines=r.window && handover(store,r.threadId,r.window.own,[...stood,...kept].sort((a,b)=>a.id-b.id),{
         archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
         ...((job.resendLost || job.resume) && r.window.thread===r.threadId && {after:r.window.after}),deleted:message=>!!store.channel?.deleted?.(r.chatId,message)});
       if (lines) Object.assign(r.window!,{after:lines.handed.after,thread:r.threadId});
       const words=lines?.text ? `${lines.text}Текущее обращение от пользователя ${r.senderId}:\n${r.text}` : r.text;
+      // The window has told of the people; what is left for the note of a new conversation is the agent's own words.
+      const before=handoverNote(store,r.threadId,{tail,people:!lines && (!!policy.includeTopicContext || !!policy.privateChat),
+        named:!!policy.ownerSharedProject || !!policy.ownerTopic,known:words});
       // The attachments stay until the turn begins: a message BB does not take goes again with them.
       job.state="submitted"; job.submittedAt=Date.now();
       store.put(key,job);
