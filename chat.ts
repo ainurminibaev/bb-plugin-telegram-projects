@@ -5,7 +5,7 @@ import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
-import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
+import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, tookIt, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
@@ -184,7 +184,7 @@ class ThreadReturning extends Error {}
 type Refused = {topicId: number; threadId: string; requestId: string; seq: number;
   /** None: an answer to a question of the agent, given to it by the bridge. */ route?: Extract<ReplyRoute, {kind: "telegram"}>;
   at: number; /** Its turn had begun before and broke; what was refused is BB's repeat of it. */ again?: true;
-  /** Being given anew: with this mark, to that thread. */ given?: {token: string; threadId: string}};
+  /** Being given anew: with this mark, to that thread. */ given?: {token: string; threadId: string; at?: number}};
 /** This refusal is dealt with: read once more after a pass that did not finish, it must not give the message again. */
 const refusalSeenKey = (threadId: string, requestId: string) => "reply:refused-request:" + threadId + ":" + requestId;
 const refusedKey = (updateId: number | string) => "chat:refused:" + updateId;
@@ -1042,27 +1042,20 @@ export class ChatBridge {
   }
   /**
    * A message whose hand-over was not confirmed: taken by BB after all (its request was seen, or it waits in the
-   * thread's queue) — done silently; not taken — given once more; failed twice — the person is told in plain words.
+   * thread's queue) — done silently; not taken — kept and given again after growing pauses.
    */
   private async checkUncertain() {
     for (const { key, value: r } of this.s.list<Inbox>("chat:in:")) {
       const moved = (r.returning || r.held) && (r.returning ?? r.held) !== this.binding(r.input.topicId)?.threadId;   // the chat goes on elsewhere
       if (r.state !== "uncertain" || !moved && (r.checkAt ?? 0) > Date.now()) continue;
-      const sent = this.s.get<{token: string; threadId: string}>(dispatchKey(r.input.updateId));
+      const sent = this.s.get<{token: string; threadId: string; at?: number}>(dispatchKey(r.input.updateId));
       let taken = false;
       if (sent) {
-        taken = !!this.s.get<{requestId?: string}>("reply:ingress:" + sent.token)?.requestId;
-        if (!taken) {
-          // The request may already be in the thread's history though the bridge has not read it yet.
-          const recent = await this.d.sdk.threads.events.list({threadId: sent.threadId, order: "desc", limit: "50",
-            types: ["client/turn/requested"], signal: this.d.signal}).catch(() => undefined);
-          taken = !!recent?.some(e => JSON.stringify(e.data ?? {}).includes(sent.token));
-        }
-        if (!taken) {
-          const queue = await this.d.sdk.threads.queuedMessages.list({threadId: sent.threadId}).catch(() => undefined);
-          if (!queue) { this.s.put(key, {...r, checkAt: Date.now() + UNCERTAIN_CHECK_MS}); continue; }   // BB still busy
-          taken = queue.some(q => JSON.stringify(q).includes(sent.token));
-        }
+        const has = !!this.s.get<{requestId?: string}>("reply:ingress:" + sent.token)?.requestId ||
+          await tookIt(this.d.sdk.threads, sent.threadId, sent.token, sent.at ?? 0, {signal: this.d.signal, pages: 20});
+        // BB is busy, or not everything since then could be read: asked again later, nothing is given twice.
+        if (typeof has !== "boolean") { this.s.put(key, {...r, checkAt: Date.now() + (r.failed?.said ? FAILED_CHECK_MS : UNCERTAIN_CHECK_MS)}); continue; }
+        taken = has;
       }
       const wiped = {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined};
       if (taken) { this.s.put(key, {input: wiped, state: "done", at: Date.now()}); this.s.del(dispatchKey(r.input.updateId)); continue; }
@@ -1091,12 +1084,10 @@ export class ChatBridge {
   /** Did BB take the submission with this mark? Undefined — not known now. */
   private async taken(token: string, threadId: string, r: Refused): Promise<boolean | undefined> {
     if (this.s.get<{requestId?: string}>("reply:ingress:" + token)?.requestId) return true;
-    const asked = await this.d.sdk.threads.events.list({threadId, order: "desc", limit: "50", types: ["client/turn/requested"], signal: this.d.signal}).catch(() => undefined);
-    if (!asked) return undefined;
     // An answer goes again under the mark it had: the requests refused before are not its taking.
-    if (asked.some(e => e.type === "client/turn/requested" && JSON.stringify(e.data).includes(token) && !(!r.route && this.s.get(refusalSeenKey(threadId, e.data.requestId))))) return true;
-    const queue = await this.d.sdk.threads.queuedMessages.list({threadId}).catch(() => undefined);
-    return queue && queue.some(q => JSON.stringify(q).includes(token));
+    const has = await tookIt(this.d.sdk.threads, threadId, token, r.given?.at ?? r.at, {signal: this.d.signal, pages: 20,
+      not: id => !r.route && !!this.s.get(refusalSeenKey(threadId, id))});
+    return has === "perhaps" ? undefined : has;
   }
   /** BB refused a request of this chat before any turn: the message is kept, and the conversation moves on if its session is lost. */
   private async notTaken(b: Binding, thread: Awaited<ReturnType<ChatBridge["validThread"]>>, requestId: string, seq: number, at: number, why: string) {
@@ -1191,7 +1182,7 @@ export class ChatBridge {
         this.watchInput(b);
         const marker = r.route && this.routes.ingress(threadId, r.route);
         const token = /^\[bb-telegram-(?:reply-route|answer):([a-f0-9-]{36})\]/.exec(marker?.text ?? (request.data.input as {text?: string}[]).find(part => part.text?.startsWith("[bb-telegram-answer:"))?.text ?? "")![1];
-        this.s.put(key, {...r, given: {token, threadId}} satisfies Refused);
+        this.s.put(key, {...r, given: {token, threadId, at: Date.now()}} satisfies Refused);
         probing(this.s, threadId);
         const input = (request.data.input as {type: string; text?: string; visibility?: string}[]).filter(part => !(part.type === "text" && part.visibility === "agent-only" && /^\[bb-telegram-reply-route:[a-f0-9-]{36}\]/.test(part.text ?? "")));
         await this.d.sdk.threads.send({threadId, mode: "queue-if-active", input: [...input,

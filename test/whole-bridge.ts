@@ -54,6 +54,8 @@ export class Bridge {
   takesLong = false;
   /** BB does not take a message with these words now. */
   refuse: ((words: string) => boolean) | undefined;
+  /** Before the bridge reads a thread's queue or its requests: it may fail. */
+  reading: ((what: "queue" | "requests", thread: string) => unknown) | undefined;
   /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
   sending: ((a: any, give: (a: any) => Promise<any>) => Promise<any>) | undefined;
   /** BB takes a message and refuses it before any turn, with these words. */
@@ -470,9 +472,10 @@ export class Bridge {
         // As BB 0.52: the thread's last turn, when it failed, goes on with its people and its words.
         retry: async ({threadId, sendAt}: any) => { const t = find(threadId); this.note("BB", {продолжить: threadId}); if (this.noRetry || t.turn) throw Error("no_failed_turn"); if (!(sendAt > Date.now())) throw Error("without a time BB sends it past the bridge's check of whose words it carries"); await this.carryOn(threadId, sendAt); },
         queue: {list: async ({threadId}: any) => { const t = find(threadId); return structuredClone([...t.queue.map(q => ({id: q.id, state: "waiting", content: q.input, payload: {kind: "inline"}})), ...(t.repeats ?? [])]); }},
-        queuedMessages: {list: async ({threadId}: any) => [...find(threadId).queue.map(q => ({id: q.id, input: q.input, content: q.input, payload: {kind: "input"}})), ...structuredClone(find(threadId).repeats ?? [])],
+        queuedMessages: {list: async ({threadId}: any) => (await this.reading?.("queue", threadId), 0) || [...find(threadId).queue.map(q => ({id: q.id, input: q.input, content: q.input, payload: {kind: "input"}})), ...structuredClone(find(threadId).repeats ?? [])],
           delete: async ({threadId, queuedMessageId}: any) => { const t = find(threadId), had = t.repeats?.length ?? 0, at = t.queue.findIndex(q => q.id === queuedMessageId); if (at >= 0) return void t.queue.splice(at, 1); t.repeats = (t.repeats ?? []).filter(r => r.id !== queuedMessageId); if (t.repeats.length === had) throw Error("queued message not found"); }, setGroupBoundary: async () => {}},
         events: {list: async (q: any) => {
+          if (q.types?.join() === "client/turn/requested") await this.reading?.("requests", q.threadId);
           let rows = find(q.threadId).events.filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
           if (q.order === "desc") rows = [...rows].reverse();
           return structuredClone(rows.slice(0, Number(q.limit ?? 100)));

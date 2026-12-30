@@ -7,7 +7,7 @@ import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillA
 import {messengerName} from "./channels/scope";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import {agentNameKey,chatModeKey,curators,otherAgentsInChat,topicMode,topicNote,type TopicModeRecord} from "./topic-mode";
-import {DELETED,FAILED_CHECK_MS,LATER,UNSURE_CHECK_MS,saidNo,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverWaits,TAIL_CHARS,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
+import {DELETED,FAILED_CHECK_MS,LATER,UNSURE_CHECK_MS,saidNo,requestWith,tookIt,beginAnew,beginInstead,insteadOfDeleted,mayReplaceDeleted,type NewThread,clearLost,handoverNote,handoverWaits,TAIL_CHARS,handoverRead,keepRefusal,mayBeginAnew,noteRefusal,ownerDue,probing,refusal,refusalOver,leftAsIs,lostIn,sessionLost,succeed,successor,leadsAgain,UNNAMED,cleanWhy,whyWords,worthTelling,type Refusal} from "./lost-session";
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {handover,markHanded,markHandover,type TopicLine} from "./turn-window";
@@ -692,13 +692,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
     return true;
   }
   /** Does BB have the request of this message? "perhaps": not all since then was read. Undefined: BB does not say. */
-  async function requestIn(job:Job):Promise<boolean|"perhaps"|undefined> {
-    const asked=await sdk.threads.events.list({threadId:job.route.threadId,order:"desc",limit:"100",signal,types:["client/turn/requested"]}).catch(()=>undefined);
-    if (!asked) return undefined;
-    if (asked.some(e=>JSON.stringify(e.data ?? null).includes(job.token!))) return true;
-    // Claimed only when everything asked since the message was given has been read.
-    return asked.length<100 || (asked.at(-1)!.createdAt ?? Infinity)<(job.submittedAt ?? 0) ? false : "perhaps";
-  }
+  const requestIn=(job:Job)=>requestWith(sdk.threads,job.route.threadId,job.token!,job.submittedAt ?? 0,{signal});
   /** BB refused the message before any turn: the agent never saw it, and it goes again — in a new thread when this one is lost, else later. */
   async function notTaken(key:string,job:Job,policy:GroupTopicPolicy,why:string,sure=false,at=Date.now()) {
     const r=job.route;
@@ -1594,8 +1588,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (job.giveFailed && (job.turnId || job.broken)) delete job.giveFailed;
       if (job.state==="submitted" && job.giveFailed && job.token && events.length<100 &&
           Date.now()>=(job.giveFailed.next ?? job.giveFailed.at+(job.giveFailed.said ? FAILED_CHECK_MS : UNSURE_CHECK_MS))) {
-        const failed=job.giveFailed, queue=await sdk.threads.queuedMessages?.list({threadId:r.threadId}).catch(()=>null);
-        const has=queue===null ? undefined : queue?.some(row=>JSON.stringify(row).includes(job.token!)) || await requestIn(job);
+        const failed=job.giveFailed, has=await tookIt(sdk.threads,r.threadId,job.token,job.submittedAt ?? 0,{signal});
         if (has===false) {await notTaken(key,job,policy,failed.why); continue;}
         if (has===undefined) job.giveFailed={...failed,next:Date.now()+5_000}; else delete job.giveFailed;
         store.put(key,job);

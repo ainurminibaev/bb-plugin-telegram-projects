@@ -4,6 +4,7 @@ import test, {beforeEach} from "node:test";
 import assert from "node:assert/strict";
 import {Bridge, GROUP, MIRA, OWNER} from "./whole-bridge";
 import {forgetUsage} from "../limit-wait";
+import {tookIt} from "../lost-session";
 
 beforeEach(forgetUsage);
 const away = () => Object.assign(Error("Host is not connected"), {status: 502});
@@ -127,4 +128,45 @@ for (const status of [502, 504, undefined]) test(`the owner's private chat, BB t
     b.say(OWNER, "вопрос"); await b.pass(30 * 60_000, 1000);
     assert.equal(given(b, "thr_owner").length, 1); assert.deepEqual(own(b), ["Ответ."]); assert.ok(!lost);
   } finally { await b.close(); }
+});
+
+for (const [place, thread, say] of [
+  ["the owner's private chat", "thr_owner", (b: Bridge) => b.say(OWNER, "вопрос")],
+  ["a group", "thr_group", (b: Bridge) => b.say(MIRA, "@bot вопрос", {}, GROUP)]] as const)
+test(`${place}: BB took the message, but what it was asked cannot be read and its queue is empty: not given again`, async () => {
+  const b = await open();
+  try {
+    let lost = 0, asked = 0; const list = b.threads.get(thread)!.events;
+    b.sending = async (a, give) => {
+      if (lost) return give(a);
+      lost = Date.now(); const before = list.length; await give(a);
+      // The bridge has not heard of the turn yet either: its events come a minute later.
+      const late = list.splice(before); setTimeout(() => list.push(...late), 60_000); throw away();
+    };
+    b.reading = what => { if (what === "requests" && lost && Date.now() < lost + 60_000) { asked++; throw Error("BB does not answer"); } };
+    b.agent = () => [{after: 200_000, say: "Ответ."}];
+    say(b); await b.pass(30 * 60_000, 1000);
+    assert.ok(asked > 0, "asked while BB could not say"); assert.equal(given(b, thread).length, 1);
+    assert.equal(answers(b, thread === "thr_owner" ? OWNER : GROUP).filter(a => a.text === "Ответ.").length, 1);
+  } finally { await b.close(); }
+});
+
+test("did BB take it: the queue first, then the requests; what could not be read whole is not «no»", async () => {
+  const at = 1_000_000, row = (seq: number, createdAt: number, data: unknown = {}) => ({seq, createdAt, type: "client/turn/requested", data});
+  const bb = (requests: () => any[] | undefined, queue: () => any[] | undefined, seen: string[] = []) => ({seen,
+    events: {list: async (q: any) => { seen.push("requests"); const all = requests(); if (!all) throw Error("busy");
+      return [...all].reverse().filter(e => !q.beforeSeq || e.seq < Number(q.beforeSeq)).slice(0, Number(q.limit)); }},
+    queuedMessages: {list: async () => { seen.push("queue"); const all = queue(); if (!all) throw Error("busy"); return all; }}});
+  const ask = (t: any, pages?: number) => tookIt(t, "thr", "mark-1", at, {pages});
+  assert.equal(await ask(bb(() => [], () => [])), false);
+  assert.equal(await ask(bb(() => undefined, () => [])), undefined);
+  assert.equal(await ask(bb(() => [], () => undefined)), undefined);
+  // It leaves the queue for a turn between the two calls.
+  let calls = 0; const mine = row(5, at + 1, {input: "mark-1"});
+  assert.equal(await ask(bb(() => calls++ ? [mine] : [], () => calls++ ? [] : [{input: "mark-1"}])), true);
+  // 250 newer requests: the first page says nothing, the third has it — or shows that there is none.
+  const newer = Array.from({length: 250}, (_, i) => row(10 + i, at + 10 + i));
+  assert.equal(await ask(bb(() => [mine, ...newer], () => [])), "perhaps");
+  assert.equal(await ask(bb(() => [mine, ...newer], () => []), 20), true);
+  assert.equal(await ask(bb(() => [row(1, at - 5), ...newer], () => []), 20), false);
 });
