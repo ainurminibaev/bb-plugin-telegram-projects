@@ -99,7 +99,8 @@ test("a week of a big group: the newest within the budget, and the number that i
   const text=s.text(), shown=text.split("последняя реплика").length-1;
   assert.ok(shown>5 && shown<30,String(shown)); assert.match(text,/последняя реплика 3530/);
   assert.match(text,new RegExp(`после твоего прошлого хода, которых здесь нет: ${3499+30-shown}\\.`));
-  assert.match(text,/search-history[\s\S]*Не дочитал — скажи, что видел не всё/);
+  assert.match(text,/Первое из них — №2 от \d{4}-\d\d-\d\d \d\d:\d\d UTC\./);
+  assert.match(text,/search-history СЛОВА --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z; [\s\S]*--replies-to -1001:НОМЕР[\s\S]*Не дочитал — скажи, что видел не всё/);
   assert.ok(text.length<3200,String(text.length));
   s.post(3541,OWNER,"@bot ещё"); await s.work();
   assert.equal(s.text(),"@bot ещё");

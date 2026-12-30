@@ -21,7 +21,7 @@ import {checkEventEdit,eventTurn,eventVerbs,forgetEventPause,scheduleStalled,sta
 import {askTopic,goneTopic,markDeletedBefore,pauseRetired,retireTopic,topicMissing,topicQuestion,topicSeen} from "./topic-gone";
 import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePolicyKey} from "./employee-private";
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
-import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
+import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,withinChars,type Archive,type FindTold} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,markNothing,NOTHING_YET,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
@@ -1147,6 +1147,8 @@ export default async function plugin(rawBb: BbPluginApi) {
   const archiveToolInput=archiveQuery.extend({
     message:z.object({chat:z.number().int().optional(),message:z.number().int().positive()}).strict().optional()
       .describe("One message by its number (С81): the text of the message someone answered to. Chat defaults to this conversation's chat."),
+    replies_to:z.object({chat:z.number().int().optional(),message:z.number().int().positive()}).strict().optional()
+      .describe("The answers to one message and the answers to those, by time: whether a decision was changed by a later answer. Chat defaults to this conversation's chat."),
     around:z.object({chat:z.number().int(),message:z.number().int().positive()}).strict().optional()
       .describe("The messages around one found message, in its chat and topic, in order and in full: what was said just before and after."),
     near:z.number().int().min(1).max(30).optional().describe("With around: how many messages on each side, 8 by default."),
@@ -1218,7 +1220,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       // С136: in a «Только свои» or «своим — всё» chat a turn of one person with access reads what that person reads in
       // his private chat — when another chat is named; an unnamed search stays in this chat.
       const elsewhere=(args.chat!==undefined && args.chat.trim()!==String(conversation.kind==="group" ? conversation.chat : "")) ||
-        args.message?.chat!==undefined || args.around!==undefined || args.file!==undefined;
+        args.message?.chat!==undefined || args.replies_to?.chat!==undefined || args.around!==undefined || args.file!==undefined;
       // The reading turn: the bridge's record of this thread alone opens the other places, and only while its first turn runs.
       const everywhere=(await settings.get()).readerEverywhere===true;
       await awaitReader(store,bb.sdk.threads,threadId,{everywhere,signal});
@@ -1228,7 +1230,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (people?.length===1) conversation=people[0]===owner ? {kind:"owner"} : {kind:"person",subject:people[0]};
       }
       const {query,whereSearched}=archiveSearchScope(args,reading ? {kind:"owner"} : conversation);
-      const singleChat=args.around ? args.around.chat : args.message ? (args.message.chat ?? (conversation.kind==="group" ? conversation.chat : conversation.kind==="person" ? conversation.subject : owner))
+      const one=args.message ?? args.replies_to;
+      const singleChat=args.around ? args.around.chat : one ? (one.chat ?? (conversation.kind==="group" ? conversation.chat : conversation.kind==="person" ? conversation.subject : owner))
         : args.file ? args.file.chat
         : typeof query.chat==="string" && /^-?\d+$/.test(query.chat.trim()) ? Number(query.chat.trim()) : undefined;
       const usual=await resolveReadableChats(store,archive,bot,owner,conversation,
@@ -1243,6 +1246,16 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (!messages) return JSON.stringify({message:args.around.message,unavailable:true,note:"Этого сообщения в архиве нет, соседних не показать."});
         given(messages);
         return JSON.stringify({messages});
+      }
+      if (args.replies_to) {
+        const chat=singleChat!;
+        if (!readable(chat)) throw Error("not_available_in_this_conversation");
+        const got=archive.replies(bot,chat,args.replies_to.message,args.last ?? 50);
+        if (!got) return JSON.stringify({message:args.replies_to.message,unavailable:true,note:"Этого сообщения в архиве нет, ответов на него не показать."});
+        const {rows}=withinChars(got.replies), hidden=got.total-rows.length;
+        given([got.message,...rows]);
+        return JSON.stringify({message:got.message,replies:rows,...(hidden>0 && {notShown:hidden,
+          note:`Показаны последние ответы, ещё ${hidden} более ранних нет: --last N больше или --around ${chat}:НОМЕР.`})});
       }
       if (args.message) {
         const chat=args.message.chat ?? (conversation.kind==="group" ? conversation.chat : conversation.kind==="person" ? conversation.subject : owner);
@@ -1273,19 +1286,25 @@ export default async function plugin(rawBb: BbPluginApi) {
         return JSON.stringify(await archivedFile(threadId,args.file,f as ArchivedFile,cfg,signal));
       }
       const zone=safeTimeZone(cfg.timeZone);
-      const messages=archive.find(bot,readable,query,zone);
+      const told:FindTold={}, found=archive.find(bot,readable,query,zone,told);
+      const {rows:messages,hidden}=withinChars(found);
       given(messages);
+      // What was left out is said: an empty or a short answer must not look like the whole.
+      const cut=[hidden ? `Не поместилось в выдачу более старых из найденных: ${hidden}. Сузь слова или период (--from, --to).` : "",
+        found.length>=(query.last ?? 30) ? `Показаны последние ${found.length}; более старые подходящие могут быть: --last N больше или --to раньше.` : "",
+        told.exactBefore!==undefined ? `Похожих сообщений очень много: с опечатками проверены только новее ${new Date(told.exactBefore*1000).toISOString()}, более старые — по точному написанию слов. Не нашлось — попробуй другое слово или период.` : ""].filter(Boolean);
       // Mycelium step 1: every search says where it looked and whether places are closed here — a chat named too.
       // The owner sees the closed places of this query; anyone else only that some exist (see searchCoverage).
       const chats=coverageScope((q:{from?:string;to?:string;timeZone?:string})=>archive.chatsIn(bot,q,zone),conversation,query);
       const coverage=searchCoverage(chats,readable,conversation,messages.length);
-      return JSON.stringify({messages,coverage,...(whereSearched && {whereSearched})});
+      return JSON.stringify({messages,...(hidden && {notShown:hidden}),...(cut.length && {cut:cut.join(" ")}),coverage,...(whereSearched && {whereSearched})});
   }
   bb.agents.registerTool({
     name:"telegram_conversation_archive",
     description:"Read the saved Telegram conversation: earlier messages of this chat and its topics, and of the other chats this conversation may see. "+
       "Use it whenever someone refers to something said or sent earlier (\"as we discussed\", \"the file from this morning\", \"in the other topic\"), instead of asking to resend. "+
       "Search by words (case, «ё», small typos and Latin/Cyrillic spelling do not matter), by author, by period with a time zone, the last N messages, or files only; then download a file by chat and message. "+
+      "`replies_to` gives the answers to one message and the answers to those: look there before you name a found decision as the current one. `cut` in the result says what was left out or looked through less thoroughly. "+
       "In a non-owner private conversation, omitting chat searches only that private conversation; name another chat to search it when allowed. Other people's private chats are never returned.",
     parameters:archiveToolInput,
     async execute(args,{threadId,signal}) { return readArchive(args,threadId,signal); },
@@ -3679,7 +3698,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       {
         name:"search-history",
         summary:"Read the conversation archive this conversation may see: words, author, period, last N, files; download a file",
-        usage:"bb telegram-projects search-history [words] [--author A] [--from YYYY-MM-DD[THH:MM]] [--to …] [--tz Europe/Moscow] [--last N] [--files] [--chat C] [--topic T] [--file CHAT:MESSAGE] [--message [CHAT:]MESSAGE] [--around CHAT:MESSAGE [--near N]]",
+        usage:"bb telegram-projects search-history [words] [--author A] [--from YYYY-MM-DD[THH:MM]] [--to …] [--tz Europe/Moscow] [--last N] [--files] [--chat C] [--topic T] [--file CHAT:MESSAGE] [--message [CHAT:]MESSAGE] [--replies-to [CHAT:]MESSAGE] [--around CHAT:MESSAGE [--near N]]",
       },
       {
         name:"earlier",
@@ -4827,13 +4846,13 @@ export default async function plugin(rawBb: BbPluginApi) {
           const k=rest[i];
           if (k==="--files") a.files=true;
           else if (k==="--json") continue;
-          else if (["--author","--from","--to","--tz","--last","--chat","--topic","--file","--message","--around","--near"].includes(k)) {
+          else if (["--author","--from","--to","--tz","--last","--chat","--topic","--file","--message","--replies-to","--around","--near"].includes(k)) {
             const v=rest[++i]; if (v===undefined) return {exitCode:2,stderr:"missing_value_for "+k};
             if (k==="--around") { const [c,m]=v.split(":").map(Number); a.around={chat:c,message:m}; continue; }
             if (k==="--near") { a.near=Number(v); continue; }
             if (k==="--tz") a.timeZone=v; else if (k==="--last") a.last=Number(v); else if (k==="--topic") a.topic=Number(v);
             else if (k==="--file") { const [c,m]=v.split(":").map(Number); a.file={chat:c,message:m}; }
-            else if (k==="--message") { const parts=v.split(":").map(Number); a.message=parts.length>1 ? {chat:parts[0],message:parts[1]} : {message:parts[0]}; }
+            else if (k==="--message" || k==="--replies-to") { const parts=v.split(":").map(Number); a[k==="--message" ? "message" : "replies_to"]=parts.length>1 ? {chat:parts[0],message:parts[1]} : {message:parts[0]}; }
             else a[k.slice(2)]=v;
           } else words.push(k);
         }

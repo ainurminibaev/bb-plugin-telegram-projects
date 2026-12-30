@@ -139,6 +139,19 @@ function toResult(r:any,full:boolean,edit?:{at:number;text:string}) {
         link:String(r.chat).startsWith("-100") && r.message>0 ? `https://t.me/c/${String(r.chat).slice(4)}/${r.topic ? r.topic+"/" : ""}${r.message}` : undefined};
 }
 
+/** What a search says besides what it found: before this moment (seconds) only exact spelling was looked for. */
+export type FindTold={exactBefore?:number};
+/** So many messages, the newest first, are checked for words with a typo. */
+const SCAN=20_000;
+
+/** A list for the agent within so many characters. The oldest give way: what was changed later is said later. */
+export const LIST_CHARS=16_000;
+export function withinChars<T>(rows:T[],limit=LIST_CHARS) {
+  let used=0, from=rows.length;
+  while (from>0) { const n=JSON.stringify(rows[from-1]).length+1; if (used+n>limit && from<rows.length) break; used+=n; from--; }
+  return {rows:rows.slice(from),hidden:from};
+}
+
 export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boolean=()=>true) {
   db.exec(`CREATE TABLE IF NOT EXISTS archive(
       bot INTEGER NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, message INTEGER NOT NULL, date INTEGER NOT NULL,
@@ -147,7 +160,8 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       text TEXT NOT NULL, search TEXT NOT NULL, PRIMARY KEY(bot,chat,message));
     CREATE INDEX IF NOT EXISTS archive_by_date ON archive(bot,chat,topic,date);
     CREATE INDEX IF NOT EXISTS archive_by_sender ON archive(bot,sender,date);
-    CREATE INDEX IF NOT EXISTS archive_by_day ON archive(bot,chat,date);`);
+    CREATE INDEX IF NOT EXISTS archive_by_day ON archive(bot,chat,date);
+    CREATE INDEX IF NOT EXISTS archive_by_reply ON archive(bot,chat,reply_to) WHERE reply_to IS NOT NULL;`);
   const columns=(db.prepare("PRAGMA table_info(archive)").all() as {name:string}[]).map(c=>c.name);
   if (!columns.includes("transcript")) db.exec("ALTER TABLE archive ADD COLUMN transcript TEXT");
   if (!columns.includes("file_removed")) db.exec("ALTER TABLE archive ADD COLUMN file_removed INTEGER");
@@ -215,8 +229,12 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       const marks=(ids:number[])=>ids.map(()=>"?").join(",");
       return {
         covers:id=>!!db.prepare("SELECT 1 FROM archive WHERE bot=? AND chat=? AND message>0 AND message<=? LIMIT 1").get(bot,chat,id),
-        count:(after,before,except)=>Number((db.prepare(`SELECT count(*) n FROM archive WHERE bot=? AND chat=? AND topic=? AND message>? AND message<? AND sender<>?
-          AND message>0 AND message NOT IN (${marks(except)})`).get(bot,chat,topic,after,before,bot,...except) as {n:number}).n),
+        place:{chat,topic},
+        missed:(after,before,except)=>{
+          const r=db.prepare(`SELECT count(*) n,min(message) id FROM archive WHERE bot=? AND chat=? AND topic=? AND message>? AND message<? AND sender<>?
+            AND message>0 AND message NOT IN (${marks(except)})`).get(bot,chat,topic,after,before,bot,...except) as {n:number;id:number|null};
+          return {count:r.n,...(r.id!==null && {first:{id:r.id,date:(db.prepare("SELECT date FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,r.id) as {date:number}).date}})};
+        },
         missing:ids=>{
           if (!ids.length) return [];
           const have=new Set((db.prepare(`SELECT message FROM archive WHERE bot=? AND chat=? AND message IN (${marks(ids)})`).all(bot,chat,...ids) as {message:number}[]).map(r=>r.message));
@@ -271,7 +289,7 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
         personId:r.user,person:r.user_name,reactions:JSON.parse(r.reactions) as string[],removed:JSON.parse(r.reactions).length===0,
         at:new Date(r.date*1000).toISOString()}));
     },
-    find(bot:number,chats:(chat:number)=>boolean,q:ArchiveQuery,defaultZone:string) {
+    find(bot:number,chats:(chat:number)=>boolean,q:ArchiveQuery,defaultZone:string,told?:FindTold) {
       const where=["a.bot=?"]; const args:unknown[]=[bot];
       const zone=q.timeZone||defaultZone||"UTC";
       if (q.from) {where.push("a.date>=?");args.push(localSeconds(q.from,zone,false));}
@@ -305,25 +323,55 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
           where.push("a.chat IN (SELECT value FROM json_each(?))");args.push(JSON.stringify(allowed));
         }
       }
-      const words=normalize(q.words??"").split(" ").filter(Boolean);
-      const grams=[...new Set(words.flatMap(w=>[w,cyrToLat(w),latToCyr(w)]).flatMap(trigrams))];
-      let sql:string;
-      if (grams.length && fts) {
-        sql=`SELECT a.* FROM archive_fts f JOIN archive a ON a.rowid=f.rowid WHERE archive_fts MATCH ? AND ${where.join(" AND ")}`;
-        args.unshift(grams.map(g=>'"'+g.replaceAll('"','""')+'"').join(" OR "));
-      } else {
-        sql=`SELECT a.* FROM archive a WHERE ${where.join(" AND ")}`;
-        for (const w of words) {sql+=" AND a.search LIKE ?";args.push("%"+w+"%");}
+      if (q.author && !/^\d+$/.test(q.author.trim())) {
+        const name=normalize(q.author);
+        const names=(db.prepare("SELECT DISTINCT sender_name n FROM archive WHERE bot=?").all(bot) as {n:string}[]).map(r=>r.n).filter(n=>normalize(n).includes(name));
+        if (!names.length) return [];
+        where.push("a.sender_name IN (SELECT value FROM json_each(?))");args.push(JSON.stringify(names));
       }
-      const rows=(db.prepare(sql+" ORDER BY a.date DESC, a.message DESC LIMIT 5000").all(...args) as any[])
-        .filter(r=>!q.author || /^\d+$/.test(q.author.trim()) || normalize(r.sender_name).includes(normalize(q.author)));
-      // Each word must match with most of its trigrams in one of the spellings: tolerant to a typo or two.
-      const matches=(r:any)=>words.every(w=>{
-        if (w.length<3) return r.search.includes(w);
-        return [w,cyrToLat(w),latToCyr(w)].some(v=>{const t=trigrams(v);return t.length && t.filter(g=>r.search.includes(g)).length>=Math.ceil(t.length*0.6);});
-      });
-      const found=(words.length ? rows.filter(matches) : rows).slice(0,q.last ?? 30);
-      return found.reverse().map(r=>toResult(r,false,lastEdit(r)));
+      const words=normalize(q.words??"").split(" ").filter(Boolean), limit=q.last ?? 30;
+      const spellings=(w:string)=>[...new Set([w,cyrToLat(w),latToCyr(w)])];
+      const long=words.filter(w=>w.length>=3), newest=" ORDER BY a.date DESC, a.message DESC LIMIT ?";
+      const shown=(rows:any[])=>rows.slice(0,limit).reverse().map(r=>toResult(r,false,lastEdit(r)));
+      // Every word as it is written: complete however big the archive is.
+      if (!long.length || !fts)
+        return shown(db.prepare(`SELECT a.* FROM archive a WHERE ${[...where,...words.map(()=>"a.search LIKE ?")].join(" AND ")}${newest}`)
+          .all(...args,...words.map(w=>"%"+w+"%"),limit) as any[]);
+      const quoted=(g:string)=>'"'+g.replaceAll('"','""')+'"';
+      const select=(match:string,more:string[],values:unknown[],columns:string,n:number)=>db.prepare(
+        `SELECT ${columns} FROM archive_fts f JOIN archive a ON a.rowid=f.rowid WHERE archive_fts MATCH ? AND ${[...where,...more].join(" AND ")}${newest}`)
+        .all(match,...args,...values,n) as any[];
+      // Each word must match with most of its trigrams in one of the spellings: tolerant to a typo or two. The index only
+      // tells where some trigram of every word stands, so the newest of those are checked one by one, up to a bound.
+      const checks=words.map(w=>w.length<3 ? undefined : spellings(w).map(trigrams).filter(t=>t.length));
+      const matches=(search:string)=>words.every((w,i)=>checks[i] ? checks[i]!.some(t=>t.filter(g=>search.includes(g)).length>=Math.ceil(t.length*0.6)) : search.includes(w));
+      const candidates=select(long.map(w=>"("+[...new Set(spellings(w).flatMap(trigrams))].map(quoted).join(" OR ")+")").join(" AND "),[],[],"a.rowid AS row,a.search,a.date",SCAN+1);
+      const found:number[]=[];
+      for (const r of candidates.slice(0,SCAN)) { if (matches(r.search)) found.push(r.row); if (found.length===limit) break; }
+      if (candidates.length>SCAN && found.length<limit) {
+        // The rest is older: there the words are looked for exactly as written, and the asker is told.
+        const oldest=candidates[SCAN-1].date as number;
+        const exact=select(long.map(w=>"("+spellings(w).filter(v=>v.length>=3).map(quoted).join(" OR ")+")").join(" AND "),
+          ["a.date<=?",...words.filter(w=>w.length<3).map(()=>"a.search LIKE ?")],[oldest,...words.filter(w=>w.length<3).map(w=>"%"+w+"%")],"a.rowid AS row",limit);
+        for (const r of exact) if (found.length<limit && !found.includes(r.row)) found.push(r.row);
+        if (told) told.exactBefore=oldest;
+      }
+      return shown(db.prepare("SELECT a.* FROM archive a WHERE a.rowid IN (SELECT value FROM json_each(?)) ORDER BY a.date DESC, a.message DESC").all(JSON.stringify(found)) as any[]);
+    },
+    /**
+     * The answers to a message and the answers to those, in its chat and topic, by time. Undefined: the message is not kept here.
+     * `total` counts all of them; more than `limit` — the newest are given: what was changed later is said later.
+     */
+    replies(bot:number,chat:number,message:number,limit:number) {
+      const at=db.prepare("SELECT * FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,message) as any;
+      if (!at) return undefined;
+      // CROSS JOIN keeps the found ones first, so each step looks answers up by the index instead of walking the chat.
+      const tree=`WITH RECURSIVE t(message) AS (SELECT message FROM archive WHERE bot=? AND chat=? AND reply_to=? UNION
+        SELECT a.message FROM t CROSS JOIN archive a ON a.reply_to=t.message WHERE a.bot=? AND a.chat=?)`, given=[bot,chat,message,bot,chat];
+      const total=Number((db.prepare(tree+" SELECT count(*) n FROM t WHERE message<>?").get(...given,message) as {n:number}).n);
+      const rows=db.prepare(tree+" SELECT a.* FROM t CROSS JOIN archive a ON a.message=t.message WHERE a.bot=? AND a.chat=? AND a.message<>? ORDER BY a.date DESC, a.message DESC LIMIT ?")
+        .all(...given,bot,chat,message,limit) as any[];
+      return {message:toResult(at,false,lastEdit(at)),replies:rows.reverse().map(r=>toResult(r,false,lastEdit(r))),total};
     },
     /** Mycelium step 1: the chats of this bot with messages in the period of a query — for the coverage of a search
      * (where it looked and where it could not). Numbers and titles only, never text. */

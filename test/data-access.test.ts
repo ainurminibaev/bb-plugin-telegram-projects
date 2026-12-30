@@ -114,13 +114,28 @@ test("check-data-access lets a turn use data only when everyone writing in it ha
     // Another chat named in a turn of the owner alone: «Только свои» and «своим — всё» read it, «только этот чат» does not.
     const { openArchive } = await import("../archive");
     openArchive(db).record(bot, { message: { chat: { id: -903, type: "supergroup", title: "Другая" }, from: { id: owner }, message_id: 5, date: 1, text: "кодовое слово АРБУЗ" } });
+    for (const [id, to, text] of [[6, 5, "нет, ДЫНЯ"], [7, 6, "всё-таки КИВИ"]] as const)
+      openArchive(db).record(bot, { message: { chat: { id: -903, type: "supergroup", title: "Другая" }, from: { id: owner }, message_id: id, date: id, text, reply_to_message: { message_id: to } } });
     turn("turn_owner", 7003);
     put(`group:turn-author:${thread}:7003`, owner);
     for (const [data, sees] of [["internal", true], ["insiders", true], ["chat", false]] as const) {
       put(`rights:${bot}:group:${chat}`, { version: 8, who: "all", data, memory: "separate" });
       const found = await harness.behavior.runCli(["search-history", "--chat", "-903"], { threadId: thread, projectId } as any);
       assert.equal(String(found.stdout).includes("АРБУЗ"), sees, `${data}: ${found.stdout ?? found.stderr}`);
+      // The answers to a message of another chat go by the same right, and a refusal does not say how many there are.
+      const answers = await harness.behavior.runCli(["search-history", "--replies-to", "-903:5"], { threadId: thread, projectId } as any);
+      assert.equal(answers.exitCode === 0, sees, `${data}: ${answers.stdout ?? answers.stderr}`);
+      if (sees) { const got = JSON.parse(String(answers.stdout)); assert.deepEqual([got.message.message, got.replies.map((m: any) => m.message), got.notShown], [5, [6, 7], undefined]); }
+      else assert.doesNotMatch(String(answers.stdout) + String(answers.stderr), /АРБУЗ|ДЫНЯ|КИВИ|notShown/);
     }
+    // Without a chat it is this conversation's own; a message the archive does not have is said to be missing.
+    const none = await harness.behavior.runCli(["search-history", "--replies-to", "5"], { threadId: thread, projectId } as any);
+    assert.match(String(none.stdout), /"unavailable":true/);
+    // A list that was cut says so.
+    for (let i = 10; i < 20; i++) openArchive(db).record(bot, { message: { chat: { id: chat, type: "supergroup", title: "Эта" }, from: { id: owner }, message_id: i, date: i, text: "дыня " + "ф".repeat(3000) } });
+    const long = JSON.parse(String((await harness.behavior.runCli(["search-history", "дыня"], { threadId: thread, projectId } as any)).stdout));
+    assert.equal(long.messages.length + long.notShown, 10); assert.ok(long.notShown > 0);
+    assert.match(long.cut, /Не поместилось в выдачу более старых из найденных: \d+/);
   } finally { await harness.lifecycle.dispose(); }
 });
 
