@@ -6,7 +6,7 @@ import {createServer} from "node:http";
 import {telegram, sentMessages, unhurried} from "../adapters";
 import {acceptGroupUpdate} from "../ingress";
 import {processGroupInputs} from "../group-worker";
-import {LINE_HOLD_MS, endLines, lineAwaited, lineKey, settleLines, startLine, takeLine, type LineOnWay} from "../late-line";
+import {LINE_HOLD_MS, endLines, lineAwaited, lineKey, keysUnsure, settleLines, startLine, takeLine, type LineOnWay} from "../late-line";
 import {TelegramFailure} from "../model";
 
 const memory = (rows = new Map<string, any>()) => ({rows, store: {get: <T>(k: string) => structuredClone(rows.get(k)) as T,
@@ -149,6 +149,41 @@ test("Telegram does not answer the look: it does not count, and a refusal to rem
   store.put(key, lost({id: 12})); say = "telegram_400"; await settleLines(d); assert.deepEqual(left(rows), []);
 }));
 
+test("the number of one line comes while another is being removed: it is not lost", async () => {
+  const c = chat([10]), {store, rows} = memory(), a = lineKey(BOT, "a"), b = lineKey(BOT, "b");
+  const first = c.lands("⏳ а"); store.put(a, lost({id: first, text: "⏳ а"}));
+  let bring!: (v: unknown) => void;
+  const going = startLine(store, b, {chat: CHAT, text: "⏳ б", from: 10, over: true}, () => new Promise(done => { bring = done; }));
+  const tg = async (method: string, p: any) => {
+    if (p.message_id === first) { const id = c.lands("⏳ б"); c.known.add(id); bring({message_id: id}); await going; }
+    return c.tg(method, p);
+  };
+  const d = {store, bot: BOT, tg: () => tg as any, signal, known: c.numbers};
+  await settleLines(d); await settleLines(d);
+  assert.deepEqual(c.texts(), []); assert.deepEqual(left(rows), []);
+});
+
+test("Telegram limits the look again and again: it goes on from where it stopped and ends", () => shifted(async shift => {
+  const {store, rows} = memory(), key = lineKey(BOT, 1), asked: number[] = []; store.put(key, lost());
+  const d = {store, bot: BOT, signal, known: () => [10, 60], tg: () => (async (_: string, p: any) => {
+    asked.push(p.message_id);
+    throw new TelegramFailure(asked.length % 20 ? "telegram_400" : "telegram_429", 30);
+  }) as any};
+  await settleLines(d); assert.equal(asked.at(-1), 30);
+  shift(31_000); await settleLines(d); assert.equal(asked[20], 30, "from the message it stopped at");
+  for (let i = 0; i < 500; i++) { shift(31_000); await settleLines(d); }
+  assert.deepEqual(left(rows), []); assert.ok(asked.length <= 14 * 30, String(asked.length));
+}));
+
+test("no buttons are tried in a chat whose messages are not kept, nor beside a card whose own number was lost", async () => {
+  const c = chat(), {store, rows} = memory(), key = lineKey(BOT, 1);
+  const card = c.lands("Открыть доступ?"); c.messages.get(card)!.keys = {inline_keyboard: [[{text: "Открыть"}]]};
+  const look = (known: number[]) => settleLines({store, bot: BOT, tg: () => c.tg as any, signal, known: () => known});
+  store.put(key, lost()); await look([]); assert.deepEqual(left(rows), []);
+  keysUnsure(store, BOT, CHAT); store.put(key, lost()); await look([10]); assert.deepEqual(left(rows), []);
+  assert.deepEqual(c.calls, []); assert.deepEqual(c.messages.get(card)!.keys, {inline_keyboard: [[{text: "Открыть"}]]});
+});
+
 test("a refused line leaves no record; a line of ended work does not become the line of the next one", async () => {
   const {store, rows} = memory(), key = lineKey(BOT, "a");
   const said = await startLine(store, key, {chat: 7, text: "⏳", from: 1, into: "at"}, async () => { throw new TelegramFailure("telegram_429", 9, false); });
@@ -164,10 +199,14 @@ test("the call itself: the line is waited for longer than other sends, and its n
   const server = createServer((_, res) => { setTimeout(() => res.end(JSON.stringify({ok: true, result: {message_id: 9}})), 250); });
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
   const tg = telegram(async () => "x", signal, 80, () => 7, async () => `http://127.0.0.1:${(server.address() as any).port}`);
-  const order: string[] = [], before = sentMessages.observe; sentMessages.observe = () => { order.push("archive"); };
+  const order: string[] = [], cards: number[] = [], before = sentMessages.observe, keys = sentMessages.keysUnsure;
+  sentMessages.observe = () => { order.push("archive"); }; sentMessages.keysUnsure = chat => { cards.push(chat); };
   try {
     await assert.rejects(tg("sendMessage", {chat_id: 7, text: "a"}), (e: any) => e.ambiguous === true);
+    assert.deepEqual(cards, []);
+    await assert.rejects(tg("sendMessage", {chat_id: 7, text: "a", reply_markup: {inline_keyboard: []}}));
+    assert.deepEqual(cards, [7], "a card nobody knows the fate of is noted");
     await unhurried(5_000, id => order.push("number " + id), () => tg("sendMessage", {chat_id: 7, text: "a"}));
     assert.deepEqual(order, ["number 9", "archive"]);
-  } finally { sentMessages.observe = before; server.closeAllConnections(); server.close(); }
+  } finally { sentMessages.observe = before; sentMessages.keysUnsure = keys; server.closeAllConnections(); server.close(); }
 });

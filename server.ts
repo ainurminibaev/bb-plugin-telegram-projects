@@ -26,7 +26,7 @@ import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,convers
 import {closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
-import {settleLines} from "./late-line";
+import {keysUnsure,settleLines} from "./late-line";
 import {REPLIED_FILE_MAX,repliedLine,type Replied,type RepliedFile} from "./replied";
 import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
@@ -1105,6 +1105,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     return code;
   }
   let chatWake: (() => void) | undefined;
+  sentMessages.keysUnsure=chat=>{ const bot=botId(); if (bot) keysUnsure(store,bot,chat); };
   sentMessages.noTopic=(chat,topic)=>{ const bot=botId(); if (bot) topicMissing(store,bot,chat,topic); };
   sentMessages.observe=(message)=>{ const bot=botId(); if (bot) archive?.record(bot,{message}); };
   colleagueGuard.known=()=>{

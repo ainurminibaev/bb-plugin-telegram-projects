@@ -89,7 +89,8 @@ export function neverConnected(cause:any):boolean {
 }
 
 /** Sent bot messages, for the conversation archive. Set once by the bridge. */
-export const sentMessages: { observe?: (message: any) => void; /** Telegram knows no such topic. */ noTopic?: (chat: number, topic: number) => void } = {};
+export const sentMessages: { observe?: (message: any) => void; /** Telegram knows no such topic. */ noTopic?: (chat: number, topic: number) => void;
+  /** A message with buttons may have arrived, its number is not known. */ keysUnsure?: (chat: number) => void } = {};
 
 /** A line nobody waits for: a longer wait, and its number is told before the archive or anyone else sees the message. */
 const patience=new AsyncLocalStorage<{waitMs:number;sent:(id:number)=>void}>();
@@ -145,6 +146,7 @@ export function telegram(
     const life = sends ? settling(signal) : undefined, patient = sends ? patience.getStore() : undefined;
     let r: Response;
     let data: any;
+    const unsure = () => { if (sends && payload.reply_markup) try { sentMessages.keysUnsure?.(Number(payload.chat_id)); } catch { /* only a note */ } };
     try {
     try {
       r = await fetch(`${endpoint}/bot${secret}/${method}`, {
@@ -155,15 +157,19 @@ export function telegram(
       });
     } catch (error) {
       // No connection was made: the request did not leave, so it is not «possibly delivered».
-      throw new TelegramFailure("telegram_network", 30, true, undefined, neverConnected((error as any)?.cause));
+      const notSent = neverConnected((error as any)?.cause);
+      if (!notSent) unsure();
+      throw new TelegramFailure("telegram_network", 30, true, undefined, notSent);
     }
     try {
       data = await r.json();
     } catch {
+      unsure();
       throw new TelegramFailure("telegram_invalid_response", 30, true);
     }
     } finally { life?.done(); }
     if (!data.ok) {
+      if (r.status >= 500) unsure();
       const d = String(data.description ?? "");
       if (
         d.includes("TOPIC_NOT_MODIFIED") ||
