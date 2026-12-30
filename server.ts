@@ -938,7 +938,9 @@ export default async function plugin(rawBb: BbPluginApi) {
           turnId = turn.id;
           if (!starts) {
             const began = await startingEvent(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
-            goes = began && await whereTurnGoes(threadId, home, began.data as never, began.at);
+            // BB may write down a moment later what began the turn; still nothing — said as it is.
+            if (!began && i < delays.length - 1) continue;
+            goes = began ? await whereTurnGoes(threadId, home, began.data as never, began.at) : "unsure";
           }
           const text = formatRecentLabelsNote(labels, goes);
           if (!text) return;

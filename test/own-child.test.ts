@@ -134,6 +134,17 @@ every("BB does not say whose the sender is: the agent hears that, the next pass 
   assert.match(notes(b, p)[0], /Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно\. Нужно людям — проверь чат и, если итога там нет, отправь командой\./);
   silent = false; await b.pass(90_000); assert.deepEqual(answers(b, p), ["Досок 40."]);
 });
+every("BB has no record of what began the running turn: the note says it does not know, once", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 20_000, say: "NO_REPLY"}); await b.begin(p.thread, [{type: "text", text: "из BB"}], {initiator: "user"}); await b.pass(6000);
+  const t = b.threads.get(p.thread)!; t.events = t.events.filter(e => !(e.type === "turn/input/accepted" && e.scope?.turnId === t.turn));
+  b.seen["агент " + p.thread] = [];
+  b.join(p.thread, [{type: "text", text: "служебное"}], {initiator: "user", originPluginId: "limit-guard"});
+  t.events = t.events.filter(e => !(e.type === "turn/input/accepted" && e.scope?.turnId === t.turn));
+  await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: [{type: "text", text: "служебное"}]}, initiator: "user", origin: null, originPluginId: "limit-guard", senderThreadId: null, queuedMessages: []});
+  await b.pass(10_000);
+  assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /Кто начал этот ход, мост не узнал/); assert.doesNotMatch(notes(b, p)[0], /без этой отметки/);
+}, [PERSON, GROUPS]);   // in the owner's own chat such a message waits for the turn to end
 every("a deleted sender is not a subthread, and what comes next is not held", async (b, p) => {
   await working(b, p);
   b.asking = (what, id) => { if (what === "thread" && id === "thr_gone") throw Object.assign(Error("Thread not found"), {status: 404}); };
