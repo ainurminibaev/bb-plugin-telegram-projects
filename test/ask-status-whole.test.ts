@@ -1,10 +1,11 @@
 // С183: the conversation that asked a person learns from the bridge whether there is an answer; no other one does.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {BOT, Bridge, GROUP, MIRA, OWNER} from "./whole-bridge";
+import {BOT, Bridge, GROUP, GUEST, MIRA, OWNER} from "./whole-bridge";
 
-const inBench = (name: string, run: (b: Bridge) => Promise<void>) => test(name, async () => {
-  const b = await Bridge.open();
+const EMPLOYEE = {installKind: "employee", leadsChatsByDefault: "no"};   // answers people without access in its groups too
+const inBench = (name: string, run: (b: Bridge) => Promise<void>, settings = {}) => test(name, async () => {
+  const b = await Bridge.open(settings);
   try {
     const group = b.rows(`group:policy:${GROUP}:0`)[0].value as any;
     b.thread("thr_mira"); b.put("group:thread:thr_mira", `group:policy:${MIRA}:0`);
@@ -25,6 +26,14 @@ const status = async (b: Bridge, thread: string, ...more: string[]) => {
   const r = await b.cli(thread, "ask-outcome", "--status", ...more);
   return {code: r.exitCode, error: r.stderr, ...(r.stdout && JSON.parse(r.stdout))} as any;
 };
+/** The status as the agent of the group reads it in a turn of these people's messages. */
+async function statusFor(b: Bridge, thread: string, chat: number, ...people: number[]) {
+  let said: any;
+  b.agent = (_w, at) => at !== thread ? [{after: 500, say: "NO_REPLY"}] : [{after: 4000, run: async () => { said = await status(b, thread); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}];
+  for (const from of people) { b.say(from, chat < 0 ? "@bot есть ответ?" : "есть ответ?", {}, chat); await b.pass(700); }
+  await b.pass(15_000); assert.ok(said, "the agent ran the command");
+  return said;
+}
 /** Mira writes; the agent of her chat passes the words on (or tries to). */
 async function answer(b: Bridge, id: string, words: string) {
   let said: any;
@@ -37,7 +46,7 @@ inBench("no answer yet, then the term passes, then the answer: each is told as i
   const sent = await ask(b, "thr_group", "--until", "1h"); assert.equal(sent.exitCode, 0, sent.stderr);
   const {ask: id, status: hint} = JSON.parse(sent.stdout!);
   assert.match(hint, new RegExp(`ask-outcome --status --ask ${id}`));
-  const first = await status(b, "thr_group");
+  const first = await statusFor(b, "thr_group", GROUP, MIRA);
   assert.deepEqual(first.questions.map((q: any) => [q.ask, q.to, q.question, q.delivered, q.state, q.termPassed]), [[id, "Мира", "Когда отчёт?", "yes", "waiting", undefined]]);
   assert.match(first.questions[0].says, /Мира, спрошено сегодня в .*ответа пока нет, вопрос доставлен, ждём до/);
   b.agent = () => [{after: 500, say: "NO_REPLY"}];
@@ -47,8 +56,8 @@ inBench("no answer yet, then the term passes, then the answer: each is told as i
   assert.match(late.questions[0].says, /ответа пока нет.*срок прошёл/); assert.match(late.note, /новый срок/);
   assert.equal((await answer(b, id, "В среду")).exitCode, 0);
   const done = await status(b, "thr_group");
-  assert.equal(done.questions[0].state, "answered"); assert.equal(done.questions[0].answer, "В среду"); assert.ok(done.questions[0].answered);
-  assert.match(done.note, /не переспрашивай/);
+  assert.equal(done.questions[0].state, "answered"); assert.ok(done.questions[0].answered);
+  assert.match(done.note, /не переспрашивай/); assert.doesNotMatch(JSON.stringify(done), /среду/);   // the answer came as a turn of its own
 });
 
 inBench("what the person wrote before the question is no answer; their other words are not told", async b => {
@@ -99,4 +108,54 @@ inBench("a question Telegram refused, one with an unknown outcome, and one taken
   assert.equal((await b.cli("thr_group", "ask-outcome", "--withdraw", "--ask", id)).exitCode, 0);
   assert.equal((await status(b, "thr_group", "--ask", id)).questions[0].state, "withdrawn");
   assert.equal(b.rows(`ask:closed:${BOT}:`).length, 1);
+});
+
+inBench("the words of a group's question are for people with access; a guest's turn learns only whom, when and whether", async b => {
+  const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!);
+  for (const [people, words] of [[[GUEST], false], [[MIRA, GUEST], false], [[MIRA], true], [[OWNER], true]] as [number[], boolean][]) {
+    const seen = await statusFor(b, "thr_group", GROUP, ...people);
+    assert.equal(seen.questions[0].question, words ? "Когда отчёт?" : undefined, people.join());
+    assert.deepEqual([seen.questions[0].ask, seen.questions[0].to, seen.questions[0].state], [id, "Мира", "waiting"]);
+    assert.equal(/людям|люди с доступом/.test(seen.note), !words);
+  }
+  assert.equal((await status(b, "thr_group")).questions[0].question, undefined);   // nobody known asks now
+}, EMPLOYEE);
+
+inBench("a schedule's run in the group: the words are there when the one who set it has access", async b => {
+  await ask(b, "thr_group");
+  for (const [by, words] of [[MIRA, true], [GUEST, false]] as const) {
+    const auto = by === MIRA ? "auto_mira" : "auto_guest"; let said: any;
+    b.schedules.push({id: auto, name: "Проверка", thread: "thr_group", enabled: true});
+    b.put(`schedule:req:${BOT}:thr_group:${auto}`, by);
+    b.agent = () => [{after: 1500, run: async () => { said = await status(b, "thr_group"); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}];
+    await b.due("thr_group", auto); await b.pass(15_000);
+    assert.equal(said.questions[0].state, "waiting"); assert.equal(!!said.questions[0].question, words, auto);
+  }
+});
+
+inBench("what a subthread asked for the owner's chat is seen by the chat itself; an old one is not shown at all", async b => {
+  const sent = await b.cli("thr_osub", "send", "--person", "Мира", "--ask", "--text", "Когда отчёт?"); assert.equal(sent.exitCode, 0, sent.stderr);
+  const {ask: id} = JSON.parse(sent.stdout!);
+  assert.equal((await status(b, "thr_owner")).questions[0].ask, id);
+  assert.deepEqual((await status(b, "thr_plain")).questions, []);
+  assert.equal((await answer(b, id, "В среду")).exitCode, 0);
+  assert.doesNotMatch(JSON.stringify(b.rows("ask:closed:")), /среду/);
+  const [{key, value}] = b.rows("ask:closed:") as any[], old = Date.now() - 31 * 86400_000;
+  b.put(key, {...value, at: old, ask: {...value.ask, at: old}});
+  assert.equal((await status(b, "thr_owner", "--ask", id)).code, 1);
+});
+
+inBench("the group got a new number: its questions are still its own", async b => {
+  const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!);
+  b.raw({message: {message_id: 9000, date: Math.floor(Date.now() / 1000), chat: {id: GROUP, type: "group", title: "Стройка"}, from: {id: OWNER, is_bot: false, first_name: "Владелец"}, migrate_to_chat_id: -1007}});
+  await b.pass(2000);
+  assert.equal((await status(b, "thr_group", "--ask", id)).questions[0].state, "waiting");
+});
+
+inBench("an answer without a text — a contact — is passed on", async b => {
+  const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!); let said: any;
+  b.agent = (_w, at) => at !== "thr_mira" ? [{after: 500, say: "Понял."}] : [{after: 1000, run: async () => { said = await b.cli("thr_mira", "send", "--answer", id, "--text", "Прислала контакт"); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}];
+  b.say(MIRA, undefined, {contact: {phone_number: "+70000000000", first_name: "Пётр"}}); await b.pass(15_000);
+  if (said) assert.equal(said.exitCode, 0, said.stderr);   // where such a message begins a turn
+  else assert.equal((await status(b, "thr_group")).questions[0].state, "waiting");
 });

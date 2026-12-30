@@ -342,7 +342,7 @@ export async function withdrawAsk(d: {store: Store; bot: number; owner: number; 
   if (ask) {
     if (d.arriving(ask.id)) return {error: "answer_arriving: владелец уже ответил, ответ сейчас придёт сюда — действуй по нему"};
     store.atomic(() => {
-      closeAsk(store, bot, ask.id, {withdrawn: true}, now);
+      closeAsk(store, bot, ask.id, true, now);
       for (const {key, value} of cardsOf(store, bot, ask.id)) store.put(key, {...value, thread, withdrawn: now} satisfies OwnerCard);
     });
     if (!own.some(a => a.id !== ask.id && a.origin.chat === ask.origin.chat && a.origin.topic === ask.origin.topic)) store.waiting?.clear(ask.origin.chat, ask.origin.topic);

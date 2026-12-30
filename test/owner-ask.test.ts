@@ -153,7 +153,7 @@ test("a reply to the relayed answer or its approval card and a button start one 
         deliver: async (question: typeof ask, answer: string, via: "button" | "text") => {
           assert.equal(queueAnswerTurn(store, BOT, OWNER, question, answerTurnText(question, answer, via),
             {id: OWNER, name: "Владелец"}), true);
-          closeAsk(store, BOT, question.id, {answer: "да"});
+          closeAsk(store, BOT, question.id);
           return true;
         }};
       const press = () => acceptOwnerAskCallback(deps, {callback_query: {
@@ -199,7 +199,7 @@ test("a text reply in an owner's forum goes straight to the exact asking thread"
   const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
     deliver: async (a: typeof ask, text: string) => {
       started.push({thread: a.originThread, text});
-      closeAsk(store, BOT, a.id, {answer: "да"});
+      closeAsk(store, BOT, a.id);
       return true;
     }};
   const update = ownerCardUpdate(chat, topic, 42, "готово");
@@ -508,7 +508,7 @@ test("a reply under an already answered question is a new message of the chat, o
     const said: string[] = [], delivered: string[] = [];
     const tg = (async (method: string, body: any) => { if (method === "sendMessage") said.push(body.text); return {}; }) as any;
     const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
-      deliver: async (a: typeof ask, answer: string) => { delivered.push(answer); closeAsk(store, BOT, a.id, {answer: "да"}); return true; }};
+      deliver: async (a: typeof ask, answer: string) => { delivered.push(answer); closeAsk(store, BOT, a.id); return true; }};
     const answer = ownerCardUpdate(OWNER, 0, 42, "да, закажи");
     if (first === "button") {
       await acceptOwnerAskCallback(deps, {callback_query: {id: "c", from: {id: OWNER}, data: `oa:y:${ask.id}`, message: {message_id: 42, chat: {id: OWNER}}}});
@@ -543,7 +543,7 @@ test("an answer cut off after its delivery is not taken for a new message when T
   const tg = (async () => ({})) as any;
   let delivered = 0;
   const deps = {store, bot: BOT, owner: OWNER, tgFor: () => tg,
-    deliver: async (a: typeof ask) => { delivered++; closeAsk(store, BOT, a.id, {answer: "да"}); throw Error("stopped here"); }};
+    deliver: async (a: typeof ask) => { delivered++; closeAsk(store, BOT, a.id); throw Error("stopped here"); }};
   const update = ownerCardUpdate(OWNER, 0, 42, "да");
   await acceptOwnerAskReply(deps, update);
   assert.equal(await acceptOwnerAskReply(deps, update), true);
@@ -555,7 +555,7 @@ test("«Нет» and then «всё-таки да» is a new assignment; so are w
   const tg = (async () => ({})) as any;
   const delivered: string[] = [];
   const deps = {store, bot: BOT, owner: OWNER, tg, tgFor: () => tg,
-    deliver: async (a: any, answer: string) => { delivered.push(answer); closeAsk(store, BOT, a.id, {answer: "да"}); return true; }};
+    deliver: async (a: any, answer: string) => { delivered.push(answer); closeAsk(store, BOT, a.id); return true; }};
   const ask = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Заказать пропуск?", {originThread: "person-thread"});
   rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 42}, ask.id);
   await acceptOwnerAskCallback(deps, {callback_query: {id: "c", from: {id: OWNER}, data: `oa:n:${ask.id}`, message: {message_id: 42, chat: {id: OWNER}}}});
@@ -567,7 +567,7 @@ test("«Нет» and then «всё-таки да» is a new assignment; so are w
 
   const other = rememberAsk(store, BOT, OWNER, {chat: 31, topic: 0}, "Открыть ворота?");
   rememberOwnerCard(store, BOT, OWNER, {chat: OWNER, topic: 0, message: 60}, other.id);
-  closeAsk(store, BOT, other.id, {answer: "да"});
+  closeAsk(store, BOT, other.id);
   const mine = ownerCardUpdate(OWNER, 0, 60, "да, но после обеда");
   assert.equal(await acceptOwnerAskReply(deps, mine), false);
   assert.equal(delivered.length, 1);
@@ -581,7 +581,7 @@ test("«Нет» and then «всё-таки да» is a new assignment; so are w
 function withdrawing() {
   const s = memory(), calls: any[] = [], delivered: string[] = [], state = {fail: undefined as Error | undefined, arriving: ""};
   const tg = (async (method: string, body: any) => { calls.push([method, body]); if (state.fail && method === "editMessageReplyMarkup") throw state.fail; return {message_id: 900}; }) as any;
-  const deliver = async (a: any, answer: string) => { delivered.push(a.id + ":" + answer); closeAsk(s as never, BOT, a.id, {answer}); return true; };
+  const deliver = async (a: any, answer: string) => { delivered.push(a.id + ":" + answer); closeAsk(s as never, BOT, a.id); return true; };
   const asked = (topic: number, message: number, question: string) => {
     s.put(`group:policy:-1001:${topic}`, {threadId: "thr_" + topic});
     const ask = rememberAsk(s as never, BOT, OWNER, {chat: -1001, topic}, question);

@@ -37,7 +37,7 @@ import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
-import {allowSchedule,allowScheduleUsage,checkTools,scheduleRights,messageWaits,noteRepeat,turnAskers,turnAskersAt,mayAskColleague,askersMayAskColleague,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
+import {allowSchedule,allowScheduleUsage,checkTools,toolsRefusal,scheduleRights,messageWaits,noteRepeat,turnAskers,turnAskersAt,mayAskColleague,askersMayAskColleague,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
 import {askedFor,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
@@ -69,7 +69,7 @@ import {
 import {channelPost,channelPostSchema,inspectChannelRights} from "./channel-post";
 import {rememberSentFiles,recentlySentFiles,sendOutcome,unsettledSendText} from "./send-outcome";
 import { bindGroupTopic, groupCliRestricted, groupTyping, leaveLost, placeWords, processGroupInputs, replaceDeleted, tellKeepers } from "./group-worker";
-import {askStates,threadLine} from "./ask-state";
+import {askStates} from "./ask-state";
 import {chooseTopicIcon,learnTopicIcon,namedTopicIcon,rememberTopicIcon,setTopicIcon,topicIconQueue,topicIconRefusal} from "./topic-icon";
 import {decideChooser,decideChoice,parseReactionOptions,type ReactionChooser,type ReactionOption} from "./turn-feedback";
 /** С45: reaction choice from the settings, refreshed with them; the chat bridge and the group worker read it. */
@@ -1752,14 +1752,14 @@ export default async function plugin(rawBb: BbPluginApi) {
       await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
         text:threadAnswerText(ask,answer,via,who,ask.target===owner,topic)},
         {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
-      closeAsk(store,bot,ask.id,{answer});
+      closeAsk(store,bot,ask.id);
       return true;
     }
     const sender=ask.target===owner ? {id:owner,name:"Владелец"} : {id:ask.target,name:who ?? "Собеседник"};
     let queued=false;
     store.atomic(()=>{
       queued=queueAnswerTurn(store,bot,owner,ask,answerTurnText(ask,answer,via,who),sender);
-      if (queued) closeAsk(store,bot,ask.id,{answer});
+      if (queued) closeAsk(store,bot,ask.id);
     });
     if (queued) { chatWake?.(); return true; }
     // The place has no binding of this bot any more: the answer still reaches its conversation as a turn.
@@ -1770,7 +1770,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
       text:answerTurnText(ask,answer,via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."},
       {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
-    closeAsk(store,bot,ask.id,{answer});
+    closeAsk(store,bot,ask.id);
     return true;
   }
   /** The thread that asked; when it is gone, the one that leads the owner's chat now. */
@@ -4032,7 +4032,11 @@ export default async function plugin(rawBb: BbPluginApi) {
           try {
             const caller=await conversationOf(store,bb.sdk.threads,threadId,signal);
             if (!caller && await movedConversationOf(store,bb.sdk.threads,threadId,signal)) return {exitCode:1,stderr:"conversation_moved: этот разговор ведёт другой тред, вопросы видны там"};
-            return askStates({store,bot,owner,caller,line:await threadLine(bb.sdk.threads as never,threadId,signal),timeZone:orgZone(),
+            // The words of a group's question are for people with access, as its working tools: a guest's turn, or one whose
+            // people are not known, gets only whom, when and whether.
+            const deps={store,bot,owner,threads:bb.sdk.threads,signal};
+            const words=caller?.kind!=="group" || await turnAskers(deps,threadId).then(asked=>toolsRefusal(deps,threadId,caller.chat,asked)).then(refusal=>!refusal,()=>false);
+            return await askStates({store,bot,owner,caller,words,threadId,threads:bb.sdk.threads as never,signal,timeZone:orgZone(),
               arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`)},status.ask);
           } catch { return {exitCode:1,stderr:"ask_status_unavailable: сейчас прочитать не вышло, повтори команду; ответа нет — отсюда не следует"}; }
         }
@@ -4430,7 +4434,8 @@ export default async function plugin(rawBb: BbPluginApi) {
           // an answer to the owner's own question is posted to the owner's chat as before.
           if (opt.answer && answer && (answer.origin.chat!==owner || answer.originThread)) {
             // С183: what the person wrote before the question reached them is no answer to it.
-            if (caller?.kind==="person" && caller.subject===answer.target && answer.message && archive && !archive.anySenderWroteAfter(bot,answer.target,0,answer.message,[answer.target]))
+            if (caller?.kind==="person" && caller.subject===answer.target && answer.message && archive && !archive.anySenderWroteAfter(bot,answer.target,0,answer.message,[answer.target]) &&
+                !(Number(((turn ? new ReplyRoutes(store).destination(threadId,turn) : undefined) as {messageId?:number}|undefined)?.messageId)>answer.message))   // a contact or a place is not in the archive
               return {exitCode:1,stderr:"no_answer_yet: после этого вопроса человек ещё ничего не написал, прежние его слова — не ответ. Напишет — передай"};
             const who=answer.target===owner ? "Владелец" : (accessList(store,bot).find(p=>p.id===answer.target)?.name ?? "Собеседник");
             const delivered=await deliverOwnerAnswer(answer,text ?? "","text",who);
@@ -4610,7 +4615,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (actionButtons && actionToken && messageId) rememberActionButtons(store,{token:actionToken,botId:bot,ownerId:owner,chatId:target.chat,topicId:target.topic,messageId,buttons:actionButtons,text:text || opt.file || ""});
           if (turn && caller?.kind==="person" && opt.answer && target.chat===owner && target.topic===0 && !file && messageId && !unverified)
             rememberOwnerRelay(store,bot,threadId,turn,messageId);
-          if (opt.answer) closeAsk(store,bot,opt.answer,{answer:text ?? ""});
+          if (opt.answer) closeAsk(store,bot,opt.answer);
           // A group conversation wrote into its own chat during the turn: the turn's final answer is not posted again.
           if (caller?.kind==="group" && caller.chat===target.chat && (caller.topic ?? 0)===target.topic && !ask && text?.trim()) {
             const prev=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(threadId));
