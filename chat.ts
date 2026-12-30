@@ -1127,7 +1127,7 @@ export class ChatBridge {
           const tell = !ids && !m.told && since >= MAKING_MS;
           this.s.put(key, {...r, checkAt: Date.now() + (ids ? 20_000 : 60_000), ...(tell && {making: {...m, told: true as const}})});
           if (tell) {
-            const id = "making:" + r.input.updateId, text = this.tr("Пока не знаю, создал ли BB новый чат для этого сообщения. Проверяю сам, второй раз не отправляю.");
+            const id = "making:" + r.input.updateId, text = this.tr("Пока не знаю, создан ли новый чат для этого сообщения. Проверяю сам, второй раз не отправляю.");
             this.enqueue(r.input.topicId, text, this.dropKeys(r.input.topicId, r.input.updateId, id, text), id, false, undefined, this.routeOf(r.input));
           }
           continue;
@@ -1295,7 +1295,7 @@ export class ChatBridge {
   private adopt(r: Inbox, ids: string[]) {
     const {topicId, chatId, updateId} = r.input, b = this.binding(topicId), id = ids[0];
     const taken = this.bindings().some(x => x.threadId === id && x.topicId !== topicId) || !!this.s.get("group:thread:" + id);
-    const why = ids.length > 1 ? this.tr("BB создал для этого сообщения несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.")
+    const why = ids.length > 1 ? this.tr("Для этого сообщения создано несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.")
       : b?.threadId !== id && (!b || b.threadId || b.projectId !== r.making!.projectId || taken)
         ? this.tr("Это сообщение агент получил в новом чате, но в теме уже идёт другой разговор. Открыть тот чат можно в /menu.") : undefined;
     if (!why && b!.threadId !== id) {

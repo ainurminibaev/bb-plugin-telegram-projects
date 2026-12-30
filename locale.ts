@@ -125,10 +125,10 @@ export const english: Record<string, string> = {
     "The agent waits for an answer to its question. Answer it and the file goes by itself: I have kept it.",
   "Решение по запросу не принято: связь оборвалась. Нажми кнопку под запросом или напиши ещё раз.":
     "The decision on the request was not taken: the connection broke. Press the button under the request or write again.",
-  "Пока не знаю, создал ли BB новый чат для этого сообщения. Проверяю сам, второй раз не отправляю.":
-    "I do not know yet whether BB made a new chat for this message. I am checking and will not send it twice.",
-  "BB создал для этого сообщения несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.":
-    "BB made several chats for this message and I do not know which one is right. Choose it in /menu.",
+  "Пока не знаю, создан ли новый чат для этого сообщения. Проверяю сам, второй раз не отправляю.":
+    "I do not know yet whether a new chat was made for this message. I am checking and will not send it twice.",
+  "Для этого сообщения создано несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.":
+    "Several chats were made for this message and I do not know which one is right. Choose it in /menu.",
   "Это сообщение агент получил в новом чате, но в теме уже идёт другой разговор. Открыть тот чат можно в /menu.":
     "The agent got this message in a new chat, but another conversation goes on in this topic. You can open that chat in /menu.",
   "Вопрос агента уже закрыт, поэтому эти слова ответом на него не стали. Передал их агенту обычным сообщением.":

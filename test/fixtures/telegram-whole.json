@@ -125,7 +125,7 @@
      "input": [
       "и ещё вот что",
       "Сегодня ты здесь уже писал (в 12:00); сейчас 12:00 (Europe/Moscow).",
-      "Сообщение №1003 прислал владелец, пока ты работал. Итог хода уходит в чат ответом на последнее сообщение; рабочий текст люди не видят. Закрой в итоге каждое сообщение, пришедшее за время работы; ответ другому человеку начни с его имени. Нужен отдельный ответ под ним или раньше итога — блок:\n[telegram-answer:<hex2>]\n<текст>\n[/telegram-answer]",
+      "Сообщение №1002 прислал владелец, пока ты работал. Итог хода уходит в чат ответом на последнее сообщение; рабочий текст люди не видят. Закрой в итоге каждое сообщение, пришедшее за время работы; ответ другому человеку начни с его имени. Нужен отдельный ответ под ним или раньше итога — блок:\n[telegram-answer:<hex2>]\n<текст>\n[/telegram-answer]",
       "[bb-telegram-reply-route:<id2.5>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer … <1703 знаков, ae503e03bb1c>"
      ]
     }
@@ -144,7 +144,7 @@
     },
     {
      "method": "setMessageReaction",
-     "message_id": 1003,
+     "message_id": 1002,
      "reaction": [
       {
        "type": "emoji",
@@ -157,7 +157,7 @@
    "чат 101": [
     {
      "method": "sendMessage",
-     "id": 1002,
+     "id": 1003,
      "disable_notification": true,
      "link_preview_options": {
       "is_disabled": true
@@ -168,7 +168,7 @@
      "method": "sendMessage",
      "id": 1004,
      "reply_parameters": {
-      "message_id": 1003,
+      "message_id": 1002,
       "allow_sending_without_reply": true
      },
      "disable_notification": true,
@@ -180,7 +180,7 @@
     },
     {
      "method": "deleteMessage",
-     "message_id": 1002
+     "message_id": 1003
     }
    ]
   }
@@ -201,7 +201,7 @@
      "input": [
       "а второе?",
       "Сегодня ты здесь уже писал (в 12:00); сейчас 12:00 (Europe/Moscow).",
-      "Сообщение №1003 прислал владелец, пока ты работал. Итог хода уходит в чат ответом на последнее сообщение; рабочий текст люди не видят. Закрой в итоге каждое сообщение, пришедшее за время работы; ответ другому человеку начни с его имени. Нужен отдельный ответ под ним или раньше итога — блок:\n[telegram-answer:<hex2>]\n<текст>\n[/telegram-answer]",
+      "Сообщение №1002 прислал владелец, пока ты работал. Итог хода уходит в чат ответом на последнее сообщение; рабочий текст люди не видят. Закрой в итоге каждое сообщение, пришедшее за время работы; ответ другому человеку начни с его имени. Нужен отдельный ответ под ним или раньше итога — блок:\n[telegram-answer:<hex2>]\n<текст>\n[/telegram-answer]",
       "[bb-telegram-reply-route:<id2.5>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer … <1703 знаков, ae503e03bb1c>"
      ]
     }
@@ -220,7 +220,7 @@
     },
     {
      "method": "setMessageReaction",
-     "message_id": 1003,
+     "message_id": 1002,
      "reaction": [
       {
        "type": "emoji",
@@ -233,7 +233,7 @@
    "чат 101": [
     {
      "method": "sendMessage",
-     "id": 1002,
+     "id": 1003,
      "disable_notification": true,
      "link_preview_options": {
       "is_disabled": true
@@ -247,13 +247,13 @@
       "is_disabled": true
      },
      "text": "⏳ Думаю над ответом…\nИщу в интернете…",
-     "message_id": 1002
+     "message_id": 1003
     },
     {
      "method": "sendMessage",
      "id": 1004,
      "reply_parameters": {
-      "message_id": 1003,
+      "message_id": 1002,
       "allow_sending_without_reply": true
      },
      "disable_notification": true,
@@ -265,7 +265,7 @@
     },
     {
      "method": "deleteMessage",
-     "message_id": 1002
+     "message_id": 1003
     },
     {
      "method": "sendMessage",
@@ -459,16 +459,6 @@
  ],
  "голосовое": [
   {
-   "агент thr_owner": [
-    {
-     "mode": "queue-if-active",
-     "input": [
-      "Голосовое (7 с): привет, это голосовое",
-      "Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).",
-      "[bb-telegram-reply-route:<id1>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer in… <1701 знаков, d08180964cac>"
-     ]
-    }
-   ],
    "чат 101": [
     {
      "method": "sendMessage",
@@ -492,6 +482,16 @@
      },
      "text": "Готово.",
      "parse_mode": "HTML"
+    }
+   ],
+   "агент thr_owner": [
+    {
+     "mode": "queue-if-active",
+     "input": [
+      "Голосовое (7 с): привет, это голосовое",
+      "Сегодня ты в этом чате ещё не писал; сейчас 12:00 (Europe/Moscow).",
+      "[bb-telegram-reply-route:<id1>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer in… <1701 знаков, d08180964cac>"
+     ]
     }
    ],
    "знаки в чате 101": [
@@ -1191,7 +1191,7 @@
     {
      "mode": "steer-if-active",
      "input": [
-      "во вторник в три\n\n[Служебно: твой вопрос «user_question» закрыт — человек ответил словами, а не кнопкой; его слова выше. Реши сам, нужен ли вопрос снова. Человеку об этом не пиши.]",
+      "во вторник в три\n\n[Служебно: твой вопрос «На какой день?» закрыт — человек ответил словами, а не кнопкой; его слова выше. Реши сам, нужен ли вопрос снова. Человеку об этом не пиши.]",
       "Сегодня ты здесь уже писал (в 12:00); сейчас 12:00 (Europe/Moscow).",
       "Сообщение №1004 прислал владелец, пока ты работал. Итог хода уходит в чат ответом на последнее сообщение; рабочий текст люди не видят. Закрой в итоге каждое сообщение, пришедшее за время работы; ответ другому человеку начни с его имени. Нужен отдельный ответ под ним или раньше итога — блок:\n[telegram-answer:<hex2>]\n<текст>\n[/telegram-answer]",
       "[bb-telegram-reply-route:<id2.5>]\nTransport metadata only; do not quote this marker in the answer.\nIf your final answer … <1703 знаков, ae503e03bb1c>"

@@ -44,7 +44,7 @@ test("a slow BB makes it after the bridge has believed there is none: it is foun
 for (const what of ["threads", "mark"] as const) test(`the list is not read to the end (${what}): neither another thread nor silence; found when BB answers`, bench(async b => {
   b.made = once(away); b.asking = w => { if (w === what) throw away(); };
   b.say(OWNER, "сделай смету"); await b.pass(1200_000, 1000); assert.equal(b.spawned.length, 1); assert.notEqual(bound(b), b.spawned[0].id);
-  assert.deepEqual(own(b), ["Пока не знаю, создал ли BB новый чат для этого сообщения. Проверяю сам, второй раз не отправляю."]);
+  assert.deepEqual(own(b), ["Пока не знаю, создан ли новый чат для этого сообщения. Проверяю сам, второй раз не отправляю."]);
   b.asking = undefined; await b.pass(100_000, 500); assert.equal(b.spawned.length, 1); assert.equal(bound(b), b.spawned[0].id); assert.equal(own(b).at(-1), "Смета готова.");
 }));
 

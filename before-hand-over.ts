@@ -71,7 +71,7 @@ export async function notHanded(e: unknown, gone: () => Promise<"thread" | "proj
     const what = await gone();
     if (what) return {kind: "never", why: what === "thread" ? THREAD_GONE : PROJECT_GONE};
   } else if (status >= 400 && status < 500 && ![408, 409, 429].includes(status)) return {kind: "never", why: whyWords(why) + ". Измени сообщение или начни новый разговор в /menu"};
-  return {kind: "later", why: status ? whyWords(why) : "нет связи с BB"};
+  return {kind: "later", why: status ? whyWords(why) : "агенты сейчас не отвечают"};
 }
 
 /** The call may do better later: BB did not say «no» to what was asked of it. */
