@@ -281,7 +281,8 @@ test("С119: a person's reaction to the bot's own message is kept next to it; ta
   let rows=a.reactions(BOT,TEAM,1_795_300_000);
   assert.deepEqual(rows.map(r=>[r.message,r.person,r.reactions,r.removed]),[[50,"Алиса",["👎"],false]]);
   assert.match(rows[0].text,/Напоминание: созвон/);
-  a.reaction(BOT,react(50,{id:ALICE,first_name:"Алиса"},[],1_795_300_200));
+  assert.deepEqual(a.reactionOf(BOT,TEAM,50,ALICE),{emoji:["👎"],at:1_795_300_100_000}); assert.equal(a.reactionOf(BOT,TEAM,50,BOB),undefined);
+  a.reaction(BOT,react(50,{id:ALICE,first_name:"Алиса"},[],1_795_300_200)); assert.equal(a.reactionOf(BOT,TEAM,50,ALICE),undefined);
   rows=a.reactions(BOT,TEAM,1_795_300_000);
   assert.deepEqual(rows.map(r=>[r.reactions,r.removed]),[[[],true]],"taken off — one row, now empty");
   a.reaction(BOT,react(50,{id:ALICE,first_name:"Алиса"},["🔥"],1_795_300_150));

@@ -119,6 +119,43 @@ inBench("nothing to tell stays so after the question's time is over; plain silen
   assert.deepEqual(await states(), {[quiet]: "nothing_to_tell", 11111111: "closed_without_answer"});
 });
 
+/** A person's reaction to a message of the bot in their private chat; none — taken off. */
+const react = (b: Bridge, from: number, message: number, ...emoji: string[]) => b.raw({message_reaction: {chat: {id: from, type: "private"}, message_id: message,
+  user: {id: from, is_bot: false, first_name: "Человек"}, date: Math.floor(Date.now() / 1000), old_reaction: [], new_reaction: emoji.map(e => ({type: "emoji", emoji: e}))}});
+
+inBench("a reaction to the question is «seen», not an answer; it wakes nobody, a removed one is not told", async b => {
+  const {ask: id, messageId} = JSON.parse((await ask(b, "thr_group", "--until", "1h")).stdout!);
+  let turns = 0; b.agent = () => (turns++, [{after: 500, say: "NO_REPLY"}]);
+  const one = async () => { const agent = b.agent, s = await statusFor(b, "thr_group", GROUP, MIRA); b.agent = agent; return {...s.questions[0], note: s.note}; };
+  react(b, OWNER, messageId, "🔥"); react(b, MIRA, messageId + 500, "🔥"); await b.pass(5000);   // another person's, and on another message
+  assert.equal((await one()).reaction, undefined);
+  react(b, MIRA, messageId, "👍"); await b.pass(20_000);
+  assert.equal(turns, 0, "no turn from a reaction");
+  const seen = await one(); assert.equal(seen.state, "waiting"); assert.deepEqual(seen.reaction, ["👍"]); assert.ok(seen.reacted);
+  assert.match(seen.says, /увидел, поставил 👍 сегодня в \d\d:\d\d, словами не ответил, ждём до/); assert.doesNotMatch(seen.says, /ответа пока нет/);
+  assert.match(seen.note, /не ответ и не «сделано».*проверь по источнику.*коротко уточни/);
+  react(b, MIRA, messageId); await b.pass(5000);
+  const off = await one(); assert.equal(off.reaction, undefined); assert.match(off.says, /ответа пока нет/); assert.doesNotMatch(JSON.stringify(off), /👍/);
+  react(b, MIRA, messageId, "👍"); await b.pass(3700_000, 5000);
+  assert.match((await one()).says, /поставил 👍.*словами не ответил, срок прошёл/);
+  let done: any;
+  b.agent = (_w, at) => at !== "thr_mira" ? [{after: 500, say: "NO_REPLY"}] : [{after: 1000, run: async () => { done = await b.cli("thr_mira", "send", "--answer", id, "--nothing-yet"); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}];
+  b.say(MIRA, "ок, посмотрю"); await b.pass(15_000); assert.equal(done.exitCode, 0, done.stderr);
+  const quiet = await one(); assert.equal(quiet.state, "nothing_to_tell"); assert.doesNotMatch(JSON.stringify(quiet), /👍|reaction|reacted|увидел/);
+  await answer(b, id, "В среду");
+  const answered = await one(); assert.equal(answered.state, "answered"); assert.doesNotMatch(JSON.stringify(answered), /👍|увидел/);
+});
+
+inBench("a turn with a person without access is not told of the reaction", async b => {
+  const {messageId} = JSON.parse((await ask(b, "thr_group")).stdout!);
+  b.agent = () => [{after: 500, say: "NO_REPLY"}]; react(b, MIRA, messageId, "👍"); await b.pass(5000);
+  assert.deepEqual((await statusFor(b, "thr_group", GROUP, MIRA)).questions[0].reaction, ["👍"]);
+  for (const people of [[GUEST], [MIRA, GUEST]]) {
+    const seen = await statusFor(b, "thr_group", GROUP, ...people);
+    assert.equal(seen.questions[0].state, "waiting"); assert.doesNotMatch(JSON.stringify(seen), /👍|reaction|reacted|увидел/);
+  }
+}, EMPLOYEE);
+
 inBench("only the conversation that asked sees the question, its subthread too", async b => {
   const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!);
   assert.equal((await status(b, "thr_sub")).questions[0].ask, id);

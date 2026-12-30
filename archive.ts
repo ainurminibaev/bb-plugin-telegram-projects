@@ -224,6 +224,12 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       setReaction.run(bot,r.chat.id,r.message_id,user.id,name,JSON.stringify(kinds),Number(r.date) || Math.floor(Date.now()/1000));
       return true;
     },
+    /** С183: the reaction a person has on one message now; taken off — none. */
+    reactionOf(bot:number,chat:number,message:number,user:number):{emoji:string[];at:number}|undefined {
+      const r=db.prepare("SELECT reactions,date FROM reactions WHERE bot=? AND chat=? AND message=? AND user=?").get(bot,chat,message,user) as {reactions:string;date:number}|undefined;
+      const emoji=r ? JSON.parse(r.reactions) as string[] : [];
+      return emoji.length ? {emoji,at:r!.date*1000} : undefined;
+    },
     /** С119: reactions to the bot's messages in a chat (and topic) changed since a moment (Telegram seconds). */
     reactions(bot:number,chat:number,since:number,topic?:number) {
       const rows=db.prepare(`SELECT r.message,r.user,r.user_name,r.reactions,r.date,a.topic,a.text FROM reactions r

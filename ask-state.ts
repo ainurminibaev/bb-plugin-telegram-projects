@@ -25,7 +25,9 @@ async function threadLine(threads: Threads, threadId: string, signal?: AbortSign
 
 type Deps = {store: Store; bot: number; owner: number; caller: Conversation | undefined; threadId: string; threads: Threads; signal?: AbortSignal;
   /** May this turn see the words of the question? */
-  words: boolean; arriving: (ask: string) => boolean; timeZone?: string; now?: number};
+  words: boolean; arriving: (ask: string) => boolean;
+  /** The reaction the person asked has now on a message of the bot. */
+  reaction?: (chat: number, message: number, person: number) => {emoji: string[]; at: number} | undefined; timeZone?: string; now?: number};
 
 /**
  * Which questions did this conversation ask? A group and a person's chat are known by their place; the owner's threads by
@@ -59,19 +61,24 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
     const state = withdrawn ? "withdrawn" : closed ? "answered" : d.arriving(ask.id) ? "answer_arriving" : ask.nothing ? "nothing_to_tell" : reached === "no" ? "not_delivered"
       : now >= openUntil(ask) ? "closed_without_answer" : "waiting";
     const passed = !closed && ask.until !== undefined && now >= ask.until;
+    // A reaction is «seen», not an answer: told only while there are no words, and only to those who see the question itself.
+    const seen = d.words && (state === "waiting" || state === "closed_without_answer") && ask.message !== undefined
+      ? d.reaction?.(ask.postedChat ?? ask.target, ask.message, ask.target) : undefined;
+    const put = seen && `увидел, поставил ${seen.emoji.map(e => e.startsWith("custom:") ? "свой значок" : e === "paid" ? "⭐" : e).join(" ")} ${at(seen.at)}, словами не ответил`;
     const says = {
       nothing_to_tell: "по этому вопросу сообщить пока нечего",
       withdrawn: `отозван ${at(closed)}`,
       answered: `ответ получен ${at(closed)}` + (kept ? `, решение уточнить у того, кто ответил: ${to}` : " и пришёл сюда отдельным ходом"),
       answer_arriving: "ответ получен и сейчас придёт сюда отдельным ходом",
       not_delivered: "до человека не дошёл, ответа по нему не будет: отправь ещё раз или скажи, что спросить не вышло",
-      closed_without_answer: "ответа не было, вопрос закрыт: новый ответ сюда уже не придёт, нужно — спроси заново",
-      waiting: "ответа пока нет" + (reached === "unknown" ? ", дошёл ли вопрос — не подтверждено" : ", вопрос доставлен") +
+      closed_without_answer: (put || "ответа не было") + ", вопрос закрыт: новый ответ сюда уже не придёт, нужно — спроси заново",
+      waiting: (put || "ответа пока нет") + (put ? "" : reached === "unknown" ? ", дошёл ли вопрос — не подтверждено" : ", вопрос доставлен") +
         (ask.until === undefined ? "" : passed ? `, срок прошёл ${at(ask.until)}` : `, ждём до: ${at(ask.until)}`),
     }[state];
     return {ask: ask.id, to, ...(d.words && {question: ask.question.slice(0, 300)}), asked: new Date(ask.at).toISOString(), delivered: reached, state,
       ...(!closed && ask.until !== undefined && {until: new Date(ask.until).toISOString()}), ...(passed && {termPassed: true}),
       ...(state === "answered" && {answered: new Date(closed).toISOString()}), ...(kept && {ask_person: true}),
+      ...(seen && {reaction: seen.emoji, reacted: new Date(seen.at).toISOString()}),
       ...(withdrawn && {withdrawn: new Date(closed).toISOString()}),
       says: `${to}, спрошено ${at(ask.at)}: ${says}`};
   });
@@ -80,6 +87,8 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
     : [waiting && "Ответа нет. Одно сообщение: «ответа пока нет», что готово, что сделаешь дальше и когда посмотришь снова (день и время). "+
         "Этим же ходом перенеси проверку на это время; until ещё впереди — не позже него. Дело не закрывай, даже если в задании проверки написано «сообщи и закрой»: "+
         "остановиться без ответа решает человек, который просил. Второй раз с тем же текстом не спрашивай — ответ придёт сюда сам.",
+      questions.some(q => q.reaction) && "Где есть reaction — вместо «ответа пока нет» пиши, как в says: «увидел, поставил 👍 в 12:30, словами не ответил», и что по самому делу. "+
+        "Реакция — не ответ и не «сделано»: выполнение проверь по источнику. Если вопрос был «да или нет» и она может значить согласие, один раз коротко уточни у того же человека.",
       questions.some(q => q.state === "not_delivered") && "Вопрос не дошёл — скажи это и что сделаешь дальше: другой способ связаться или кто может передать.",
       answered && "Ответ есть, он в этом разговоре — действуй по нему и не переспрашивай. Слов ответа нет ни в деле, ни в истории этого разговора — "+
         "один раз спроси того же человека честно: ответ приходил, текст не сохранился, повтори, пожалуйста.",

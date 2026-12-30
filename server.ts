@@ -4037,7 +4037,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             const deps={store,bot,owner,threads:bb.sdk.threads,signal};
             const words=caller?.kind!=="group" || await turnAskers(deps,threadId).then(asked=>toolsRefusal(deps,threadId,caller.chat,asked)).then(refusal=>!refusal,()=>false);
             return await askStates({store,bot,owner,caller,words,threadId,threads:bb.sdk.threads as never,signal,timeZone:orgZone(),
-              arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`)},status.ask);
+              arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`),
+              reaction:(chat,message,person)=>archive?.reactionOf(bot,chat,message,person)},status.ask);
           } catch { return {exitCode:1,stderr:"ask_status_unavailable: сейчас прочитать не вышло, повтори команду; ответа нет — отсюда не следует"}; }
         }
         const taken=parseWithdraw(argv.slice(1));
