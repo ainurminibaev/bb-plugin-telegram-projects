@@ -53,7 +53,9 @@ export async function askNews(d: NewsDeps, asks: readonly {id: string; after?: n
     if (place.blind || !d.seesAll(place.chat)) return {state: "not_visible"};
     const from = Math.max(after ?? 0, ...place.messages);
     const {count, messages} = d.archive.writtenAfter(bot, place.chat, place.topic, from, ask.whom ? {sender: ask.whom.id} : {repliesTo: place.messages}, NEWS_LIMIT);
-    return messages.length ? {state: "new", count, messages, last: messages.at(-1)!, ...(count > messages.length && {more: true as const})} : {state: "none"};
+    return messages.length ? {state: "new", count, messages, last: messages.at(-1)!, ...(count > messages.length && {more: true as const})}
+      // Nobody named: an ordinary message of whoever was meant would not be noticed, so silence is not claimed.
+      : {state: ask.whom ? "none" : "unknown"};
   };
   const said: Record<string, AskNews> = {};
   for (const ask of asks) said[ask.id] = await one(ask);

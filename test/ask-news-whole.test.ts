@@ -45,9 +45,10 @@ inBench("the person asked writes there without the bot's name: new, by number; o
 inBench("nobody named: only replies to the question itself, from anybody", async b => {
   await write(b, MIRA, "утро");
   const q = await inGroup(b); assert.equal(q.code, 0, q.error);
-  await write(b, MIRA, "В среду"); assert.deepEqual(await one(b, q.ask), {state: "none"});
+  await write(b, MIRA, "В среду"); assert.deepEqual(await one(b, q.ask), {state: "unknown"}, "not «none»: whose word would be the answer is not known");
   const said = await write(b, GUEST, "В среду", {reply_to_message: {message_id: q.messageId, date: 1, chat: {id: GROUP, type: "supergroup"}, from: {id: MIRA, first_name: "x"}, text: "Когда"}});
   assert.deepEqual(await one(b, q.ask), {state: "new", count: 1, messages: [said], last: said});
+  assert.deepEqual(await one(b, q.ask, said), {state: "unknown"});
 });
 
 inBench("25 messages in two goes: the earliest 20, then the rest; no message is skipped", async b => {
