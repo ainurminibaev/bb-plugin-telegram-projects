@@ -30,7 +30,7 @@ export async function bridge(channels: TrainingChannel[], setting: object[], age
   // The guest guard of the platform, as its installer registers it: without it no folder of a conversation is made.
   const path = process.env.PATH, guard = fakeGuard(dir); process.env.PATH = guard.path;
   process.env.HOME = join(dir, "home");
-  const parents = new Map<string, string>(), unspawned = {on: false}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), lost = new Set<string>(), asked: string[] = [];
+  const parents = new Map<string, string>(), unspawned = {on: false, refused: 0}, slow = {ms: 0}, projectOf = new Map<string, string>(), broken = new Set<string>(), lost = new Set<string>(), asked: string[] = [];
   /** Threads with a turn going on, those the bridge has stopped, and the folder of a thread when it is not the owner's. */
   const active = new Set<string>(), stopped: string[] = [], folderOf = new Map<string, string>();
   let seq = 0, made = 0;
@@ -50,7 +50,7 @@ export async function bridge(channels: TrainingChannel[], setting: object[], age
   const sdk = {
     threads: {
       get: async ({threadId}: any) => lost.has(threadId) ? Promise.reject(Object.assign(Error("Thread not found"), {code: "thread_not_found"})) : (asked.push(threadId), slow.ms && await new Promise(r => setTimeout(r, slow.ms)), broken.has(threadId)) ? Promise.reject(Error("no answer")) : shape(threadId),
-      spawn: async (q: any) => { if (unspawned.on) throw Error("BB does not answer"); spawned.push(q); const id = "thr_new" + ++made; projectOf.set(id, q.projectId); return {id, projectId: q.projectId}; },
+      spawn: async (q: any) => { if (unspawned.on) { unspawned.refused++; throw Error("BB does not answer"); } spawned.push(q); const id = "thr_new" + ++made; projectOf.set(id, q.projectId); return {id, projectId: q.projectId}; },
       events: {list: async (q: any) => {
         let rows = (events.get(q.threadId) ?? []).filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
         if (q.order === "desc") rows = [...rows].reverse();

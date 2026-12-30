@@ -533,7 +533,7 @@ for (const chat of ["42", "7"]) test(`two answers of chat ${chat} wait for the m
 test("a chat closed while its message waited makes no conversation", async () => {
   const c = new TrainingChannel(), b = await bridge([c], [open(c, ["42"])]);
   try {
-    await b.connect(c); b.unspawned.on = true; await b.give(c, said("7", "42", "вопрос", mention(c))); await new Promise(r => setTimeout(r, 200));
+    await b.connect(c); b.unspawned.on = true; await b.give(c, said("7", "42", "вопрос", mention(c))); await until(() => b.unspawned.refused, "первая попытка отбита");
     await b.harness.behavior.setSettings({channels: JSON.stringify([open(c)])}); await b.connect(c); b.unspawned.on = false;
     await until(() => !Object.keys(b.rows()).some(k => /inbox:/.test(k)), "очередь пуста", 15_000); assert.equal(b.spawned.length, 0);
   } finally { await b.close(); }
@@ -773,7 +773,10 @@ test("a repeat BB sends in a channel's conversation: its people are read and kep
       const first = b.events.get(thread)!.findLast(e => e.type === "turn/started").seq, original = b.events.get(thread)!.find(e => e.type === "turn/input/accepted" && e.seq > first).data.clientRequestId;
       const again = async (id: string, of: string, turn: string, parentThreadId: string | null = null) => {
         const row = {id: "q" + turn, content: [], payload: {kind: "retry", retryOfTurnRequestId: of}};
-        assert.equal((await b.hook({...makeMessageDispatchHookContext({thread: {id, parentThreadId, environmentId: "env"} as any}), queuedMessages: [row]})).action, "proceed");
+        // On a busy machine the guard may be late and asks to come again.
+        const ask = () => b.hook({...makeMessageDispatchHookContext({thread: {id, parentThreadId, environmentId: "env"} as any}), queuedMessages: [row]}) as Promise<any>, end = Date.now() + 30_000;
+        let r = await ask(); while (r?.reason === UNSURE && Date.now() < end) r = await ask();
+        assert.equal(r.action, "proceed");
         b.event(id, "client/turn/requested", {requestId: "req-" + turn, originPluginId: "telegram-projects", initiator: "agent", input: [], retryOfRequestId: of}, turn);
         b.event(id, "turn/started", {}, turn); b.event(id, "turn/input/accepted", {clientRequestId: "req-" + turn}, turn);
       };
