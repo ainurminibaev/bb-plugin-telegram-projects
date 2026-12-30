@@ -53,7 +53,7 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
     .sort((a, b) => b.ask.at - a.ask.at);
   // Another conversation's question and one that never was look the same from here.
   if (id && !rows.length) return {exitCode: 1, stderr: "not_your_question: такого вопроса этот разговор не задавал. Свои вопросы: bb telegram-projects ask-outcome --status"};
-  const questions = rows.slice(0, SHOWN).map(({ask, at: closed, withdrawn}) => {
+  const questions = rows.slice(0, SHOWN).map(({ask, at: closed, withdrawn, kept}) => {
     const to = ask.target === owner ? "владелец" : accessList(store, bot).find(p => p.id === ask.target)?.name ?? "собеседник";
     const reached = closed || ask.delivered === true || ask.message !== undefined ? "yes" : ask.delivered ?? "unknown";
     const state = withdrawn ? "withdrawn" : closed ? "answered" : d.arriving(ask.id) ? "answer_arriving" : reached === "no" ? "not_delivered"
@@ -61,7 +61,7 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
     const passed = !closed && ask.until !== undefined && now >= ask.until;
     const says = {
       withdrawn: `отозван ${at(closed)}`,
-      answered: `ответ получен ${at(closed)} и пришёл сюда отдельным ходом`,
+      answered: `ответ получен ${at(closed)}` + (kept ? `, решение уточнить у того, кто ответил: ${to}` : " и пришёл сюда отдельным ходом"),
       answer_arriving: "ответ получен и сейчас придёт сюда отдельным ходом",
       not_delivered: "до человека не дошёл, ответа по нему не будет: отправь ещё раз или скажи, что спросить не вышло",
       closed_without_answer: "ответа не было, вопрос закрыт: новый ответ сюда уже не придёт, нужно — спроси заново",
@@ -70,17 +70,18 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
     }[state];
     return {ask: ask.id, to, ...(d.words && {question: ask.question.slice(0, 300)}), asked: new Date(ask.at).toISOString(), delivered: reached, state,
       ...(!closed && ask.until !== undefined && {until: new Date(ask.until).toISOString()}), ...(passed && {termPassed: true}),
-      ...(state === "answered" && {answered: new Date(closed).toISOString()}),
+      ...(state === "answered" && {answered: new Date(closed).toISOString()}), ...(kept && {kept: true}),
       ...(withdrawn && {withdrawn: new Date(closed).toISOString()}),
       says: `${to}, спрошено ${at(ask.at)}: ${says}`};
   });
-  const waiting = questions.some(q => q.state === "waiting"), answered = questions.some(q => q.state === "answered");
+  const waiting = questions.some(q => q.state === "waiting"), answered = questions.some(q => q.state === "answered" && !q.kept);
   const note = !questions.length ? "Вопросов через send --ask из этого разговора нет. Ответ на вопрос, отправленный без --ask, сюда не приходит."
     : [waiting && "Ответа нет. Одно сообщение: «ответа пока нет», что готово, что сделаешь дальше и когда посмотришь снова (день и время). "+
         "Этим же ходом перенеси проверку на это время; until ещё впереди — не позже него. Дело не закрывай, даже если в задании проверки написано «сообщи и закрой»: "+
         "остановиться без ответа решает человек, который просил. Второй раз с тем же текстом не спрашивай — ответ придёт сюда сам.",
       questions.some(q => q.state === "not_delivered") && "Вопрос не дошёл — скажи это и что сделаешь дальше: другой способ связаться или кто может передать.",
       answered && "Ответ есть, он в этом разговоре — действуй по нему и не переспрашивай.",
+      questions.some(q => q.kept) && "Где kept — слов ответа здесь нет: пиши «Ответ получен. Решение уточните у <кому задавали>» и ничего не добавляй, не переспрашивай.",
       !d.words && "Текст вопросов виден, только когда просят люди с доступом."].filter(Boolean).join(" ");
   return {exitCode: 0, stdout: JSON.stringify({questions, ...(rows.length > SHOWN && {more: rows.length - SHOWN}), ...(note && {note})})};
 }

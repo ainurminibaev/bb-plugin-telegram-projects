@@ -70,6 +70,22 @@ inBench("what the person wrote before the question is no answer; their other wor
   assert.equal(seen.questions[0].state, "waiting"); assert.doesNotMatch(JSON.stringify(seen), /секрет/);
 });
 
+inBench("an answer the person asked to keep is an answer: the fact goes back, the words do not", async b => {
+  const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!);
+  let kept: any, got = ""; const wrong: any[] = [];
+  b.agent = (w, at) => at !== "thr_mira" ? (got += JSON.stringify(w), [{after: 500, say: "Ответ получен. Решение уточните у Миры."}]) : [{after: 1000, run: async () => {
+    for (const more of [["--text", "В среду"], ["--ask"]]) wrong.push(await b.cli("thr_mira", "send", "--answer", id, "--kept", ...more));
+    wrong.push(await b.cli("thr_mira", "send", "--person", "owner", "--kept"));
+    kept = await b.cli("thr_mira", "send", "--answer", id, "--kept"); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}];
+  b.say(MIRA, "В среду, но туда не говори"); await b.pass(20_000);
+  assert.deepEqual(wrong.map(r => r.exitCode), [2, 2, 2]);
+  assert.equal(kept.exitCode, 0, kept.stderr);
+  assert.match(got, /Ответ получен, самих слов здесь не будет.*Мира/); assert.doesNotMatch(got, /среду|туда не говори/);
+  const seen = await status(b, "thr_group");
+  assert.equal(seen.questions[0].state, "answered"); assert.equal(seen.questions[0].kept, true);
+  assert.match(seen.note, /Решение уточните у/); assert.doesNotMatch(JSON.stringify(seen), /среду|пришёл сюда отдельным ходом/);
+});
+
 inBench("only the conversation that asked sees the question, its subthread too", async b => {
   const {ask: id} = JSON.parse((await ask(b, "thr_group")).stdout!);
   assert.equal((await status(b, "thr_sub")).questions[0].ask, id);

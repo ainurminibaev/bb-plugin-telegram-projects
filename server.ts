@@ -23,7 +23,7 @@ import {acceptPrivateEmployeeUpdate,greetPendingApproved,letPersonIn,privatePoli
 import {basicGroupChats,currentGroup,groupMigration,migrateGroupChat} from "./group-migration";
 import {FILE_REMOVED,archiveQuery,openArchive,voiceTranscripts,type Archive} from "./archive";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
-import {askDelivered,closeAsk,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
+import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
 import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
 import {keysUnsure,settleLines} from "./late-line";
@@ -4200,18 +4200,21 @@ export default async function plugin(rawBb: BbPluginApi) {
           // A deliberate second send of the same files to the same place within a short while.
           else if (rest[i]==="--again") again=true;
           else if (rest[i]==="--targets") opt.targets="1";
+          else if (rest[i]==="--kept") opt.kept="1";   // С183: an answer whose words stay with the person
           // С84: several files in one send: --file A --file B … (one album per up to ten files).
           else if (rest[i]==="--file" && rest[i+1]!==undefined) { files.push(rest[++i]); opt.file??=files[0]; }
           else if (rest[i]==="--button" && rest[i+1]!==undefined) { rawButtons.push(rest[++i]); }
           else if (rest[i]==="--json") continue;
           // --key=value as well as --key value.
-          else if (/^--(?:ask|again|targets|json)=/.test(rest[i])) return {exitCode:2,stderr:"flag_takes_no_value: "+rest[i].split("=")[0]};
+          else if (/^--(?:ask|again|targets|json|kept)=/.test(rest[i])) return {exitCode:2,stderr:"flag_takes_no_value: "+rest[i].split("=")[0]};
           else if (/^--[a-z-]+=/.test(rest[i])) { const [k,...v]=rest[i].slice(2).split("="); if (k==="file") { files.push(v.join("=")); opt.file??=files[0]; } else if (k==="button") { rawButtons.push(v.join("=")); } else opt[k]=v.join("="); }
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
         }
         const wrongCall=callRefusal(opt);
         if (wrongCall) return {exitCode:2,stderr:wrongCall};
+        if (opt.kept && (!opt.answer || opt.text!==undefined || opt["text-file"]!==undefined || files.length || ask))
+          return {exitCode:2,stderr:"kept_only_with_answer: --kept — только вместе с --answer и без текста и файлов: в разговор, где спрашивали, уйдёт только то, что ответ получен"};
         const words=askLabels(opt.yes,opt.no);
         if ("error" in words) return {exitCode:2,stderr:words.error};
         if (words.labels && !ask) return {exitCode:2,stderr:"button_labels_only_with_ask: --yes и --no — подписи кнопок вопроса владельцу, вместе с --ask"};
@@ -4337,6 +4340,8 @@ export default async function plugin(rawBb: BbPluginApi) {
           if ("error" in named) return {exitCode:1,stderr:named.error};
           let target:{chat:number;topic:number}; let curatorAsked=false;
           const answer=store.get<import("./send-command").Ask>(`send:ask:${bot}:${opt.answer}`);
+          const answeredBy=!answer ? "" : answer.target===owner ? "Владелец" : (accessList(store,bot).find(p=>p.id===answer.target)?.name ?? "Собеседник");
+          if (opt.kept && answer) opt.text=keptLine(answeredBy);
           if (hit) target={chat:hit.place.chat,topic:hit.place.topic};
           else if (ended) target={chat:ended.chat,topic:ended.topic};
           else if (opt.answer) { if (!answer) return {exitCode:1,stderr:"no_open_question_for_this_answer"}; target=answer.origin; }
@@ -4438,8 +4443,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (caller?.kind==="person" && caller.subject===answer.target && answer.message && wroteAfter(0) && !wroteAfter(answer.message) &&
                 !(Number(((turn ? new ReplyRoutes(store).destination(threadId,turn) : undefined) as {messageId?:number}|undefined)?.messageId)>answer.message))   // a contact or a place is not in the archive
               return {exitCode:1,stderr:"no_answer_yet: после этого вопроса человек ещё ничего не написал, прежние его слова — не ответ. Напишет — передай"};
-            const who=answer.target===owner ? "Владелец" : (accessList(store,bot).find(p=>p.id===answer.target)?.name ?? "Собеседник");
-            const delivered=await deliverOwnerAnswer(answer,text ?? "","text",who);
+            const delivered=await deliverOwnerAnswer(answer,opt.kept ? keptAnswer(answeredBy) : text ?? "","text",answeredBy);
+            if (delivered && opt.kept) markKept(store,bot,opt.answer);
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
           }
           // An upload waits for Telegram's answer longer: no answer is an unknown outcome, not a failure.
@@ -4616,7 +4621,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (actionButtons && actionToken && messageId) rememberActionButtons(store,{token:actionToken,botId:bot,ownerId:owner,chatId:target.chat,topicId:target.topic,messageId,buttons:actionButtons,text:text || opt.file || ""});
           if (turn && caller?.kind==="person" && opt.answer && target.chat===owner && target.topic===0 && !file && messageId && !unverified)
             rememberOwnerRelay(store,bot,threadId,turn,messageId);
-          if (opt.answer) closeAsk(store,bot,opt.answer);
+          if (opt.answer) { closeAsk(store,bot,opt.answer); if (opt.kept) markKept(store,bot,opt.answer); }
           // A group conversation wrote into its own chat during the turn: the turn's final answer is not posted again.
           if (caller?.kind==="group" && caller.chat===target.chat && (caller.topic ?? 0)===target.topic && !ask && text?.trim()) {
             const prev=store.get<{chat:number;topic:number;at:number;sent?:{t:string;at:number}[]}>(sentInTurnKey(threadId));

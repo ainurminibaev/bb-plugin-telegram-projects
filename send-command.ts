@@ -46,7 +46,16 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   /** С183: did it reach the person; absent — a question from before this was kept. */
   delivered?:true|"no"|"unknown"};
 /** С183: a question that takes no answer any more: answered or taken back, and when. The answer itself is not kept. */
-export type ClosedAsk={ask:Ask;at:number;withdrawn?:true};
+export type ClosedAsk={ask:Ask;at:number;withdrawn?:true;/** Answered, the words stay with who answered (`--kept`). */kept?:true};
+/** What the asking conversation gets instead of words that the person asked not to pass on: the fact, and whom to ask. */
+export const keptAnswer=(who:string)=>`(Ответ получен, самих слов здесь не будет. Там, где спрашивали, напиши ровно это: «Ответ получен. Решение уточните у <кого — ${who}, имя в нужном падеже>» — `+
+  "и ничего не добавляй: ни причины, ни догадок. Не переспрашивай.)";
+/** The same for a chat that gets the words themselves and not a turn. */
+export const keptLine=(who:string)=>`Ответ получен. Решение можно уточнить напрямую: ${who}.`;
+export function markKept(store:Store,bot:number,id:string) {
+  const closed=store.get<ClosedAsk>(closedAskPrefix(bot)+id);
+  if (closed) store.put(closedAskPrefix(bot)+id,{...closed,kept:true} satisfies ClosedAsk);
+}
 export const ASK_DAYS=7;
 /** After its term a question still takes an answer for this long: the asking conversation was told that a later one comes back too. */
 export const LATE_ANSWER_DAYS=3;
@@ -355,8 +364,8 @@ export function askNotes(store:Store,bot:number,target:number,topic=0) {
   return [...asks.map(a=>
     `Открытый вопрос по просьбе другого разговора: «${a.question}». Когда получишь ответ, передай его туда: `+
     `bb telegram-projects send --answer ${a.id} --text "…"`),
-    ...(asks.length ? ["Ответил, но просил содержание туда не передавать — передай той же командой только «Ответ получен. Решение уточните у <имя ответившего>», "+
-      "без причины и без намёка на просьбу: иначе там решат, что ответа нет. Просил не говорить и о самом ответе — не передавай ничего."] : [])].join("\n");
+    ...(asks.length ? ["Ответил, но просил содержание туда не передавать — вместо --text поставь --kept: там узнают только, что ответ получен и у кого уточнить; "+
+      "иначе там решат, что ответа нет. Просил не говорить и о самом ответе — не передавай ничего."] : [])].join("\n");
 }
 
 /** A group conversation's plain report to the owner: at most one per this gap per conversation. */
