@@ -48,6 +48,20 @@ test("until when: said beside the place, kept by a repeat without it, removed by
   assert.equal((await terms()).ends, undefined); assert.equal((await terms()).by, MIRA, "whose it is does not change");
 }));
 
+test("the last message a schedule sent to its place, as the delivery itself wrote it down", bench(async b => {
+  await says(b, MIRA); made(b, "auto_a"); assert.equal((await cli(b, group, "bind-schedule", "--automation", "auto_a", "--here")).exitCode, 0);
+  const terms = async () => (await rpc(b, "scheduleTerms", null)).find((one: any) => one.automation === "auto_a");
+  assert.equal((await terms()).sent, undefined, "nothing has gone yet");
+  await end(b, group);
+  for (const words of ["Сводка за утро", "Сводка за вечер"]) {
+    const at = Date.now(); b.agent = () => [{after: 1000, say: words}];
+    await b.due(group, "auto_a"); await b.pass(60_000);
+    const {sent: last, place} = await terms(), arrived = sent(b).filter(one => String(one.text).includes(words));
+    assert.equal(arrived.length, 1); assert.deepEqual(place, {chat: GROUP}); assert.ok(last, "said after a delivery"); assert.ok(last.at >= at);
+    assert.equal(last.message, b.lastId(GROUP), "its number, and a number");
+  }
+}));
+
 test("who stopped it: a person with their message, the agent by itself; nothing after a refusal; going on forgets it", bench(async b => {
   for (const id of ["auto_a", "auto_b"]) { b.put(scheduleRequesterKey(BOT, group, id), MIRA); made(b, id); }
   const may = async (id: string, ...more: string[]) => (await cli(b, group, "check-schedule-edit", id, ...more)).exitCode, stops = (since = 0) => rpc(b, "scheduleStops", {since});

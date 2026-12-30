@@ -2,7 +2,8 @@ import type {Archive} from "./archive";
 import {currentGroup} from "./group-migration";
 import {TelegramFailure, type Store} from "./model";
 import {agentBots} from "./rights";
-import {samePlace, scheduleAddress, type ScheduleRun} from "./schedule-delivery";
+import {samePlace, scheduleAddress} from "./schedule-delivery";
+import {loadRun, type StoredRun} from "./schedule-records";
 import {exactTime, wrongTime} from "./schedule-moves";
 import {startingRequest} from "./schedule-requester";
 import {sameHome} from "./stalled-schedule";
@@ -50,7 +51,7 @@ export function scheduleTerms(store: Store, bot: number, owner: number) {
   const threads = new Map<string, string>(), ids = new Set<string>(), requests = `schedule:req:${bot}:`;
   for (const {key} of store.list(requests)) { const at = key.lastIndexOf(":"), id = key.slice(at + 1); ids.add(id); threads.set(id, key.slice(requests.length, at)); }
   for (const prefix of [`schedule:to:${bot}:`, endsPrefix(bot)]) for (const {key} of store.list(prefix)) ids.add(key.slice(prefix.length));
-  const runs = store.list<ScheduleRun>(`schedule:run:${bot}:`).map(({value}) => value);
+  const runs = store.list<StoredRun>(`schedule:run:${bot}:`).map(({value}) => loadRun(value));
   return [...ids].map(automation => {
     const address = scheduleAddress(store, bot, automation), by = scheduleSetBy(store, bot, automation), thread = address?.thread ?? threads.get(automation);
     const ends = store.get<Ends>(endsPrefix(bot) + automation)?.until, place = address?.places[0];
