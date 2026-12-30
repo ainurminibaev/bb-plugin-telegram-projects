@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {BOT, Bridge, GROUP, GUEST, MIRA, OTHER, OWNER} from "./whole-bridge";
 import {whomAsked} from "../ask-news";
+import {pendingGroupKey} from "../rights";
 
 const inBench = (name: string, run: (b: Bridge) => Promise<void>, settings: any = {}) => test(name, async () => {
   const b = await Bridge.open({installKind: "employee", leadsChatsByDefault: "no", ...settings});
@@ -74,6 +75,18 @@ inBench("into a group the asking one does not read: not visible; from the owner'
   assert.deepEqual(await of(), {state: "new", count: 1, messages: [said], last: said});
   assert.deepEqual(await news(b, "thr_group", [{id: own.ask}, {id: "deadbeef"}]), {[own.ask]: {state: "not_yours"}, deadbeef: {state: "not_yours"}});
   b.put(`visibility:${BOT}:privacy`, true); assert.deepEqual(await of(), {state: "not_visible"}, "the bot no longer gets ordinary messages");
+});
+
+inBench("access is asked at the call: a chat closed after the question is not visible any more", async b => {
+  const share = (memory: string) => b.access(GROUP, {data: "insiders", memory});
+  await write(b, MIRA, "утро", {}, OTHER); share("shared");
+  const q = await send(b, "thr_group", GROUP, "--chat", String(OTHER), "--ask", "--whom", "Мира", "--text", "Когда отгрузка?"); assert.equal(q.code, 0, q.error);
+  const own = await send(b, "thr_owner", OWNER, "--chat", String(OTHER), "--ask", "--whom", "Мира", "--text", "А приёмка?"); assert.equal(own.code, 0, own.error);
+  const said = await write(b, MIRA, "В среду", {}, OTHER), seen = {state: "new", count: 1, messages: [said], last: said};
+  share("shared"); assert.deepEqual(await one(b, q.ask), seen, "this group reads the other ones now");
+  share("separate"); assert.deepEqual(await one(b, q.ask), {state: "not_visible"}, "its own memory only");
+  const of = () => one(b, own.ask, undefined, "thr_owner"); assert.deepEqual(await of(), seen);
+  b.put(pendingGroupKey(BOT, OTHER), {}); assert.deepEqual(await of(), {state: "not_visible"}, "the group waits for the owner's word");
 });
 
 inBench("a question of another shape is unknown, never none; an answered one is closed", async b => {
