@@ -869,7 +869,8 @@ export default async function plugin(rawBb: BbPluginApi) {
   // One dispatch handler for the whole bridge: a second registration could replace the first.
   let scheduleDelivery: ScheduleDelivery;
   let scheduleAccess: ((ctx: Parameters<typeof handoffDispatch>[1]) => Promise<{action: "reject"; message: string} | undefined>) | undefined;
-  const promiseNoteSteered = new Map<string, number>();
+  /** What the thread's latest noted turn has been told: waiting messages try to join it again and again. */
+  const promiseNoted = new Map<string, {turn: string; told: Set<TurnGoes | undefined>}>();
   const isPromiseNoteInput = (ctx: Parameters<typeof handoffDispatch>[1]) =>
     ctx.originPluginId === "telegram-projects" &&
     ctx.input.blocks.some(b => b.type === "text" && typeof b.text === "string" && b.text.startsWith(PROMISE_NOTE_MARKER));
@@ -946,11 +947,12 @@ export default async function plugin(rawBb: BbPluginApi) {
           }
           const text = formatRecentLabelsNote(labels, goes);
           if (!text) return;
-          const key = threadId + ":" + goes, now = Date.now();
-          if (now - (promiseNoteSteered.get(key) ?? 0) < 3000) return;
-          promiseNoteSteered.set(key, now);
+          let noted = promiseNoted.get(threadId);
+          if (noted?.turn !== turn.id) promiseNoted.set(threadId, noted = {turn: turn.id, told: new Set()});
+          if (noted.told.has(goes)) return;
+          noted.told.add(goes);
           try { await bb.sdk.threads.send({threadId, mode: "steer", input: [{type: "text", visibility: "agent-only", mentions: [], text}]}); }
-          catch (error) { promiseNoteSteered.delete(key); throw error; }
+          catch (error) { noted.told.delete(goes); throw error; }
           return;
         } catch (error) { failed = String((error as Error)?.message ?? error).slice(0, 200); /* rejected or not answered; never start a new turn */ }
       }

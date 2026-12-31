@@ -146,6 +146,18 @@ every("BB has no record of what began the running turn: the note says it does no
   await b.pass(10_000);
   assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /Кто начал этот ход, мост не узнал/); assert.doesNotMatch(notes(b, p)[0], /без этой отметки/);
 }, [PERSON, GROUPS]);   // in the owner's own chat such a message waits for the turn to end
+every("messages try to join a running turn again and again: one note for the turn, and one for the next", async (b, p) => {
+  await working(b, p);
+  const t = b.threads.get(p.thread)!, tries = async (times: number) => { for (let i = 0; i < times; i++) {
+    await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: [{type: "text", text: "служебное"}]}, initiator: "user", origin: null, originPluginId: "limit-guard", senderThreadId: null, queuedMessages: []});
+    await b.pass(4000);
+  } };
+  for (const turn of [1, 2]) {
+    b.seen["агент " + p.thread] = [];
+    replies(b, {after: 40_000, say: "NO_REPLY"}); await b.begin(p.thread, [{type: "text", text: "[bb automation due:auto_x]\nпора"}], {initiator: "user", originPluginId: "automations"});
+    await b.pass(1000); await tries(4); assert.equal(notes(b, p).length, 1, "turn " + turn); await b.pass(60_000);
+  }
+}, [PERSON, GROUPS]);
 every("a deleted sender is not a subthread, and what comes next is not held", async (b, p) => {
   await working(b, p);
   b.asking = (what, id) => { if (what === "thread" && id === "thr_gone") throw Object.assign(Error("Thread not found"), {status: 404}); };
