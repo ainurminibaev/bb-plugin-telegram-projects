@@ -150,7 +150,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           if (automation && (telegramTask || !text || text===NO_REPLY || e.data.status!=="completed"))
             delivery?.own(threadId,turnId,place,{state:e.data.status!=="completed" ? "failed" : telegramTask ? "with_answer" : "silent",text});
           // The very words the agent has sent here by command in this turn are not said again; a file or other words do not stand for them.
-          const again=!trying && !automation && (alreadySaid(threadId,run[1],text) || !!run[1].told && !localArtifacts(text,{relative:true}).length &&
+          const again=!trying && !automation && (alreadySaid(threadId,run[1],text) || !!run[1].told && !!sameWords(text) && !localArtifacts(text,{relative:true}).length &&
             sentHere(store,threadId,{chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId},run[1].at).includes(sameWords(text)));
           const own=!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !again && !store.get(sentKey(threadId,turnId));
           // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
@@ -211,8 +211,8 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
   }
   /** The subthread's message was answered here in these very words while it was still in the turn it now ended. */
   function alreadySaid(threadId:string,run:Run,text:string) {
-    const last=store.get<ChildSaid>(childSaidKey(threadId));
-    return !!last && !!text && last.words===sameWords(text) && now()-last.at<CHILD_SAID_MS &&
+    const last=store.get<ChildSaid>(childSaidKey(threadId)), words=sameWords(text);   // a mark alone leaves no words: nothing to compare
+    return !!last && !!words && last.words===words && now()-last.at<CHILD_SAID_MS &&
       !!run.about?.some(one=>last.about?.some(said=>said.id===one.id && (!said.turn || !one.turn || said.turn===one.turn)));
   }
 }

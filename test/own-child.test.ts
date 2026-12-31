@@ -142,6 +142,17 @@ every("a file sent by command does not stand for the final; the same words by co
   replies(b, by("--text", "Гвоздей 200."), {after: 3000, say: "Гвоздей 200."}); await tell(b, KID, p.thread, "двести"); await b.pass(60_000);
   assert.equal(answers(b, p).filter(text => text === "Гвоздей 200.").length, 1);
 });
+every("a mark alone is no words: another mark by command, or a file without a caption, does not silence it", async (b, p) => {
+  await working(b, p); const file = join(b.dir, "outputs", "смета.pdf"); mkdirSync(join(b.dir, "outputs"), {recursive: true}); writeFileSync(file, "%PDF-1.4 смета");
+  const by = (...argv: string[]): Step => ({after: 2000, tool: {type: "commandExecution"}, run: async () => {
+    const r = await b.cli(p.thread, "send", ...(p.chat < 0 ? ["--chat", String(p.chat), "--topic", String(TOPIC)] : ["--person", p === OWN ? "owner" : "Мира"]), ...argv);
+    assert.equal(r.exitCode, 0, r.stderr); }});
+  replies(b, by("--text", "👍"), {after: 3000, say: "✅"}); await tell(b, KID, p.thread, "готово"); await b.pass(60_000);
+  assert.ok(answers(b, p).includes("✅"), JSON.stringify(answers(b, p)));
+  replies(b, by("--file", file), {after: 3000, say: "🎉"}); await tell(b, KID, p.thread, "и смета"); await b.pass(60_000);
+  assert.equal(((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendDocument").length, 1);
+  assert.ok(answers(b, p).includes("🎉"), JSON.stringify(answers(b, p)));
+});
 every("BB does not say whose the sender is: the agent hears that, the next pass delivers", async (b, p) => {
   await working(b, p);
   let silent = true; b.asking = (what, id) => { if (silent && what === "thread" && id === KID) throw Error("BB does not answer"); };
