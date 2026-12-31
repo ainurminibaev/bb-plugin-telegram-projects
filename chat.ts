@@ -38,7 +38,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
-import { answerOfRequest, closedCardNote, settleChatLines, takeChatLines } from "./owner-ask";
+import { answerRecord, answerOfRequest, closedCardNote, settleChatLines, takeChatLines } from "./owner-ask";
 import { Behind, FILE_NOT_SAVED, OWN_TRIES, SETTLING, Settling, bbFailed, closedNote, fromBb, markCalls, maybeNote, notHanded, ownFault, passes, passing, sameAnswer, when, writtenNote, type Asked } from "./before-hand-over";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
@@ -806,6 +806,11 @@ export class ChatBridge {
     const route = work && (this.routes.outlet(child, work.turn) ?? this.routes.requestedRoute(child, work.request));
     if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
     return {route, child: {threadId: child, turnId: work!.turn}};
+  }
+  /** A person's answer to a question asked in the owner's task: the turn's final goes to the chat of that task, while this thread leads it. */
+  private answerAddress(b: Binding, data: Parameters<typeof answerRecord>[2]["request"]) {
+    const route = data && answerRecord(this.s, b.threadId!, {request: data})?.goes;
+    return route && route.chatId === this.d.owner() && route.topicId === b.topicId ? {route} : undefined;
   }
   /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
   childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId); }
@@ -3799,8 +3804,10 @@ export class ChatBridge {
             } else {
               this.routes.requested(b.threadId,event.data);
               const by = await this.childAddress(b.threadId, event.data, event.createdAt);
-              if (by) this.routes.spoken(b.threadId, event.data.requestId, by);
-              if (by || this.routes.spokenBy(b.threadId, event.data.requestId))
+              const to = by ?? this.answerAddress(b, event.data);
+              if (to) this.routes.spoken(b.threadId, event.data.requestId, to);
+              // A subthread's word is a notice; an answer is not: what the agent sent by command in its turn does not stand for the final.
+              if (by || this.routes.spokenBy(b.threadId, event.data.requestId)?.child)
                 this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
             }
             b.cursor = event.seq;

@@ -37,6 +37,11 @@ inBench("the person asked writes there without the bot's name: new, by number; o
   const later = await write(b, MIRA, "то есть в четверг");
   assert.deepEqual(await one(b, q.ask, said), {state: "new", count: 1, messages: [later], last: later});
   assert.doesNotMatch(JSON.stringify(await one(b, q.ask)), /сред|четверг/);
+  let told: any;   // in a turn of somebody with the tools: a guest's turn is not told of messages
+  b.agent = (_w, at) => at === "thr_group" ? [{after: 500, run: async () => { told = JSON.parse((await b.cli("thr_group", "ask-outcome", "--status", "--ask", q.ask)).stdout!); }, tool: {type: "commandExecution"}}, {after: 500, say: "NO_REPLY"}] : [];
+  b.say(MIRA, "@bot что там", {}, GROUP); await b.pass(10_000);
+  assert.equal(told.questions[0].news, "new"); assert.deepEqual(told.questions[0].messages, (await one(b, q.ask)).messages);   // both say the same
+  assert.doesNotMatch(JSON.stringify(told), /ответа пока нет, вопрос|сред|четверг/);
   const state = JSON.parse((await b.cli("thr_group", "ask-outcome", "--status", "--ask", q.ask)).stdout!).questions[0];
   assert.equal(state.to, "Мира"); assert.equal(state.state, "waiting", "an ordinary message closes nothing");
   const other = await b.cli("thr_other", "ask-outcome", "--status"); assert.doesNotMatch(JSON.stringify(other), /Мира/);

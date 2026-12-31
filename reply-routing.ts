@@ -690,16 +690,23 @@ export class ReplyRoutes {
    */
   outlet(threadId: string, turnId: string): ReplyRoute | undefined {
     const to = this.destination(threadId, turnId);
-    if (to?.kind === "bb") return this.spokenBy(threadId, this.requestIds(threadId, turnId)[0])?.route ?? to;
+    const first = this.requestIds(threadId, turnId)[0];
+    // An answer the bridge itself brought has no address of its own: the turn has no destination, only this way out.
+    if (to?.kind === "bb" || !to && first && !this.routeOf(threadId, first)) {
+      const word = this.spokenBy(threadId, first);
+      if (word) return word.route;
+    }
+    if (to?.kind === "bb") return to;
     return to ?? (this.stoppedRoute(threadId, turnId) && this.askedIn(threadId, turnId).at(-1));
   }
   private childWordsKey(threadId: string, requestId: string) { return "reply:child-words:" + JSON.stringify([threadId, requestId]); }
-  /** С142: this message was written by the thread's own subthread while it worked on the task with this address. */
-  spoken(threadId: string, requestId: string, by: {route: ReplyRoute; child: ChildResult}) { this.store.put(this.childWordsKey(threadId, requestId), by); }
-  /** The subthread's message this request brought, also through the repeats of a broken turn; nothing for a cancelled task. */
+  /** С142: this message was written by the thread's own subthread while it worked on the task with this address; without `child` — a
+   * person's answer to the question asked in that task. */
+  spoken(threadId: string, requestId: string, by: {route: ReplyRoute; child?: ChildResult}) { this.store.put(this.childWordsKey(threadId, requestId), by); }
+  /** The subthread's message or the answer this request brought, also through the repeats of a broken turn; nothing for a cancelled task. */
   spokenBy(threadId: string, requestId: string | undefined) {
     for (let id = requestId, left = 20; id && left > 0; id = this.repeatOf(threadId, id), left--) {
-      const by = this.store.get<{route: ReplyRoute; child: ChildResult}>(this.childWordsKey(threadId, id));
+      const by = this.store.get<{route: ReplyRoute; child?: ChildResult}>(this.childWordsKey(threadId, id));
       if (by) return this.cancelled(by.route) ? undefined : by;
     }
   }
