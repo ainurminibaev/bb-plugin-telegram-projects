@@ -253,7 +253,7 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   }
   const questions = asked ?? payload.questions as any[], q = questions?.[0];
   if (subthread) return refuse(ctx, c, "Подтред людей сам не спрашивает: закончи ход и верни вопрос тому, кто дал задачу.");
-  if (!turnId && policy.chatId < 0) return refuse(ctx, c, "Вопрос не показан: не удалось узнать, по чьей просьбе он задан. Напиши его обычным сообщением и закончи ход.");
+  if (asked && !turnId && policy.chatId < 0) return refuse(ctx, c, "Вопрос не показан: не удалось узнать, по чьей просьбе он задан. Напиши его обычным сообщением и закончи ход.");
   if (questions.length !== 1 || q.multiSelect) return refuse(ctx, c, "Вопрос не показан: здесь можно задать один вопрос с выбором одного варианта. Задай вопросы по одному.");
   c.options = asked ? (q.options ?? []).map((label: string, n: number) => ({ label, value: "option-" + (n + 1) }))
     : (q.options ?? []).map((o: any) => ({ label: String(o.label), value: String(o.value) }));
