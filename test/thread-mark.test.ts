@@ -90,7 +90,7 @@ test("only a random number is kept with the thread", bench(async b => {
 const unbegun = (b: Bridge) => { const works = b.agent; b.agent = () => []; b.made = id => { b.made = () => {}; b.agent = works;
   const t = b.threads.get(id)!; t.status = "pending"; t.events.length = 0; throw away(); }; };
 const begins = (b: Bridge, id = b.spawned[0].id) => { const t = b.threads.get(id)!; return (b as any).turn(t, b.spawned.find(s => s.id === id)!.input, {originPluginId: "telegram-projects", initiator: "agent"}); };
-const LEFT = "BB создал новый чат для этого сообщения, но работу в нём за 10 минут не начал. Больше его не жду. Повтори это сообщение — оно пойдёт в другой чат. " +
+const LEFT = "Для этого сообщения открыт новый чат, но работа в нём за 10 минут не началась. Больше её не жду. Повтори это сообщение — оно пойдёт в другой чат. " +
   "Если первый чат всё же начнёт позже, поручение может выполниться дважды.";
 
 test("made and not begun: the chat waits, joins when the work begins, the answer comes once", bench(async b => {
@@ -154,7 +154,7 @@ test("«Не отправлять» while it is waited for: nothing is promised 
   const key = ((b.seen["чат " + OWNER] ?? []) as any[]).flatMap(m => m.reply_markup?.inline_keyboard?.flat() ?? []).find(k => /^Не отправлять/.test(k.text)); assert.ok(key, JSON.stringify(own(b)));
   b.press(OWNER, key.text); await b.pass(700_000, 1000);
   assert.ok(own(b).some(t => /^Не знаю, взял ли агент/.test(t)), JSON.stringify(own(b))); assert.ok(!own(b).some(t => /не получил/.test(t)));
-  assert.equal(own(b).at(-1), "BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю.");
+  assert.equal(own(b).at(-1), "Для этого сообщения открыт новый чат, но работа в нём не началась. Начнётся ли позже, неизвестно. Сам второй раз не отправлю.");
   assert.equal(b.spawned.length, 1); assert.deepEqual(inbox(b), []);
 }));
 
