@@ -34,7 +34,7 @@ export type PeopleGate = z.infer<typeof gate>;
 /** Asks the platform and remembers. Nothing — it did not answer, does not know the question (an older one) or cannot be understood. */
 export async function askPeopleGate(store: Store, call: (outputSchema: z.ZodType) => Promise<unknown>, log?: (line: string) => void, now = Date.now()): Promise<PeopleGate | undefined> {
   let failed: unknown;
-  const said = gate.safeParse(await call(gate).catch(error => { failed = error; }));
+  const said = gate.safeParse(await (async () => call(gate))().catch(error => { failed = error; }));   // a call that throws at once is no answer either
   if (!said.success) {
     log?.(`the platform did not say whether people are closed here, ${peopleClosed(store) ? "they stay closed" : "all is as before"}: ${String((failed as Error)?.message ?? "an answer that is not understood").slice(0, 160)}`);
     return undefined;

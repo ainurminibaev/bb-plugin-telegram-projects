@@ -1,4 +1,5 @@
 // ะก188: a new installation of an assistant serves its owner alone, in their private chat. The whole bridge, over what Telegram brings.
+import {askPeopleGate} from "../people-gate";
 import test, {beforeEach} from "node:test";
 import assert from "node:assert/strict";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER} from "./whole-bridge";
@@ -120,4 +121,13 @@ test("other channels do not begin, and nothing is looked at for it; open again โ
   const guard = guardWatch({home: "/nonexistent", codexHome: "/nonexistent", claudeHome: "/nonexistent", closed: () => closed, installation: async () => { looked++; return undefined; }});
   assert.equal(await guard(), CHANNELS_CLOSED); assert.equal(await guard("/some/folder"), CHANNELS_CLOSED); assert.equal(looked, 0);
   closed = undefined; assert.notEqual(await guard(), CHANNELS_CLOSED);
+});
+
+test("a platform whose call throws at once is a platform that did not answer: the start goes on, nothing is closed or opened", async () => {
+  for (const closed of [false, true]) {
+    const rows = new Map<string, unknown>(closed ? [["rights:people-closed", {at: 1}]] : []), said: string[] = [];
+    const store = {get: (k: string) => rows.get(k), put: (k: string, v: unknown) => { rows.set(k, v); }} as any;
+    assert.equal(await askPeopleGate(store, () => { throw Error("no such call"); }, line => said.push(line)), undefined);
+    assert.equal(rows.size, closed ? 1 : 0); assert.equal(said.length, 1);
+  }
 });
