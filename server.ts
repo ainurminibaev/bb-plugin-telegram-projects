@@ -3900,6 +3900,11 @@ export default async function plugin(rawBb: BbPluginApi) {
         usage: 'bb telegram-projects expect-owner --id <Telegram ID> [--name "<name>"] | --first-to-send',
       },
       {
+        name: "people-gate",
+        summary: "Whether this installation serves its owner alone, as the platform says and the bridge remembers",
+        usage: "bb telegram-projects people-gate",
+      },
+      {
         name: "bind-owner-chat",
         summary: "Bind the owner's chat to a project, as /project does",
         usage: "bb telegram-projects bind-owner-chat --project <project-id>",
