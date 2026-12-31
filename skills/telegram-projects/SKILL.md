@@ -198,10 +198,12 @@ BB-origin tasks use normal dispatch without a Telegram route token.
 ## Image delivery
 
 Local image links (PNG, JPEG, WebP, GIF) in the final answer are uploaded as
-Telegram photos by default. PDFs and other supported artifacts remain documents.
-When the user explicitly requests an image as a file/document or an uncompressed
+Telegram photos by default. Videos (MP4, MOV) play right in the chat — in a private chat, a group and a topic,
+in an answer and by `send --file`. PDFs and other supported artifacts remain documents.
+When the user explicitly requests an image or a video as a file/document or an uncompressed
 original, add the standard Markdown link title `"telegram:document"` to that
-artifact only: `[Original](</absolute/project/image.png> "telegram:document")`.
+artifact only: `[Original](</absolute/project/image.png> "telegram:document")`; with
+`bb telegram-projects send` add `--as-file`.
 Do not add this title unless the current request asks for document delivery.
 The title is transport metadata and is removed from the Telegram reply. It does
 not change the route, permissions, or format of other artifacts or tasks.

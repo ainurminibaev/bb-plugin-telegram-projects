@@ -79,6 +79,8 @@ export class Bridge {
   metadata = new Map<string, any>(); born = new Map<string, number>();
   /** BB does not answer when asked about a thread. */
   silent = false;
+  /** What Telegram makes of a clip: one without sound is an animation, one of another make a document. */
+  clipAs: "video" | "animation" | "document" = "video";
   /** BB does not take an answer to a question. */
   deaf: (how: unknown) => boolean = () => false;
   /** The machine takes a repeat this much later than BB asks for it. */
@@ -255,6 +257,7 @@ export class Bridge {
     const file = init?.body instanceof FormData ? [...init.body.values()].find(v => typeof v !== "string") as File | undefined : undefined;
     const caption = body.caption === undefined ? {} : {caption: plain(body.caption)};
     return ok(one(id!, method === "sendDocument" ? {document: {file_id: "d", file_name: file?.name, file_size: file?.size}, ...caption}
+      : method === "sendVideo" ? {[this.clipAs]: {file_id: "v", file_name: file?.name, file_size: file?.size}, ...caption}
       : method === "sendPhoto" ? {photo: [{file_id: "p", width: 1, height: 1, file_size: file?.size}], ...caption} : {text: plain(body.text)}));
   };
 

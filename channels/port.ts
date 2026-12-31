@@ -452,6 +452,8 @@ export class ChannelPort implements ChannelScope {
       return this.message(chat, last, body);
     }
     if (method === "sendDocument" || method === "sendPhoto") return this.file(chat, place, body, method === "sendPhoto" ? "photo" : "document", replyTo);
+    // No clips of its own kind there: the same file as a document.
+    if (method === "sendVideo") return this.file(chat, place, {...body, document: body.video, document_filename: body.video_filename}, "document", replyTo);
     if (method === "sendMediaGroup") {
       const sent: unknown[] = [];
       for (const [i, m] of (body.media as {type: "photo" | "document"; media: string; caption?: string}[]).entries()) {

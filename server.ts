@@ -30,10 +30,10 @@ import {colleagueGuard,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
 import {keysUnsure,settleLines} from "./late-line";
 import {REPLIED_FILE_MAX,repliedLine,type Replied,type RepliedFile} from "./replied";
-import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage} from "./outbound-message";
+import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage,videoOrFile} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
-import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf} from "./media-album";
+import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf,videoTypeOf} from "./media-album";
 import {ChannelHost,readChannelSettings,scopedEntries} from "./channels/host";
 import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
@@ -2021,7 +2021,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           (!!row?.parentThreadId && await insideConversationFolder(row.parentThreadId,link.path,home,since)));
         text=text.replace(link.markdown,(link.label || "")+(mine ? "" : " (файл не приложен)"));
         if (mine && !files.some(f=>f.path===link.path)) files.push({path:link.path,name:safeTelegramFilename(link.path.split("/").at(-1) ?? "file"),
-          photo:!link.asDocument && !!photoTypeOf(link.path) && size<=MAX_PHOTO_BYTES});
+          photo:!link.asDocument && !!photoTypeOf(link.path) && size<=MAX_PHOTO_BYTES,...(videoTypeOf(link) && {video:true as const})});
       }
       return {text,files};
     },
@@ -2029,7 +2029,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       const bytes=await readFile(f.path);
       if (bytes.length>uploadLimit()) throw Error("file_too_large");
       const photo=f.photo && bytes.length<=MAX_PHOTO_BYTES;
-      return {name:f.name,kind:photo ? "photo" : "document",data:new Blob([new Uint8Array(bytes)],{type:photo ? photoTypeOf(f.path)! : "application/octet-stream"}),
+      const video=f.video && videoTypeOf(f);
+      return {name:f.name,kind:photo ? "photo" : video ? "video" : "document",data:new Blob([new Uint8Array(bytes)],{type:photo ? photoTypeOf(f.path)! : video || "application/octet-stream"}),
         sha256:createHash("sha256").update(bytes).digest("hex"),bytes:bytes.length};
     }});
   const schedulesOfThread=(threadId:string)=>bb.sdk.plugins.callRpc({pluginId:"automations",method:"automations_list",input:{targetThreadId:threadId},
@@ -3773,7 +3774,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       {
         name:"send",
         summary:"Send a message or file to a group topic or a person with access; --ask remembers the question so the answer comes back",
-        usage:"bb telegram-projects send --targets | send ([--chat GROUP] [--topic TOPIC] | --person PERSON|owner | --answer ASK) (--text TEXT | --text-file PATH, not stdin) [--file PATH …] [--reply-to MESSAGE] [--ask [--request MESSAGE | --asked-by \"от кого\"] [--yes \"Подпись\" --no \"Подпись\"]] [--button \"Подпись[=данные]\"]",
+        usage:"bb telegram-projects send --targets | send ([--chat GROUP] [--topic TOPIC] | --person PERSON|owner | --answer ASK) (--text TEXT | --text-file PATH, not stdin) [--file PATH … [--as-file]] [--reply-to MESSAGE] [--ask [--request MESSAGE | --asked-by \"от кого\"] [--yes \"Подпись\" --no \"Подпись\"]] [--button \"Подпись[=данные]\"]",
       },
       {
         name:"topic",
@@ -4323,7 +4324,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         const sendTo=async(toPlace?:Place):Promise<{exitCode:number;stdout?:string;stderr?:string}>=>{
         let command:ReturnType<ScheduleDelivery["command"]>|undefined;
         let unprefixed:string|undefined;   // the agent's own words, without the line the bridge puts before them
-        const opt:Record<string,string>={}; let ask=false; let again=false; const files:string[]=[]; const rawButtons:string[]=[];
+        const opt:Record<string,string>={}; let ask=false; let again=false; let asFile=false; const files:string[]=[]; const rawButtons:string[]=[];
         const rest=argv.slice(1);
         for (let i=0;i<rest.length;i++) {
           if (rest[i]==="--ask") ask=true;
@@ -4331,13 +4332,14 @@ export default async function plugin(rawBb: BbPluginApi) {
           else if (rest[i]==="--again") again=true;
           else if (rest[i]==="--targets") opt.targets="1";
           else if (rest[i]==="--nothing-yet") opt["nothing-yet"]="1";
+          else if (rest[i]==="--as-file") asFile=true;   // С186: a picture or a clip as it is, not to look at in place
           else if (rest[i]==="--kept") opt.kept="1";   // С183: an answer whose words stay with the person
           // С84: several files in one send: --file A --file B … (one album per up to ten files).
           else if (rest[i]==="--file" && rest[i+1]!==undefined) { files.push(rest[++i]); opt.file??=files[0]; }
           else if (rest[i]==="--button" && rest[i+1]!==undefined) { rawButtons.push(rest[++i]); }
           else if (rest[i]==="--json") continue;
           // --key=value as well as --key value.
-          else if (/^--(?:ask|again|targets|json|kept|nothing-yet)=/.test(rest[i])) return {exitCode:2,stderr:"flag_takes_no_value: "+rest[i].split("=")[0]};
+          else if (/^--(?:ask|again|as-file|targets|json|kept|nothing-yet)=/.test(rest[i])) return {exitCode:2,stderr:"flag_takes_no_value: "+rest[i].split("=")[0]};
           else if (/^--[a-z-]+=/.test(rest[i])) { const [k,...v]=rest[i].slice(2).split("="); if (k==="file") { files.push(v.join("=")); opt.file??=files[0]; } else if (k==="button") { rawButtons.push(v.join("=")); } else opt[k]=v.join("="); }
           else if (rest[i].startsWith("--") && rest[i+1]!==undefined) opt[rest[i].slice(2)]=rest[++i];
           else return {exitCode:2,stderr:"unexpected_argument "+rest[i]};
@@ -4564,8 +4566,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             const bytes=await readFile(opt.file);
             if (bytes.length>uploadLimit()) return {exitCode:1,stderr:"file_too_large"};
             const name=safeTelegramFilename(opt.file.split("/").at(-1) ?? "file");
-            const photo=/\.(?:png|jpe?g)$/i.test(name);
-            file={name,kind:photo ? "photo" : "document",data:new Blob([new Uint8Array(bytes)],{type:photo ? "image/"+(name.toLowerCase().endsWith("png") ? "png" : "jpeg") : "application/octet-stream"}),
+            const photo=/\.(?:png|jpe?g)$/i.test(name) && !asFile, video=videoTypeOf({path:name,asDocument:asFile});
+            file={name,kind:photo ? "photo" : video ? "video" : "document",data:new Blob([new Uint8Array(bytes)],{type:photo ? "image/"+(name.toLowerCase().endsWith("png") ? "png" : "jpeg") : video ?? "application/octet-stream"}),
               sha256:createHash("sha256").update(bytes).digest("hex"),bytes:bytes.length};
           }
           // The owner's answer to a question of another conversation goes to that conversation as a turn: it carries on.
@@ -4672,30 +4674,32 @@ export default async function plugin(rawBb: BbPluginApi) {
             fileHashes.filter(f=>paths.includes(f.path)),outcome);
           if (files.length>1) {
             if (ask) return {exitCode:2,stderr:"ask_with_one_file_only"};
-            const media:import("./media-album").AlbumMedia[]=[];
+            const media:{kind:"photo"|"video"|"document";name:string;data:Blob}[]=[];
+            // С186: with a clip among them every file goes by itself, each in its own way, as in an answer: the clip plays in place.
+            const clip=(path:string)=>videoTypeOf({path,asDocument:asFile}), clips=files.some(clip), step=clips ? 1 : maxAlbumItems;
             // С142: pictures only — an album of photos; any other file among them — all as documents (Telegram mixes neither).
-            const photos=files.every(path=>photoTypeOf(path));
+            const photos=!asFile && (clips || files.every(path=>photoTypeOf(path)));
             for (const path of files) {
               const bytes=await readFile(path);
               if (bytes.length>uploadLimit()) return {exitCode:1,stderr:"file_too_large: "+path};
-              const asPhoto=photos && bytes.length<=MAX_PHOTO_BYTES;
-              media.push({kind:asPhoto ? "photo" : "document",name:safeTelegramFilename(path.split("/").at(-1) ?? "file"),
-                data:new Blob([new Uint8Array(bytes)],{type:asPhoto ? photoTypeOf(path)! : "application/octet-stream"})});
+              const asPhoto=photos && !!photoTypeOf(path) && bytes.length<=MAX_PHOTO_BYTES;
+              media.push({kind:asPhoto ? "photo" : clip(path) ? "video" : "document",name:safeTelegramFilename(path.split("/").at(-1) ?? "file"),
+                data:new Blob([new Uint8Array(bytes)],{type:asPhoto ? photoTypeOf(path)! : clip(path) ?? "application/octet-stream"})});
             }
             // A picture over the photo limit goes as a document: the whole set then goes as documents.
-            if (media.some(m=>m.kind==="document")) for (const m of media) m.kind="document";
+            if (!clips && media.some(m=>m.kind==="document")) for (const m of media) m.kind="document";
             if (text?.trim()) {
               messageIds.push(...await sendFormattedText(tg,{chatId:target.chat,topicId:target.topic,replyTo,markdown:text,...checks}));
               messageId=messageIds.at(-1);
             }
-            for (let i=0;i<media.length;i+=maxAlbumItems) {
-              const chunk=media.slice(i,i+maxAlbumItems);
+            for (let i=0;i<media.length;i+=step) {
+              const chunk=media.slice(i,i+step);
               try {
-                const ids=chunk.length>1 ? (await sendAlbum(tg,{chatId:target.chat,topicId:target.topic,replyTo:i===0 && !text?.trim() ? replyTo ?? 0 : 0},chunk)).messageIds
-                  : [await sendOutboundMessage(tg,{chatId:target.chat,topicId:target.topic,file:{name:chunk[0].name!,kind:chunk[0].kind==="photo" ? "photo" : "document",data:chunk[0].data as Blob,sha256:"",bytes:(chunk[0].data as Blob).size},replyTo:i===0 && !text?.trim() ? replyTo : undefined})];
+                const ids=chunk.length>1 ? (await sendAlbum(tg,{chatId:target.chat,topicId:target.topic,replyTo:i===0 && !text?.trim() ? replyTo ?? 0 : 0},chunk as import("./media-album").AlbumMedia[])).messageIds
+                  : [await videoOrFile({...chunk[0],sha256:"",bytes:chunk[0].data.size},file=>sendOutboundMessage(tg,{chatId:target.chat,topicId:target.topic,file,replyTo:i===0 && !text?.trim() ? replyTo : undefined}))];
                 messageIds.push(...ids);
                 messageId??=ids[0];
-                remember(files.slice(i,i+maxAlbumItems),"delivered");
+                remember(files.slice(i,i+step),"delivered");
               } catch (error) {
                 const went=[text?.trim() ? "текст" : "", i>0 ? `файлы 1–${i} из ${files.length}` : ""].filter(Boolean).join(" и ") || "ничего";
                 const outcome=sendOutcome(error);
@@ -4707,7 +4711,7 @@ export default async function plugin(rawBb: BbPluginApi) {
                 }
                 // Telegram took them or did not answer: they may be in the chat — never «send again».
                 if (outcome!=="rejected") {
-                  remember(files.slice(i,i+maxAlbumItems),outcome);
+                  remember(files.slice(i,i+step),outcome);
                   if (outcome==="delivered") { checks.onUnverified(); continue; }
                   return {exitCode:1,stderr:unsettledSendText({went,outcome,from:files[i],rest:files.slice(i)})};
                 }

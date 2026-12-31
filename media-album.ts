@@ -14,6 +14,11 @@ export function photoTypeOf(path:string) {
   return ({png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",webp:"image/webp"} as Record<string,string>)[/\.([a-z]+)$/i.exec(path)?.[1]?.toLowerCase() ?? ""];
 }
 
+/** С186: a clip Telegram plays right in the chat — one rule for a private chat, a group and a topic. Asked for as a file, it is a file. */
+export function videoTypeOf(link:{path:string;asDocument?:boolean}) {
+  return link.asDocument ? undefined : ({mp4:"video/mp4",mov:"video/quicktime"} as Record<string,string>)[/\.([a-z0-9]+)$/i.exec(link.path)?.[1]?.toLowerCase() ?? ""];
+}
+
 export type AlbumItem = {messageId:number; updateId:number};
 type Album<T> = {due:number; expires:number; firstAt:number; items?:T[]; positions?:number[]; updates?:number[]; anchor?:number; changed?:true};
 type Scope = ReadonlyArray<number|string|null>;

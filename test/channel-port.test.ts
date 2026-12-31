@@ -49,6 +49,12 @@ test("what the channel cannot do is refused in words, not lost", async () => {
   await assert.rejects(p.transport(-42)("sendMessage", {chat_id: 7, text: "не туда"}), /telegram_chat_mismatch/);
 });
 
+test("a clip goes to a messenger without clips as a file, with its words", async () => {
+  const c = new TrainingChannel(), sent: any = await port(c).transport(7)("sendVideo", {chat_id: 7, caption: "Ролик", video: new Blob(["clip"], {type: "video/mp4"}), video_filename: "week.mp4"});
+  assert.equal(c.sent.length, 1); assert.match(c.sent[0].file!, /week\.mp4/); assert.match(c.sent[0].text!, /Ролик/);
+  assert.equal(sent.document.file_name, "week.mp4");
+});
+
 test("a send that broke on the way is unknown, a refused one is a plain failure", async () => {
   const hello = new TrainingChannel().hello();
   const broken = remoteChannel({callRpc: async () => { throw Error("socket closed"); }} as any, "x", hello);

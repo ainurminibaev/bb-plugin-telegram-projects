@@ -11,7 +11,7 @@ import {DELETED,FAILED_CHECK_MS,LATER,UNSURE_CHECK_MS,saidNo,requestWith,tookIt,
 import type {TailLine} from "./archive";
 import {conversationMoved} from "./conversation-address";
 import {handover,markHanded,markHandover,type TopicLine} from "./turn-window";
-import {albumCaption,albumChanged,albumKind,deliverAlbumWarnings,sendAlbum,type AlbumMedia} from "./media-album";
+import {albumCaption,albumChanged,albumKind,deliverAlbumWarnings,sendAlbum,videoTypeOf,type AlbumMedia} from "./media-album";
 import {beginTopicSend,isTopicPaused} from "./topic-lifecycle";
 import {lineKey,lineOf,notHeld,startLine,takeLine} from "./late-line";
 import {groupThreadMatches,isSharedOwnerPolicy,sharedGroupScopeKey,sharedGroupThreadKey} from "./group-binding";
@@ -30,7 +30,7 @@ import {historyPrefix,topicPassages} from "./topic-search";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,renderTelegramParts,withoutArtifactLink,withoutArtifactLinks} from "./telegram-ux";
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
-import {asksColleague,outboundMessagePayload,plainFromHtml} from "./outbound-message";
+import {asksColleague,outboundMessagePayload,plainFromHtml,videoOrFile,videoReceipt} from "./outbound-message";
 import {hasColleagues,NO_RELAY_NOTE,NOT_PASSED,ofPerson,ofTurn,turnMayAsk} from "./colleague-ask";
 import {leastTrusted,mayAskColleague} from "./turn-askers";
 import {routedArtifactKind,routedCaption} from "./routed-message";
@@ -1724,8 +1724,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const unique=[...byPath.values()];
       const links=artifacts.filter(link=>routedArtifactKind(byPath.get(link.path)!)!=="image");
       const paths=[...unique.filter(link=>routedArtifactKind(link)==="pdf"),
-        ...unique.filter(link=>routedArtifactKind(link)==="document").slice(0,job.noAlbum ? 10 : 3)].map(link=>link.path);
-      const albumType=albumKind(unique,link=>routedArtifactKind(link)==="image"?"photo":"document");
+        ...unique.filter(link=>routedArtifactKind(link)==="document").slice(0,job.noAlbum || unique.some(videoTypeOf) ? 10 : 3)].map(link=>link.path);
+      // A clip goes by itself, as in a private chat: it plays in place.
+      const albumType=albumKind(unique,link=>routedArtifactKind(link)==="image"?"photo":videoTypeOf(link)?undefined:"document");
       if (albumType && !job.noAlbum && (job.albumSent || (!job.pdfIndex && !job.imageIndex))) {
         if (!job.albumSent) {
           const files:AlbumMedia[]=[];
@@ -1791,12 +1792,13 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         }
         {const safe=await checkSafeToSend(); if (safe==="revoked") {finish("revoked");break;} if (safe==="retry") {deferVerify();continue jobs;} clearVerify();}
         store.put(key,{...job,state:"sending"});
-        const docPayload=(html:boolean)=>outboundMessagePayload({...reply,text:caption!==undefined ? (html ? caption : plainFromHtml(caption)) :
-          (kind==="pdf" && artifacts.length>1 ? document.name.slice(0,900) : undefined),html:html && caption!==undefined,
-          file:{kind:"document",name:document.name,data:document.document}});
+        const clip=kind==="document" ? videoTypeOf(byPath.get(path)!) : undefined;
+        const docPayload=(file:{kind:"video"|"document";name:string;data:Blob})=>(html:boolean)=>outboundMessagePayload({...reply,text:caption!==undefined ? (html ? caption : plainFromHtml(caption)) :
+          (kind==="pdf" && artifacts.length>1 ? document.name.slice(0,900) : undefined),html:html && caption!==undefined,file});
         onWay={paths:[path]};
-        const sent=await sendCaptioned(spoken(r,job),docPayload,caption!==undefined);
-        if (!Number.isSafeInteger(sent?.message_id) || !sent.document?.file_id) throw Error("missing_document_receipt");
+        const sent=await videoOrFile({kind:clip ? "video" as const : "document" as const,name:document.name,data:clip ? document.document.slice(0,document.document.size,clip) : document.document},
+          file=>sendCaptioned(spoken(r,job),docPayload(file),caption!==undefined));
+        if (!Number.isSafeInteger(sent?.message_id) || !(clip ? videoReceipt(sent) : sent.document?.file_id)) throw Error("missing_document_receipt");
         job.pdfIndex=i+1; went(path);
         if (caption) {job.captionSent=true;store.waiting?.delivered(r.chatId,r.topicId,sent.message_id,plainFromHtml(caption));}
         store.atomic(()=>{

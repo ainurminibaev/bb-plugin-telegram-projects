@@ -30,7 +30,7 @@ export type ScheduleAddress={
 export type PlaceState="running"|"waiting"|"delivered"|"unknown"|"failed"|"no_right"|"no_place"|"silent"|"with_answer";
 /** command — the run sent there itself; said — its words, to tell a different last message that stayed unsent. */
 type Out=Place&{by?:number;command?:true;said?:string[];text?:string;unsent?:true;steps?:Step[];state:PlaceState;step:number;sending?:true;tries:number;nextAt?:number;messageIds:number[];reason?:string;at?:number};
-type PreparedFile={path:string;name:string;photo:boolean};
+type PreparedFile={path:string;name:string;photo:boolean;/** Plays in the chat; absent in what was kept before С186. */video?:true};
 type Step={kind:"text";html:string}|{kind:"file";file:PreparedFile;caption?:string}|{kind:"album";files:PreparedFile[]};
 type Notice={to:number;text:string;tries:number;sending?:true;nextAt?:number};
 export type ScheduleRun={

@@ -16,12 +16,12 @@ import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
 import {endLines, lineAwaited, lineKey, notHeld, startLine} from "./late-line";
 import {maxEncodedImages,readSavedImage,type ImageAttachment} from "./group-attachments";
-import {albumCaption,albumKind,albumKey,albumChanged,albumChangedNotice,collectAlbum,copyAlbum,releaseAlbums,sendAlbum, type AlbumMedia} from "./media-album";
+import {albumCaption,albumKind,albumKey,albumChanged,albumChangedNotice,collectAlbum,copyAlbum,releaseAlbums,sendAlbum,videoTypeOf, type AlbumMedia} from "./media-album";
 import {sendOutcome} from "./send-outcome";
 import {sayUnsure,sendBegins,sendEnds,sendLater} from "./unsure";
 import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
-import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
+import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml,videoOrFile} from "./outbound-message";
 import {routedCaption} from "./routed-message";
 import {MAKING_MS, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
@@ -4172,7 +4172,7 @@ export class ChatBridge {
         }
       }
       const isImage = imagePaths.includes(link.path);
-      const isVideo = /\.(mp4|mov)$/i.test(link.path) && !link.asDocument;
+      const isVideo = !!videoTypeOf(link);
       const plainLabel = cleanAssistantText(link.label).replace(/[*_`\[\]]/g, "").trim();
       const meaningfulLabel = /[а-яё]/i.test(plainLabel) && plainLabel !== basename(link.path) && !/^(картинка|изображение|фото|видео)$/i.test(plainLabel);
       const addressedFile=isVideo?undefined:target;
@@ -4211,7 +4211,8 @@ export class ChatBridge {
               }};
           if (this.albumIsChanged(o)) return {text:"",lastMediaId:0};
           this.s.put(receipt, "uncertain");
-          const result=await this.d.tg(outgoing.method,outgoing.body).catch((error:unknown)=>{
+          const result=await videoOrFile({kind:isVideo ? "video" : "file",data:blob},one=>one.kind!=="document" ? this.d.tg(outgoing.method,outgoing.body)
+            : this.d.tg("sendDocument",{message_thread_id:o.topicId||undefined,document:one.data,document_filename:basename(path),...(caption && {caption})})).catch((error:unknown)=>{
             // Telegram rejected the formatting: the same caption as plain words, without Markdown marks.
             if (htmlCaption && error instanceof TelegramFailure && error.code==="telegram_400") {
               const plain=addressedPayload(false); return this.d.tg(plain.method,plain.body);

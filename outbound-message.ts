@@ -21,7 +21,7 @@ export const outboundArtifact = z.object({
 
 type Kind = "document"|"photo";
 export type OutboundFile = {
-  name:string; kind:Kind; data:Blob; sha256:string; bytes:number;
+  name:string; kind:Kind|"video"; data:Blob; sha256:string; bytes:number;
 };
 type FileRoot = {directory:string;maxBytes:number};
 
@@ -154,13 +154,28 @@ export function outboundMessagePayload(args:MessagePayload):{method:string;body:
   };
   if (!file)
     return {method:"sendMessage",body:{...target,text,...(html && {parse_mode:"HTML"}),...(replyMarkup && {reply_markup:replyMarkup}),link_preview_options:{is_disabled:true}}};
-  return {method:file.kind==="photo" ? "sendPhoto" : "sendDocument",body:{
+  return {method:file.kind==="photo" ? "sendPhoto" : file.kind==="video" ? "sendVideo" : "sendDocument",body:{
     ...target,...(text!==undefined && {caption:text,...(html && {parse_mode:"HTML"})}),
     ...(replyMarkup && {reply_markup:replyMarkup}),
     [file.kind]:file.data,[file.kind+"_filename"]:file.name,
     ...(file.kind==="document" && {disable_content_type_detection:true}),
+    ...(file.kind==="video" && {supports_streaming:true}),
   }};
 }
+
+/**
+ * С186: a clip Telegram refuses as a video goes once more, as a file. Only after a plain refusal, when nothing was posted: no
+ * answer is an unknown outcome, and a second one could be a double.
+ */
+export async function videoOrFile<T,F extends {kind:string;data:unknown}>(file:F,send:(file:F)=>Promise<T>):Promise<T> {
+  if (file.kind!=="video") return send(file);
+  return send(file).catch(error=>{
+    if (!(error instanceof TelegramFailure) || error.ambiguous || !["telegram_400","telegram_413"].includes(error.code)) throw error;
+    return send({...file,kind:"document",...(file.data instanceof Blob && {data:file.data.slice(0,file.data.size,"application/octet-stream")})});
+  });
+}
+/** A clip without sound comes back as an animation, one of another make as a document: each is the file delivered. */
+export const videoReceipt=(sent:any):{file_id?:string}|undefined=>[sent?.video,sent?.animation,sent?.document].find(one=>typeof one?.file_id==="string");
 
 export async function sendOutboundMessage(tg:Telegram,args:Omit<MessagePayload,"file">&{file?:OutboundFile}&ReceiptChecks) {
   const {chatId,topicId,replyTo,file}=args;
@@ -174,6 +189,7 @@ export async function sendOutboundMessage(tg:Telegram,args:Omit<MessagePayload,"
     throw Error("outbound_receipt_missing");
   if (file?.kind==="photo" && (!Array.isArray(sent?.photo) || !sent.photo.some((item:any)=>typeof item?.file_id==="string")))
     throw Error("outbound_receipt_missing");
+  if (file?.kind==="video" && !videoReceipt(sent)) throw Error("outbound_receipt_missing");
   const id=telegramMessageId(sent,chatId);
   const echo=file ? sent.caption : sent.text;
   if (args.onTextMismatch && args.text!==undefined && typeof echo==="string") {
@@ -230,20 +246,20 @@ export async function sendFormattedFile(tg:Telegram,args:{chatId:number;topicId:
   const record=(id:number)=>{ messageIds.push(id); return id; };
   const {markdown,...destination}=args;
   const target={...destination,...checks};
-  if (!markdown?.trim()) return sendOutboundMessage(tg,target).then(record);
+  if (!markdown?.trim()) return videoOrFile(args.file,file=>sendOutboundMessage(tg,{...target,file})).then(record);
   const caption=formattedCaption(markdown);
   if (caption===undefined) {
     messageIds.push(...await sendFormattedText(tg,{chatId:target.chatId,topicId:target.topicId,replyTo:target.replyTo,markdown,...checks}));
     // The text went: whatever becomes of the file, a repeat must not carry the text again.
-    return sendOutboundMessage(tg,{...target,replyTo:undefined}).catch(error=>{
+    return videoOrFile(args.file,file=>sendOutboundMessage(tg,{...target,file,replyTo:undefined})).catch(error=>{
       if (error && typeof error==="object") Object.assign(error,{textSent:true});
       throw error;
     }).then(record);
   }
-  return sendOutboundMessage(tg,{...target,text:caption,html:true}).catch(error=>{
-    if (error instanceof TelegramFailure && error.code==="telegram_400") return sendOutboundMessage(tg,{...target,text:plainFromHtml(caption)});
+  return videoOrFile(args.file,file=>sendOutboundMessage(tg,{...target,file,text:caption,html:true}).catch(error=>{
+    if (error instanceof TelegramFailure && error.code==="telegram_400") return sendOutboundMessage(tg,{...target,file,text:plainFromHtml(caption)});
     throw error;
-  }).then(record);
+  })).then(record);
 }
 
 /**
