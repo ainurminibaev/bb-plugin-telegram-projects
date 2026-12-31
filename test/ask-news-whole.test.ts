@@ -125,3 +125,37 @@ test("whom: a name that fits two is refused without their names; a number is loo
   assert.match((whomAsked(known, "Мира Котова") as any).refusal, /^whom_not_found/, "another person of the same first name"); assert.deepEqual(whomAsked(known, "1"), {id: 1, name: "Мира Белова"});
   assert.match((whomAsked(known, "3") as any).refusal, /^whom_not_found/); assert.match((whomAsked(known, " ") as any).refusal, /^whom_not_found/);
 });
+
+const HINT = /реакция человека ответом замечены не будут/;
+const asks = (b: Bridge) => ((b.seen["чат " + GROUP] ?? []) as any[]).filter(m => m.method === "sendMessage" && /Когда отгрузка/.test(m.text)).length;
+inBench("--for names one certain person: the question is to them; the mention and the text are as they were", async b => {
+  const q = await inGroup(b, "--for", "Мира"); assert.equal(q.code, 0, q.error); assert.equal(q.hint, undefined); assert.equal(asks(b), 1);
+  assert.deepEqual(await one(b, q.ask), {state: "none"});
+  await write(b, GUEST, "в среду"); assert.deepEqual(await one(b, q.ask), {state: "none"}, "somebody else");
+  const said = await write(b, MIRA, "В среду"); assert.deepEqual(await one(b, q.ask), {state: "new", count: 1, messages: [said], last: said});
+});
+
+inBench("two under one name, or nobody certain: the question goes once with nobody asked by name, and the agent is told what that means", async b => {
+  await b.say(108, "привет", {from: {id: 108, is_bot: false, first_name: "Мира", last_name: "Вторая"}}, GROUP); await b.pass(1500);
+  for (const more of [["--for", "Мира"], ["--for", "999"], []]) {
+    const before = asks(b), q = await inGroup(b, ...more); assert.equal(q.code, 0, q.error); assert.equal(asks(b), before + 1);
+    assert.match(q.hint, HINT); assert.match(q.hint, /повторять его не нужно/); assert.doesNotMatch(q.hint, /Мира|Вторая/);
+    await write(b, MIRA, "В среду"); assert.deepEqual(await one(b, q.ask), {state: "unknown"});
+  }
+});
+
+inBench("both keys: --whom decides", async b => {
+  await write(b, GUEST, "привет");
+  const q = await inGroup(b, "--for", "Мира", "--whom", String(GUEST)); assert.equal(q.code, 0, q.error); assert.equal(q.hint, undefined);
+  await write(b, MIRA, "В среду"); assert.deepEqual(await one(b, q.ask), {state: "none"});
+  const said = await write(b, GUEST, "В пятницу"); assert.deepEqual(await one(b, q.ask), {state: "new", count: 1, messages: [said], last: said});
+});
+
+inBench("a private chat and the owner: no such line", async b => {
+  for (const who of ["Мира", "owner"]) { const q = await send(b, "thr_group", GROUP, "--person", who, "--ask", "--text", "Когда отгрузка?"); assert.equal(q.code, 0, q.error); assert.ok(q.ask); assert.equal(q.hint, undefined, who); }
+});
+
+inBench("the question calls another agent: no such line", async b => {
+  b.say(301, "готов", {from: {id: 301, is_bot: true, first_name: "Агент", username: "kid_bot"}}, GROUP); await b.pass(1500);
+  const q = await send(b, "thr_group", GROUP, "--chat", String(GROUP), "--ask", "--text", "@kid_bot, когда отгрузка?"); assert.equal(q.code, 0, q.error); assert.equal(q.hint, undefined);
+}, {agentBots: "301"});

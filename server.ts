@@ -26,11 +26,11 @@ import {SHORT_ROWS,shortView} from "./short-view";
 import {movedConversationOfThread,archiveRefreshScope,archiveSearchScope,conversationOf,coverageScope,searchCoverage,conversationOfThread,createMembershipCache,guardGroupMemory,groupMemoryAnswer,groupMemoryNotice,movedConversationOf,movedConversationRefusal,readableChats,resolveReadableChats,isActiveGroupMember} from "./archive-access";
 import {askNews,knownPeople,whomAsked} from "./ask-news";
 import {askDelivered,closeAsk,keptAnswer,keptLine,markKept,markNothing,NOTHING_YET,lateRefused,findGroup,findPerson,findTopic,ownerReport,rememberAsk,groupTopics,recordScheduleRequester,resolveScheduleRequester,scheduleRequesterForEdit,reachable,sendRefusal,toOwnChat,sendTargets,curatorTarget,conversationMayAttach,childMadeFile,ownerForumPolicy,ASK_DAYS,askTerm,lateAsks,looksLikeQuestion,markLate,sentQuestion} from "./send-command";
-import {colleagueGuard,ofTurn} from "./colleague-ask";
+import {colleagueGuard,ofColleague,ofTurn} from "./colleague-ask";
 import {acceptChainCallback,chainPass,chainWaits} from "./agent-chain";
 import {keysUnsure,settleLines} from "./late-line";
 import {REPLIED_FILE_MAX,repliedLine,type Replied,type RepliedFile} from "./replied";
-import {TextPartFailure,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage,videoOrFile} from "./outbound-message";
+import {TextPartFailure,asksColleague,colleagueRefusal,editFormatted,sendFormattedFile,sendFormattedText,sendOutboundMessage,videoOrFile} from "./outbound-message";
 import {editedInTurnKey,sentInTurnKey} from "./group-worker";
 import {rememberOwnSend,sameWords} from "./own-send";
 import {maxAlbumItems,sendAlbum,MAX_PHOTO_BYTES,photoTypeOf,videoTypeOf} from "./media-album";
@@ -4611,15 +4611,24 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (words.labels && (opt.answer || !(ownerAsk || topicAsk)))
             return {exitCode:2,stderr:"button_labels_only_for_the_owner: кнопки бывают только под вопросом владельцу с текстом; здесь отправь вопрос без --yes и --no, человек ответит словами"};
           let whom:{id:number;name:string}|undefined;
+          const groupAsk=ask && !!caller && !opt.answer && !topicAsk && target.chat<0;
+          const oneOf=async (who:string)=>{
+            // Who wrote there is known only to a conversation that reads that chat itself.
+            const reads=!!archive && (await resolveReadableChats(store,archive,bot,owner,caller!,archiveMemberLookup(lifetime.signal),archiveMemberCache,[target.chat]))(target.chat);
+            return whomAsked(knownPeople(store,bot,reads ? archive!.writersOf(bot,target.chat) : []),who);
+          };
           if (opt.whom!==undefined) {
             if (!caller || topicAsk || target.chat>0)
               return {exitCode:2,stderr:"whom_only_with_a_group_question: здесь вопрос уходит одному человеку, отправь без --whom"};
-            // Who wrote there is known only to a conversation that reads that chat itself.
-            const reads=!!archive && (await resolveReadableChats(store,archive,bot,owner,caller,archiveMemberLookup(lifetime.signal),archiveMemberCache,[target.chat]))(target.chat);
-            const found=whomAsked(knownPeople(store,bot,reads ? archive!.writersOf(bot,target.chat) : []),opt.whom);
+            const found=await oneOf(opt.whom);
             if ("refusal" in found) return {exitCode:1,stderr:found.refusal};
             whom=found;
+          } else if (groupAsk && opt.for) {
+            // The one it is written to is the one asked, by the same check; not one certain person — the question goes as it is.
+            const found=await oneOf(opt.for);
+            if (!("refusal" in found)) whom=found;
           }
+          const nobodyNamed=groupAsk && !whom && !asksColleague(target.chat,text ?? "") && !(explicitReply!==undefined && ofColleague(target.chat,explicitReply));
           if (ask && !caller && ownerAsk?.thread && !opt.answer) {
             const asked=rememberAsk(store,bot,owner,{chat:owner,topic:0},text ?? "",{originThread:ownerAsk.thread,...words,
               ...(handedBy && {postedChat:handedBy.chat,postedTopic:handedBy.topic})});
@@ -4797,6 +4806,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           return {exitCode:incomplete ? 1 : 0,...(incomplete ? {stderr:note} : {}),stdout:JSON.stringify({sent:true,messageId,messageIds,...(back && {back}),...(note && {note}),...(remembered && {ask:remembered}),
             ...(remembered && (ownerAsk || topicAsk) && {notNeeded:`Если ответ станет не нужен: bb telegram-projects ask-outcome --withdraw --ask ${remembered}`}),
             ...(remembered && {status:`Ответил ли человек: bb telegram-projects ask-outcome --status --ask ${remembered}. Спроси это до того, как писать, что ответа нет. Ставишь проверку к сроку — не пиши в её задании «сообщи и закрой дело»: нет ответа — называешь следующий шаг и новую дату.`}),
+            ...(nobodyNamed && {hint:"Вопрос отправлен, повторять его не нужно. Кому он, не указано: ответ реплаем на него дойдёт, а простое сообщение или реакция человека ответом замечены не будут. В следующий раз добавь --whom <имя или номер>."}),
             ...(waits && {hint:"Похоже на вопрос, а отправлен он без --ask: ответ человека сюда не вернётся. Этот вопрос не повторяй; следующий, на который ждёшь ответа, отправляй с --ask (срок — --until 24h)."}),
             ...(command && {schedule:"Это сообщение и есть итог запуска для этого места: последнее сообщение хода сюда не уйдёт. Есть что добавить — отправь этой же командой."}),
             ...(day && {firstToday:day.firstToday,localTime:day.localTime,todayNote:`До этой отправки: ${todayLine(day)}`})})};
