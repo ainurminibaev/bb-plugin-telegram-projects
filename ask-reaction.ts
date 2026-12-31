@@ -5,6 +5,7 @@ import {currentGroup} from "./group-migration";
 import {nightAt} from "./limit-wait";
 import {saidNo} from "./lost-session";
 import type {Store, Telegram} from "./model";
+import {agentText, sendFormattedText, TextPartFailure} from "./outbound-message";
 import {ownerCardOf, rememberOwnerCard} from "./owner-ask";
 import {accessList, agentBots, groupOnModeration} from "./rights";
 import {askPrefix, openUntil, reachable, type Ask} from "./send-command";
@@ -139,7 +140,7 @@ export const REACTION_ONLY = "reaction_turn_only_clarifies: этот ход на
 /** What that turn may still run. */
 export const allowedForReaction = (argv: readonly string[]) => argv[0] === "send" && argv.includes("--clarify") || argv[0] === "ask-outcome" && argv[1] === "--status";
 
-const LINK = /https?:|tg:|www\.|t\.me|@[\p{L}\d_]|\p{L}[\p{L}\d-]*\.(?:[a-z]{2,}|рф)(?![\p{L}\d])|\[telegram/iu;
+const LINK = /\]\(|https?:|tg:|www\.|t\.me|@[\p{L}\d_]|\p{L}[\p{L}\d-]*\.(?:[a-z]{2,}|рф)(?![\p{L}\d])|\[telegram/iu;
 export function parseClarify(argv: readonly string[]): {id: string; text: string} | {refusal: string} {
   const [, ...rest] = argv, given = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
@@ -149,6 +150,8 @@ export function parseClarify(argv: readonly string[]): {id: string; text: string
   const id = given.get("--clarify") ?? "", text = (given.get("--text") ?? "").trim();
   if (!/^[a-f0-9]{8}$/.test(id) || !text) return {refusal: CLARIFY_USAGE};
   if (text.length > CLARIFY_MAX) return {refusal: `clarify_too_long: до ${CLARIFY_MAX} знаков, сейчас ${text.length}`};
+  // Left empty by the cleaning every text of the agent goes through: there would be nothing to send.
+  if (!agentText(text).plain.trim()) return {refusal: CLARIFY_USAGE};
   if (LINK.test(text)) return {refusal: "clarify_plain_words_only: без ссылок, упоминаний и блоков, только слова"};
   return {id, text};
 }
@@ -183,9 +186,11 @@ export async function clarify(d: Look & {zone: string; askers: AskersDeps; threa
   }
   store.put(key, {...ask, seen: {...ask.seen, clarified: {at: now}}} satisfies Ask);
   try {
-    const sent = await d.tg(place.chat)("sendMessage", {chat_id: place.chat, ...(place.topic && {message_thread_id: place.topic}), text,
-      reply_parameters: {message_id: place.messages.at(-1), allow_sending_without_reply: false}, link_preview_options: {is_disabled: true}}) as {message_id?: number} | undefined;
-    const message = sent?.message_id;
+    // Under the question itself or not at all: without it the words would hang in the chat alone.
+    const tg = d.tg(place.chat), under: Telegram = (method, body) => tg(method, {...body, link_preview_options: {is_disabled: true},
+      reply_parameters: {message_id: place.messages.at(-1), allow_sending_without_reply: false}});
+    // No number: Telegram has taken it, but its answer was not the expected one.
+    const [message] = await sendFormattedText(under, {chatId: place.chat, topicId: place.topic, replyTo: place.messages.at(-1), markdown: text});
     if (message) {
       const kept = store.get<Ask>(key);
       // An answer to the clarification is an answer to the question.
@@ -195,7 +200,7 @@ export async function clarify(d: Look & {zone: string; askers: AskersDeps; threa
     }
     return {exitCode: 0, stdout: JSON.stringify({sent: true, ...(message && {messageId: message}), note: "Уточнение ушло. Ответ придёт сюда отдельным ходом; этот заверши ровно NO_REPLY."})};
   } catch (error) {
-    if (sendOutcome(error) !== "rejected") return no("clarify_outcome_unknown: дошло ли уточнение, неизвестно; повторять нельзя");
+    if ((error instanceof TextPartFailure ? error.outcome : sendOutcome(error)) !== "rejected") return no("clarify_outcome_unknown: дошло ли уточнение, неизвестно; повторять нельзя");
     const kept = store.get<Ask>(key);
     if (kept?.seen) store.put(key, {...kept, seen: {...kept.seen, clarified: undefined}} satisfies Ask);
     return no("clarify_refused: Telegram не принял уточнение, вопрос остаётся как был");

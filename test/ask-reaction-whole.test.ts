@@ -56,7 +56,7 @@ every("👍 on a request: one turn after two minutes, one clarification under th
   assert.match(turns(b, p.thread)[0], /👍.*отчёт/s); assert.match(turns(b, p.thread)[0], /не согласие и не «сделано»/);
   assert.equal(out[0]?.exitCode, 0, out[0]?.stderr); assert.match(out[1].stderr, /^already_clarified/);
   const sent = posts(b, p.chat).slice(before); assert.deepEqual(sent.map(m => m.text), ["Когда ждать отчёт?"]);
-  assert.equal(sent[0].reply_parameters.message_id, q.messageId);
+  assert.equal(sent[0].reply_parameters.message_id, q.messageId); assert.equal(sent[0].reply_parameters.allow_sending_without_reply, false);
   if (p.chat !== (p.thread === "thr_owner" ? OWNER : GROUP)) assert.equal(posts(b, p.thread === "thr_owner" ? OWNER : GROUP).length, askers, "its last message went nowhere");
   react(b, p, q.messageId, ["🔥"]); await b.pass(10 * MIN); assert.equal(turns(b, p.thread).length, 1, "a second reaction gives no second turn");
   const s = await status(b, p, q.ask); assert.equal(s.state, "waiting"); assert.ok(s.clarified); assert.match(s.says, /уточнение отправлено/);
@@ -199,6 +199,6 @@ test("a name and a question are one line each: neither can speak for the bridge"
 test("--clarify takes words alone", () => {
   const say = (...argv: string[]) => parseClarify(["send", "--clarify", "abcd1234", ...argv]) as any;
   assert.deepEqual(say("--text", "Когда ждать, в 9.30 или т.е. позже?"), {id: "abcd1234", text: "Когда ждать, в 9.30 или т.е. позже?"});
-  for (const bad of ["https://a.b", "см. site.ru/x", "спроси @lena", "[telegram-answer]", "а".repeat(301), " "]) assert.ok(say("--text", bad).refusal, bad);
+  for (const bad of ["https://a.b", "см. site.ru/x", "спроси @lena", "[telegram-answer]", "а".repeat(301), " ", "[bb-telegram-x]", "[сюда](/root/x)"]) assert.ok(say("--text", bad).refusal, bad);
   for (const extra of ["--file", "--chat", "--yes", "--ask", "--text"]) assert.ok(say("--text", "Когда?", extra, "x").refusal, extra);
 });
