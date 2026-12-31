@@ -132,6 +132,8 @@ export const english: Record<string, string> = {
   "Следующие твои сообщения уйдут туда сами.": "Your next messages go there by themselves.",
   "BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю.":
     "BB made a new chat for this message but has not begun work in it. Whether it will later is not known. I will not send it a second time.",
+  "Агент задал вопрос, но показать его здесь не вышло: не удалось узнать, к какой просьбе он относится. Ответить на него можно в BB.":
+    "The agent has asked a question, but it could not be shown here: which request it belongs to is not known. You can answer it in BB.",
   "Для этого сообщения создано несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.":
     "Several chats were made for this message and I do not know which one is right. Choose it in /menu.",
   "Это сообщение агент получил в новом чате, но в теме уже идёт другой разговор. Открыть тот чат можно в /menu.":

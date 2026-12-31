@@ -116,6 +116,7 @@ async function refresh(ctx: ConsentContext, c: Asked) {
 }
 
 /** Tells BB the answer or the refusal; repeated by the next passes until BB has it or the question is gone. */
+const UNSHOWN = "Агент задал вопрос, но показать его здесь не вышло. Ответить на него можно в BB.";
 async function tell(ctx: ConsentContext, c: Asked) {
   const target = { threadId: c.threadId, interactionId: c.interactionId }, { interactions } = ctx.sdk.threads;
   const done = () => { c.told = true; ctx.store.put(key(c.interactionId), c); };
@@ -142,13 +143,18 @@ async function tell(ctx: ConsentContext, c: Asked) {
     // Codex does not stop for its question. While the turn runs the answer joins it; a finished turn gets it as an
     // ordinary message of the place, so that the agent's reply is delivered there like any other.
     const running = await activeTurn(ctx.sdk.threads.events, c.threadId, ctx.signal);
-    if (running && (!c.turnId || running.id === c.turnId)) {
+    if (running && (c.turnId ? running.id === c.turnId : !!c.answer)) {   // a refusal goes to the turn that asked, never to another one
       const routes = new ReplyRoutes(ctx.store);
       routes.questionAsked(c.threadId, running.id); routes.questionAnswered(c.threadId, running.id);
       const value = codexAsyncAnswer(asked, c.answer?.value !== undefined ? { option: c.answer.value } : { text: words! })
         ?? { answers: Object.fromEntries(asked.map((_, n) => ["question-" + (n + 1), { selected: [], freeText: words }])) };
       await interactions.respond({ ...target, value: value as never });
       done(); return;
+    }
+    // The turn that asked is over or not known, and nobody has seen the question: the chat hears of it, it stays open in BB.
+    if (!c.answer && !c.card) {
+      await ctx.tg(c.chatId)("sendMessage", { chat_id: c.chatId, ...inTopic(c.topicId), ...underRequest(c), text: UNSHOWN });
+      c.state = "closed"; done(); return;
     }
     ctx.store.atomic(() => {
       if (c.answer && !ctx.store.get<Asked>(key(c.interactionId))?.told && !queueAnswerTurn(ctx.store, ctx.bot, ctx.owner, { id: randomUUID(), origin: { chat: c.chatId, topic: c.topicId }, replyTo: c.messageId } as never,
@@ -229,7 +235,7 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   if (!permission && !asked && payload?.kind !== "user_question") return;   // another plugin's own form
   const now = (ctx.now ?? Date.now)(), { threadId } = i;
   const turnId = i.turnId ?? (asked ? await codexAsyncQuestionTurn(ctx.sdk.threads, threadId, i, asked, ctx.signal ?? new AbortController().signal) : undefined)
-    ?? (await activeTurn(ctx.sdk.threads.events, threadId, ctx.signal))?.id;
+    ?? (asked ? undefined : (await activeTurn(ctx.sdk.threads.events, threadId, ctx.signal))?.id);   // a Codex question outlives its turn: the one running now may be another person's
   const route = turnId ? new ReplyRoutes(ctx.store).destination(threadId, turnId) : undefined;
   const messageId = route?.kind === "telegram" && route.chatId === policy.chatId && Number(route.messageId) > 0 ? Number(route.messageId) : undefined;
   // A private chat is its person's, whatever began the turn: the owner does not see it.
@@ -247,6 +253,7 @@ async function notice(ctx: ConsentContext, policy: GroupTopicPolicy, subthread: 
   }
   const questions = asked ?? payload.questions as any[], q = questions?.[0];
   if (subthread) return refuse(ctx, c, "Подтред людей сам не спрашивает: закончи ход и верни вопрос тому, кто дал задачу.");
+  if (!turnId && policy.chatId < 0) return refuse(ctx, c, "Вопрос не показан: не удалось узнать, по чьей просьбе он задан. Напиши его обычным сообщением и закончи ход.");
   if (questions.length !== 1 || q.multiSelect) return refuse(ctx, c, "Вопрос не показан: здесь можно задать один вопрос с выбором одного варианта. Задай вопросы по одному.");
   c.options = asked ? (q.options ?? []).map((label: string, n: number) => ({ label, value: "option-" + (n + 1) }))
     : (q.options ?? []).map((o: any) => ({ label: String(o.label), value: String(o.value) }));

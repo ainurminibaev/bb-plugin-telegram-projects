@@ -1670,7 +1670,7 @@ export class ChatBridge {
       if (
         ((key.startsWith("chat:in:") && (value as Inbox).state === "done") ||
           (key.startsWith("chat:out:") && (value as Outbox).sentId) ||
-          key.startsWith("chat:async-question:")) &&
+          key.startsWith("chat:async-question:") || key.startsWith("chat:question-unshown:")) &&
         value.at &&
         value.at < Date.now() - 7 * 86400_000
       )
@@ -3391,6 +3391,7 @@ export class ChatBridge {
       const turnId = interaction.turnId ?? (asyncQuestions
         ? await codexAsyncQuestionTurn(this.d.sdk.threads, threadId, interaction, asyncQuestions, this.d.signal)
         : undefined);
+      if (!turnId && asyncQuestions) this.tellUnshown(b, interaction);
       if (!turnId || !this.canDeliver(b, turnId, threadId)) continue;
       if (b.questionOnly) {
         this.s.put("reply:watch:" + b.revision, {...b, owner:this.d.owner()});
@@ -3403,6 +3404,13 @@ export class ChatBridge {
         if (asyncQuestions) { this.s.put(asyncKey, {at:Date.now()}); this.routes.questionAsked(threadId, turnId); }
       });
     }
+  }
+  /** An open question whose turn is not known is not shown as somebody's: the owner hears of it once. An old one, met after an update, is left. */
+  private tellUnshown(b: Binding, i: PendingInteraction) {
+    const age = Date.now() - i.createdAt, key = "chat:question-unshown:" + JSON.stringify([b.threadId, i.id]);
+    if (age < 30_000 || age > 3600_000 || this.s.get(key)) return;
+    this.s.put(key, {at: Date.now()});
+    this.enqueue(b.topicId, this.tr("Агент задал вопрос, но показать его здесь не вышло: не удалось узнать, к какой просьбе он относится. Ответить на него можно в BB."), undefined, "question-unshown:" + i.id);
   }
   private question(b: Binding, i: PendingInteraction, asyncDelivery?: {turnId: string; route?: ReplyRoute}) {
     const id = "question:" + b.revision + ":" + i.id;
