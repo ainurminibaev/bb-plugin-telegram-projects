@@ -2,6 +2,8 @@
 // what another thread writes stays in BB, and the agent is told which of the two it is.
 import test, {beforeEach} from "node:test";
 import assert from "node:assert/strict";
+import {mkdirSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
 import {forgetUsage} from "../limit-wait";
 import {turnAskers} from "../turn-askers";
@@ -126,6 +128,19 @@ every("the turn breaks and BB repeats it: once", async (b, p) => {
   const before = answers(b, p).length;
   replies(b, {after: 4000, say: "Досок 40."}); await b.repeat(p.thread, request); await b.pass(90_000);
   assert.deepEqual(answers(b, p).slice(before), ["Досок 40."]);
+  assert.match(notes(b, p).at(-1)!, /начал твой подтред/, "the repeat is told whose word it is, as the turn was");
+});
+every("a file sent by command does not stand for the final; the same words by command do", async (b, p) => {
+  await working(b, p); const file = join(b.dir, "outputs", "смета.pdf");
+  const by = (...argv: string[]): Step => ({after: 2000, tool: {type: "commandExecution"}, run: async () => {
+    const place = p.chat < 0 ? ["--chat", String(p.chat), "--topic", String(TOPIC)] : ["--person", p === OWN ? "owner" : "Мира"];
+    if (argv[0] === "--file") { mkdirSync(join(b.dir, "outputs"), {recursive: true}); writeFileSync(file, "%PDF-1.4 смета"); }
+    const r = await b.cli(p.thread, "send", ...place, ...argv); assert.equal(r.exitCode, 0, r.stderr); }});
+  const files = () => ((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendDocument").length;
+  replies(b, by("--file", file), {after: 3000, say: "Досок 40, смета выше."}); await tell(b, KID, p.thread, "сорок досок и смета"); await b.pass(60_000);
+  assert.equal(files(), 1); assert.deepEqual(answers(b, p), ["Досок 40, смета выше."]);
+  replies(b, by("--text", "Гвоздей 200."), {after: 3000, say: "Гвоздей 200."}); await tell(b, KID, p.thread, "двести"); await b.pass(60_000);
+  assert.equal(answers(b, p).filter(text => text === "Гвоздей 200.").length, 1);
 });
 every("BB does not say whose the sender is: the agent hears that, the next pass delivers", async (b, p) => {
   await working(b, p);

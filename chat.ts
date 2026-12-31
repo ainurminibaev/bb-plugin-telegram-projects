@@ -813,7 +813,7 @@ export class ChatBridge {
     return route && route.chatId === this.d.owner() && route.topicId === b.topicId ? {route} : undefined;
   }
   /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
-  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId); }
+  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId)?.child; }
   private async observeChildRoutes(parent: Binding) {
     let caughtUp = true;
     const parents = [parent.threadId!];
@@ -3981,7 +3981,8 @@ export class ChatBridge {
               const given = again || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
                 (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
                   sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
-              if (given || this.noticeTurnSentHere(b.threadId, turnId, route)) {
+              // In a turn a subthread's word began the agent was told that its last message goes to the chat: a file sent by command does not stand for it.
+              if (given || !word && this.noticeTurnSentHere(b.threadId, turnId, route)) {
                 this.s.atomic(() => {
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});
                   this.routes.finalDelivered(outboxKey);

@@ -2,6 +2,8 @@
 // asked in, once, and gives the turn no rights. A thread that leads no chat says it by command, and is told so.
 import test from "node:test";
 import assert from "node:assert/strict";
+import {writeFileSync} from "node:fs";
+import {join} from "node:path";
 import {BOT, Bridge, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
 import {forgetUsage} from "../limit-wait";
 
@@ -66,6 +68,12 @@ inBench("a turn that broke and was repeated: the final goes once", async b => {
   b.agent = (_w, at) => at === THREAD ? final : quiet;
   await b.repeat(THREAD, original); await b.pass(60_000);
   assert.equal(said(b).filter(text => text === FINAL).length, 1, JSON.stringify(said(b)));
+  assert.doesNotMatch(inputs(b).join("\n"), /подтред/, "a person's answer is no subthread's word, in the repeat too");
+});
+inBench("a file sent by command and the answer in the final: both come", async b => {
+  writeFileSync(join(b.dir, "акт.pdf"), "%PDF-1.4 акт");
+  await answer(b, await ask(b), [{after: 2000, run: async () => { const r = await b.cli(THREAD, "send", "--person", "owner", "--file", join(b.dir, "акт.pdf")); assert.equal(r.exitCode, 0, r.stderr); }, tool}, ...final]);
+  assert.equal(((b.seen["чат " + OWNER] ?? []) as any[]).filter(m => m.method === "sendDocument").length, 1); assert.ok(said(b).includes(FINAL), JSON.stringify(said(b)));
 });
 inBench("the turn has the rights it had: nobody asked, no tools from it, no address of its own", async b => {
   const heard: any[] = [], look = async () => {

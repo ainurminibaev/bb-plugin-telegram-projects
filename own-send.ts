@@ -18,3 +18,9 @@ export function ownSends(store:Store,threadId:string,place:{chat:number;topic?:n
   if (since===undefined) return [];
   return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since).map(x=>x.t);
 }
+/** The same for a group or a topic, whose sends are kept with the turn (sentInTurnKey), and for a person's chat. */
+export function sentHere(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined) {
+  const wrote=store.get<{chat:number;topic:number;sent?:{t:string;at:number}[]}>("group:sent-in-turn:"+threadId);
+  const there=since!==undefined && wrote?.chat===place.chat && wrote.topic===(place.topic ?? 0) ? wrote.sent ?? [] : [];
+  return [...ownSends(store,threadId,place,since),...there.filter(x=>x.at>=since!).map(x=>x.t)];
+}

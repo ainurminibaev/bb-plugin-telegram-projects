@@ -6,7 +6,8 @@ import {NO_REPLY} from "./group-result";
 import {finalOf,follow,type Said} from "./turn-entry";
 import {ofTurn} from "./colleague-ask";
 import {childMessage,gone,type Child} from "./own-child";
-import {sameWords} from "./own-send";
+import {localArtifacts} from "./telegram-ux";
+import {sameWords,sentHere} from "./own-send";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
@@ -15,7 +16,7 @@ import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./sch
 // outcome wakes it the same way, and so does a message its own subthread writes before it is done (С142). The result goes
 // back to the same topic or private chat. NO_REPLY stays silent. A turn another thread began is answered to that thread.
 
-type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;said?:Said;/** Before 0.9.120: its last words. */text?:string;automation?:string;/** С142: its own subthread wrote it. */told?:true;/** The subthreads it tells of. */about?:Child[]};
+type Run={turnId?:string;/** It began the turn, nothing before it. */began?:true;said?:Said;/** Before 0.9.120: its last words. */text?:string;automation?:string;/** С142: its own subthread wrote it. */told?:true;/** When the turn took it. */at?:number;/** The subthreads it tells of. */about?:Child[]};
 type Cursor={seq:number;runs:Record<string,Run>};
 const cursorKey=(threadId:string)=>"group:schedule-cursor:"+threadId;
 const sentKey=(threadId:string,turnId:string)=>`group:schedule-sent:${threadId}:${turnId}`;
@@ -112,7 +113,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
             if (await delivery.took(threadId,e,turnId,run.automation)) run.turnId=turnId;
             else delete runs[e.data.clientRequestId];
           } else {
-            run.turnId=turnId;
+            run.turnId=turnId; run.at=e.createdAt;
             if (run.automation && policy) delivery?.accepted(threadId,turnId,run.automation,e.createdAt);
           }
         }
@@ -148,7 +149,9 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const place={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
           if (automation && (telegramTask || !text || text===NO_REPLY || e.data.status!=="completed"))
             delivery?.own(threadId,turnId,place,{state:e.data.status!=="completed" ? "failed" : telegramTask ? "with_answer" : "silent",text});
-          const again=!trying && !automation && alreadySaid(threadId,run[1],text);
+          // The very words the agent has sent here by command in this turn are not said again; a file or other words do not stand for them.
+          const again=!trying && !automation && (alreadySaid(threadId,run[1],text) || !!run[1].told && !localArtifacts(text,{relative:true}).length &&
+            sentHere(store,threadId,{chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId},run[1].at).includes(sameWords(text)));
           const own=!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !again && !store.get(sentKey(threadId,turnId));
           // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
           const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;
