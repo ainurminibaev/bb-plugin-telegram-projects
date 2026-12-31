@@ -4335,7 +4335,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (stateTransferBusy || !bot || !owner || !threadId || !archive) return {exitCode:1,stderr:"telegram_not_ready"};
         const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)]);
         try {
-          return await clarify({...reactionLook(bot,owner,archive),threadId,askers:{store,bot,owner,threads:bb.sdk.threads,signal},
+          return await clarify({...reactionLook(bot,owner,archive),zone:orgZone(),threadId,askers:{store,bot,owner,threads:bb.sdk.threads,signal},
             caller:await conversationOf(store,bb.sdk.threads,threadId,signal),arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`),paused:pausedOf,
             tg:chat=>telegram(botToken,lifetime.signal,60_000,()=>chat,apiRoot)},argv);
         } catch { return {exitCode:1,stderr:"clarify_unavailable: сейчас проверить не вышло, уточнение не отправлено"}; }

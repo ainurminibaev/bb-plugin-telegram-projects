@@ -1,3 +1,4 @@
+import {clean} from "./access-card";
 import type {Archive} from "./archive";
 import type {Conversation} from "./archive-access";
 import {currentGroup} from "./group-migration";
@@ -55,15 +56,16 @@ export function dueReactions(d: Look & {zone: string}, now = Date.now()): Reacte
     if (ask.seen?.at !== undefined || now < (ask.seen?.next ?? 0) || now >= openUntil(ask)) return [];
     const held = standing(d, ask, now);
     return typeof held === "string" || now - held.at < REACTION_WAIT_MS ? [] : [{ask, emoji: held.emoji}];
-  });
+  }).sort((a, b) => a.ask.at - b.ask.at);
 }
 
 /** Only an ordinary emoji is named: a picture of somebody's own has no words the agent could rely on. */
 const named = (emoji: string[]) => emoji.find(e => e.length <= 12 && /^(\p{Extended_Pictographic}|\p{Emoji_Modifier}|\u200d|\ufe0f)+$/u.test(e)) ?? "реакция";
 export function reactionText(store: Store, bot: number, owner: number, list: Reacted[]) {
-  const who = (ask: Ask) => ask.whom?.name ?? (ask.target === owner ? "владелец" : accessList(store, bot).find(p => p.id === ask.target)?.name ?? "собеседник");
+  // People choose their names themselves: a name is one short line and never a line of the bridge.
+  const who = (ask: Ask) => clean(ask.whom?.name ?? (ask.target === owner ? "владелец" : accessList(store, bot).find(p => p.id === ask.target)?.name)) || "собеседник";
   return `${REACTION_MARKER}${list.map(r => r.ask.id).join(",")}]\n[мост] Вместо ответа на вопрос поставили реакцию, слов нет. Об этом сообщается один раз.\n` +
-    list.map(({ask, emoji}) => `Вопрос ${ask.id}. Спрашивали: ${who(ask)}. Поставлено: ${named(emoji)}. Вопрос: «${ask.question.slice(0, 600)}».`).join("\n") +
+    list.map(({ask, emoji}) => `Вопрос ${ask.id}. Спрашивали: ${who(ask)}. Поставлено: ${named(emoji)}. Вопрос: «${clean(ask.question, 600)}».`).join("\n") +
     "\nЭто «увидел», не согласие и не «сделано»; вопрос остаётся открытым. Обычно сам ты повторно не пишешь, здесь исключение: уточни один раз, коротко, по смыслу. " +
     "Просьба — спроси, когда ждать; вопрос «да или нет» — попроси ответить словами; 👎 — спроси, что не подходит. " +
     `Команда: bb telegram-projects send --clarify ${list.length === 1 ? list[0].ask.id : "<номер вопроса>"} --text '…' — одна-две фразы до ${CLARIFY_MAX} знаков, без ссылок и упоминаний; уйдёт ответом на сам вопрос.\n` +
@@ -83,6 +85,14 @@ function seenRefused(store: Store, bot: number, id: string, now: number) {
   const ask = store.get<Ask>(askPrefix(bot) + id), tries = ask?.seen?.tries ?? 0;
   if (ask?.seen?.at !== undefined && !ask.seen.clarified && tries < RETRY_MINUTES.length)
     store.put(askPrefix(bot) + id, {...ask, seen: {tries: tries + 1, next: now + RETRY_MINUTES[tries] * 60_000}} satisfies Ask);
+}
+
+/** The turn came to its question at night: in the morning the question is looked at anew, as if it had not been told. */
+function reopen(store: Store, bot: number, asks: readonly string[], thread: string) {
+  for (const id of asks) {
+    const ask = store.get<Ask>(askPrefix(bot) + id);
+    if (ask?.seen?.thread === thread && !ask.seen.clarified) store.put(askPrefix(bot) + id, {...ask, seen: undefined} satisfies Ask);
+  }
 }
 
 /** One turn for each conversation with such questions, whatever their number. */
@@ -145,7 +155,7 @@ export function parseClarify(argv: readonly string[]): {id: string; text: string
 
 type Result = {exitCode: number; stdout?: string; stderr?: string};
 /** `send --clarify`: the bridge takes the address, the person and the place from the question; the agent gives the words. */
-export async function clarify(d: Look & {askers: AskersDeps; threadId: string; caller: Conversation | undefined; arriving: (id: string) => boolean;
+export async function clarify(d: Look & {zone: string; askers: AskersDeps; threadId: string; caller: Conversation | undefined; arriving: (id: string) => boolean;
   paused: () => Promise<boolean>; tg: (chat: number) => Telegram}, argv: readonly string[], clock: () => number = Date.now): Promise<Result> {
   const no = (stderr: string): Result => ({exitCode: 1, stderr}), {store, bot, owner} = d;
   const asked = parseClarify(argv);
@@ -167,6 +177,10 @@ export async function clarify(d: Look & {askers: AskersDeps; threadId: string; c
   if (stopped(place.chat, place.topic) || d.caller?.kind === "group" && stopped(d.caller.chat, d.caller.topic ?? 0) ||
       (place.chat < 0 ? !store.get(`visibility:${bot}:group:${place.chat}`) : place.person !== owner && !reachable(store, bot, owner, place.person)))
     return no("clarify_place_closed: писать туда сейчас нельзя");
+  if (nightAt(now, d.zone)) {
+    reopen(store, bot, turn.asks, d.threadId);
+    return no("night: сейчас ночь, человеку не пишем. Утром мост посмотрит заново и, если слов так и не будет, даст ход ещё раз. Этот заверши ровно NO_REPLY");
+  }
   store.put(key, {...ask, seen: {...ask.seen, clarified: {at: now}}} satisfies Ask);
   try {
     const sent = await d.tg(place.chat)("sendMessage", {chat_id: place.chat, ...(place.topic && {message_thread_id: place.topic}), text,
