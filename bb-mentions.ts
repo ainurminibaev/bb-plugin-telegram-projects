@@ -17,6 +17,10 @@ export function bbMentionsOn(store: Store, setting: BbMentionsSetting | undefine
 export const BB_BUTTONS = new Set(["Открыть чат в BB", "Открыть BB", "Открыть в BB", "Чат BB"]);
 
 const EXACT: Record<string, string> = {
+  "BB создал новый чат для этого сообщения, но работу в нём за 10 минут не начал. Больше его не жду. Повтори это сообщение — оно пойдёт в другой чат. Если первый чат всё же начнёт позже, поручение может выполниться дважды.":
+    "Для этого сообщения открыт новый чат, но работа в нём за 10 минут не началась. Больше её не жду. Повтори это сообщение — оно пойдёт в другой чат. Если первый чат всё же начнёт позже, поручение может выполниться дважды.",
+  "BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю.":
+    "Для этого сообщения открыт новый чат, но работа в нём не началась. Начнётся ли позже, неизвестно. Сам второй раз не отправлю.",
   "✅ Бот привязан к BB. Темы проектов появятся в этом чате в течение минуты.":
     "✅ Бот подключён. Темы проектов появятся в этом чате в течение минуты.",
   "⚠️ BB был перезапущен во время обработки сообщения. Исход действия не подтверждён. Открой /chats и проверь чат перед повторной отправкой.":
@@ -63,6 +67,10 @@ export function withoutBB(text: string) {
 }
 
 const EXACT_EN: Record<string, string> = {
+  "BB made a new chat for this message but has not begun work in it for 10 minutes. I am not waiting for it any longer. Send this message again: it goes to another chat. If the first chat does begin later, the request may be done twice.":
+    "A new chat was opened for this message but work in it has not begun for 10 minutes. I am not waiting for it any longer. Send this message again: it goes to another chat. If the first chat does begin later, the request may be done twice.",
+  "BB made a new chat for this message but has not begun work in it. Whether it will later is not known. I will not send it a second time.":
+    "A new chat was opened for this message but work in it has not begun. Whether it will later is not known. I will not send it a second time.",
   "The worker thread finished. Delivery to the assistant has not been confirmed. The task history is available in BB.":
     "The work on the task finished, but its result has not reached me yet. I will check and write.",
   "The worker thread finished. BB exhausted its attempts to deliver the result to the assistant. The result is in the worker thread history.":
