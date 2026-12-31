@@ -23,7 +23,7 @@ import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
 import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {routedCaption} from "./routed-message";
-import {MAKING_MS, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
+import {MAKING_MS, UNBEGUN_MS, waitedUnbegun, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
 import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, routeMarker, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
@@ -164,6 +164,8 @@ type Action = {
   expires: number;
   used?: boolean;
 };
+/** A thread BB made for a message and had not begun when the bridge stopped waiting. */
+type Unbegun = {making: Making; revision: string; at: number};
 type Inbox = {
   input: ChatInput;
   /** uncertain — handing the message to the agent failed or was not confirmed; it is checked, then given again. */
@@ -1148,8 +1150,16 @@ export class ChatBridge {
           }
           continue;
         }
+        if (ids.length === 1 && !ids[0].begun) {   // the chat does not go on in a thread that may never begin
+          const there = await this.machineThere(ids[0].id, r.input.topicId), after = this.s.get<Inbox>(key);
+          if (after?.state !== "uncertain" || after.making?.mark !== m.mark) continue;
+          r = {...after, making: {...m, unbegun: waitedUnbegun(m, there)}};
+          if (r.making!.unbegun!.ms < UNBEGUN_MS) { this.s.put(key, {...r, checkAt: Date.now() + 20_000}); continue; }
+          this.leaveUnbegun(key, r);
+          continue;
+        }
         if (ids.length) {
-          try { this.adopt(r, ids); taken = true; }
+          try { this.adopt(r, ids.map(t => t.id)); taken = true; }
           catch (e) { this.d.log?.(`the thread made for a message was not joined: topic=${r.input.topicId}: ${cleanWhy(String((e as Error)?.message ?? e))}`); this.s.put(key, {...r, checkAt: Date.now() + 60_000}); continue; }
         } else {
           r = {...r, making: {...m, open: undefined}};
@@ -1306,6 +1316,39 @@ export class ChatBridge {
   }
   private routeOf(i: ChatInput) {
     return i.messageId ? {kind: "telegram" as const, chatId: i.chatId, topicId: i.topicId, updateId: i.updateId, messageId: i.messageId} : undefined;
+  }
+  /** Is the machine of a thread connected? Not known — no: the time BB has for beginning does not run. */
+  private async machineThere(threadId: string, topicId: number): Promise<boolean> {
+    try {
+      const signal = this.d.signal, t = await this.d.sdk.threads.get({threadId, signal});
+      const hostId = t.environmentId ? (await this.d.sdk.environments.get({environmentId: t.environmentId, signal})).hostId : this.binding(topicId)?.hostId;
+      return !hostId || (await this.d.sdk.hosts.get({hostId, signal})).status === "connected";
+    } catch { return false; }
+  }
+  /** BB made a thread for the message and has not begun: it is waited for no longer. Its mark stays for the next message of the chat. */
+  private leaveUnbegun(key: string, r: Inbox) {
+    const {topicId, chatId, updateId} = r.input, b = this.binding(topicId);
+    if (b && !b.threadId) this.s.put("chat:unbegun:" + topicId, {making: r.making!, revision: b.revision, at: Date.now()} satisfies Unbegun);
+    if (r.drop) return this.callOff(key, r, this.tr("BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю."));
+    settleChatLines(this.s, chatId, updateId, false);
+    const more = this.waitingOf(topicId).some(x => x.input.updateId !== updateId);
+    this.enqueue(topicId, this.tr("BB создал новый чат для этого сообщения, но работу в нём за 10 минут не начал. Больше его не жду. Повтори это сообщение — оно пойдёт в другой чат. Если первый чат всё же начнёт позже, поручение может выполниться дважды.") +
+      (more ? " " + this.tr("Следующие твои сообщения уйдут туда сами.") : ""), undefined, "error:" + updateId, false, undefined, this.routeOf(r.input));
+    this.closeNotices(r);
+    this.s.put(key, {input: {...r.input, text: undefined, replyExcerpt: undefined, replyOriginal: undefined, replied: undefined, voice: undefined, attachment: undefined}, state: "done", at: Date.now(), end: "failed"});
+  }
+  /** The chat was left without a thread because BB had not begun: has it begun since? Then the chat goes on there. */
+  private async begunSince(b: Binding): Promise<Binding> {
+    const key = "chat:unbegun:" + b.topicId, left = this.s.get<Unbegun>(key);
+    if (!left || b.threadId) return b;
+    if (left.revision !== b.revision || left.making.projectId !== b.projectId || Date.now() - left.at > DAY) { this.s.del(key); return b; }
+    const made = await madeFor(this.d.sdk.threads, left.making, this.d.signal), now = this.binding(b.topicId);
+    if (!made) throw fromBb("fetch failed");
+    if (made.length !== 1 || !made[0].begun || !now || now.threadId || now.revision !== b.revision) return b;
+    this.routes.bindIngress(routeMarker(left.making.route), made[0].id);
+    const on: Binding = {...now, threadId: made[0].id, cursor: 0, ready: false};
+    this.save(on); this.watchInput(on); this.s.del(key);
+    return on;
   }
   /** BB made the thread of this message though the call broke off: the message is in it, the chat goes on there. Nothing is sent again. */
   private adopt(r: Inbox, ids: string[]) {
@@ -2626,6 +2669,7 @@ export class ChatBridge {
         aside = said;
       }
     }
+    b = await this.begunSince(b);
     if (!parts && input.replyTo) text = await this.withReplyContext(input,b,text);
     const messages=parts ?? [input];
     const forwardedOnly=messages.some(p=>p.forwarded) && !messages.some(p=>!p.forwarded && p.text?.trim());
@@ -2755,7 +2799,11 @@ export class ChatBridge {
       if (was) {   // it is made a second time only when BB says there is none
         const ids = await madeFor(this.d.sdk.threads, was, this.d.signal);
         if (!ids) throw fromBb("fetch failed");
-        if (ids.length) { this.adopt(this.s.get<Inbox>("chat:in:" + input.updateId)!, ids); return; }
+        if (ids.length === 1 && !ids[0].begun) {   // it is waited for, as after a call that broke off
+          this.mark(input.updateId, {before: undefined, making: {...was, open: {at: Date.now()}}});
+          throw fromBb("fetch failed");
+        }
+        if (ids.length) { this.adopt(this.s.get<Inbox>("chat:in:" + input.updateId)!, ids.map(t => t.id)); return; }
       }
       const making: Making | undefined = !canMark(this.d.sdk.threads) ? undefined : {mark: was?.mark ?? randomUUID(), route: was?.route ?? randomUUID(), projectId: b.projectId, at: was?.at ?? Date.now(), open: {at: Date.now()}, told: was?.told};
       const marker = this.routes.ingress(null, ownRoute, undefined, undefined, undefined, making?.route as ReturnType<typeof randomUUID>);

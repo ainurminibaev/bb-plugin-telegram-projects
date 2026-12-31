@@ -85,3 +85,81 @@ test("only a random number is kept with the thread", bench(async b => {
   assert.deepEqual(Object.keys(b.spawned[0].pluginMetadata), ["making"]); assert.match(b.spawned[0].pluginMetadata.making, /^[0-9a-f-]{36}$/);
   assert.ok(!JSON.stringify([b.spawned[0].input, b.spawned[0].title, own(b)]).includes(b.spawned[0].pluginMetadata.making));
 }));
+
+/** BB made the thread and was killed, or is slow: the thread stays pending and has no request. */
+const unbegun = (b: Bridge) => { const works = b.agent; b.agent = () => []; b.made = id => { b.made = () => {}; b.agent = works;
+  const t = b.threads.get(id)!; t.status = "pending"; t.events.length = 0; throw away(); }; };
+const begins = (b: Bridge, id = b.spawned[0].id) => { const t = b.threads.get(id)!; return (b as any).turn(t, b.spawned.find(s => s.id === id)!.input, {originPluginId: "telegram-projects", initiator: "agent"}); };
+const LEFT = "BB создал новый чат для этого сообщения, но работу в нём за 10 минут не начал. Больше его не жду. Повтори это сообщение — оно пойдёт в другой чат. " +
+  "Если первый чат всё же начнёт позже, поручение может выполниться дважды.";
+
+test("made and not begun: the chat waits, joins when the work begins, the answer comes once", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(300_000, 1000);
+  assert.equal(bound(b), undefined); assert.equal(inbox(b).length, 1); assert.deepEqual(own(b), []);
+  await begins(b); await b.pass(60_000, 500);
+  assert.equal(b.spawned.length, 1); assert.equal(bound(b), b.spawned[0].id); assert.deepEqual(own(b), ["Смета готова."]); assert.deepEqual(inbox(b), []);
+  b.say(OWNER, "добавь доски"); await b.pass(20_000, 500); assert.equal(b.spawned.length, 1); assert.match(asked(b, bound(b)).at(-1)!, /добавь доски/);
+}));
+
+test("not begun for ten minutes: one line, no third thread; the message sent again opens another chat", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(570_000, 1000); assert.deepEqual(own(b), []);
+  await b.pass(90_000, 1000); assert.deepEqual(own(b), [LEFT]); assert.equal(b.spawned.length, 1); assert.deepEqual(inbox(b), []); assert.equal(bound(b), undefined);
+  await b.pass(900_000, 1000); assert.equal(own(b).length, 1); assert.equal(b.spawned.length, 1);
+  b.say(OWNER, "сделай смету снова"); await b.pass(20_000, 500);
+  assert.equal(b.spawned.length, 2); assert.equal(bound(b), b.spawned[1].id); assert.deepEqual(own(b), [LEFT, "Смета готова."]);
+}));
+
+test("a later message waits behind it, goes to the new chat by itself and after the line", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(200_000, 1000); b.say(OWNER, "и ещё забор"); await b.pass(300_000, 1000); assert.equal(b.spawned.length, 1);
+  await b.pass(200_000, 1000); assert.deepEqual(own(b), [LEFT + " Следующие твои сообщения уйдут туда сами.", "Смета готова."]);
+  assert.equal(b.spawned.length, 2); assert.equal(bound(b), b.spawned[1].id); const got = asked(b, bound(b)); assert.equal(got.length, 1);
+  assert.match(got[0], /и ещё забор/); assert.doesNotMatch(got[0], /сделай смету/);
+}));
+
+test("begun after the line and before the next message: the chat goes on there, not in another", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(700_000, 1000); assert.deepEqual(own(b), [LEFT]);
+  await begins(b); await b.pass(10_000, 500); b.say(OWNER, "что со сметой?"); await b.pass(30_000, 500);
+  assert.equal(b.spawned.length, 1); assert.equal(bound(b), b.spawned[0].id); assert.match(asked(b, bound(b)).at(-1)!, /что со сметой/);
+}));
+
+test("another chat was opened by hand after the line: the one left is not joined", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(700_000, 1000); await begins(b);
+  b.say(OWNER, "/new"); await b.pass(3000); b.say(OWNER, "другое дело"); await b.pass(30_000, 500);
+  assert.equal(b.spawned.length, 2); assert.equal(bound(b), b.spawned[1].id);
+}));
+
+test("a restart of the bridge half-way does not start the ten minutes anew", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(400_000, 1000); await b.restart(); await b.pass(130_000, 1000); assert.deepEqual(own(b), []);
+  await b.pass(130_000, 1000); assert.deepEqual(own(b), [LEFT]); assert.equal(b.spawned.length, 1);
+}));
+
+test("the ten minutes run only while BB answers and the machine is there", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(100_000, 1000);
+  b.machine = "disconnected"; await b.pass(1200_000, 2000); assert.deepEqual(own(b), []); b.machine = "connected";
+  b.asking = w => { if (w === "threads") throw away(); }; await b.pass(1200_000, 2000); b.asking = undefined;
+  assert.ok(!own(b).includes(LEFT)); assert.equal(inbox(b).length, 1); assert.equal(b.spawned.length, 1);
+  await begins(b); await b.pass(90_000, 500); assert.equal(bound(b), b.spawned[0].id); assert.equal(own(b).at(-1), "Смета готова.");
+}));
+
+test("seen only before another one would be made: that one waits too, no second", bench(async b => {
+  const real = b.spawning; b.spawning = () => { throw away(); };
+  b.say(OWNER, "сделай смету"); await b.pass(150_000, 500); const row = inbox(b)[0]; assert.ok(row.held); b.spawning = real;
+  const t = b.thread("thr_late", {title: "сделай смету"}); t.status = "pending"; b.born.set("thr_late", Date.now()); b.metadata.set("thr_late", {making: row.making.mark});
+  await b.pass(400_000, 1000); assert.equal(b.spawned.length, 0); assert.equal(bound(b), undefined); assert.equal(inbox(b).length, 1);
+  await b.pass(900_000, 1000); assert.equal(b.spawned.length, 0); assert.equal(own(b).filter(x => x === LEFT).length, 1); assert.deepEqual(inbox(b), []);
+}));
+
+test("«Не отправлять» while it is waited for: nothing is promised that is not known", bench(async b => {
+  unbegun(b); b.say(OWNER, "сделай смету"); await b.pass(100_000, 1000); b.say(OWNER, "/stop"); await b.pass(3000);
+  const key = ((b.seen["чат " + OWNER] ?? []) as any[]).flatMap(m => m.reply_markup?.inline_keyboard?.flat() ?? []).find(k => /^Не отправлять/.test(k.text)); assert.ok(key, JSON.stringify(own(b)));
+  b.press(OWNER, key.text); await b.pass(700_000, 1000);
+  assert.ok(own(b).some(t => /^Не знаю, взял ли агент/.test(t)), JSON.stringify(own(b))); assert.ok(!own(b).some(t => /не получил/.test(t)));
+  assert.equal(own(b).at(-1), "BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю.");
+  assert.equal(b.spawned.length, 1); assert.deepEqual(inbox(b), []);
+}));
+
+for (const [name, odd] of [["a list", []], ["a word", "making"]] as const) test(`BB answers about the mark with ${name}: that is not «no such thread»`, bench(async b => {
+  b.made = once(away); const kept = b.metadata.get.bind(b.metadata); b.metadata.get = () => odd;
+  b.say(OWNER, "сделай смету"); await b.pass(400_000, 1000); assert.equal(b.spawned.length, 1); assert.equal(bound(b), undefined);
+  b.metadata.get = kept; await b.pass(100_000, 500); assert.equal(b.spawned.length, 1); assert.equal(bound(b), b.spawned[0].id);
+}));

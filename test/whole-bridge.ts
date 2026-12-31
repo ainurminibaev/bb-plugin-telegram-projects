@@ -75,6 +75,8 @@ export class Bridge {
   spawning: () => void = () => {};
   /** The thread is made and has its first message; what is thrown here is the answer that did not come back. */
   made: (id: string) => unknown = () => {};
+  /** Is the machine of the threads connected to BB. */
+  machine: "connected" | "disconnected" = "connected";
   /** Plugin metadata of threads, and when each was made. */
   metadata = new Map<string, any>(); born = new Map<string, number>();
   /** BB does not answer when asked about a thread. */
@@ -443,7 +445,7 @@ export class Bridge {
       subscribe,
       projects: {list: async () => [{id: "proj", name: "Дом", kind: "standard"}], get: async () => { await this.asking?.("project", "proj"); return {id: "proj", name: "Дом", kind: "standard"}; }},
       environments: {get: async () => ({id: "env", path: this.dir, hostId: "host", status: "ready"}), list: async () => []},
-      hosts: {list: async () => [{id: "host", name: "Tru", status: "connected"}], get: async () => ({id: "host", name: "Tru", status: "connected"})},
+      hosts: {list: async () => [{id: "host", name: "Tru", status: this.machine}], get: async () => ({id: "host", name: "Tru", status: this.machine})},
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
       system: {usageLimits: async () => this.numbers?.() ?? (this.limited === undefined ? {providers: []} : {"claude-code": {windows: [{usedPercent: Date.now() < this.limited ? 100 : 3, resetsAt: new Date(Date.now() < this.limited ? this.limited : this.limited + 5 * 3600_000).toISOString()}]}}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method, input, outputSchema}: any) => {
@@ -467,7 +469,7 @@ export class Bridge {
           const below = (of: string): string[] => [...this.threads.values()].filter(t => t.parentThreadId === of).flatMap(t => [t.id, ...below(t.id)]);
           return {threadId: id, descendantIds: below(id)}; })}); },
         list: async (a: any = {}) => { if (a.originPluginId) await this.asking?.("threads", a.projectId); return [...this.threads.values()].map(shown).filter(t => !a.originPluginId || t.originPluginId === a.originPluginId && t.projectId === a.projectId); },
-        getPluginMetadata: async ({threadId}: any) => { await this.asking?.("mark", threadId); return {metadata: this.metadata.get(threadId) ?? {}}; },
+        getPluginMetadata: async ({threadId}: any) => { await this.asking?.("mark", threadId); return this.metadata.get(threadId) ?? {}; },
         defaultExecutionOptions: async () => ({model: "model-a"}), output: async () => ({output: ""}), update: async (a: any) => { this.note("BB", {правка: a}); },
         spawn: async (a: any) => { this.spawning(); const t = this.thread("thr_new" + ++this.n, {title: a.title, ...(a.projectId && {projectId: a.projectId})}); this.note("BB", {новый: t.id, title: a.title, input: words(a.input)}); this.spawned.push({id: t.id, ...a}); this.born.set(t.id, Date.now()); this.metadata.set(t.id, a.pluginMetadata); this.whileSpawning();
           await this.turn(t, a.input, {originPluginId: "telegram-projects", initiator: "agent"}); await this.made(t.id); return shown(t); },
