@@ -565,7 +565,7 @@ export class ScheduleDelivery {
     this.ended(thread,turn);
     this.watch(bot,thread);
     if (run.ended) return;
-    const text=cleanAssistantText(stripTelegramMarkers(answer)).trim();
+    const said=stripTelegramMarkers(answer).trim(), text=cleanAssistantText(said).trim();
     // Read again at the end: a command of this run may have been answered meanwhile.
     const end=(more:Partial<ScheduleRun>|((now:ScheduleRun)=>Partial<ScheduleRun>))=>{
       const now=this.run(bot,thread,turn) ?? run;
@@ -585,7 +585,8 @@ export class ScheduleDelivery {
       return end({state:"no_place",...(first && {notice:this.noticeTo(address,owner,[],
         `Расписание${await this.named(automation,thread)} выполнилось, но куда отправлять результат, не назначено. Скажите мне, куда его присылать.`)})});
     }
-    const prepared=await this.d.files(thread,address.home,text,run.at);
+    // The files are found by their links, and only then the links leave the text.
+    const {text:rest,files}=await this.d.files(thread,address.home,said,run.at), prepared={text:cleanAssistantText(rest).trim(),files};
     const from=address.home.kind==="group" ? address.home : undefined;
     // The owner sees which group a result in their private chat comes from.
     const origin=from && "Из "+this.d.placeName({chat:from.chat,topic:from.topic ?? 0})+":\n\n";
