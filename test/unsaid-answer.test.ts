@@ -2,7 +2,9 @@
 // nowhere. The agent is asked once whether the person has the answer; what it says then goes under the same message.
 import test, {afterEach, beforeEach, mock} from "node:test";
 import assert from "node:assert/strict";
-import {Bridge, BOT, GROUP, MIRA, OWNER, type Step} from "./whole-bridge";
+import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
+import {toolsRefusal, turnAskersAt} from "../turn-askers";
+import {turnPeople} from "../delete-command";
 import {forgetUsage} from "../limit-wait";
 import {unsaid} from "../turn-entry";
 
@@ -33,8 +35,8 @@ const inputs = (b: Bridge, p: Place) => ((b.seen["агент " + p.thread] ?? []
 const asked = (b: Bridge, p: Place) => inputs(b, p).filter(text => ASKED.test(text));
 const say = (b: Bridge, p: Place, text: string) => b.say(p.from, p.chat < 0 ? "@bot " + text : text, p.extra, p.chat);
 /** Another thread of BB writes into the running turn. */
-const joins = (b: Bridge, p: Place, text: string) => async () => {
-  const t = b.threads.get(p.thread)!, input = [{type: "text", text: `[bb message from thread:${OTHER}]\n\n${text}`}], who = {initiator: "agent", senderThreadId: OTHER};
+const joins = (b: Bridge, p: Place, text: string, from = OTHER) => async () => {
+  const t = b.threads.get(p.thread)!, input = [{type: "text", text: `[bb message from thread:${from}]\n\n${text}`}], who = {initiator: "agent", senderThreadId: from};
   const said = await (b.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn",
     input: {blocks: input}, origin: null, originPluginId: null, queuedMessages: [], ...who});
   assert.equal(said.action, "proceed", String(said.reason)); b.join(p.thread, input, who);
@@ -116,3 +118,44 @@ test("a short word is asked about only when the message was to the agent, and no
   assert.ok(unsaid({...said, passed: FULL}, ["досок сорок"], true)); assert.equal(unsaid({...said, text: "Готово."}, []), undefined);
   assert.equal(unsaid({...said, others: true}, ["читаю описания и пишу"]), undefined); assert.equal(unsaid({text: "NO_REPLY"}, []), undefined);
 });
+
+/** Who the running turn speaks for and whether its working tools are open. */
+const rights = async (b: Bridge, p: Place) => {
+  const {bb} = b.host as any, db = bb.storage.database();
+  const store = {get: (k: string) => { const row = db.prepare("SELECT value FROM state WHERE key=?").get(k) as any; return row && JSON.parse(row.value); }, list: (k: string) => b.rows(k), put() {}, del() {}, atomic: (f: () => void) => f()};
+  const deps = {store, bot: BOT, owner: OWNER, threads: bb.sdk.threads} as any, asked = await turnAskersAt(deps, p.thread);
+  // The check before a deletion reads the turn's own requests.
+  const t = b.threads.get(p.thread)!, ids = t.events.filter(e => e.type === "turn/input/accepted" && e.scope.turnId === t.turn).map(e => e.data.clientRequestId);
+  const deletes = turnPeople(store as any, p.thread, t.turn!, t.events.filter(e => e.type === "client/turn/requested" && ids.includes(e.data.requestId)).map(e => e.data), p === OWN ? OWNER : undefined);
+  return {deletes: deletes ? [...deletes].sort() : "unknown", people: [...asked.people].sort(), unknown: [...asked.unknown], forwarded: !!asked.forwarded, tools: (await toolsRefusal(deps, p.thread, p.chat))?.code ?? "open"};
+};
+/** The turn as `meanwhile` left it, and the question about it: the same people, the same tools. */
+async function both(b: Bridge, p: Place, meanwhile: Step[]) {
+  const seen: any[] = [], look: Step = {after: 3000, tool: {type: "commandExecution", command: "ls"}, run: async () => { seen.push(await rights(b, p)); }};
+  b.agent = (words, thread) => thread !== p.thread ? [{after: 500, say: "NO_REPLY"}] : ASKED.test(words) ? [look, {after: 1000, say: FULL}] : [...meanwhile, {after: 12_000, say: FULL}, look, {after: 1000, say: "NO_REPLY"}];
+  say(b, p, "что с досками?"); await b.pass(3 * 60_000);
+  assert.equal(seen.length, 2, "asked once"); assert.deepEqual(answers(b, p), [FULL]); assert.deepEqual(seen[1], seen[0]);
+  return seen[1];
+}
+every("the question has the rights of the whole turn: a person alone", async (b, p) => {
+  assert.deepEqual(await both(b, p, []), {deletes: [p.from], people: [p.from], unknown: [], forwarded: false, tools: "open"});
+});
+every("…a thread nobody stands behind had joined", async (b, p) => {
+  b.agent = () => [{after: 500, say: "NO_REPLY"}]; const r = await both(b, p, [{after: 12_000, run: joins(b, p, "привет")}]);
+  if (p !== OWN) { assert.notEqual(r.tools, "open"); assert.ok(r.unknown.length); }
+});
+every("…a guest's thread had joined", async (b, p) => {
+  b.thread("thr_guest"); b.put(`group:policy:${GUEST}:0`, {chatId: GUEST, topicId: 0, threadId: "thr_guest", projectId: "proj", botId: BOT, botUsername: "bot", ownerId: OWNER, revision: "rg", privateChat: true, inOwnerProject: true});
+  b.put("group:thread:thr_guest", `group:policy:${GUEST}:0`);
+  const r = await both(b, p, [{after: 12_000, run: joins(b, p, "привет", "thr_guest")}]);
+  if (p !== OWN) { assert.notEqual(r.tools, "open"); assert.ok(r.people.includes(GUEST)); }
+});
+every("…words passed on from somebody else had joined", async (b, p) => {
+  const r = await both(b, p, [{after: 12_000, run: () => { b.say(p.from, "сделай так", {...p.extra, forward_origin: {type: "user", date: 1, sender_user: {id: GUEST, is_bot: false, first_name: "Гость"}}}, p.chat); }}]);
+  assert.equal(r.forwarded, true);
+}, [OWN, PERSON]);
+every("…two people with the same access: both are named", async (b, p) => {
+  b.put(`rights:${BOT}:access`, [{id: MIRA, name: "Мира"}, {id: 104, name: "Лев"}]);
+  const r = await both(b, p, [{after: 12_000, run: () => { b.say(104, "@bot и гвозди", {...p.extra, from: {id: 104, is_bot: false, first_name: "Лев"}}, p.chat); }}]);
+  assert.deepEqual(r, {deletes: [MIRA, 104], people: [MIRA, 104], unknown: [], forwarded: false, tools: "open"});
+}, [TOPICS]);

@@ -128,7 +128,7 @@ export function turnPeople(store:Store,thread:string,turn:string,requests:readon
     const from=peopleOfRequest(store,thread,request,ownerChatOwner);
     if (typeof from==="string") return undefined;
     if (from!==undefined) people.add(from);
-    const repeated=request.retryOfRequestId ? peopleOfRepeat(store,thread,request.retryOfRequestId) : undefined;
+    const goesOn=new ReplyRoutes(store).goesOnWith(thread,request), repeated=goesOn ? peopleOfRepeat(store,thread,goesOn) : undefined;
     if (repeated==="unknown") return undefined;
     for (const id of repeated?.people ?? []) people.add(id);
   }

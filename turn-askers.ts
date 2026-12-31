@@ -335,8 +335,8 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
       if (requests && !requests.length) return look(thread, await turnBefore(deps, thread, turn));
       for (const {seq, at, data: given} of requests ?? []) {
         // A repeat goes on with what the turns before it were asked.
-        const chain = given.retryOfRequestId ? await repeatedTurns(deps, thread, given.retryOfRequestId, seq) : undefined;
-        if (given.retryOfRequestId && !chain) out.unknown.push("repeat");
+        const goesOn = new ReplyRoutes(store).goesOnWith(thread, given), chain = goesOn ? await repeatedTurns(deps, thread, goesOn, seq) : undefined;
+        if (goesOn && !chain) out.unknown.push("repeat");
         for (const one of chain?.turns ?? []) await look(thread, one, true);
         const data = chain?.request?.data ?? given, answer = answerOfRequest(store, thread, data);
         if (answer) out.people.add(answer.by);
@@ -372,7 +372,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
     const requests = await requestsOf(deps, id, turn);
     if (!requests) return blind("requests");
     // Marked as unknown (repeat-people.ts): nobody vouches for the words in it. A repeat itself is read below, with its whole row.
-    if (turnUnknown(store, id, turn.id) && !requests.some(one => one.data.retryOfRequestId)) return blind("repeat");
+    if (turnUnknown(store, id, turn.id) && !requests.some(one => new ReplyRoutes(store).goesOnWith(id, one.data))) return blind("repeat");
     if (!requests.length) {
       // The agent went on by itself, after its own background command: the work is still the previous turn's.
       const earlier = await turnBefore(deps, id, turn);
@@ -410,7 +410,8 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
 
   /** False: a service note, nobody's words. */
   async function ofRequest(id: string, {seq, at, data}: {seq: number; at: number; data: Request}): Promise<boolean> {
-    if (data.retryOfRequestId) return ofRepeat(id, data.retryOfRequestId, seq);
+    const goesOn = new ReplyRoutes(store).goesOnWith(id, data);
+    if (goesOn) return ofRepeat(id, goesOn, seq);
     const route = new ReplyRoutes(store).requestedRoute(id, data);
     const answered = groupAnswerAuthors(store, id, route?.kind === "telegram" ? {update: Number(route.updateId)} : {request: data});
     if (answered) {

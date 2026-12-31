@@ -32,7 +32,8 @@ import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,re
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {asksColleague,outboundMessagePayload,plainFromHtml,videoOrFile,videoReceipt} from "./outbound-message";
 import {hasColleagues,NO_RELAY_NOTE,NOT_PASSED,ofPerson,ofTurn,turnMayAsk} from "./colleague-ask";
-import {leastTrusted,mayAskColleague} from "./turn-askers";
+import {leastTrusted,mayAskColleague,noteRepeat} from "./turn-askers";
+import {holdRepeat} from "./repeat-people";
 import {routedArtifactKind,routedCaption} from "./routed-message";
 import {ReplyRoutes, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
 import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
@@ -1378,8 +1379,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       // С105: a message that comes while the thread works joins the turn when that opens nothing more to anybody, else has its own.
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
       const active=(thread as {status?:string}).status==="active", planned=active && addressedRunActive(store,r.threadId);
+      // A question about a turn that is over: a turn of its own, with the rights of everyone who was in that one.
+      if (job.unsaid?.of && holdRepeat(store,r.threadId,job.unsaid.of,await noteRepeat(askers,r.threadId,job.unsaid.of))) {store.put(key,job); continue;}
       const submission=destinationOf(r);
-      const entry=active && !planned && r.updateId>0 ? await entryOf(askers,routes,r.threadId,{chatId:r.chatId,topicId:r.topicId,senderId:r.senderId,forwarded:!!submission.forwardedOnly}) : undefined;
+      const entry=active && !planned && !job.unsaid && r.updateId>0 ? await entryOf(askers,routes,r.threadId,{chatId:r.chatId,topicId:r.topicId,senderId:r.senderId,forwarded:!!submission.forwardedOnly}) : undefined;
       if (entry?.to==="later" && Date.now()-(job.entryAt??=Date.now())<ENTRY_WAIT_MS) {store.put(key,job); continue;}
       const joins=entry?.to==="join" ? entry.turn : undefined;
       const leave=joins ? "не учитывай его" : "ничего не делай и ответь ровно "+NO_REPLY;
@@ -1418,7 +1421,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       if (planned && r.messageId>0 && !r.ownerUnaddressed && !r.leaderUnaddressed && !r.quietAck) holdForSchedule(store,{thread:r.threadId,chat:r.chatId,topic:r.topicId,message:r.messageId});
       const marker=routes.ingress(r.threadId,submission), aside=!!(r.ownerUnaddressed || r.leaderUnaddressed || r.quietAck && r.chatId<0);
-      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const})});
+      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const}),...(job.unsaid?.of && {again:job.unsaid.of})});
       job.token=/route:([^\]]+)/.exec(marker.text)?.[1];
       if (joins) {job.joined=true; noteJoined(askers,routes,r.threadId,joins,r.senderId,!!submission.forwardedOnly);} else delete job.joined;
       delete job.entryAt;
@@ -1584,7 +1587,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               const open=how==="done" && !final && !job.unsaid && !job.followUp && r.updateId>0 && !agentBots(store).includes(r.senderId) &&
                 unsaid(said,[...new Set([...own,...inPlace ? sentNow.map(x=>x.t) : [],...apart ? [apart] : []])],!spokenTo(r));
               if (open) {
-                job.unsaid=open; job.state="pending"; dropProgress(job);
+                job.unsaid={...open,of:routes.requestIds(r.threadId,turn)[0]}; job.state="pending"; dropProgress(job);
                 for (const field of ["joined","submittedAt","turnId","answer","started","step","agentLine","token"] as const) delete job[field];
               }
             }

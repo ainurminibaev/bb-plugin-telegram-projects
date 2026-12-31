@@ -117,7 +117,8 @@ export function finalOf(said:Said|undefined):{text:string;seq:number;at?:number}
 
 const LONG=400;
 /** Words that may have been an answer, for the agent to know them by. */
-export type Unsaid={start:string;long:boolean;/** What went to the chat in that turn besides. */sent:string[]};
+export type Unsaid={start:string;long:boolean;/** What went to the chat in that turn besides. */sent:string[];
+  /** The first request of that turn: the question speaks for everyone whose words were in it. */ of?:string};
 /**
  * The agent ended a person's turn in silence, and the words it had written before its last step reached nobody. Whether they were
  * the answer only the agent knows: it is asked once. Not when they went by command, nor when they are a word between steps

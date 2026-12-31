@@ -20,6 +20,7 @@ type Row={id:string;state?:string;waitingOn?:{kind?:string}|null;payload?:{kind?
 export type OwedDeps={store:Store;sdk:Pick<BbPluginApi["sdk"],"threads">;routes:ReplyRoutes;signal?:AbortSignal;now?:()=>number;
   /** The owner's messages of this chat and topic. */ ours:(route:ReplyRoute|undefined)=>route is Route;
   /** Another message of the owner is about to be given: it carries the debt. */ coming:()=>boolean;
+  /** Keeps whose words a turn's request carries, for the one that goes on with it; false — BB did not tell, ask again later. */ speaksFor:(thread:string,request:string)=>Promise<boolean>;
   /** Something has been written under this message since. */ written:(route:Route)=>boolean;
   /** Nothing more can be done: the owner is asked to say it again. */ lost:(route:Route)=>void};
 const key=(thread:string)=>"limit:owed:"+thread;
@@ -57,7 +58,7 @@ export async function turnOver(d:OwedDeps,thread:string,turn:string,end:{seq:num
     if (end.how==="done" && unsaid && (!owed || itself && !owed.unsaid)) {
       const to=answerTo(d.store,d.routes,thread,turn);
       if (d.ours(to) && to.messageId && !stopped(d,thread,chain) && chain.some(id=>d.routes.personRoute(thread,{requestId:id})?.updateId===to.updateId)) {
-        d.store.put(key(thread),{turn,seq:end.seq,at:end.createdAt,requests:[...new Set(chain)],limit:false,unsent:true,unsaid,
+        d.store.put(key(thread),{turn,seq:end.seq,at:end.createdAt,requests:[...new Set(chain)],limit:false,unsent:true,unsaid:{...unsaid,of:ids[0]},
           route:d.routes.hasForwardedInput(thread,turn) ? {...to,forwardedOnly:true} : to} satisfies Owed);
         return;
       }
@@ -131,7 +132,10 @@ export async function settleOwed(d:OwedDeps,thread:string) {
   const heard=[...owed.heard ?? [],...ownSends(d.store,thread,{chat:owed.route.chatId,topic:owed.route.topicId},owed.at).map(brief)].slice(-HEARD);
   // Taken out of the queue first, so that BB can never send it besides.
   for (const row of mine) try {await d.sdk.threads.queuedMessages.delete({threadId:thread,queuedMessageId:row.id});} catch {return;}
+  // Whose words were in that turn is read before the question goes: its rights are no wider.
+  if (owed.unsaid?.of && !await d.speaksFor(thread,owed.unsaid.of)) return;
   const marker=d.routes.ingress(thread,owed.route);
+  if (owed.unsaid?.of) d.routes.markIngress(marker,{again:owed.unsaid.of});
   save({token:tokenOf(marker),givenAt:now,tries:(owed.tries ?? 0)+1});
   await d.sdk.threads.send({threadId:thread,mode:"queue-if-active",input:[{type:"text",text:owed.unsaid ? `[Мост Telegram] Сообщение владельца №${owed.route.messageId}. ${unsaidNote({...owed.unsaid,sent:[...owed.unsaid.sent,...ownSends(d.store,thread,{chat:owed.route.chatId,topic:owed.route.topicId},owed.at)]})}` : owedNote(owed.route.messageId!,owed,heard),mentions:[]},marker]}).catch(()=>undefined);
 }

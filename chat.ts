@@ -1,6 +1,8 @@
 import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
+import {holdRepeat} from "./repeat-people";
+import {noteRepeat} from "./turn-askers";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,unsaid,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
@@ -3426,6 +3428,7 @@ export class ChatBridge {
       coming: () => this.lanes.has(b.topicId) || this.s.list<Inbox>("chat:in:").some(({value: r}) => r.input.topicId === b.topicId && r.state !== "done"),
       written: route => this.s.list<Outbox>("chat:out:event:" + b.revision + ":").some(({value: o}) => [o.taskRoute, o.quote].some(to =>
         to?.kind === "telegram" && to.chatId === route.chatId && to.messageId === route.messageId)),
+      speaksFor: async (thread, request) => !holdRepeat(this.s, thread, request, await noteRepeat(this.askers(), thread, request)),
       lost: route => this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined,
         "owed:" + b.revision + ":" + route.updateId, false, undefined, route)};
   }

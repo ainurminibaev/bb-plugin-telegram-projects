@@ -119,7 +119,7 @@ export function routeMarker(id:string, owner = false) {
         (owner ? ownerResultInstructions() : "")};
 }
 type TurnRoutes = { requestIds: string[]; ambiguous: boolean; /** Where in the thread's events each was accepted. */ at?: Record<string, number> };
-type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true};
+type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true; again?: string};
 const personIn = ({route, delegatedBy, reportKey}: Ingress) =>
   route.kind === "telegram" && route.updateId > 0 && route.messageId && !delegatedBy && !reportKey ? route : undefined;
 type FinalClaim = { route: ReplyRoute; outboxKey: string; writtenAt?: number; native?: boolean };
@@ -156,8 +156,11 @@ export class ReplyRoutes {
     this.store.put("reply:ingress:" + id, {threadId, route, delegatedBy, reportKey,...(originalDigest && {originalDigest})});
     return routeMarker(id, !delegatedBy && !reportKey);
   }
-  /** `joins` — the turn this message is meant to join; `by` — who wrote it; `aside` — it was not said to the agent. */
-  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true}) {
+  /**
+   * `joins` — the turn this message is meant to join; `by` — who wrote it; `aside` — it was not said to the agent;
+   * `again` — the first request of a turn that is over: this one asks about it, and speaks for everyone whose words were there.
+   */
+  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true; again?: string}) {
     const key = "reply:ingress:" + this.markerId([{type: "text", visibility: "agent-only", ...marker}]);
     this.store.put(key, {...this.store.get<object>(key)!, ...more});
   }
@@ -182,6 +185,12 @@ export class ReplyRoutes {
     if (ingress) return ingress.threadId === threadId ? personIn(ingress) : undefined;
     const kept = this.store.get<{person?: true}>(this.givenKey(threadId, data.requestId))?.person && this.routeOf(threadId, data.requestId);
     return kept && kept.kind === "telegram" ? kept : undefined;
+  }
+  /** The request this one goes on with: BB's own repeat, or the bridge's question about a turn that is over. */
+  goesOnWith(threadId: string, data: {requestId: string; retryOfRequestId?: string | null; input?: readonly {type: string; text?: string; visibility?: string}[]}): string | undefined {
+    if (data.retryOfRequestId) return data.retryOfRequestId;
+    const token = this.markerId(data.input ?? []), ingress = token ? this.store.get<Ingress>("reply:ingress:" + token) : undefined;
+    return (ingress?.threadId === threadId ? ingress.again : undefined) ?? this.store.get<{again?: string}>(this.givenKey(threadId, data.requestId))?.again;
   }
   private givenKey(threadId: string, requestId: string) { return "reply:given:" + JSON.stringify([threadId, requestId]); }
   delegatedIngress(parentThreadId: string, token: string, childThreadId: string | null) {
@@ -443,7 +452,7 @@ export class ReplyRoutes {
         (ingress.requestId && ingress.requestId !== data.requestId)) return false;
     this.record(threadId, data.requestId, ingress.route);
     this.store.put("reply:ingress:" + token, {...ingress, requestId: data.requestId});
-    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true})});
+    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again})});
     // A persisted native request proves BB accepted the submission even if the
     // original SDK response was lost. Replaying this event is idempotent.
     if (ingress.reportKey) this.store.del(ingress.reportKey);
@@ -525,7 +534,8 @@ export class ReplyRoutes {
     if (broken && this.hasForwardedInput(threadId,broken)) this.markForwardedTurn(threadId,turnId);
     // The only request of a turn that repeats nothing says it with its own address.
     if (original || turn.requestIds[0] !== requestId) for (const id of [turn.requestIds[0],requestId]) this.store.put(this.takenKey(threadId,id),turnId);
-    if (original && joinRepeat(this.store,threadId,turnId,original,accepted?.kind==="telegram" && "updateId" in accepted ?
+    const again=original ?? this.store.get<{again?: string}>(this.givenKey(threadId,requestId))?.again;
+    if (again && joinRepeat(this.store,threadId,turnId,again,accepted?.kind==="telegram" && "updateId" in accepted ?
       this.store.get<number>(turnAuthorKey(threadId,Number(accepted.updateId))) : undefined)?.forwarded) this.markForwardedTurn(threadId,turnId);
     const owners = this.owningRequests(threadId, turn);
     const routes = owners.map(id => this.store.get<ReplyRoute>(this.requestKey(threadId, id)));
