@@ -1,3 +1,4 @@
+import {ADD_REFUSED, peopleClosed} from "./people-gate";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import type {Store} from "./model";
 import type {GroupTopicPolicy} from "./ingress";
@@ -122,6 +123,7 @@ export function groupMemoryAnswer(store:Store,bot:number,owner:number,update:any
   const id=Number(m[3]);
   const person=unknown.find(p=>p.id===id);
   const name=person?.name ?? String(id);
+  if (peopleClosed(store)) return {...reply,text:ADD_REFUSED};
   if (!accessList(store,bot).some(p=>p.id===id)) setAccess(store,bot,[...accessList(store,bot),{id,name}]);
   const left=unknown.filter(p=>p.id!==id && !hasAccess(store,bot,owner,p.id));
   store.put(key,left);

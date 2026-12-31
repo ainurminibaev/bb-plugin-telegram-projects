@@ -1,3 +1,4 @@
+import {peopleClosed, PEOPLE_CLOSED} from "./people-gate";
 import {successor} from "./successor";
 import {randomUUID} from "node:crypto";
 import {basename} from "node:path";
@@ -204,6 +205,7 @@ export function resolveScheduleRequester(
 
 export async function sendRefusal(store:Store,bot:number,owner:number,caller:Conversation|undefined,target:SendTarget,
   groupsOf:(person:number)=>number[],askId?:string,author?:number,ask?:boolean,ownMessage=true,lookup?:MembershipLookup,participants?:number[],scheduled=false):Promise<string|undefined> {
+  if (target.chat!==owner && peopleClosed(store)) return PEOPLE_CLOSED;
   // П28: an ordinary thread of this BB writes to the owner only (a group or a person stays a Telegram conversation's business).
   if (!caller) return target.chat===owner && !askId ? undefined : "send_only_from_a_telegram_conversation: an ordinary thread writes only to the owner (--person owner)";
   if (askId) {

@@ -60,6 +60,7 @@ import {resolveThreadCaller,sendIntegrationDm} from "./caller-identity";
 import { transcribeWithVoiceRouter } from "./voice-router";
 import {MAX_INCOMING_BYTES, maxRoutedDocumentBytes, openInboxDirs, safeTelegramFilename, removeLocalTelegramFile, saveLocalTelegramFile, setUploadLimit, telegramApiRoot as checkedApiRoot, uploadLimit } from "./telegram-files";
 import { agencyIntegration, agencyDeliverySchema, agencyCapabilitySchema, agencyReceiptSchema } from "./agency-integration";
+import {askPeopleGate, CHANNELS_CLOSED, closedUpdate, peopleClosed, PEOPLE_CLOSED, peopleGateCommand} from "./people-gate";
 import { translate } from "./locale";
 import {markdownLinks} from "./entities-markdown";
 import { today, todayLine } from "./today";
@@ -544,7 +545,7 @@ export const rpcContract = defineRpcContract({
 export default async function plugin(rawBb: BbPluginApi) {
   // Entries called from a conversation of another channel run in that channel's scope (channels/scope.ts).
   const ownerProject = () => telegramStore.get<{projectId?: string}>("chat:binding:0")?.projectId;
-  const channelGuard = guardWatch({codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR, owner: ownerProject, installation: async () => {
+  const channelGuard = guardWatch({closed: () => peopleClosed(telegramStore) ? CHANNELS_CLOSED : undefined, codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR, owner: ownerProject, installation: async () => {
     const projectId = ownerProject();
     if (!projectId) return undefined;
     const path = (await rawBb.sdk.projects.get({projectId}) as {sources?: {path?: string}[]} | undefined)?.sources?.[0]?.path;
@@ -1768,6 +1769,12 @@ export default async function plugin(rawBb: BbPluginApi) {
   // environment, agent and instructions as the owner's private chat. A person's private chat and
   // each group topic get one thread, created on first use.
   // The rules in force from the platform plugin (0.4.4); a platform without them (older version) gives nothing.
+  /** С188: whether this is a new assistant's installation, where people are closed. At the start and once a minute; the answer is remembered. */
+  let gateAskedAt=0, gateSilent=false;
+  const askGate=()=>{ gateAskedAt=Date.now(); return askPeopleGate(store,outputSchema=>bb.sdk.plugins.callRpc({pluginId:"personal-assistant",method:"peopleGate",input:{},
+    signal:AbortSignal.timeout(5_000),outputSchema:outputSchema as z.ZodType<unknown>}),
+    // Once: an older platform does not know the question at all.
+    line=>{ if (!gateSilent) { gateSilent=true; bb.log.warn("Telegram Projects: "+line); } }); };
   // Platform 0.4.7: the employee's pause; an older platform has no such call — not paused.
   async function pausedOf() {
     return (await bb.sdk.plugins.callRpc({pluginId:"personal-assistant",method:"pauseStatus",input:{},
@@ -3168,6 +3175,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     rightsGroup: async ({ chatId }) => botId() ? groupSettings(store, botId()!, chatId) ?? null : null,
     rightsGroupSet: async ({ chatId, by, data, ...change }) => {
       if (!botId()) throw Error("bot_unavailable");
+      if (peopleClosed(store)) throw Error(PEOPLE_CLOSED);
       if ((change as {toolsFor?:unknown[]}).toolsFor?.length && openGroupLock(store)) throw Error("tools_for_people_only_of_an_employee");
       const actor = by ? `вызов платформы: ${by}` : "вызов платформы";
       // С136: a value set here is the same as the owner's button (working tools and memory follow from it);
@@ -3905,6 +3913,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       },
     ],
     async run(argv,ctx) {
+      if (argv[0]==="people-gate" && argv.length===1) return peopleGateCommand(store,askGate);
       if (argv[0]==="reader") return {exitCode:0,stdout:JSON.stringify(await readerStatus(store,bb.sdk.threads,ctx.threadId ?? undefined,lifetime.signal))};
       // The reading turn has read other people's words: what it says goes only through the platform's check.
       if (ctx.threadId && argv[0]!=="search-history") try { await notReading(ctx.threadId); }
@@ -5231,7 +5240,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     await processGroupInputs(store,bb.sdk,owner,bot,
       p.transport,signal,
       p.transcribe,cfg.telegramFileHostId,
-      p.receive,p.progress,verifyOwnerForum,()=>currentReactions,turnRulesOf,pausedOf,
+      p.receive,p.progress,verifyOwnerForum,()=>currentReactions,turnRulesOf,async()=>peopleClosed(store) || await pausedOf(),
       (threadId,route,path)=>insideConversationFolder(threadId,path,route.privateChat ? {kind:"person",subject:route.chatId} : {kind:"group",chat:route.chatId,topic:route.topicId}),
       (chatId,topicId)=>{ orgTimeZone=String(cfg.timeZone ?? "").trim(); return todayOf(chatId,topicId); },
       (chatId,topicId,messageId)=>archive && botId() ? archive.wroteAfter(botId()!,chatId,topicId,messageId) : [],
@@ -5752,6 +5761,8 @@ export default async function plugin(rawBb: BbPluginApi) {
           await pause(cfg.enabled ? 1000 : 5000);
           continue;
         }
+        // The first answer comes before the first message; later ones are waited for by nobody.
+        if (!gateAskedAt) await askGate(); else if (Date.now()-gateAskedAt>60_000) void askGate();
         let handling: any;
         try {
           let updates: any[];
@@ -5771,6 +5782,11 @@ export default async function plugin(rawBb: BbPluginApi) {
           ingressError = null;
           for (const u of updates) {
             handling = u;
+            // Before anything of it is kept: may this person write to the bot here at all.
+            if (await closedUpdate(store,ownerId(),u,chat=>telegram(botToken,signal,15_000,()=>chat,apiRoot))) {
+              store.put("ingress:offset",u.update_id+1);
+              continue;
+            }
             // Commands and callbacks may consume the update before group ingress.
             if (store.waiting) clearWaitingOnUpdate(store,u,ownerId());
             const moved=groupMigration(u);

@@ -1,3 +1,4 @@
+import { ADD_REFUSED, peopleClosed } from "./people-gate";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { GroupTopicPolicy } from "./ingress";
 import { groupMemory } from "./archive-access";
@@ -568,6 +569,11 @@ export async function handleSetupUpdate(ctx: SetupContext, u: any): Promise<bool
       const people = [...accessList(ctx.store, ctx.bot), ...(m.users_shared.users ?? []).map((p: any) => ({
         id: p.user_id, name: [p.first_name, p.last_name].filter(Boolean).join(" ") || (p.username ? "@" + p.username : String(p.user_id)),
       }))].filter((p) => p.id !== ctx.owner);
+      if (peopleClosed(ctx.store)) {
+        ctx.store.del(awaitKey);
+        await send({ text: ADD_REFUSED, reply_markup: { remove_keyboard: true } });
+        return true;
+      }
       setAccess(ctx.store, ctx.bot, people);
       ctx.store.del(awaitKey);
       await send({ text: "Добавил.", reply_markup: { remove_keyboard: true } });

@@ -1,3 +1,4 @@
+import {peopleClosed} from "./people-gate";
 import {acceptGroupUpdate, addressesAgent, canInvokeGroup, messageTopic, type GroupTopicPolicy} from "./ingress";
 import {currentGroup} from "./group-migration";
 import type {Store} from "./model";
@@ -131,7 +132,7 @@ function telegramCards(ctx: SetupContext): CardSource<Ask> {
     passOn(asks) { for (const a of asks) changeAsk<Ask>({store, asks: prefix(bot)}, a.id, {decider: owner, state: "asking"}); return owner; },
     may: async (user, asks, act) => !(act === "e" && user !== owner || act === "c" && (openGroupLock(store) || asks.some(a => a.chat > 0))),
     open(act, _, asks, from): Decision | undefined {
-      if (act !== "c" && act !== "e" || !asks.length) return undefined;
+      if (act !== "c" && act !== "e" || !asks.length || peopleClosed(store)) return undefined;
       const by = from.id === owner ? "владелец (просьба о доступе)" : `${clean(from.first_name) || from.id} (просьба о доступе)`;
       // «Везде» answers all that these people have asked, wherever it was.
       const all = act === "c" ? asks : asksOf<Ask>({store, asks: prefix(bot)}).filter(a => asks.some(one => one.person === a.person) && (a.state === "pending" || a.state === "asking"));

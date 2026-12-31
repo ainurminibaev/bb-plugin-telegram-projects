@@ -13,6 +13,8 @@ export type GuardPlaces = {home?: string; codexHome?: string; claudeHome?: strin
   installation?: () => Promise<string | undefined>;
   /** Whose folder that is, from the bridge's own records: another one is seen at once. */
   owner?: () => string | undefined;
+  /** Said before anything is looked at: people are closed on this installation. */
+  closed?: () => string | undefined;
   /** How long the guard may take to answer. */
   answerMs?: number};
 /** For the account, or for a turn in the folder of a conversation too: what lies there may switch the guard off as well. */
@@ -165,6 +167,8 @@ export function guardWatch(places: GuardPlaces = {}) {
     return undefined;
   }
   function check(folder = "") {
+    const closed = places.closed?.();
+    if (closed) return Promise.resolve(closed);
     if (kept.size > 1000) for (const [key, k] of kept) if (key && !k.asking) kept.delete(key);
     let k = kept.get(folder); if (!k) kept.set(folder, k = {});
     const own = k;

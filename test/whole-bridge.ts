@@ -119,6 +119,8 @@ export class Bridge {
   private fetch = globalThis.fetch; private env = {...process.env}; private commands = 0;
 
   private note(who: string, what: unknown) { (this.seen[who] ??= []).push(what); }
+  /** What the platform says of a new installation (peopleGate); undefined: it does not know the question. */
+  gate?: unknown; gateAsked = 0;
   static async open(settings: Record<string, unknown> = {}) {
     const b = new Bridge();
     mkdirSync(join(b.dir, "outputs"));
@@ -458,6 +460,7 @@ export class Bridge {
         if (method === "automations_update" && input.agent?.target?.threadId) { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s) throw Error("no such schedule"); s.thread = input.agent.target.threadId; return outputSchema.parse({}); }
         if (method === "automations_run") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
           if (!this.ranByHand.includes(input.idempotencyKey)) { this.ranByHand.push(input.idempotencyKey); setTimeout(() => void this.due(s.thread, s.id, true), 0); } return outputSchema.parse({run: {}}); }
+        if (method === "peopleGate") { this.gateAsked++; if (this.gate === undefined) throw Error("unknown method"); return this.gate; }
         if (method === "automations_list") return this.schedules.filter(s => s.thread === input.targetThreadId).map(({thread, ...s}) => ({...s, projectId: "proj"}));
         if (method === "automations_get" || method === "automations_runs") { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s || input.projectId !== "proj") throw Error("no such schedule");
           return method === "automations_runs" ? {runs: s.runs ?? [], nextCursor: null} : {...s, projectId: "proj", updatedAt: s.updatedAt ?? 1}; }

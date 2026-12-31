@@ -1,3 +1,4 @@
+import {mayWriteHere, peopleClosed, PEOPLE_CLOSED} from "./people-gate";
 import type { GroupTopicPolicy } from "./ingress";
 import type { Store } from "./model";
 import { privacyKey } from "./group-visibility";
@@ -174,7 +175,13 @@ export function accessList(store: Store, bot: number): Person[] {
   return store.get<Person[]>(accessKey(bot)) ?? [];
 }
 
+/** Where people are closed (people-gate.ts) nobody is added; whom the list already names stay in it, without effect. */
 export function setAccess(store: Store, bot: number, people: Person[]) {
+  const before = new Set(accessList(store, bot).map((p) => p.id));
+  if (peopleClosed(store) && people.some((p) => !before.has(p.id))) throw Error(PEOPLE_CLOSED);
+  return writeAccess(store, bot, people);
+}
+function writeAccess(store: Store, bot: number, people: Person[]) {
   const seen = new Set<number>();
   const clean = people.filter((p) => Number.isSafeInteger(p.id) && p.id > 0 && !seen.has(p.id) && seen.add(p.id))
     .map((p) => ({ id: p.id, name: String(p.name || p.id).slice(0, 64) }));
@@ -182,17 +189,19 @@ export function setAccess(store: Store, bot: number, people: Person[]) {
   return clean;
 }
 
+/** Where people are closed the list is without effect, and so is everything decided by it. */
+const listed = (store: Store, bot: number) => peopleClosed(store) ? [] : accessList(store, bot);
 export function hasAccess(store: Store, bot: number, owner: number | undefined, user: number) {
-  return user === owner || accessList(store, bot).some((p) => p.id === user);
+  return user === owner || listed(store, bot).some((p) => p.id === user);
 }
 
 /** Answers for others: confirms a request of an outsider. */
 export function hasFullAccess(store: Store, bot: number, owner: number | undefined, user: number) {
-  return user === owner || accessList(store, bot).some((p) => p.id === user && !p.limited);
+  return user === owner || listed(store, bot).some((p) => p.id === user && !p.limited);
 }
 /** Changes the shared rules and skills, sets up groups: only those of the owner's own list. */
 export function mayChangeRules(store: Store, bot: number, owner: number | undefined, user: number) {
-  return user === owner || accessList(store, bot).some((p) => p.id === user && !p.channel);
+  return user === owner || listed(store, bot).some((p) => p.id === user && !p.channel);
 }
 /** Whose word a turn of several people carries: the least of these. */
 export const trustIn = (store: Store, bot: number, owner: number | undefined, user: number) =>
@@ -200,7 +209,7 @@ export const trustIn = (store: Store, bot: number, owner: number | undefined, us
 
 /** С152: the working tools of this chat serve the person: access to the agent, or the owner's word for this chat alone. */
 export function hasToolsIn(store: Store, bot: number, owner: number | undefined, chat: number, user: number) {
-  return hasAccess(store, bot, owner, user) || !!groupSettings(store, bot, chat)?.toolsFor?.some((p) => p.id === user);
+  return hasAccess(store, bot, owner, user) || !peopleClosed(store) && !!groupSettings(store, bot, chat)?.toolsFor?.some((p) => p.id === user);
 }
 
 export function groupSettings(store: Store, bot: number, chat: number): GroupSettings | undefined {
@@ -289,6 +298,7 @@ export function saveGroupSettings(store: Store, bot: number, chat: number, chang
  */
 export function senderRole(store: Store, bot: number, owner: number | undefined, chat: number,
   sender: number, provider?: string): SenderRole {
+  if (!mayWriteHere(store, owner, chat, sender)) return "none";
   if (hasAccess(store, bot, owner, sender) || agentBots(store).includes(sender)) return "access";
   if (chat > 0 || openGroupLock(store, provider)) return "none";
   const s = activeGroupSettings(store, bot, chat) ?? defaultGroupSettings();
@@ -434,7 +444,7 @@ export function migrateLegacyRights(store: Store, bot: number, extraPeople: numb
   for (const { value } of store.list<GroupTopicPolicy>("group:policy:")) {
     if (value.botId === bot) (value.allowedSenderIds ?? []).forEach(add);
   }
-  setAccess(store, bot, [...people.values()]);
+  writeAccess(store, bot, [...people.values()]);
   store.put(marker, Date.now());
   return true;
 }
