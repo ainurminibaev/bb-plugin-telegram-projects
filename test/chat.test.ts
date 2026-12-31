@@ -4065,7 +4065,7 @@ test("«Не отправлять» while BB is silent: the saved copy goes from
     const file = {...f.input("смета"), attachment: {kind: "document", fileId: "d", name: "a.pdf", mime: "application/pdf", size: 3}} as ChatInput;
     f.bridge.accept(file); for (let i = 0; i < 500 && !f.store.get<any>("chat:in:" + file.updateId).held; i++) { await f.bridge.tick(); await new Promise(r => setTimeout(r, 40)); }
     assert.equal(f.store.get<any>("chat:in:" + file.updateId).held, "thr_one"); assert.equal(readdirSync(project).length, 1);
-    (f.bridge as any).dropWaiting(100, file.updateId); await new Promise(r => setTimeout(r, 60));
+    (f.bridge as any).dropWaiting(100, file.updateId); for (let i = 0; i < 250 && readdirSync(project).length; i++) await new Promise(r => setTimeout(r, 40));
     assert.deepEqual(readdirSync(project), []); assert.equal(f.store.get<any>("chat:in:" + file.updateId).files, undefined);
   } finally { f.cleanup(); rmSync(root, {recursive: true, force: true}); }
 });
