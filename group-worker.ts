@@ -1586,8 +1586,10 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               const own=ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},since), apart=sameWords(promisedWords(store,r.threadId,r,since) ?? "");
               const open=how==="done" && !final && !job.unsaid && !job.followUp && r.updateId>0 && !agentBots(store).includes(r.senderId) &&
                 unsaid(said,[...new Set([...own,...inPlace ? sentNow.map(x=>x.t) : [],...apart ? [apart] : []])],!spokenTo(r));
-              if (open) {
-                job.unsaid={...open,of:routes.requestIds(r.threadId,turn)[0]}; job.state="pending"; dropProgress(job);
+              // Whose words that turn had is read from its first request: unknown — nothing is asked.
+              const of=routes.requestIds(r.threadId,turn)[0];
+              if (open && of) {
+                job.unsaid={...open,of}; job.state="pending"; dropProgress(job);
                 for (const field of ["joined","submittedAt","turnId","answer","started","step","agentLine","token"] as const) delete job[field];
               }
             }

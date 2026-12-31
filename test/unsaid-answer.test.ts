@@ -144,9 +144,12 @@ every("…a thread nobody stands behind had joined", async (b, p) => {
   b.agent = () => [{after: 500, say: "NO_REPLY"}]; const r = await both(b, p, [{after: 12_000, run: joins(b, p, "привет")}]);
   if (p !== OWN) { assert.notEqual(r.tools, "open"); assert.ok(r.unknown.length); }
 });
-every("…a guest's thread had joined", async (b, p) => {
+const guestThread = (b: Bridge) => {
   b.thread("thr_guest"); b.put(`group:policy:${GUEST}:0`, {chatId: GUEST, topicId: 0, threadId: "thr_guest", projectId: "proj", botId: BOT, botUsername: "bot", ownerId: OWNER, revision: "rg", privateChat: true, inOwnerProject: true});
   b.put("group:thread:thr_guest", `group:policy:${GUEST}:0`);
+};
+every("…a guest's thread had joined", async (b, p) => {
+  guestThread(b);
   const r = await both(b, p, [{after: 12_000, run: joins(b, p, "привет", "thr_guest")}]);
   if (p !== OWN) { assert.notEqual(r.tools, "open"); assert.ok(r.people.includes(GUEST)); }
 });
@@ -159,3 +162,15 @@ every("…two people with the same access: both are named", async (b, p) => {
   const r = await both(b, p, [{after: 12_000, run: () => { b.say(104, "@bot и гвозди", {...p.extra, from: {id: 104, is_bot: false, first_name: "Лев"}}, p.chat); }}]);
   assert.deepEqual(r, {deletes: [MIRA, 104], people: [MIRA, 104], unknown: [], forwarded: false, tools: "open"});
 }, [TOPICS]);
+every("…the limit cuts the question off and BB carries it on: still the rights of the whole turn", async (b, p) => {
+  guestThread(b); const seen: any[] = [], tool = {type: "commandExecution", command: "ls"}, look = async () => { seen.push(await rights(b, p)); };
+  b.agent = (words, thread) => thread !== p.thread ? [{after: 500, say: "NO_REPLY"}]
+    : /Please continue/.test(words) ? [{after: 3000, tool, run: look}, {after: 1000, say: FULL}]
+    : ASKED.test(words) ? [{after: 3000, tool, run: look}, {after: 60_000, say: "не дойдёт"}]
+    : [{after: 12_000, run: joins(b, p, "привет", "thr_guest")}, {after: 12_000, say: FULL}, {after: 3000, tool, run: look}, {after: 1000, say: "NO_REPLY"}];
+  say(b, p, "что с досками?"); for (let i = 0; i < 60 && seen.length < 2; i++) await b.pass(2000);
+  assert.equal(seen.length, 2, "asked once");
+  b.limited = Date.now() + 60_000; b.cut(p.thread); await b.pass(65_000); await b.release(p.thread); b.limited = undefined; await b.pass(60_000);
+  assert.equal(seen.length, 3); assert.deepEqual(seen[2], seen[0]); assert.equal(asked(b, p).length, 1);
+  assert.deepEqual(answers(b, p).filter(text => !/лимит модели/.test(text)), [FULL]); if (p !== OWN) assert.notEqual(seen[2].tools, "open");
+});
