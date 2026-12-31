@@ -76,8 +76,8 @@ test("one failure of Codex is not known to be good, and is asked again", async (
 });
 
 test("a guard that has not managed to answer is not an old one: it is asked again and no turn is stopped for it", async () => {
-  const a = account(), check = guardWatch({...a, answerMs: 300, installation: async () => a.installation});
-  try { a.slow(1.5); assert.equal(await check(), UNSURE); a.knows(true); assert.equal(await check(), undefined); a.knows(false); assert.match(String(await check()), /обнови платформу/); } finally { a.end(); }
+  const a = account(), check = guardWatch({...a, answerMs: 5_000, installation: async () => a.installation});
+  try { a.slow(8); assert.equal(await check(), UNSURE); a.knows(true); assert.equal(await check(), undefined); a.knows(false); assert.match(String(await check()), /обнови платформу/); } finally { a.end(); }
 });
 
 test("when the owner's folder has moved the links of a conversation's folder follow it, and only those the bridge made", async () => {
