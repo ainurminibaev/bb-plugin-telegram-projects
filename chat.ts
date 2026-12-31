@@ -2,6 +2,7 @@ import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {holdRepeat} from "./repeat-people";
+import {AWAY,messageGiven,NOT_BEGUN,NOT_BEGUN_AWAY,outageTold,startFailed,tellAway} from "./away-line";
 import {answerGiven,checkAnswers,notReached,type GivenAnswer} from "./codex-answer-check";
 import {noteRepeat} from "./turn-askers";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
@@ -214,6 +215,8 @@ type PairedAlbumItem = ChatInput & {bindingRevision?:string};
 /** How long to wait before checking whether BB took a message whose hand-over was not confirmed. */
 const UNCERTAIN_CHECK_MS = 120_000;
 class ThreadReturning extends Error {}
+/** The messages that go to the agent together, as a button remembers them. */
+const partsOf = ({input, parts}: Pick<Inbox, "input" | "parts">) => (parts ?? [input]).map(one => one.updateId).join(",");
 /** A command of the person, not words for the agent. */
 const isCommand = (i: ChatInput) => !i.callback && !i.forwarded && !i.albumId && !i.plain && /^\s*\/(?!say\b)/i.test(i.text ?? "");
 /** What the author corrected while the message waited; a correction never becomes a command. */
@@ -1262,10 +1265,16 @@ export class ChatBridge {
     const row = this.s.get<Inbox>("chat:in:" + updateId);
     if (!row || row.state === "done") return;
     this.mark(updateId, {notices: [...(row.notices ?? []), {id, text}].slice(-5)});
-    return [[this.dropButton(topicId, updateId, this.tr("Не отправлять"))]];
+    const many = (row.parts?.length ?? 1) > 1;
+    return [[this.dropButton(row, many ? this.tr("Не отправлять:") + " " + this.together(row) : this.tr("Не отправлять"))]];
   }
-  private dropButton(topicId: number, updateId: number, text: string) {
-    return this.button(this.binding(topicId) ?? {topicId, revision: "lobby"} as Binding, "dropWaiting", text, String(updateId));
+  /** Messages that go to the agent as one are called off as one; the button is for exactly those it was shown for. */
+  private dropButton({input, parts}: Inbox, text: string) {
+    return this.button(this.binding(input.topicId) ?? {topicId: input.topicId, revision: "lobby"} as Binding, "dropWaiting", text, String(input.updateId), partsOf({input, parts}));
+  }
+  private together({parts}: Inbox) {
+    const n = parts!.length, one = n % 10, two = n % 100;
+    return `${n} ${this.tr(one === 1 && two !== 11 ? "сообщение" : one > 1 && one < 5 && (two < 12 || two > 14) ? "сообщения" : "сообщений")}`;
   }
   private closeNotices(r: Inbox) {
     for (const {id, text} of r.notices ?? []) {
@@ -1288,12 +1297,14 @@ export class ChatBridge {
     if (said) this.enqueue(topicId, said, undefined, "dropped:" + updateId, false, undefined, messageId ? {kind: "telegram", chatId, topicId, updateId, messageId} : undefined);
   }
   /** «Не отправлять»: true words only — it is called off when BB certainly has not got it. */
-  private dropWaiting(topicId: number, updateId: number) {
+  private dropWaiting(topicId: number, updateId: number, shownFor?: string) {
     const key = "chat:in:" + updateId, r = this.s.get<Inbox>(key), say = (text: string) => this.enqueue(topicId, this.tr(text));
     if (!r || r.input.topicId !== topicId) return say("Это сообщение уже не ждёт.");
     if (r.state === "done") return say(r.end === "dropped" ? "Это сообщение уже отменено." : r.end === "failed" ? "Это сообщение уже не ждёт: передать его не вышло." : "Оно уже передано агенту. Остановить работу — /stop.");
+    const many = (r.parts?.length ?? 1) > 1;
+    if (shownFor === undefined ? many : shownFor !== partsOf(r)) return say("С этим сообщением уйдут и другие, написанные рядом. Отправь /stop: там кнопка, которая отменяет их все.");
     const never = !this.s.get(dispatchKey(updateId)) && (r.state === "pending" ? !r.attempts || !!r.waited : r.state === "uncertain" && !!(r.held || r.returning)) && !r.asked?.answer;
-    if (never) return this.callOff(key, r, this.tr("Хорошо, это сообщение не отправлю."));
+    if (never) return this.callOff(key, r, this.tr(many ? "Хорошо, эти сообщения не отправлю." : "Хорошо, это сообщение не отправлю."));
     this.s.put(key, {...r, drop: true});
     say("Не знаю, взял ли агент это сообщение: связь оборвалась при передаче. Сам второй раз не отправлю. Если агент его взял, останови работу через /stop.");
   }
@@ -1420,6 +1431,7 @@ export class ChatBridge {
   private tellHeld(topicId: number, threadId: string, row: ReturnType<typeof noteRefusal>, why: string, route: Parameters<ChatBridge["enqueue"]>[6], waits?: number) {
     if (!ownerDue(row)) return;
     const id = `refused:${threadId}:${row.since}:${row.tries}`, text = this.tr("Пока не могу взяться за это:") + " " + why + ". " + this.tr("Сообщение сохранил, пробую снова сам и отвечу, когда получится.");
+    outageTold(this.s, threadId);
     this.enqueue(topicId, text, waits === undefined ? undefined : this.dropKeys(topicId, waits, id, text), id, false, undefined, route);
     keepRefusal(this.s, threadId, {...row, ownerAt: Date.now()});
   }
@@ -2465,7 +2477,7 @@ export class ChatBridge {
         return;
       }
       this.s.put("chat:button:" + id, { ...a, used: true });
-      if (a.kind === "dropWaiting") return this.dropWaiting(input.topicId, Number(a.arg));
+      if (a.kind === "dropWaiting") return this.dropWaiting(input.topicId, Number(a.arg), a.extra);
       if (a.kind === "project") {
         await this.d.sdk.projects.get({ projectId: a.arg! });
         if (this.s.get("group:project:"+a.arg)) {
@@ -2749,7 +2761,11 @@ export class ChatBridge {
       // The token of this submission: if the call fails, the bridge checks later whether BB took the message after all.
       const dispatchToken = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(marker.text)?.[1];
       if (dispatchToken && cutOff) carryOwed(this.s, b.threadId, dispatchToken);
-      if (dispatchToken) this.s.put(dispatchKey(input.updateId), {token: dispatchToken, threadId: b.threadId, at: Date.now()});
+      if (dispatchToken) {
+        this.s.put(dispatchKey(input.updateId), {token: dispatchToken, threadId: b.threadId, at: Date.now()});
+        if (input.updateId > 0) messageGiven(this.s, {token: dispatchToken, threadId: b.threadId, chat: input.chatId, topic: input.topicId, message: messageId, update: input.updateId, at: Date.now(),
+          ...(this.s.get<Inbox>("chat:in:" + input.updateId)?.notices?.length && {told: true as const})});
+      }
       const answerLabel = input.updateId > 0 && input.messageId && this.d.owner() ? labelFor(this.s, {
           threadId: b.threadId, chatId: input.chatId, topicId: input.topicId,
           messageId, updateId: input.updateId, botId: 0,
@@ -3129,7 +3145,7 @@ export class ChatBridge {
         const waiting = this.waitingOf(b.topicId), shown = waiting.slice(-DROPS), more = waiting.length - shown.length;
         const drops = shown.map(r => {
           const i = r.parts?.at(-1) ?? r.input, what = i.text?.trim() || (i.voice ? this.tr("голосовое") : i.attachment?.name) || "№ " + i.messageId;
-          return [this.dropButton(b.topicId, r.input.updateId, this.tr("Не отправлять:") + " " + label(what, 40))];
+          return [this.dropButton(r, this.tr("Не отправлять:") + " " + ((r.parts?.length ?? 1) > 1 ? this.together(r) + this.tr(", последнее:") + " " + label(what, 30) : label(what, 40)))];
         });
         const waits = waiting.length ? "\n\n" + this.tr("Ждут отправки агенту:") + ` ${waiting.length}. ` + this.tr("Остановка их не отменяет, для этого кнопка у каждого.") +
           (more > 0 ? " " + this.tr("Показаны последние, без кнопки ещё:") + ` ${more}.` : "") : "";
@@ -3533,6 +3549,14 @@ export class ChatBridge {
       const events = await this.d.sdk.threads.events.list({threadId: t.id, order: "desc", limit: "30", types: ["provider/error", "turn/completed", "turn/started"], signal: this.d.signal});
       const sorted = [...events].sort((a,c) => c.seq-a.seq);
       const end = sorted.find(e => e.type === "turn/completed");
+      if (t.id === b.threadId && !b.questionOnly) {
+        const none = await startFailed(this.d.sdk, t.id, this.d.signal), key = "chat:start-failed:" + t.id;
+        if (none && this.s.get<number>(key) !== none.seq) this.s.atomic(() => {
+          this.s.put(key, none.seq);
+          this.enqueue(b.topicId, this.tr(none.away ? NOT_BEGUN_AWAY : NOT_BEGUN), undefined, `start-failed:${t.id}:${none.seq}`);
+        });
+        if (none) continue;
+      }
       if (end?.type !== "turn/completed" || end.data.status !== "failed" || end.scope.kind !== "turn") continue;
       const own = this.canDeliver(b, end.scope.turnId, t.id);
       if (!own && t.id !== b.threadId) continue;
@@ -3707,6 +3731,8 @@ export class ChatBridge {
     this.childCache.clear();
     await this.separateQueuedTasks();
     await this.checkGiven();
+    await tellAway({store: this.s, sdk: this.d.sdk, signal: this.d.signal, ours: row => { const r = this.s.get<Inbox>("chat:in:" + row.update); return !!r && r.state !== "done"; },
+      tell: row => { this.enqueue(row.topic, this.tr(AWAY), undefined, "away:" + row.update, false, undefined, row.message ? {kind: "telegram", chatId: row.chat, topicId: row.topic, updateId: row.update, messageId: row.message} : undefined); }});
     if (full || this.s.list<Refused>("chat:refused:").length) await this.giveRefused();
     const watches = this.deliveryWatches().filter(w=>!w.questionOnly);
     const observedBindings = [...watches, ...this.bindings().filter(b =>

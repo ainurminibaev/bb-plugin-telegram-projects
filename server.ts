@@ -4626,6 +4626,9 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (opt["nothing-yet"]) { markNothing(store,bot,opt.answer); return {exitCode:0,stdout:JSON.stringify({recorded:true,note:`Там, где спрашивали, на вопрос об ответе скажут «${NOTHING_YET}». Вопрос открыт: появится что передать — send --answer ${opt.answer} --text "…"`})}; }
             // Asked in a group: whose words these are is told by the turn that passes them on, before the question is closed.
             const authors=answer.target<0 ? await answerAuthors({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},threadId).catch(()=>undefined) : undefined;
+            // Where it was asked the words of somebody who may not write to the agent begin nothing: said here, and the question stays open.
+            if (!answer.originThread && answer.origin.chat<0 && answer.target!==owner && (authors ?? [answer.target]).some(id=>senderRole(store,bot,owner,answer.origin.chat,id)==="none"))
+              return {exitCode:1,stderr:"not_admitted_there: ответ не передан: там, где спрашивали, агенту могут писать только люди с доступом, а у ответившего его нет. Вопрос остаётся открытым: передать может ответ человека с доступом. Доступ открывает владелец."};
             const delivered=await deliverOwnerAnswer(answer,opt.kept ? keptAnswer(answeredBy) : text ?? "","text",answeredBy,authors);
             if (delivered && opt.kept) markKept(store,bot,opt.answer);
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};

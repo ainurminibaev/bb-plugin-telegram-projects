@@ -106,3 +106,10 @@ inBench("a schedule in the turn of such an answer: a new one is set by its autho
   const r = (await answered(b, await ask(b), [MIRA], bind("auto_new"))).other;
   assert.equal(r.exitCode, 0, r.stderr); assert.equal(setBy(), MIRA);
 });
+inBench("asked where only people with access may write: an outsider's answer is refused aloud and the question stays open; one with access is heard", async b => {
+  const id = await ask(b); b.access(OTHER, {who: "access", data: "internal", workingTools: true}); let refused: any, passed: any, heard = 0;
+  b.agent = (_w, at) => at === "thr_other" ? (heard++, quiet) : at === "thr_group" ? [{after: 5000, run: async () => { const r = await b.cli("thr_group", "send", "--answer", id, "--text", "Номер 2.7"); if (refused) passed = r; else refused = r; }, tool}, ...quiet] : quiet;
+  b.say(GUEST, "@bot номер 2.7", {}, GROUP); await b.pass(25_000);
+  assert.equal(refused.exitCode, 1); assert.match(refused.stderr, /^not_admitted_there: /); assert.equal(heard, 0); assert.equal(b.rows(`send:ask:${BOT}:${id}`).length, 1);
+  b.say(MIRA, "@bot номер 2.7", {}, GROUP); await b.pass(25_000); assert.equal(passed.exitCode, 0, passed.stderr); assert.equal(heard, 1);
+});
