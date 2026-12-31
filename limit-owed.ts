@@ -4,7 +4,7 @@ import {DECIDE_MS} from "./limit-wait";
 import type {Store} from "./model";
 import {ownSends} from "./own-send";
 import type {ReplyRoute,ReplyRoutes} from "./reply-routing";
-import {carryOn,RESUME_MS,type End} from "./turn-entry";
+import {answerTo,carryOn,RESUME_MS,unsaidNote,type End,type Unsaid} from "./turn-entry";
 
 // С158, the owner's chat. The bridge forgets a message once BB has it, and BB drops the repeat of a broken turn as soon as any
 // other turn begins: a subthread's result, an event, a schedule. Then nobody would answer. So the answer to a broken turn is
@@ -14,6 +14,7 @@ type Route=Extract<ReplyRoute,{kind:"telegram"}>;
 type Owed={turn:string;seq:number;at:number;/** The broken turn's requests and what they repeat. */requests:string[];route:Route;
   /** Broken by the used-up limit, not by another failure of the model. */ limit:boolean;/** Cut off by a restart of BB. */cut?:boolean;/** BB was asked to carry it on. */resumed?:boolean;
   /** BB meant to repeat it. */seen?:boolean;/** What other turns have written to the owner since. */ heard?:string[];/** Its repeat is over, and its answer had no way to the owner. */unsent?:boolean;
+  /** Nothing broke: the turn ended in silence after words that went nowhere, and the agent is asked about them. */unsaid?:Unsaid;
   lookAt?:number;goneAt?:number;/** Given again: the mark of that request. */token?:string;givenAt?:number;tries?:number};
 type Row={id:string;state?:string;waitingOn?:{kind?:string}|null;payload?:{kind?:string;retryOfTurnRequestId?:string}|null};
 export type OwedDeps={store:Store;sdk:Pick<BbPluginApi["sdk"],"threads">;routes:ReplyRoutes;signal?:AbortSignal;now?:()=>number;
@@ -46,12 +47,21 @@ export function carryOwed(store:Store,thread:string,token:string,now=Date.now())
 export const forgetOwed=(store:Store,thread:string)=>{ if (store.get(key(thread))) store.del(key(thread)); };
 
 /** A turn of the owner's conversation is over. `delivers` — its answer, when it goes to the owner. */
-export async function turnOver(d:OwedDeps,thread:string,turn:string,end:{seq:number;createdAt:number;how:End},delivers:string|undefined) {
+export async function turnOver(d:OwedDeps,thread:string,turn:string,end:{seq:number;createdAt:number;how:End},delivers:string|undefined,unsaid?:Unsaid) {
   const owed=d.store.get<Owed>(key(thread)), ids=d.routes.requestIds(thread,turn), chain=ids.flatMap(id=>[id,d.routes.repeatOf(thread,id) ?? id]);
   if (owed && end.seq<=owed.seq) return;
   const again=owed?.token ? d.store.get<{requestId?:string}>("reply:ingress:"+owed.token)?.requestId : undefined;
   const itself=!!owed && chain.some(id=>owed.requests.includes(id) || id===again);
   if (end.how==="done" || end.how==="stopped") {
+    // Asked about once: what it says then is its last word.
+    if (end.how==="done" && unsaid && (!owed || itself && !owed.unsaid)) {
+      const to=answerTo(d.store,d.routes,thread,turn);
+      if (d.ours(to) && to.messageId && !stopped(d,thread,chain) && chain.some(id=>d.routes.personRoute(thread,{requestId:id})?.updateId===to.updateId)) {
+        d.store.put(key(thread),{turn,seq:end.seq,at:end.createdAt,requests:[...new Set(chain)],limit:false,unsent:true,unsaid,
+          route:d.routes.hasForwardedInput(thread,turn) ? {...to,forwardedOnly:true} : to} satisfies Owed);
+        return;
+      }
+    }
     if (!owed) return;
     // A schedule's or an event's own words are not the answer; a subthread's result of the same request, written down, is.
     const same=()=>!!delivers && ids.some(id=>{const r=d.routes.routeOf(thread,id); return d.ours(r) && r.messageId===owed.route.messageId;});
@@ -123,10 +133,10 @@ export async function settleOwed(d:OwedDeps,thread:string) {
   for (const row of mine) try {await d.sdk.threads.queuedMessages.delete({threadId:thread,queuedMessageId:row.id});} catch {return;}
   const marker=d.routes.ingress(thread,owed.route);
   save({token:tokenOf(marker),givenAt:now,tries:(owed.tries ?? 0)+1});
-  await d.sdk.threads.send({threadId:thread,mode:"queue-if-active",input:[{type:"text",text:owedNote(owed.route.messageId!,owed,heard),mentions:[]},marker]}).catch(()=>undefined);
+  await d.sdk.threads.send({threadId:thread,mode:"queue-if-active",input:[{type:"text",text:owed.unsaid ? `[Мост Telegram] Сообщение владельца №${owed.route.messageId}. ${unsaidNote({...owed.unsaid,sent:[...owed.unsaid.sent,...ownSends(d.store,thread,{chat:owed.route.chatId,topic:owed.route.topicId},owed.at)]})}` : owedNote(owed.route.messageId!,owed,heard),mentions:[]},marker]}).catch(()=>undefined);
 }
 /** Nobody will answer: the owner is told so, once for the turn. */
 function nowhere(d:OwedDeps,thread:string,owed:Owed) {
   forgetOwed(d.store,thread);
-  if (!d.written(owed.route)) d.lost(owed.route);
+  if (!d.written(owed.route) && owed.unsaid?.long!==false) d.lost(owed.route);
 }

@@ -2,7 +2,7 @@ import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
-import {answerTo,endOf,entryOf,finalOf,isWork,follow,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
+import {answerTo,endOf,entryOf,finalOf,isWork,follow,unsaid,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
 import {addressedRunActive,holdForSchedule} from "./schedule-delivery";
 import { newThreadEnvironment } from "./thread-environment";
 import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, tookIt, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
@@ -3415,6 +3415,11 @@ export class ChatBridge {
     } satisfies QuestionDelivery);
     this.enqueue(b.topicId, text, keys, id, false, undefined, asyncDelivery?.route);
   }
+  /** The words of a silent turn that reached nobody, unless the owner has them from a command or a block of an answer. */
+  private unsaidIn(b: Binding, threadId: string, turnId: string, said: Said | undefined) {
+    const since = b.turnStartedAt, to = answerTo(this.s, this.routes, threadId, turnId, {since}), apart = to && sameWords(promisedWords(this.s, threadId, to, since) ?? "");
+    return unsaid(said, [...ownSends(this.s, threadId, {chat: this.d.owner() ?? 0, topic: b.topicId}, since), ...(apart ? [apart] : [])]);
+  }
   private owedDeps(b: Binding): OwedDeps {
     return {store: this.s, sdk: this.d.sdk, routes: this.routes, signal: this.d.signal,
       ours: (route): route is Extract<ReplyRoute, {kind: "telegram"}> => route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId,
@@ -3760,7 +3765,8 @@ export class ChatBridge {
             how = await endOf(args => this.d.sdk.threads.events.list({...args, signal: this.d.signal}), b.threadId, event);
             if (how === "done") final = finalOf(this.s.get<Said>(saidKey));
             await turnOver(this.owedDeps(b), b.threadId, event.scope.turnId, {seq: event.seq, createdAt: event.createdAt, how},
-              final && this.canDeliver(b, event.scope.turnId) ? final.text : undefined);
+              final && this.canDeliver(b, event.scope.turnId) ? final.text : undefined,
+              how === "done" && !final ? this.unsaidIn(b, b.threadId, event.scope.turnId, this.s.get<Said>(saidKey)) : undefined);
           }
           if (event.scope.kind !== "turn" || !this.canDeliver(b, event.scope.turnId)) {
             if (final && event.scope.kind === "turn") {

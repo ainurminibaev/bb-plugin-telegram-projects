@@ -1,6 +1,6 @@
 import {repliedLine,type Replied} from "./replied";
 import {startOfRequest} from "./repeat-start";
-import {answersFor,answerTo,carryOn as carryOnTurn,endOf,entryOf,finalOf,follow,joinNote,labelFor,noteJoined,RESULT_RULE,RESUME_MS,isWork,type Said} from "./turn-entry";
+import {answersFor,answerTo,carryOn as carryOnTurn,endOf,entryOf,finalOf,follow,joinNote,labelFor,noteJoined,RESULT_RULE,RESUME_MS,isWork,unsaid,unsaidNote,type Said,type Unsaid} from "./turn-entry";
 import {carriedOnLine,failedTurnLine,tellOwnerLimit} from "./limit-notice";
 import {answersAt,GONE_MS,LimitWait,lateNote,LOOK_MS,mayAskForOwner,quietFor,RESUME_NOTE,TURN_MS,WAITED_NOTE,type Next} from "./limit-wait";
 import {ThreadLost,forgetLostThread,returnedThread,tellOwnerGone,tellOwnerStillAway,threadAway,threadBack,threadGone,threadIsAway,threadMissing,waitsForThread} from "./archived-thread";
@@ -207,6 +207,7 @@ type Job = {
   /** Since when a turn that is only starting is waited for, to join it. */ entryAt?:number;
   /** The message goes again because its answer did not reach the person: the agent is told so. */
   resendLost?:true;
+  /** Its turn ended in silence after words that went nowhere: the message goes once more, with a question about them. */ unsaid?:Unsaid;
   /** С158: its turn failed and BB repeats it: the message stays, and the repeat's answer is its answer. */
   broken?:{turn:string;at:number;limit?:true;until?:number;/** Something else was asked for since. */newer?:true;/** BB asked for the repeat; its machine has not taken it yet. */begins?:number;lookAt?:number;goneAt?:number};
   /** The first request of the chain BB repeats for this message. */ carried?:string;
@@ -1437,7 +1438,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
         .map(l=>({id:l.id,sender:l.sender ?? 0,name:l.name,date:l.date,text:l.text.slice(0,TAIL_CHARS)}));
       const lines=r.window && handover(store,r.threadId,r.window.own,[...stood,...kept].sort((a,b)=>a.id-b.id),{
         archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
-        ...((job.resendLost || job.resume) && r.window.thread===r.threadId && {after:r.window.after}),deleted:message=>!!store.channel?.deleted?.(r.chatId,message)});
+        ...((job.resendLost || job.resume || job.unsaid) && r.window.thread===r.threadId && {after:r.window.after}),deleted:message=>!!store.channel?.deleted?.(r.chatId,message)});
       if (lines) Object.assign(r.window!,{after:lines.handed.after,thread:r.threadId});
       const words=lines?.text ? `${lines.text}Текущее обращение от пользователя ${r.senderId}:\n${r.text}` : r.text;
       // The window has told of the people; what is left for the note of a new conversation is the agent's own words.
@@ -1456,6 +1457,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
           ...(before ? [{type:"text" as const,visibility:"agent-only" as const,text:before,mentions:[]}] : []),
           ...(joins && label ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:joinNote({messageId:r.messageId,name:senderName,label})}] : []),
           ...(job.resendLost ? [{type:"text" as const,visibility:"agent-only" as const,text:RESEND_LOST_NOTE,mentions:[]}] : []),
+          ...(job.unsaid ? [{type:"text" as const,visibility:"agent-only" as const,text:"Это сообщение передаётся повторно. "+unsaidNote(job.unsaid),mentions:[]}] : []),
           ...(job.resume || job.waited ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],
             text:job.resume ? RESUME_NOTE : WAITED_NOTE}] : []),
           ...(job.late ? [{type:"text" as const,visibility:"agent-only" as const,mentions:[],text:lateNote(job.late)}] : [])]}).catch(error=>{
@@ -1578,8 +1580,15 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               else if (repeated || !final?.text.trim()) job.answer=NO_REPLY;
               else job.answer=final.text;
               store.waiting?.completed(r.threadId,turn,how==="done" && inPlace && job.answer===NO_REPLY);
+              const own=ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},since), apart=sameWords(promisedWords(store,r.threadId,r,since) ?? "");
+              const open=how==="done" && !final && !job.unsaid && !job.followUp && r.updateId>0 && !agentBots(store).includes(r.senderId) &&
+                unsaid(said,[...new Set([...own,...inPlace ? sentNow.map(x=>x.t) : [],...apart ? [apart] : []])],!spokenTo(r));
+              if (open) {
+                job.unsaid=open; job.state="pending"; dropProgress(job);
+                for (const field of ["joined","submittedAt","turnId","answer","started","step","agentLine","token"] as const) delete job[field];
+              }
             }
-            job.state="ready";
+            if (job.state!=="pending") job.state="ready";
           }
         }
         job.cursor=e.seq; seen(e.seq);

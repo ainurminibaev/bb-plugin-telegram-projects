@@ -3655,6 +3655,7 @@
      "at0": "<ms>",
      "since": "<ms>",
      "begun": true,
+     "passed": "Ищу договор",
      "text": "Нашёл.",
      "seq": 5,
      "at": "<ms>",

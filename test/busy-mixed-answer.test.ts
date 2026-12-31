@@ -102,10 +102,10 @@ test("5.1.3 group: two blocks and text — three answers, each to its own messag
   assert.equal(resent(submissions).length,0);
 });
 
-test("5.1.4 group: a block and NO_REPLY — only B's answer goes, A stays silent",async()=>{
+test("5.1.4 group: a block and NO_REPLY — only B's answer goes; A has none, and the agent is asked about its interim line once",async()=>{
   const {sent,submissions}=await groupTurn(([L])=>`${block(L,"ответ B")}\nNO_REPLY`);
   assert.deepEqual(sent,[[11,"ответ B"]]);
-  assert.equal(resent(submissions).length,0);
+  assert.equal(resent(submissions).length,1); assert.match(JSON.stringify(resent(submissions)[0].input),/в чат не ушёл/);
 });
 
 test("5.1.5 group: an unclosed block — the whole text without markers goes once, as the turn's final, nothing is lost",async()=>{
@@ -116,8 +116,8 @@ test("5.1.5 group: an unclosed block — the whole text without markers goes onc
 
 test("5.1.6 group regression: a message of the block only, and a turn without any text for A, stay as in 0.9.92",async()=>{
   const only=await groupTurn(([L])=>block(L,"ответ B"));
-  assert.deepEqual(only.sent,[[11,"ответ B"]],"A stays silent: its interim line is not the answer");
-  assert.equal(resent(only.submissions).length,0);
+  assert.deepEqual(only.sent,[[11,"ответ B"]],"A's interim line is not sent as the answer");
+  assert.equal(resent(only.submissions).length,1);
   const nothing=await groupTurn(()=>null,1,false);
   assert.deepEqual(nothing.sent,[],"the agent wrote nothing: NO_REPLY");
 });

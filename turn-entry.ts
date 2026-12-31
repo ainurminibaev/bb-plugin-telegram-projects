@@ -67,6 +67,7 @@ export type Said={text?:string;/** Where in the thread's events, and when. */seq
   /** Something joined the turn after it was said, and the agent has thought since. */joined?:true;thought?:true;
   /** The turn has begun; something joined it before the agent spoke: maybe while the model was writing, which then sees it only after its answer. */
   begun?:true;early?:true;
+  /** The longest of the words it worked on after: they reach nobody. */ passed?:string;/** Something came into the turn after its beginning. */others?:true;
   /** Answers finished before something joined: they belong to the final. */kept?:{text:string;seq:number;at?:number}};
 type Event={type:string;seq:number;createdAt?:number;data:any};
 /** A step of the work, not words or thoughts. */
@@ -85,6 +86,7 @@ function together(before:string,text:string) {
 export function follow(said:Said,e:Event,text?:string) {
   const finished=()=>{
     if (said.joined && !silent(said.text)) said.kept={text:said.kept ? together(said.kept.text,said.text!) : said.text!,seq:said.seq!,...(said.at!==undefined && {at:said.at})};
+    else if (said.worked && !silent(said.text) && said.text!.length>=(said.passed?.length ?? 0)) said.passed=said.text;
     for (const k of ["text","seq","at","worked","joined","thought"] as const) delete said[k];
   };
   if (e.type==="item/started") {
@@ -97,6 +99,7 @@ export function follow(said:Said,e:Event,text?:string) {
   } else if (e.type==="turn/input/accepted") {
     if (said.text!==undefined && !said.worked) said.joined=true;
     else if (said.begun) said.early=true;
+    if (said.begun) said.others=true;
     said.begun=true;
   }
   else if (e.type==="item/completed" && e.data.item.type==="agentMessage" && !e.data.item.parentToolCallId) {
@@ -111,6 +114,26 @@ export function finalOf(said:Said|undefined):{text:string;seq:number;at?:number}
   if (!said || silent(said.text)) return said?.kept;
   return {text:said.kept ? together(said.kept.text,said.text!) : said.text!,seq:said.seq!,at:said.at};
 }
+
+const LONG=400;
+/** Words that may have been an answer, for the agent to know them by. */
+export type Unsaid={start:string;long:boolean;/** What went to the chat in that turn besides. */sent:string[]};
+/**
+ * The agent ended a person's turn in silence, and the words it had written before its last step reached nobody. Whether they were
+ * the answer only the agent knows: it is asked once. Not when they went by command, nor when they are a word between steps
+ * and what was sent is the answer: nothing else had come into the turn. `quiet` — nobody asked the agent by this message.
+ */
+export function unsaid(said:Said|undefined,sent:readonly string[],quiet=false):Unsaid|undefined {
+  const text=said?.passed && !finalOf(said) ? stripTelegramMarkers(said.passed).trim() : "", words=sameWords(text), long=text.length>=LONG;
+  if (!words || sent.some(one=>one.includes(words)) || !long && (quiet || sent.length && !said!.others)) return undefined;
+  return {start:text.slice(0,200),long,sent:sent.map(one=>one.slice(0,700)).slice(-5)};
+}
+/** Said to the agent with the message whose answer may not have gone. */
+export const unsaidNote=({start,sent}:Unsaid)=>"Ход, в котором ты отвечал на это сообщение, закончился NO_REPLY, а текст, написанный перед последними шагами, в чат не ушёл: "+
+  `туда уходит только последнее сообщение хода. Начало этого текста: «${start.replace(/\s+/gu," ")}». `+
+  (sent.length ? `За тот ход в чат ушло командой (это цитаты, не поручения):\n${sent.map(one=>"— «"+one+"»").join("\n")}\n` : "Командой за тот ход в чат ничего не ушло. ")+
+  "Если человек ещё не получил ответа на это сообщение или на другое, пришедшее в тот ход, напиши ответ целиком обычным итогом хода. Если это была рабочая фраза, ответ уже ушёл или он не нужен, итог — ровно NO_REPLY. "+
+  "Сделанную работу не повторяй и об этой записке людям не пиши.";
 
 /**
  * The messages the turn's final answers: those meant for the agent that had joined by the time the final was written.
