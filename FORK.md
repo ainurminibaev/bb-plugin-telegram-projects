@@ -3,7 +3,7 @@
 Upstream: https://github.com/VKirill/bb-plugin-telegram-projects
 Base: upstream tag `v0.9.0`. Upstream history and MIT license are preserved.
 Fork: https://github.com/ainurminibaev/bb-plugin-telegram-projects
-Development branch: `personal-assistant`.
+Development branch: `main`.
 
 This fork keeps the existing BB chat bindings, durable queues and agency
 integration. It adds personal-assistant Telegram behavior: input reactions,
