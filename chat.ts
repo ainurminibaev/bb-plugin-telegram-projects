@@ -3804,6 +3804,7 @@ export class ChatBridge {
                 }
               }
               if (!stripTelegramMarkers(rest).trim()) {
+                saying();   // only blocks: the words before the last step are not the turn's answer
                 b.cursor = event.seq;
                 continue;
               }

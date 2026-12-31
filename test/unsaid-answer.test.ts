@@ -174,3 +174,25 @@ every("…the limit cuts the question off and BB carries it on: still the rights
   assert.equal(seen.length, 3); assert.deepEqual(seen[2], seen[0]); assert.equal(asked(b, p).length, 1);
   assert.deepEqual(answers(b, p).filter(text => !/лимит модели/.test(text)), [FULL]); if (p !== OWN) assert.notEqual(seen[2].tools, "open");
 });
+
+/** An answer to the person's message as a block with its label: the label is known only when the message has been given to the agent. */
+const block = (b: Bridge, p: Place, text: string, more = ""): Step => ({after: 1000, get say() {
+  const label = b.rows(`promise:label:${p.thread}:`).at(-1)?.key.split(":").at(-1); assert.ok(label, "the message has a label");
+  return `[telegram-answer:${label}]\n${text}\n[/telegram-answer]${more}`;
+}});
+const WORD = "Сейчас посмотрю.", B1 = "Досок сорок.", B2 = "И гвозди есть.", END = "Больше ничего не нужно.";
+for (const [name, steps, want] of [
+  ["a word between steps, then the whole answer in a block", (b, p) => [{after: 1000, say: WORD}, step, block(b, p, B1)], [B1]],
+  ["the same, and another thread's message has joined", (b, p) => [{after: 1000, say: WORD}, step, {after: 1000, run: joins(b, p, "склад закрыт")}, step, block(b, p, B1)], [B1]],
+  ["only a block", (b, p) => [step, block(b, p, B1)], [B1]],
+  ["a block and words outside it", (b, p) => [{after: 1000, say: WORD}, step, block(b, p, B1, "\n\n" + END)], [B1, END]],
+  ["an answer, a message after it, then only a block", (b, p) => [{after: 1000, say: WORD}, step, {after: 1000, say: END}, {after: 500, run: joins(b, p, "склад закрыт")},
+    {after: 500, tool: {type: "reasoning"}}, block(b, p, B1)], [B1, END]],
+  ["words with no work after them, then only a block", (b, p) => [{after: 1000, say: END}, block(b, p, B1)], [B1, END]],
+  ["two blocks with work between them", (b, p) => [{after: 1000, say: WORD}, step, block(b, p, B1), step, block(b, p, B2)], [B1, B2]],
+  ["a word, work, a block, then the final", (b, p) => [{after: 1000, say: WORD}, step, block(b, p, B1), {after: 1000, say: END}], [B1, END]],
+] as [string, (b: Bridge, p: Place) => Step[], string[]][])
+  every(`${name}: what is meant for the chat arrives, once each`, async (b, p) => {
+    agent(b, p, steps(b, p), "NO_REPLY"); say(b, p, "сколько досок?"); await b.pass(5 * 60_000, 1000);
+    assert.deepEqual(answers(b, p).sort(), [...want].sort()); assert.ok(asked(b, p).length <= 1);
+  });
