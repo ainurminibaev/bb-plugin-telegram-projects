@@ -1,6 +1,7 @@
 import type {Conversation} from "./archive-access";
 import type {Store} from "./model";
 import {currentGroup} from "./group-migration";
+import {placeOfAsk} from "./ask-reaction";
 import {accessList} from "./rights";
 import {askPrefix, askingNow, NOTHING_YET, CLOSED_ASK_DAYS, closedAskPrefix, openUntil, type Ask, type ClosedAsk} from "./send-command";
 import {saidAt} from "./today";
@@ -62,8 +63,9 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
       : now >= openUntil(ask) ? "closed_without_answer" : "waiting";
     const passed = !closed && ask.until !== undefined && now >= ask.until;
     // A reaction is «seen», not an answer: told only while there are no words, and only to those who see the question itself.
-    const seen = d.words && (state === "waiting" || state === "closed_without_answer") && ask.message !== undefined
-      ? d.reaction?.(ask.postedChat ?? ask.target, ask.message, ask.target) : undefined;
+    const place = d.words && (state === "waiting" || state === "closed_without_answer") ? placeOfAsk(store, bot, owner, ask) : undefined;
+    const seen = place?.messages.flatMap(m => d.reaction?.(place.chat, m, place.person) ?? []).sort((a, b) => b.at - a.at)[0];
+    const clarified = !closed ? ask.seen?.clarified?.at : undefined;
     const put = seen && `увидел, поставил ${seen.emoji.map(e => e.startsWith("custom:") ? "свой значок" : e === "paid" ? "⭐" : e).join(" ")} ${at(seen.at)}, словами не ответил`;
     const says = {
       nothing_to_tell: "по этому вопросу сообщить пока нечего",
@@ -79,8 +81,9 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
       ...(!closed && ask.until !== undefined && {until: new Date(ask.until).toISOString()}), ...(passed && {termPassed: true}),
       ...(state === "answered" && {answered: new Date(closed).toISOString()}), ...(kept && {ask_person: true}),
       ...(seen && {reaction: seen.emoji, reacted: new Date(seen.at).toISOString()}),
+      ...(clarified && {clarified: new Date(clarified).toISOString()}),
       ...(withdrawn && {withdrawn: new Date(closed).toISOString()}),
-      says: `${to}, спрошено ${at(ask.at)}: ${says}`};
+      says: `${to}, спрошено ${at(ask.at)}: ${says}${clarified ? `; уточнение отправлено ${at(clarified)}, второго не нужно` : ""}`};
   });
   const waiting = questions.some(q => q.state === "waiting"), answered = questions.some(q => q.state === "answered" && !q.ask_person);
   const note = !questions.length ? "Вопросов через send --ask из этого разговора нет. Ответ на вопрос, отправленный без --ask, сюда не приходит."
@@ -88,7 +91,8 @@ export async function askStates(d: Deps, id?: string): Promise<{exitCode: number
         "Этим же ходом перенеси проверку на это время; until ещё впереди — не позже него. Дело не закрывай, даже если в задании проверки написано «сообщи и закрой»: "+
         "остановиться без ответа решает человек, который просил. Второй раз с тем же текстом не спрашивай — ответ придёт сюда сам.",
       questions.some(q => q.reaction) && "Где есть reaction — вместо «ответа пока нет» пиши, как в says: «увидел, поставил 👍 в 12:30, словами не ответил», и что по самому делу. "+
-        "Реакция — не ответ и не «сделано»: выполнение проверь по источнику. Если вопрос был «да или нет» и она может значить согласие, один раз коротко уточни у того же человека.",
+        "Реакция — не ответ и не «сделано»: выполнение проверь по источнику."+
+        (questions.some(q => q.reaction && !q.clarified) ? " Если вопрос был «да или нет» и она может значить согласие, один раз коротко уточни у того же человека." : ""),
       questions.some(q => q.state === "not_delivered") && "Вопрос не дошёл — скажи это и что сделаешь дальше: другой способ связаться или кто может передать.",
       answered && "Ответ есть, он в этом разговоре — действуй по нему и не переспрашивай. Слов ответа нет ни в деле, ни в истории этого разговора — "+
         "один раз спроси того же человека честно: ответ приходил, текст не сохранился, повтори, пожалуйста.",

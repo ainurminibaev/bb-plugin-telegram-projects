@@ -13,6 +13,7 @@ import type {GroupTopicPolicy} from "./ingress";
 import {scheduleRequesterForEdit,scheduleRequesterKey} from "./send-command";
 import {addressKey,personName,scheduleAddress} from "./schedule-delivery";
 import {typedByOwner,waitedByOwner} from "./owner-window";
+import {PROMISE_NOTE_MARKER} from "./promise-labels";
 import {recordRepeat,turnUnknown,type RepeatPeople} from "./repeat-people";
 
 /**
@@ -249,6 +250,38 @@ export const stalledMarks = (data: Request): (string | undefined)[] => data.orig
     return id && automationIdPattern.test(id) ? id : undefined;
   });
 
+/** С187: the bridge's own message about a reaction under a question names the questions; only the bridge can sign so. */
+export const REACTION_MARKER = "[bb-telegram-ask-reaction:";
+export const REACTION = "reaction";
+/** The threads such a turn was given to, for a while. */
+export const reactionTurnPrefix = "ask:reaction:turn:";
+const reactionAsks = (data: Pick<Request, "originPluginId" | "input">) => data.originPluginId !== "telegram-projects" ? undefined :
+  /^\[bb-telegram-ask-reaction:([a-f0-9,]+)\]\n/.exec(data.input?.[0]?.text ?? "")?.[1].split(",");
+/** Was the running turn begun by a reaction, about which questions, and has nothing else come into it? */
+export async function reactionTurn(deps: AskersDeps, threadId: string): Promise<{asks: string[]; alone: boolean} | undefined> {
+  const asks: string[] = [], looked = new Set<string>();
+  let alone = true;
+  const look = async (turn: Turn | undefined): Promise<void> => {
+    if (!turn || looked.has(turn.id)) return;
+    looked.add(turn.id);
+    const requests = await requestsOf(deps, threadId, turn);
+    if (!requests) return void (alone = false);
+    // It went on by itself, after its own background command.
+    if (!requests.length) return look(await turnBefore(deps, threadId, turn));
+    if (deps.store.get(turnMixedKey(threadId, turn.id)) !== undefined) alone = false;
+    for (const {seq, data: given} of requests) {
+      const goesOn = new ReplyRoutes(deps.store).goesOnWith(threadId, given), chain = goesOn ? await repeatedTurns(deps, threadId, goesOn, seq) : undefined;
+      if (goesOn && !chain) alone = false;
+      for (const one of chain?.turns ?? []) await look(one);
+      const data = chain?.request?.data ?? given, about = reactionAsks(data);
+      if (about) asks.push(...about);
+      else if (!(goesOn && chain) && !(data.originPluginId === "telegram-projects" && data.input?.[0]?.text?.startsWith(PROMISE_NOTE_MARKER))) alone = false;
+    }
+  };
+  await look(await turnAt(deps, threadId));
+  return asks.length ? {asks: [...new Set(asks)], alone} : undefined;
+}
+
 const ELSEWHERE = "answer_elsewhere";
 /**
  * С185: the same turn with the authors of an answer from another group counted in. Only for judging access: whether the working tools
@@ -340,6 +373,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
         for (const one of chain?.turns ?? []) await look(thread, one, true);
         const data = chain?.request?.data ?? given, answer = answerOfRequest(store, thread, data);
         if (answer) out.people.add(answer.by);
+        if (reactionAsks(data) && !out.unknown.includes(REACTION)) out.unknown.push(REACTION);
         const group = groupAnswerAuthors(store, thread, {request: data});
         if (group) ofElsewhere(group);
         // The same work handed on inside the owner's threads. A guest conversation is not followed: its message here is the owner's to judge.
@@ -412,6 +446,11 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
   async function ofRequest(id: string, {seq, at, data}: {seq: number; at: number; data: Request}): Promise<boolean> {
     const goesOn = new ReplyRoutes(store).goesOnWith(id, data);
     if (goesOn) return ofRepeat(id, goesOn, seq);
+    // A reaction is nobody's word, whoever put it.
+    if (reactionAsks(data)) {
+      if (id === threadId) words.unknown = true;
+      return out.unknown.includes(REACTION) || !!out.unknown.push(REACTION);
+    }
     const route = new ReplyRoutes(store).requestedRoute(id, data);
     const answered = groupAnswerAuthors(store, id, route?.kind === "telegram" ? {update: Number(route.updateId)} : {request: data});
     if (answered) {
@@ -470,6 +509,9 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
         if (conversationOfThread(store, parent)?.kind !== "person" && (!turn || turn.endedAt !== undefined && turn.endedAt < createdAt)) return !!out.unknown.push("turn");
         await ofThread(parent, createdAt); return true;
       }
+      // The owner's subthread names nobody; begun in the turn of a reaction, it is nobody's work like that turn.
+      if (parent && store.list(reactionTurnPrefix).length && (await askersOf(deps, parent, undefined, createdAt)).asked.unknown.includes(REACTION))
+        return !!out.unknown.push(REACTION);
     }
     // Written in BB itself: only the owner works there. BB signs so too what a conversation sends to itself, at anyone's
     // request: in a guest conversation the signature alone names nobody.

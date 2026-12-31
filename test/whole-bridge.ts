@@ -79,6 +79,8 @@ export class Bridge {
   metadata = new Map<string, any>(); born = new Map<string, number>();
   /** BB does not answer when asked about a thread. */
   silent = false;
+  /** The platform's word on the employee's pause; none — an older platform. */
+  paused?: boolean;
   /** What Telegram makes of a clip: one without sound is an animation, one of another make a document. */
   clipAs: "video" | "animation" | "document" = "video";
   /** BB does not take an answer to a question. */
@@ -450,6 +452,7 @@ export class Bridge {
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
       system: {usageLimits: async () => this.numbers?.() ?? (this.limited === undefined ? {providers: []} : {"claude-code": {windows: [{usedPercent: Date.now() < this.limited ? 100 : 3, resetsAt: new Date(Date.now() < this.limited ? this.limited : this.limited + 5 * 3600_000).toISOString()}]}}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method, input, outputSchema}: any) => {
+        if (method === "pauseStatus" && this.paused !== undefined) return outputSchema.parse({paused: this.paused, since: null});
         if (method === "automations_overview") { if (this.deafSchedules) throw Error("BB is not answering"); this.listing(); return outputSchema.parse({automations: this.schedules.map(({thread, ...s}) => ({project: {id: "proj", name: "Дом"},
           automation: {updatedAt: s.createdAt, ...s, projectId: "proj", execution: thread ? {mode: "agent", targetThreadId: thread} : {mode: "script", scriptFile: "run.py"}}}))}); }
         if (method === "automations_update" && input.agent?.target?.threadId) { const s = this.schedules.find(s => s.id === input.automationId); if (this.deafSchedules || !s) throw Error("no such schedule"); s.thread = input.agent.target.threadId; return outputSchema.parse({}); }

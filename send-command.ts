@@ -50,7 +50,9 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   /** С183: did it reach the person; absent — a question from before this was kept. */
   delivered?:true|"no"|"unknown";
   /** The person wrote, but there is nothing to tell the asking conversation: asked to keep even that, or nothing of substance yet. Never said which. */
-  nothing?:true};
+  nothing?:true;
+  /** С187: a reaction in place of an answer. `at` — its turn was given, once; `clarified` — what that turn asked, once, and under which number. */
+  seen?:{at?:number;thread?:string;tries?:number;next?:number;clarified?:{at:number;message?:number}}};
 /** С183, the words the owner's curator set: neither «ответил» nor «ответа нет». */
 export const NOTHING_YET="По этому вопросу сообщить пока нечего";
 export function markNothing(store:Store,bot:number,id:string) {
@@ -289,7 +291,7 @@ export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarg
   const same=openAsks(store,bot,target).find(a=>a.origin.chat===origin.chat && a.origin.topic===origin.topic &&
     a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic && a.whom?.id===route.whom?.id &&
     a.labels?.yes===route.labels?.yes && a.labels?.no===route.labels?.no);   // other buttons may mean another thing by «да»
-  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,nothing:undefined,at:Date.now()}); return same; }
+  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,nothing:undefined,seen:undefined,at:Date.now()}); return same; }
   const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};
   store.put(askPrefix(bot)+ask.id,ask);
   return ask;
@@ -297,7 +299,7 @@ export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarg
 
 /** The open question that message N of a person's private chat is, by the bridge's own record of the sending. */
 export const sentQuestion=(store:Store,bot:number,chat:number,message:number,now=Date.now())=>
-  openAsks(store,bot,chat,now).find(a=>a.message===message);
+  openAsks(store,bot,chat,now).find(a=>a.message===message || a.seen?.clarified?.message===message);
 
 /** Questions to people whose term came without an answer. Each is told once; the answer still comes back if it comes later. */
 export function lateAsks(store:Store,bot:number,owner:number,now=Date.now()) {

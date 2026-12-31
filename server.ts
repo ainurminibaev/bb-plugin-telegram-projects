@@ -104,6 +104,7 @@ import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
 import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
+import {allowedForReaction, clarify, REACTION_ONLY, tellReactions, worksForReaction} from "./ask-reaction";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
 import {askForAccess, askInPrivate, handleAccessAnswer, refusedCall, remindAccessCards, tidyAccessAsks} from "./access-ask";
 import {correctSaid} from "./waiting-request";
@@ -1190,6 +1191,16 @@ export default async function plugin(rawBb: BbPluginApi) {
   const notReading=async (threadId?:string|null)=>{
     if (threadId && await readerAbove(store,bb.sdk.threads,threadId,lifetime.signal).then(r=>!!r,()=>true)) throw Error("reader_only_reads");
   };
+  /** С187: the turn a reaction began was asked for by nobody. */
+  const forReaction=async (threadId?:string|null)=>{
+    const bot=botId(),owner=ownerId();
+    return !!threadId && !!bot && !!owner && await worksForReaction({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)])},threadId);
+  };
+  /** Neither of these turns acts through the agent's tools. */
+  const mayAct=async (threadId?:string|null)=>{
+    await notReading(threadId);
+    if (await forReaction(threadId)) throw Error(REACTION_ONLY);
+  };
   // One reading tool for the conversation archive. The calling conversation comes from the thread
   // BB names for this call; what it may read is decided in archive-access.ts.
   const archiveToolInput=archiveQuery.extend({
@@ -1382,7 +1393,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       "What was said over a period (\"what happened this week\"): `short` with one chat and no words, portion after portion until `cut` names no next number. "+
       "In a non-owner private conversation, omitting chat searches only that private conversation; name another chat to search it when allowed. Other people's private chats are never returned.",
     parameters:archiveToolInput,
-    async execute(args,{threadId,signal}) { return readArchive(args,threadId,signal); },
+    async execute(args,{threadId,signal}) { if (await forReaction(threadId)) throw Error(REACTION_ONLY); return readArchive(args,threadId,signal); },
   });
   // A schedule set up in a group or a person's private chat runs only while that conversation still has access.
   scheduleAccess=async ctx=>{
@@ -1419,7 +1430,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     description:"Schedule one conditional reminder for an existing Telegram group task from the owner's direct BB conversation.",
     parameters:bbReminderInput,
     async execute(args,{threadId,projectId,signal}) {
-      await notReading(threadId);
+      await mayAct(threadId);
       const owner=ownerId(),bot=botId();
       const binding=()=>store.get<{threadId:string;projectId:string;revision:string}>("chat:binding:0");
       const before=binding();
@@ -1444,7 +1455,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     description:"Schedule one follow-up turn of this employee for the current Telegram group task. At dueAt the employee itself re-reads the topic and its tools and answers under the original message, or stays silent with NO_REPLY. Use only when the person who wrote this group request (the owner or a member allowed to call you here) asked for a later check.",
     parameters:groupFollowUpInput,
     async execute(args,{threadId}) {
-      await notReading(threadId);
+      await mayAct(threadId);
       const owner=ownerId(),bot=botId();
       if (!owner || !bot || !bridge || stateTransferBusy) throw Error("bot_unavailable");
       const policyKey=store.get<string>("group:thread:"+threadId);
@@ -1622,7 +1633,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     parameters:ownerTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
-      try { await notReading(ctx.threadId); return JSON.stringify(await createOwnerTopic(args,ctx)); }
+      try { await mayAct(ctx.threadId); return JSON.stringify(await createOwnerTopic(args,ctx)); }
       finally { activeTelegramWrites--; }
     },
   });
@@ -1632,7 +1643,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     parameters:ownerPrivateTopicInput,
     async execute(args,ctx) {
       activeTelegramWrites++;
-      try { await notReading(ctx.threadId); return JSON.stringify(await createOwnerTopic(args,ctx)); }
+      try { await mayAct(ctx.threadId); return JSON.stringify(await createOwnerTopic(args,ctx)); }
       finally { activeTelegramWrites--; }
     },
   });
@@ -1883,6 +1894,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     const gone=!asker || !!asker.archivedAt || !!asker.deletedAt;
     return gone && ask.origin.chat===owner && ownerBinding()?.threadId || origin;
   }
+  const reactionLook=(bot:number,owner:number,archive:Pick<Archive,"reactionOf"|"writtenAfter">)=>({store,bot,owner,archive,sees:(chat:number)=>seesOrdinary(bot,chat)});
   async function deliverLate(bot:number,owner:number,ask:import("./send-command").Ask) {
     const threadId=await askingThreadNow(owner,ask);
     const key=`send:ask:${bot}:${ask.id}`;
@@ -2359,6 +2371,11 @@ export default async function plugin(rawBb: BbPluginApi) {
         if (deliveringAnswers.has(`send:ask:${bot}:${ask.id}`) || !markLate(store,bot,ask)) continue;
         try { await deliverLate(bot,owner,ask); } catch { lateRefused(store,bot,ask); }
       }
+      // С187: a reaction and no words after it: the conversation that asked is woken once.
+      if (archive) await tellReactions({...reactionLook(bot,owner,archive),zone:orgZone(),arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`),paused:pausedOf,
+        asker:ask=>askingThreadNow(owner,ask),
+        send:(threadId,text)=>bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],text}]})});
+    } catch { console.warn("Telegram questions: looked at again in a minute");
     } finally { tellingLate=false; }
   },60_000);
   const localFiles = async () => {
@@ -3892,6 +3909,8 @@ export default async function plugin(rawBb: BbPluginApi) {
       // The reading turn has read other people's words: what it says goes only through the platform's check.
       if (ctx.threadId && argv[0]!=="search-history") try { await notReading(ctx.threadId); }
       catch (error) { return {exitCode:1,stderr:String((error as Error).message)}; }
+      if (!allowedForReaction(argv) && await forReaction(ctx.threadId))
+        return {exitCode:1,stderr:argv[0]==="check-data-access" ? "tools_asker_unknown" : argv[0]==="check-schedule-edit" ? "schedule_edit_requester_required" : REACTION_ONLY};
       if (argv[0]==="waiting") {
         configureWaiting(await settings.get());
         const caller=ctx.threadId ? await conversationOf(store,bb.sdk.threads,ctx.threadId,lifetime.signal).catch(()=>undefined) : "local";
@@ -4310,6 +4329,16 @@ export default async function plugin(rawBb: BbPluginApi) {
           runOf:async id=>!!started && !byMessage && !answer && ((await automationStartingTurn(bb.sdk.threads.events,thread,started,lifetime.signal))?.id===id ||
             (await scheduleDelivery.commandRuns(thread,started)).some(run=>run.automation===id)),
           right:scheduleRight});
+      }
+      if (argv[0]==="send" && argv.includes("--clarify")) {
+        const bot=botId(),owner=ownerId(),{threadId}=ctx;
+        if (stateTransferBusy || !bot || !owner || !threadId || !archive) return {exitCode:1,stderr:"telegram_not_ready"};
+        const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)]);
+        try {
+          return await clarify({...reactionLook(bot,owner,archive),threadId,askers:{store,bot,owner,threads:bb.sdk.threads,signal},
+            caller:await conversationOf(store,bb.sdk.threads,threadId,signal),arriving:id=>deliveringAnswers.has(`send:ask:${bot}:${id}`),paused:pausedOf,
+            tg:chat=>telegram(botToken,lifetime.signal,60_000,()=>chat,apiRoot)},argv);
+        } catch { return {exitCode:1,stderr:"clarify_unavailable: сейчас проверить не вышло, уточнение не отправлено"}; }
       }
       if(argv[0]==="send"){
         // bb telegram-projects send (--chat C [--topic T] | --person P | --answer ASK) (--text T | --text-file F) [--file PATH] [--reply-to MESSAGE] [--ask]

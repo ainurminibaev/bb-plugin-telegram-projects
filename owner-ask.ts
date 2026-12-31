@@ -163,6 +163,15 @@ export function rememberOwnerCard(store: Store, bot: number, owner: number, card
   });
 }
 
+/** The card a question to the owner stands on: where, and under which number. */
+export function ownerCardOf(store: Store, bot: number, owner: number, ask: string) {
+  const prefix = `ask:owner-card:${bot}:`;
+  const found = store.list<OwnerCard>(prefix).filter(r => r.value.ask === ask && r.value.owner === owner && r.key.endsWith(":" + r.value.message)).sort((a, b) => b.value.at - a.value.at)[0];
+  if (!found) return undefined;
+  const [chat, topic] = found.key.slice(prefix.length).split(":").map(Number);
+  return {chat, topic, message: found.value.message};
+}
+
 const plainWord = (text: string) => text.trim().toLowerCase().replace(/[.!\s]+$/, "");
 
 /** Consume an owner's literal reply before the receiving chat can queue an ordinary turn. */
