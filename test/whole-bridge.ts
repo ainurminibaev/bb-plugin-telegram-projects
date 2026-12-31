@@ -77,6 +77,7 @@ export class Bridge {
   made: (id: string) => unknown = () => {};
   /** Is the machine of the threads connected to BB. */
   machine: "connected" | "disconnected" = "connected";
+  /** The answer to a Codex question is taken by BB and never reaches the agent. */ loseAnswer = false;
   /** Plugin metadata of threads, and when each was made. */
   metadata = new Map<string, any>(); born = new Map<string, number>();
   /** BB does not answer when asked about a thread. */
@@ -502,11 +503,15 @@ export class Bridge {
           list: async ({threadId}: any) => (await this.asking?.("questions", threadId), find(threadId)) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
           get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
           resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
-            settle(a.interactionId, a.value);
+            settle(a.interactionId, {kind: "request_answer", value: a.value});
             const row = this.interactions.find(i => i.id === a.interactionId), t = this.threads.get(row.threadId)!;
-            if (!row.origin || !t.turn) return;   // Codex: the answer joins the running turn as a request of its plugin
+            // Codex: its plugin passes the answer on as one message; it joins the running turn or begins one. The machine away — it is gone.
+            if (!row.origin || this.machine !== "connected" || this.loseAnswer) return;
+            const q = row.payload.data.questions[0], said = a.value.answers["question-1"];
+            const input = [{type: "text", mentions: [], text: `> ${q.title}\n\n${[...said.selected.map((v: string) => q.options[Number(v.slice(7)) - 1]), ...(said.freeText ? [said.freeText] : [])].join("\n")}`}];
+            if (!t.turn) return void this.turn(t, input, {originPluginId: "provider-codex", initiator: "user"});
             const request = `request-${++this.n}`;
-            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input: [], originPluginId: "provider-codex", initiator: "user"});
+            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input, originPluginId: "provider-codex", initiator: "user"});
             this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
           }, cancel: async (a: any) => settle(a.interactionId, "отменён"),
         },

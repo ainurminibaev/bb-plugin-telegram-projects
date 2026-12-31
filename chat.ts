@@ -2,6 +2,7 @@ import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {holdRepeat} from "./repeat-people";
+import {answerGiven,checkAnswers,notReached,type GivenAnswer} from "./codex-answer-check";
 import {noteRepeat} from "./turn-askers";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
 import {answerTo,endOf,entryOf,finalOf,isWork,follow,unsaid,joinNote,labelFor,noteJoined,type End,type Entry,type Said} from "./turn-entry";
@@ -3183,8 +3184,10 @@ export class ChatBridge {
     if (asyncQuestions) {
       const value = codexAsyncAnswer(asyncQuestions, {option: a.extra ?? ""});
       if (!value) throw Error("unsupported_question");
+      const at = Date.now();
       await this.d.sdk.threads.interactions.respond({threadId:b.threadId, interactionId:interaction.id, value});
       this.routes.questionAnswered(b.threadId, delivery.turnId!);
+      this.answerGiven(b, interaction, value, delivery.turnId!, at);
     } else if (
       payload.kind === "approval" &&
       (a.extra === "allow_once" || a.extra === "deny") &&
@@ -3284,8 +3287,10 @@ export class ChatBridge {
       const value = codexAsyncAnswer(asyncQuestions, {text});
       if (value) {
         trying({kind: "request_answer", value});
+        const at = Date.now();
         await this.d.sdk.threads.interactions.respond({threadId:q.threadId, interactionId:q.interactionId, value});
         this.routes.questionAnswered(q.threadId, q.turnId!);
+        this.answerGiven(b, i, value, q.turnId!, at);
         this.enqueue(b.topicId, this.tr("Ответ принят."));
         return;
       }
@@ -3364,7 +3369,10 @@ export class ChatBridge {
     }
     if ((asked.answer as {cancel?: true} | undefined)?.cancel && i.status !== "resolved") return {about, note: openQuestionsNote([i], true)};
     if (asked.answer && i.status === "resolved" && sameAnswer((i as any).resolution, asked.answer)) {
-      if (asked.turnId && codexAsyncQuestions(i)) this.routes.questionAnswered(asked.threadId, asked.turnId);
+      if (asked.turnId && codexAsyncQuestions(i)) {
+        this.routes.questionAnswered(asked.threadId, asked.turnId);
+        this.answerGiven(b, i, (asked.answer as {value?: any}).value, asked.turnId, asked.at ?? i.createdAt);
+      }
       this.release(about);
       return;
     }
@@ -3374,6 +3382,36 @@ export class ChatBridge {
   private release(interactionId: string) {
     for (const {key, value} of this.s.list<Inbox>("chat:in:")) if (value.behind === interactionId && value.state === "uncertain") this.s.put(key, {...value, checkAt: 0});
     this.d.wake?.();
+  }
+  private answerGiven(b: Binding, i: PendingInteraction, value: unknown, turnId: string, at: number) {
+    const chat = this.d.owner();
+    if (chat) answerGiven(this.s, i, value, {threadId: i.threadId, turnId, by: chat, trust: 0, chat, topic: b.topicId, revision: b.revision, at});
+  }
+  /** The owner's answers to Codex questions: did they reach the agent? */
+  private checkGiven() {
+    const routeOf = (row: GivenAnswer) => {
+      const of = this.routes.requestIds(row.threadId, row.turnId)[0], route = of && this.routes.routeOf(row.threadId, of);
+      return route && route.kind === "telegram" && route.chatId === row.chat && route.topicId === row.topic ? {of, route} : undefined;
+    };
+    return checkAnswers({store: this.s, sdk: this.d.sdk, signal: this.d.signal, mine: row => row.revision !== undefined,
+      may: row => {
+        const b = this.binding(row.topic), task = routeOf(row);
+        if (this.d.owner() !== row.by || !b || task && this.routes.cancelled(task.route)) return "gone";
+        return b.revision === row.revision && b.threadId === row.threadId && task ? "yes" : "no";
+      },
+      give: async (row, words, mark) => {
+        const task = routeOf(row);
+        if (!task) return "no";
+        // As with a question about a turn that is over: whose words that turn had is read first, the rights are theirs.
+        if (holdRepeat(this.s, row.threadId, task.of, await noteRepeat(this.askers(), row.threadId, task.of))) return "later";
+        const marker = this.routes.ingress(row.threadId, task.route);
+        this.routes.markIngress(marker, {again: task.of});
+        mark(/route:([^\]]+)/.exec(marker.text)![1]);
+        await this.d.sdk.threads.send({threadId: row.threadId, mode: "queue-if-active", input: [{type: "text", text: words, mentions: []}, marker]});
+        this.dirty.add(row.threadId);
+        return "given";
+      },
+      tell: (row, unsure) => { this.enqueue(row.topic, notReached(row, unsure, text => this.tr(text)), undefined, "answer-lost:" + row.interactionId); }});
   }
   private questionRouteCurrent(delivery: QuestionDelivery) {
     return !delivery.turnId || this.routes.sameTask(delivery.route,
@@ -3668,6 +3706,7 @@ export class ChatBridge {
     this.focusNow = focus;
     this.childCache.clear();
     await this.separateQueuedTasks();
+    await this.checkGiven();
     if (full || this.s.list<Refused>("chat:refused:").length) await this.giveRefused();
     const watches = this.deliveryWatches().filter(w=>!w.questionOnly);
     const observedBindings = [...watches, ...this.bindings().filter(b =>

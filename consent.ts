@@ -2,10 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { threadMissing } from "./archived-thread";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen } from "./codex-async-question";
-import { turnPeople } from "./delete-command";
+import { peopleOfRequest, turnPeople } from "./delete-command";
+import { answerGiven, checkAnswers, notReached, type GivenAnswer } from "./codex-answer-check";
+import { mayWriteHere } from "./people-gate";
+import { trustIn } from "./rights";
 import type { GroupTopicPolicy } from "./ingress";
 import { TelegramFailure, type Store, type Telegram } from "./model";
-import { messageLink, queueAnswerTurn } from "./owner-ask";
+import { messageLink, queueAnswerTurn, queueLostAnswer } from "./owner-ask";
 import { channelScope, messengerName } from "./channels/scope";
 import { ReplyRoutes } from "./reply-routing";
 import { activeTurn, requestsOfTurn } from "./schedule-requester";
@@ -38,10 +41,11 @@ type Threads = BbPluginApi["sdk"]["threads"];
 type Interaction = Awaited<ReturnType<Threads["interactions"]["get"]>>;
 export type ConsentContext = {
   store: Store;
-  sdk: Pick<BbPluginApi["sdk"], "threads">;
+  sdk: Pick<BbPluginApi["sdk"], "threads" | "hosts" | "environments">;
   bot: number;
   owner: number;
   tg: (chat: number) => Telegram;
+  /** The bridge's words in the language and wording of this installation. */ tr?: (text: string) => string;
   placeName: (place: { chat: number; topic: number }) => string;
   ttlMs: number;
   /** Look into every place, not only where something is known to have happened: after a start. */
@@ -146,14 +150,16 @@ async function tell(ctx: ConsentContext, c: Asked) {
     if (running && (c.turnId ? running.id === c.turnId : !!c.answer)) {   // a refusal goes to the turn that asked, never to another one
       const routes = new ReplyRoutes(ctx.store);
       routes.questionAsked(c.threadId, running.id); routes.questionAnswered(c.threadId, running.id);
-      const value = codexAsyncAnswer(asked, c.answer?.value !== undefined ? { option: c.answer.value } : { text: words! })
+      const at = Date.now(), value = codexAsyncAnswer(asked, c.answer?.value !== undefined ? { option: c.answer.value } : { text: words! })
         ?? { answers: Object.fromEntries(asked.map((_, n) => ["question-" + (n + 1), { selected: [], freeText: words }])) };
       await interactions.respond({ ...target, value: value as never });
+      if (c.answer) answerGiven(ctx.store, i, value, { threadId: c.threadId, turnId: running.id, by: c.answer.by, trust: trustIn(ctx.store, ctx.bot, ctx.owner, c.answer.by),
+        chat: c.chatId, topic: c.topicId, message: c.messageId, at });
       done(); return;
     }
     // The turn that asked is over or not known, and nobody has seen the question: the chat hears of it, it stays open in BB.
     if (!c.answer && !c.card) {
-      await ctx.tg(c.chatId)("sendMessage", { chat_id: c.chatId, ...inTopic(c.topicId), ...underRequest(c), text: UNSHOWN });
+      await ctx.tg(c.chatId)("sendMessage", { chat_id: c.chatId, ...inTopic(c.topicId), ...underRequest(c), text: ctx.tr?.(UNSHOWN) ?? UNSHOWN });
       c.state = "closed"; done(); return;
     }
     ctx.store.atomic(() => {
@@ -334,7 +340,31 @@ export async function watchConsents(ctx: ConsentContext) {
       else if (noticed) noticeAsked(ctx.store, threadId);
     }
   }
+  await checkGiven(ctx);
   return swept;
+}
+
+/** The answers given in groups and private chats of other people: did they reach the agent? */
+function checkGiven(ctx: ConsentContext) {
+  const routes = new ReplyRoutes(ctx.store), policyOf = (row: GivenAnswer) => ctx.store.get<GroupTopicPolicy>(`group:policy:${row.chat}:${row.topic}`);
+  // Who began the turn that asked: the answer goes on with their request, whoever answered.
+  const began = (row: GivenAnswer) => {
+    const of = routes.requestIds(row.threadId, row.turnId)[0], by = of ? peopleOfRequest(ctx.store, row.threadId, { requestId: of }) : undefined;
+    return of && typeof by === "number" ? { of, by } : undefined;
+  };
+  return checkAnswers({ store: ctx.store, sdk: ctx.sdk, signal: ctx.signal, now: ctx.now, mine: (row) => row.revision === undefined,
+    may: (row) => {
+      const policy = policyOf(row), of = routes.requestIds(row.threadId, row.turnId)[0], route = of && routes.routeOf(row.threadId, of);
+      if (!policy?.threadId || policy.botId !== ctx.bot || route && routes.cancelled(route)) return "gone";
+      return policy.threadId === row.threadId && mayWriteHere(ctx.store, ctx.owner, row.chat, row.by) && trustIn(ctx.store, ctx.bot, ctx.owner, row.by) >= row.trust && began(row) ? "yes" : "no";
+    },
+    give: async (row, words) => {
+      const task = began(row)!;
+      return queueLostAnswer(ctx.store, ctx.bot, ctx.owner, row, words, task) ? "queued" : "no";
+    },
+    tell: async (row, unsure) => {
+      await ctx.tg(row.chat)("sendMessage", { chat_id: row.chat, ...inTopic(row.topic), ...(row.message && { reply_parameters: { message_id: row.message, allow_sending_without_reply: true } }), text: notReached(row, unsure, ctx.tr) }).catch(() => {});
+    } });
 }
 
 async function decide(ctx: ConsentContext, c: Asked, answer: Omit<Answer, "by" | "name">, from: any) {

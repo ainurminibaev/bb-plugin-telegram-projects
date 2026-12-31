@@ -209,6 +209,7 @@ type Job = {
   /** The message goes again because its answer did not reach the person: the agent is told so. */
   resendLost?:true;
   /** Its turn ended in silence after words that went nowhere: the message goes once more, with a question about them. */ unsaid?:Unsaid;
+  /** An answer to a question the agent did not get: the first request of the turn that asked, it goes on with that one. */ goesOn?:string;
   /** С158: its turn failed and BB repeats it: the message stays, and the repeat's answer is its answer. */
   broken?:{turn:string;at:number;limit?:true;until?:number;/** Something else was asked for since. */newer?:true;/** BB asked for the repeat; its machine has not taken it yet. */begins?:number;lookAt?:number;goneAt?:number};
   /** The first request of the chain BB repeats for this message. */ carried?:string;
@@ -1380,7 +1381,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
       const active=(thread as {status?:string}).status==="active", planned=active && addressedRunActive(store,r.threadId);
       // A question about a turn that is over: a turn of its own, with the rights of everyone who was in that one.
-      if (job.unsaid?.of && holdRepeat(store,r.threadId,job.unsaid.of,await noteRepeat(askers,r.threadId,job.unsaid.of))) {store.put(key,job); continue;}
+      const goesOn=job.unsaid?.of ?? job.goesOn;
+      if (goesOn && holdRepeat(store,r.threadId,goesOn,await noteRepeat(askers,r.threadId,goesOn))) {store.put(key,job); continue;}
       const submission=destinationOf(r);
       const entry=active && !planned && !job.unsaid && r.updateId>0 ? await entryOf(askers,routes,r.threadId,{chatId:r.chatId,topicId:r.topicId,senderId:r.senderId,forwarded:!!submission.forwardedOnly}) : undefined;
       if (entry?.to==="later" && Date.now()-(job.entryAt??=Date.now())<ENTRY_WAIT_MS) {store.put(key,job); continue;}
@@ -1421,7 +1423,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       if (planned && r.messageId>0 && !r.ownerUnaddressed && !r.leaderUnaddressed && !r.quietAck) holdForSchedule(store,{thread:r.threadId,chat:r.chatId,topic:r.topicId,message:r.messageId});
       const marker=routes.ingress(r.threadId,submission), aside=!!(r.ownerUnaddressed || r.leaderUnaddressed || r.quietAck && r.chatId<0);
-      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const}),...(job.unsaid?.of && {again:job.unsaid.of})});
+      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const}),...(goesOn && {again:goesOn})});
       job.token=/route:([^\]]+)/.exec(marker.text)?.[1];
       if (joins) {job.joined=true; noteJoined(askers,routes,r.threadId,joins,r.senderId,!!submission.forwardedOnly);} else delete job.joined;
       delete job.entryAt;

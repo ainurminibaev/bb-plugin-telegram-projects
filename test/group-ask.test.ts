@@ -93,7 +93,7 @@ for (const [method, ask, reason] of [["вопрос", colour, /Telegram его �
 test("Codex goes on after its question: the answer joins the running turn", () => asks(codex, [{after: 40_000, say: "Взял синий."}], async b => {
   assert.equal(question(b).length, 1);
   b.pressAs(GUEST, "Синий", GROUP); b.pressAs(MIRA, "Синий", GROUP); await b.pass(5000);
-  assert.deepEqual(told(b), [{answers: {"question-1": {selected: ["option-2"]}}}]);
+  assert.deepEqual(told(b), [{kind: "request_answer", value: {answers: {"question-1": {selected: ["option-2"]}}}}]);
   await b.pass(50_000);
   assert.equal(chat(b, GROUP).filter(m => /Взял синий/.test(m.text ?? "")).length, 1, "the turn keeps its address");
   assert.equal(b.threads.get("thr_group")!.events.filter(e => e.type === "turn/started").length, 1, "and is not run again for its answer");

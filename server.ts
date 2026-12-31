@@ -5670,7 +5670,8 @@ export default async function plugin(rawBb: BbPluginApi) {
         while (!signal.aborted) {
           const cfg = await settings.get();
           if (cfg.enabled && cfg.chatEnabled && botId() && ownerId() && !stateTransferBusy)
-            await watchConsents({ ...consentContext(signal), everywhere }).then((seen) => { if (seen) everywhere = false; }).catch(() => {});
+            await watchConsents({ ...consentContext(signal), everywhere,
+              tr: (text) => bbText((t) => translate(cfg.language as "ru" | "en", t), cfg.language, bbMentionsOn(store, cfg.bbMentions as BbMentionsSetting), text) }).then((seen) => { if (seen) everywhere = false; }).catch(() => {});
           await pause(4000);
         }
       } finally { unsubscribe(); }

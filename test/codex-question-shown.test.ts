@@ -55,3 +55,8 @@ test("the owner's chat: the turn is not known — one line after half a minute, 
   b.say(OWNER, "спроси"); await b.pass(15_000); assert.equal(line(), 0); await b.pass(60_000); assert.equal(line(), 1); assert.equal(cards(b, OWNER).length, 0);
   await b.pass(600_000, 1000); await b.restart(); await b.pass(60_000, 500); assert.equal(line(), 1);
 }));
+
+test("an installation that does not name BB: the line about a question that could not be shown does not name it either", () => bench(async b => {
+  lost(b); b.access(GROUP, {data: "internal"}); b.say(MIRA, "@bot спроси", {}, GROUP); await b.pass(120_000, 500);
+  const about = chat(b, GROUP).filter(m => /показать его здесь не вышло/.test(m.text)); assert.equal(about.length, 1); assert.doesNotMatch(about[0].text, /BB/);
+}, {installKind: "employee"}));
