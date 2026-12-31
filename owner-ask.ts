@@ -503,14 +503,18 @@ export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: A
 /**
  * An answer to a question of Codex that the agent did not get goes on with the request the question was asked for: the turn
  * has the rights of everyone who was in that one (`of` — its first request, `by` — who made it), not of whoever answered.
+ * `kept`, the row of the answer looked after, goes in the same write: a break between the two never gives the answer twice.
  */
 export function queueLostAnswer(store: Store, bot: number, owner: number, at: {threadId: string; chat: number; topic: number; message?: number}, text: string,
-  task: {of: string; by: number}) {
+  task: {of: string; by: number}, kept: string) {
   const policy = store.get<{threadId?: string; revision?: string; botId?: number}>(`group:policy:${at.chat}:${at.topic}`);
   if (policy?.threadId !== at.threadId || policy.botId !== bot) return false;
   const updateId = -Date.now();
-  store.put(`group:in:${bot}:${updateId}`, {ownerId: owner, revision: policy.revision, state: "pending", goesOn: task.of, route: {
-    kind: "group", chatId: at.chat, topicId: at.topic, senderId: task.by, threadId: at.threadId, messageId: at.message ?? 0, updateId, text}});
+  store.atomic(() => {
+    store.put(`group:in:${bot}:${updateId}`, {ownerId: owner, revision: policy.revision, state: "pending", goesOn: task.of, route: {
+      kind: "group", chatId: at.chat, topicId: at.topic, senderId: task.by, threadId: at.threadId, messageId: at.message ?? 0, updateId, text}});
+    store.del(kept);
+  });
   return true;
 }
 

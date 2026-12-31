@@ -3,7 +3,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { threadMissing } from "./archived-thread";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen } from "./codex-async-question";
 import { peopleOfRequest, turnPeople } from "./delete-command";
-import { answerGiven, checkAnswers, notReached, type GivenAnswer } from "./codex-answer-check";
+import { answerGiven, answerWords, checkAnswers, notReached, type GivenAnswer } from "./codex-answer-check";
 import { mayWriteHere } from "./people-gate";
 import { trustIn } from "./rights";
 import type { GroupTopicPolicy } from "./ingress";
@@ -153,7 +153,7 @@ async function tell(ctx: ConsentContext, c: Asked) {
       const at = Date.now(), value = codexAsyncAnswer(asked, c.answer?.value !== undefined ? { option: c.answer.value } : { text: words! })
         ?? { answers: Object.fromEntries(asked.map((_, n) => ["question-" + (n + 1), { selected: [], freeText: words }])) };
       await interactions.respond({ ...target, value: value as never });
-      if (c.answer) answerGiven(ctx.store, i, value, { threadId: c.threadId, turnId: running.id, by: c.answer.by, trust: trustIn(ctx.store, ctx.bot, ctx.owner, c.answer.by),
+      if (c.answer) answerGiven(ctx.store, i, value, { threadId: c.threadId, turnId: running.id, by: c.answer.by, name: c.answer.name, trust: trustIn(ctx.store, ctx.bot, ctx.owner, c.answer.by),
         chat: c.chatId, topic: c.topicId, message: c.messageId, at });
       done(); return;
     }
@@ -358,9 +358,9 @@ function checkGiven(ctx: ConsentContext) {
       if (!policy?.threadId || policy.botId !== ctx.bot || route && routes.cancelled(route)) return "gone";
       return policy.threadId === row.threadId && mayWriteHere(ctx.store, ctx.owner, row.chat, row.by) && trustIn(ctx.store, ctx.bot, ctx.owner, row.by) >= row.trust && began(row) ? "yes" : "no";
     },
-    give: async (row, words) => {
-      const task = began(row)!;
-      return queueLostAnswer(ctx.store, ctx.bot, ctx.owner, row, words, task) ? "queued" : "no";
+    give: async (row, _words, _mark, key) => {
+      const task = began(row)!, from = row.by === task.by ? undefined : row.by === ctx.owner ? "владельца" : `участника «${row.name || row.by}»`;
+      return queueLostAnswer(ctx.store, ctx.bot, ctx.owner, row, answerWords(row, from), task, key) ? "queued" : "no";
     },
     tell: async (row, unsure) => {
       await ctx.tg(row.chat)("sendMessage", { chat_id: row.chat, ...inTopic(row.topic), ...(row.message && { reply_parameters: { message_id: row.message, allow_sending_without_reply: true } }), text: notReached(row, unsure, ctx.tr) }).catch(() => {});

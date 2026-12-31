@@ -12,7 +12,7 @@ import type {Store} from "./model";
  */
 export type GivenAnswer = {
   threadId: string; interactionId: string; turnId: string; value: unknown; title: string; answer: string;
-  by: number; /** What the answerer was trusted with then: no less is needed when the answer goes again. */ trust: number;
+  by: number; /** Their name, for the agent of a group. */ name?: string; /** What the answerer was trusted with then: no less is needed when the answer goes again. */ trust: number;
   chat: number; topic: number; message?: number; revision?: string; at: number;
   /** Since when the machine has been there without a break. */ upAt?: number; lookAt?: number;
   /** Given by the bridge: the mark of the message. Not given again whatever becomes of it. */ sent?: {token: string; at: number};
@@ -24,16 +24,20 @@ export type AnswerCheck = {
   mine: (row: GivenAnswer) => boolean;
   /** May it still go to the agent: the same chat, thread and access. later — on pause; gone — there is nobody to tell either. */
   may: (row: GivenAnswer) => "yes" | "no" | "later" | "gone" | Promise<"yes" | "no" | "later" | "gone">;
-  /** Gives it as a message with the rights of the turn that asked. `mark` is called right before it leaves. */
-  give: (row: GivenAnswer, words: string, mark: (token: string) => void) => Promise<"given" | "queued" | "later" | "no">;
+  /**
+   * Gives it as a message with the rights of the turn that asked. `mark` is called right before it leaves; one put into a queue
+   * instead takes the row (`key`) away in the same write, so that a break between the two never gives the answer twice.
+   */
+  give: (row: GivenAnswer, words: string, mark: (token: string) => void, key: string) => Promise<"given" | "queued" | "later" | "no">;
   /** `unsure` — it was given by the bridge, and whether it got there is not known. */
   tell: (row: GivenAnswer, unsure: boolean) => void | Promise<void>;
 };
 const PREFIX = "codex-answer:", LOOK_MS = 15_000, WAIT_MS = 60_000, UNSURE_MS = 120_000, DAY_MS = 86_400_000;
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const quoted = (title: string) => title.trim().split("\n").map((line) => line ? `> ${line}` : ">").join("\n");
-/** What Codex's plugin itself would have written. */
-export const answerWords = (row: Pick<GivenAnswer, "title" | "answer">) => `${quoted(row.title)}\n\n${row.answer.trim()}`;
+/** What Codex's plugin itself would have written; `from` — who answered, when the message goes on with somebody else's request. */
+export const answerWords = (row: Pick<GivenAnswer, "title" | "answer">, from?: string) =>
+  `${quoted(row.title)}\n\n${from ? `Ответ от ${flat(from).slice(0, 80)}:\n` : ""}${row.answer.trim()}`;
 export const NOT_REACHED = "До агента не дошёл ответ на вопрос", NOT_KNOWN = "Не знаю, дошёл ли до агента ответ на вопрос", ASK_AGAIN = "Если он ещё нужен, напишите его сообщением.";
 export const notReached = (row: Pick<GivenAnswer, "title">, unsure: boolean, tr = (text: string) => text) =>
   `${tr(unsure ? NOT_KNOWN : NOT_REACHED)} «${flat(row.title).slice(0, 200)}». ${tr(ASK_AGAIN)}`;
@@ -103,8 +107,8 @@ export async function checkAnswers(d: AnswerCheck) {
       const question = await d.sdk.threads.interactions.get({threadId: row.threadId, interactionId: row.interactionId}) as any;
       // Closed by somebody else, or with other words: that answer is not the bridge's business.
       if (question?.status !== "resolved" || !sameAnswer(question.resolution, {kind: "request_answer", value: row.value})) { d.store.del(key); continue; }
-      const how = await d.give(row, answerWords(row), (token) => save({sent: {token, at: now()}}));
-      if (how === "queued") d.store.del(key); else if (how === "no") await lost();
+      const how = await d.give(row, answerWords(row), (token) => save({sent: {token, at: now()}}), key);
+      if (how === "no") await lost();
     } catch (e) {
       if (threadMissing(e)) d.store.del(key);
     }

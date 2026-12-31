@@ -665,9 +665,10 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
   const stalled = await deps.stalled?.(place as Conversation | undefined);
   const also = stalled && {stdout: JSON.stringify({stalled})};
   // The guard lets those named here change the shared rules. Of a turn with someone who may not, nobody is named: the tools serve it all the same.
-  // Only colleague agents speak in the turn: what cannot be undone goes through a person (the guard keeps the list of it).
+  // Only colleague agents speak in the turn: what cannot be undone goes through a person (the guard keeps the list of it). Whoever set
+  // a schedule, waited for an answer or gave an assignment is among the people, so work put off by agents stays theirs alone.
   const agentsAlone = (asked: Askers) => { const all = [...asked.people, ...asked.authors ?? []], agents = agentBots(store);
-    return !stalled && !asked.service && !asked.schedules.size && all.length > 0 && all.every(id => agents.includes(id)) && asked.unknown.every(why => why === ELSEWHERE); };
+    return all.length > 0 && all.every(id => agents.includes(id)) && asked.unknown.every(why => why === ELSEWHERE); };
   const named = (people: Iterable<number>, onlyAgents = false) => JSON.stringify({...(stalled && {stalled}), ...(onlyAgents && {onlyAgents}), people: ([...people].some(id => hasAccess(store, bot, deps.owner, id) && !mayChangeRules(store, bot, deps.owner, id)) ? [] : [...people]).map(id =>
     ({id, name: id === deps.owner ? "владелец" : personName(store, bot, id), ...(agentBots(store).includes(id) && {agent: true})}))});
   // A private chat speaks for its one person.

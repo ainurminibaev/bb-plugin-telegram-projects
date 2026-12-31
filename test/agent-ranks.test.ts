@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {turnParticipantsKey} from "../delete-command";
+import {scheduleRequesterKey} from "../send-command";
 import {BOT, Bridge, GROUP, GUEST, MIRA, OTHER, OWNER} from "./whole-bridge";
 
 const COLLEAGUE = 301, CALL = "@colleague_bot посмотри заявку";
@@ -66,3 +67,41 @@ for (const ranks of [{seniorAgents: String(COLLEAGUE)}, {juniorAgents: String(CO
 bench("the description no longer names it: at once an ordinary colleague", {seniorAgents: String(COLLEAGUE)}, async b => {
   assert.match((await writes(b, COLLEAGUE)).told, SENIOR); await (b as any).host.harness.behavior.setSettings({seniorAgents: ""}); await b.pass(15_000); assert.match((await writes(b, COLLEAGUE)).told, PLAIN);
 });
+
+/** Work put off: BB or the platform begins the turn, for whoever `who` are. */
+const PUT_OFF: Record<string, (b: Bridge, who: number[]) => [any[], any]> = {
+  "a schedule": (b, [who]) => { set(b, who); return [[{type: "text", text: "[bb automation due:auto_day]\nСводка"}], {originPluginId: "automations", initiator: "user", automationId: "auto_day"}]; },
+  "a failed schedule": (b, [who]) => { set(b, who); return [[{type: "text", text: "[сбой расписания auto_day] Программа не сработала."}], PLATFORM]; },
+  "an awaited answer": (_b, who) => [[{type: "text", text: `[подписка w-ab12 · по просьбе ${who.join(", ")}] Ответили в переписке.`}], PLATFORM],
+  "the end of an assignment": (_b, who) => [[{type: "text", text: `[окончание поручения auto_day · по просьбе ${who.join(", ")}] Срок вышел.`}], PLATFORM],
+  "a look at an assignment": (_b, who) => [[{type: "text", text: `[пора проверить c-ab12 · по просьбе ${who.join(", ")}] Срок пришёл.`}], PLATFORM],
+};
+const PLATFORM = {originPluginId: "personal-assistant", initiator: "agent"};
+const set = (b: Bridge, who: number) => {
+  b.schedules.push({id: "auto_day", name: "Сводка", thread: "thr_group", enabled: true, createdByThreadId: "thr_group", createdAt: Date.now()} as any);
+  if (who) b.put(scheduleRequesterKey(BOT, "thr_group", "auto_day"), who);
+};
+/** What the tools check says in a turn begun so; `joined` have written into it. */
+async function putOff(b: Bridge, [input, from]: [any[], any], joined: number[] = [], at = "thr_group") {
+  let check: any;
+  b.agent = (_w, thread) => thread !== at ? quiet : [{after: 1000, run: async () => { if (joined.length) b.put(turnParticipantsKey(at, b.threads.get(at)!.turn!), joined); check = await b.cli(at, "check-data-access"); }, tool}, ...quiet];
+  void b.begin(at, input, from); await b.pass(10_000); assert.ok(check, "a turn began");
+  return {code: check.exitCode, onlyAgents: JSON.parse(check.stdout || "{}").onlyAgents};
+}
+for (const [name, turn] of Object.entries(PUT_OFF)) for (const [whose, who, joined, only] of [
+  ["a colleague's: the agents' own turn", [COLLEAGUE], [], true], ["a person's: not marked", [MIRA], [], undefined],
+  ["a colleague's, and a person has written into it: not marked", [COLLEAGUE], [MIRA], undefined]] as const)
+  bench(`${name}, ${whose}`, {}, async b => assert.deepEqual(await putOff(b, turn(b, [...who]), [...joined]), {code: 0, onlyAgents: only}));
+for (const name of ["an awaited answer", "the end of an assignment", "a look at an assignment"])
+  bench(`${name}, asked for by a colleague and a person: not marked`, {}, async b => assert.deepEqual(await putOff(b, PUT_OFF[name](b, [COLLEAGUE, MIRA])), {code: 0, onlyAgents: undefined}));
+for (const name of ["a schedule", "a failed schedule"])
+  bench(`${name} nobody is known to have set: not marked`, {}, async b => assert.equal((await putOff(b, PUT_OFF[name](b, [0]))).onlyAgents, undefined));
+
+for (const [who, only] of [[COLLEAGUE, true], [MIRA, undefined]] as const)
+  bench(`a subthread begun in the turn of ${who === MIRA ? "a person: not marked" : "a colleague: the agents' own"}`, {}, async b => {
+    let check: any; b.thread("thr_sub", {parentThreadId: "thr_group"});
+    b.agent = (_w, at) => at === "thr_sub" ? [{after: 1000, run: async () => { check = await b.cli("thr_sub", "check-data-access"); }, tool}, ...quiet]
+      : [{after: 1000, run: async () => { void b.begin("thr_sub", [{type: "text", text: "посмотри"}], {senderThreadId: "thr_group", initiator: "agent"}); }}, {after: 10_000, say: "NO_REPLY"}];
+    b.say(who, "@bot посмотри заявку", by(who), GROUP); await b.pass(25_000);
+    assert.equal(check?.exitCode, 0, JSON.stringify(check)); assert.equal(JSON.parse(check.stdout).onlyAgents, only);
+  });

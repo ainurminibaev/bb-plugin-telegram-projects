@@ -1,6 +1,7 @@
 // An answer to a Codex question that the agent did not get, the machine being away: it goes once more, once, with the rights of the turn that asked.
 import test from "node:test";
 import assert from "node:assert/strict";
+import {queueLostAnswer as handOver} from "../owner-ask";
 import {turnParticipantsKey} from "../delete-command";
 import {turnAskersAt} from "../turn-askers";
 import {BOT, Bridge, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
@@ -51,6 +52,8 @@ for (const [name, who, answers, at, on] of [["private", OWNER, OWNER, OWNER, 100
       await asked(b, who, at); b.loseAnswer = lost; b.pressAs(answers, "Синий", at); await b.pass(300_000, 500);
       assert.equal(given(b).length, 1, String(lost)); seen.push(await people(b, turnOf(b, given(b)[0])));
       if (lost) assert.equal(texts(b, at).filter(t => t === "Беру синий.").length, 1, JSON.stringify(texts(b, at)));
+      // The request is of the one who asked: another person who answered is named.
+      if (lost) assert.match(JSON.stringify(given(b)[0].data.input), who === answers ? /цвет\?\\n\\nСиний/ : /цвет\?\\n\\nОтвет от владельца:\\nСиний/);
     }, on, who === GUEST ? {installKind: "employee"} : {});
     assert.deepEqual(seen[1], seen[0]); assert.deepEqual(seen[0].people, [who]);
   });
@@ -117,3 +120,15 @@ test("the owner stopped the task: the answer is not given and nothing is written
   b.say(OWNER, "/stop"); await b.pass(3000); b.pressAs(OWNER, "Да, остановить", OWNER); await b.pass(300_000, 500);
   assert.equal(given(b).length, 0, JSON.stringify(texts(b, OWNER))); assert.deepEqual(lines(b, OWNER), []);
 }, 60_000));
+
+test("a group: the answer goes into the queue and leaves the list in one write", () => {
+  for (const breaks of [false, true]) {
+    let rows = new Map<string, any>([["group:policy:-1001:0", {threadId: "t", botId: BOT, revision: "r"}]]);
+    const store: any = {get: (k: string) => rows.get(k), put: (k: string, v: any) => { rows.set(k, v); }, del: (k: string) => { if (breaks) throw Error("the process ends here"); rows.delete(k); },
+      atomic: (f: () => void) => { const was = new Map(rows); try { f(); } catch (e) { rows = was; throw e; } }};
+    rows.set("codex-answer:q", {});
+    const run = () => handOver(store, BOT, OWNER, {threadId: "t", chat: -1001, topic: 0}, "> Какой цвет?\n\nСиний", {of: "request-1", by: MIRA}, "codex-answer:q");
+    if (breaks) assert.throws(run); else assert.equal(run(), true);
+    assert.deepEqual([rows.has("codex-answer:q"), [...rows.keys()].some(k => k.startsWith("group:in:"))], breaks ? [true, false] : [false, true]);
+  }
+});
