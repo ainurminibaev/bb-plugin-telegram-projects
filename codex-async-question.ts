@@ -32,16 +32,13 @@ export function codexAsyncAnswer(questions: NonNullable<ReturnType<typeof codexA
   if (selected) return {answers: {"question-1": {selected: [selected]}}};
 }
 
-// Codex's plugin form does not carry its source item or turn ID. Match only a
-// unique question emission before the form opened, inside one recorded turn.
-// Ambiguous, delayed across an unobserved start, or incomplete history stays in BB.
-export async function codexAsyncQuestionTurn(threads: Threads, threadId: string, interaction: Interaction,
-  questions: NonNullable<ReturnType<typeof codexAsyncQuestions>>, signal: AbortSignal) {
-  const signature = JSON.stringify(questions);
+// Codex's plugin form does not carry its source item or turn ID. The question is of the turn whose emission of the same
+// words is the nearest before the form opened: the turn's start and an input taken into it must both be seen. Anything
+// else — ambiguous, delayed across an unobserved start, incomplete history — is not known; an earlier emission is not tried.
+async function emittedIn(threads: Threads, threadId: string, interaction: Interaction, signature: string, signal: AbortSignal) {
   let beforeSeq: string | undefined;
   let awaitingStart = false;
   const acceptedTurns = new Set<string>();
-  let turnId: string | undefined;
   for (let page = 0; page < 10; page++) {
     const events = await threads.events.list({
       threadId, beforeSeq, order: "desc", limit: "100", signal,
@@ -49,27 +46,37 @@ export async function codexAsyncQuestionTurn(threads: Threads, threadId: string,
     });
     for (const event of events) {
       if (event.createdAt > interaction.createdAt) continue;
-      if (event.type === "thread/extensionState/updated" && event.data.kind === "provider-codex/async-question") {
+      if (event.type === "thread/extensionState/updated") {
+        // The same words again before the turn's start are the same turn's: it has asked twice.
+        if (event.data.kind !== "provider-codex/async-question") continue;
         const emission = questionData.safeParse(event.data.payload);
-        if (emission.success && JSON.stringify(emission.data.questions) === signature) {
-          if (awaitingStart || turnId) return undefined;
-          awaitingStart = true;
-        }
+        if (emission.success && JSON.stringify(emission.data.questions) === signature) awaitingStart = true;
       } else if (awaitingStart) {
         if (event.type === "turn/completed") return undefined;
         if (event.type === "turn/input/accepted" && event.scope.kind === "turn")
           acceptedTurns.add(event.scope.turnId);
-        if (event.type === "turn/started" && event.scope.kind === "turn") {
-          if (!acceptedTurns.has(event.scope.turnId)) return undefined;
-          turnId = event.scope.turnId;
-          awaitingStart = false;
-        }
+        if (event.type === "turn/started" && event.scope.kind === "turn")
+          return acceptedTurns.has(event.scope.turnId) ? event.scope.turnId : undefined;
       }
     }
-    if (events.length < 100) return turnId;
+    if (events.length < 100) return undefined;
     beforeSeq = String(events[events.length - 1].seq);
   }
   return undefined;
+}
+
+/** The turn an open Codex question belongs to; undefined — not known, the question is not shown to anybody as theirs. */
+export async function codexAsyncQuestionTurn(threads: Threads, threadId: string, interaction: Interaction,
+  questions: NonNullable<ReturnType<typeof codexAsyncQuestions>>, signal: AbortSignal) {
+  const signature = JSON.stringify(questions);
+  const turnId = await emittedIn(threads, threadId, interaction, signature, signal);
+  if (!turnId) return undefined;
+  // The same words open in another turn, perhaps another person's: which of the two this one is cannot be told.
+  for (const other of await threads.interactions.list({threadId, signal})) {
+    if (other.id === interaction.id || !interactionOpen(other) || JSON.stringify(codexAsyncQuestions(other)) !== signature) continue;
+    if (await emittedIn(threads, threadId, other, signature, signal) !== turnId) return undefined;
+  }
+  return turnId;
 }
 
 export const questionTitle = (i: any) => String(i.payload?.questions?.[0]?.prompt ?? i.payload?.questions?.[0]?.question ?? i.payload?.questions?.[0]?.title ??

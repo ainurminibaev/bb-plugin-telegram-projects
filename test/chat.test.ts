@@ -2916,7 +2916,7 @@ test("Codex async forms reach the owner from the root, worker and nested worker"
     willExpire.expiresAt = Date.now() - 1;
     await f.bridge.flush();
     const cards = f.sent.filter(x => x.text?.includes("❓ Вопрос"));
-    assert.equal(cards.length, 3);
+    assert.equal(cards.length, 4);   // the question asked twice in one turn is that turn's (0.9.134)
     for (const card of cards) {
       assert.equal(card.message_thread_id, original.topicId);
       assert.equal(card.reply_parameters.message_id, original.messageId);
@@ -2924,7 +2924,7 @@ test("Codex async forms reach the owner from the root, worker and nested worker"
     const restarted = f.restart();
     await restarted.observe();
     await restarted.flush();
-    assert.equal(f.sent.filter(x => x.text?.includes("❓ Вопрос")).length, 3);
+    assert.equal(f.sent.filter(x => x.text?.includes("❓ Вопрос")).length, 4);
 
     // An ordinary Telegram message is still accepted while the root form is open.
     await restarted.handle(f.input("A separate message"));
