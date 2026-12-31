@@ -2657,7 +2657,9 @@ export class ChatBridge {
       const others = open.filter(i => i.id !== aside?.about), later = others.filter(isLater), seen = others.filter(i => !isLater(i));
       if (aside?.note) text = text + "\n\n" + aside.note;
       if (seen.length) text = text + "\n\n" + openQuestionsNote(seen, false);
-      if (later.length) text = text + "\n\n" + laterQuestionsNote(later);
+      // Codex's own question is answered by a button or a reply to it. Asked after the words it is named too, and decides nothing about them.
+      const asksLater = pending.filter(i => interactionOpen(i) && codexAsyncQuestions(i) && i.id !== aside?.about && isLater(i));
+      if (later.length || asksLater.length) text = text + "\n\n" + laterQuestionsNote([...later, ...asksLater]);
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.

@@ -1625,6 +1625,21 @@ test("0.9.76: a permission request is not decided by a forwarded «да, раз�
   } finally {f.cleanup();}
   }
 });
+test("a file sent before a question of Codex goes with the note, one sent after it goes as it is", async () => {
+  for (const [asked, noted] of [[1_000_001_000, true], [1_000_000_999, false], [undefined, false]] as const) {
+    const f = fixture(async input => ({path: "/inbox/" + input.attachment!.name, name: input.attachment!.name, bytes: 8, sha256: "a".repeat(64)}));
+    try {
+      await f.bridge.handle(f.input("Работаем"));
+      f.setQuestions([{id: "q", status: "pending", createdAt: asked, origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"},
+        payload: {kind: "plugin", title: "Сколько досок?", data: {questions: [{title: "Сколько досок?", options: ["10", "20"]}]}}}]);
+      await f.bridge.handle({...f.input("двадцать"), sentAt: 1_000_000, attachment: {fileId: "d", name: "plan.txt", mime: "text/plain", size: 8, kind: "document" as const}});
+      const text = JSON.stringify(f.calls.filter(c => c[0] === "send").at(-1)![1].input);
+      assert.match(text, /plan\.txt/); assert.equal(/написано раньше твоего вопроса или запроса «Сколько досок\?»/.test(text), noted, String(asked));
+      assert.equal(f.calls.filter(c => c[0] === "resolve").length, 0);
+    } finally { f.cleanup(); }
+  }
+});
+
 test("words decide a permission request only when they are known to be written after it", async () => {
   for (const [asked, sentAt, decided] of [[1_000_000_999, 1_000_000, true], [1_000_001_000, 1_000_000, false], [undefined, 1_000_000, false], [1_000_000_000, undefined, false]] as const)
     for (const said of ["Отказать", "Разрешить один раз"]) {
