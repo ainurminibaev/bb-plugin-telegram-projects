@@ -665,7 +665,10 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
   const stalled = await deps.stalled?.(place as Conversation | undefined);
   const also = stalled && {stdout: JSON.stringify({stalled})};
   // The guard lets those named here change the shared rules. Of a turn with someone who may not, nobody is named: the tools serve it all the same.
-  const named = (people: Iterable<number>) => JSON.stringify({...(stalled && {stalled}), people: ([...people].some(id => hasAccess(store, bot, deps.owner, id) && !mayChangeRules(store, bot, deps.owner, id)) ? [] : [...people]).map(id =>
+  // Only colleague agents speak in the turn: what cannot be undone goes through a person (the guard keeps the list of it).
+  const agentsAlone = (asked: Askers) => { const all = [...asked.people, ...asked.authors ?? []], agents = agentBots(store);
+    return !stalled && !asked.service && !asked.schedules.size && all.length > 0 && all.every(id => agents.includes(id)) && asked.unknown.every(why => why === ELSEWHERE); };
+  const named = (people: Iterable<number>, onlyAgents = false) => JSON.stringify({...(stalled && {stalled}), ...(onlyAgents && {onlyAgents}), people: ([...people].some(id => hasAccess(store, bot, deps.owner, id) && !mayChangeRules(store, bot, deps.owner, id)) ? [] : [...people]).map(id =>
     ({id, name: id === deps.owner ? "владелец" : personName(store, bot, id), ...(agentBots(store).includes(id) && {agent: true})}))});
   // A private chat speaks for its one person.
   if (place?.kind === "person" && place.subject !== undefined)
@@ -675,7 +678,7 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
   const asked = await turnAskers(deps, threadId), refusal = await toolsRefusal(deps, threadId, place.chat, asked);
   // Whose word it is: a change of the rules every conversation works by is written down with the name.
   // An answer from another group opens the tools, not the shared rules.
-  if (!refusal) return {exitCode: 0, stdout: named(asked.authors ? [] : asked.people)};
+  if (!refusal) return {exitCode: 0, stdout: named(asked.authors ? [] : asked.people, agentsAlone(asked))};
   for (const id of refusal.code === "schedule" ? refusal.schedules : []) {
     const key = `schedule:no-rights:${bot}:${id}`;
     if (Date.now() - (store.get<number>(key) ?? 0) < SILENT_MS) continue;

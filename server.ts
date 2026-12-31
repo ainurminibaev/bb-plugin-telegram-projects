@@ -103,7 +103,7 @@ import {guardWatch} from "./channels/guard";
 import {ownerPlaceRefusal,requesterOfAddress,ScheduleDelivery,personName,placedByOthers,placeRight,samePlace,scheduleAddress,type Place} from "./schedule-delivery";
 import { StateTransfer } from "./state-transfer";
 import { acceptGroupUpdate, clearWaitingOnUpdate, contextMediaPrefix, offsetForServer, routeUpdate, skipExcludedForumUpdate, unboundAddressedGroupMessage, type GroupTopicPolicy } from "./ingress";
-import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
+import {openGroupLock, installKind, accessList, accessModeKey, activeGroupSettings, defaultGroupSettings, agentBots, agentBotsKey, agentRanksKey, type AgentRanks, installKindKey, groupOnModeration, groupSettings, hasAccess, hasFullAccess, migrateLegacyRights, preserveLegacyEmployeeGroups, backfillGroupWorkingTools, backfillDataAccess, saveGroupSettings,saveDataAccess,keepDataAsBefore,markOwnerMemoryChoice, senderRole, setAccess } from "./rights";
 import { handleConsentCallback, noticeAsked, watchConsents } from "./consent";
 import {allowedForReaction, clarify, REACTION_ONLY, tellReactions, worksForReaction} from "./ask-reaction";
 import {activeReader, awaitReader, noteGiven, readerAbove, readerChats, readerStart, readerStatus, readerVerdict, tidyReaders} from "./reader";
@@ -566,6 +566,8 @@ export default async function plugin(rawBb: BbPluginApi) {
     leadsChatsByDefault:{type:"string",label:"Ведёт общие чаты по умолчанию (из паспорта сотрудника): yes — отвечает владельцу без отметки во всех темах без своего ведущего; no — по отметке; auto — yes, пока в списке нет других ботов организации",default:"auto"},
     ownerNoticeSources:{type:"string",label:"Кому можно писать владельцу строкой из ленты треда (ownerNotice): виды элементов или плагины через запятую, например agentcli-subscriptions-cascade; пусто — выключено",default:""},
     unaddressedFastDecide:{type:"boolean",label:"Без отметки спрашивать службу быстрых решений, включаться ли агенту (по умолчанию выключено)",default:false},
+    seniorAgents:{type:"string",label:"Старшие агенты: ставят задачи этому (Telegram ID через запятую, из ботов агентов организации)",default:""},
+    juniorAgents:{type:"string",label:"Младшие агенты: берут задачи у этого (Telegram ID через запятую, из ботов агентов организации)",default:""},
     curators:{type:"string",label:"Кураторы этого агента (Telegram ID через запятую): вместе с владельцем назначают его ведущим темы",default:""},
     isolatedFileHost:{type:"string",label:"Машина с рабочими файлами группового исполнителя",default:""},
     agencyEnabled: {type:"boolean",label:"Уведомления из Агентства",default:false},
@@ -5754,6 +5756,8 @@ export default async function plugin(rawBb: BbPluginApi) {
           }
           if (store.get(leadsByDefaultKey)!=="auto" && store.get(noLeaderToldKey)) store.del(noLeaderToldKey);
         }
+        const ids = (list: unknown) => String(list ?? "").split(/[\s,]+/).map(Number).filter(n => Number.isSafeInteger(n) && n > 0);
+        store.put(agentRanksKey, {seniors: ids(cfg.seniorAgents), juniors: ids(cfg.juniorAgents)} satisfies AgentRanks);
         store.put(curatorsKey, String(cfg.curators ?? "").split(/[\s,]+/).map(Number).filter(n => Number.isSafeInteger(n) && n > 0));
         consentTtlMs = Math.max(1, Number(cfg.consentMinutes) || 30) * 60_000;
         if (botId() && ownerId()) migrateLegacyRights(store, botId()!, profilePeople());

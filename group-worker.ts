@@ -45,7 +45,7 @@ import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
 import {withoutDeleted} from "./deleted";
 import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
-import {DISCLOSURE,accessModeKey,agentBots,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,effectiveGroupPolicy,senderRole,type PermissionMode} from "./rights";
+import {DISCLOSURE,accessModeKey,agentBots,agentRank,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,effectiveGroupPolicy,senderRole,type PermissionMode} from "./rights";
 import {aboutNote,dataByPeople} from "./channels/about";
 import {forumName} from "./forum-defaults";
 import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideChooser} from "./fast-decide";
@@ -57,6 +57,8 @@ function roleHere(store:Store,botId:number,owner:number|undefined,r:GroupInput,p
   const roles=(groupAnswerAuthors(store,r.threadId,{update:r.updateId}) ?? [r.senderId]).map(id=>senderRole(store,botId,owner,r.chatId,id,provider));
   return roles.find(role=>role==="none") ?? roles.find(role=>role==="member") ?? "access";
 }
+/** One rank for everybody whose words these are, or none. */
+const rankOf=(store:Store,ids:readonly number[])=>{const [first,...rest]=ids.map(id=>agentRank(store,id)); return rest.every(one=>one===first) ? first : undefined;};
 /** Its work was cut off in a thread that no longer leads the chat. */
 const CUT_OFF="Работа по этому сообщению началась и оборвалась, а разговор пришлось начать новый. Что успело сделаться, я не вижу: проверьте и, если ещё нужно, напишите снова.";
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
@@ -1373,7 +1375,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
         ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.${(rule=>rule && " "+rule)(channelRule(store,botId,owner,r.senderId))}\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,sender:writer,status:authorStatus(store,botId,owner,writer),channelRule:channelRule(store,botId,owner,writer),
+        : rulesNote({title,settings,role,senderName,sender:writer,status:authorStatus(store,botId,owner,writer),rank:rankOf(store,authors ?? [writer]),channelRule:channelRule(store,botId,owner,writer),
             byPeople:!!store.channel && dataByPeople(store,botId,r.chatId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,writer);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
