@@ -7,7 +7,7 @@ import {TelegramFailure, type Telegram} from "./model";
  * reply to its message, a link to it) is sent without the call, unless the sending code has named whose work it is and
  * everybody in it may ask. A new place that sends something calls nobody until it names that.
  */
-type May = boolean | {/** Everybody the work is for. */ by: number[]};
+type May = boolean | {/** Everybody the work is for. */ by: number[]; /** С185: who gave the answer from another group the turn began with; they asked for nothing. */ authors?: number[]};
 type Asker = {may: () => May | Promise<May>; /** Whose message it is. */ work?: {thread: string; turn?: string; command: boolean; /** The agent has said that it waits for an answer. */ waits?: boolean}; noted?: true; /** Authors of messages known without the archive. */ authors?: Record<number, number>};
 const asker = new AsyncLocalStorage<Asker>();
 type Known = {ids: number[]; names: string[]; me?: string; /** By name, lowercase. */ of?: Record<string, number>};
@@ -131,8 +131,9 @@ export async function forColleagues(method: string, chat: number, body: Body): P
     const author = replies ? authors?.[Number(target)] ?? colleagueGuard.message?.(chat, Number(target))?.sender : undefined;
     if (author !== undefined && known.ids.includes(author)) to.add(author);
     // In a turn that only colleagues began, what is said to them is an answer, unless the agent says that it waits.
-    const answers = typeof may === "object" && !one?.work?.waits && may.by.every(id => known.ids.includes(id));
-    const asked = typeof may === "object" ? [...to].filter(id => !answers || !may.by.includes(id)) : [];
+    const spoke = typeof may === "object" ? [...may.by, ...may.authors ?? []] : [];
+    const answers = typeof may === "object" && !one?.work?.waits && spoke.every(id => known.ids.includes(id));
+    const asked = typeof may === "object" ? [...to].filter(id => !answers || !spoke.includes(id)) : [];
     if (one?.work && asked.length && method.startsWith("send")) going.set(body, () => {
       // One command is one request, however many messages it takes.
       if (one.noted) return;

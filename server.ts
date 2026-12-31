@@ -1180,7 +1180,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     const bot=botId(),owner=ownerId();
     if (!bot || !owner) return false;
     const asked=await turnAskersAt({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},thread,turn);
-    return askersMayAskColleague(store,bot,owner,chat,asked) && {by:[...asked.people]};
+    return askersMayAskColleague(store,bot,owner,chat,asked) && {by:[...asked.people],...(asked.authors && {authors:[...asked.authors]})};
   };
   // С181: a request to a colleague waits for an answer even when the agent has named no time.
   const orgZone=()=>safeTimeZone(orgTimeZone || "Europe/Moscow");
@@ -3442,7 +3442,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       const owner=ownerId(),bot=botId();
       if (!askedBy || !known || !owner || !bot || store.channel) return known;
       const asked=await turnAskers({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)])},threadId).catch(()=>undefined);
-      return asked?.people.size && !asked.unknown.length && !(asked.relayed && asked.people.has(owner)) ? {...known,askedBy:[...asked.people]} : known;
+      return asked?.people.size && !asked.unknown.length ? {...known,askedBy:[...asked.people]} : known;
     },
     sendIntegrationDm: async ({telegramUserId,text})=>{
       const owner=ownerId(), bot=botId();

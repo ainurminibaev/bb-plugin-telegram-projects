@@ -26,13 +26,14 @@ async function ask(b: Bridge) {
 }
 type Heard = {check?: any; people?: number[]; words?: string; other?: any};
 /** These people answer in «Стройка», the agent there passes it on; what the tools check says in the turn «Отчёты» gets. */
-async function answered(b: Bridge, id: string, who: number[], more: {before?: () => void; also?: string[]; passing?: () => void} = {}) {
+async function answered(b: Bridge, id: string, who: number[], more: {before?: () => void; also?: string[]; run?: () => Promise<unknown>; passing?: () => void} = {}) {
   const heard: Heard = {}; let passed: any;
   b.agent = (words, at) => at === "thr_group"
     ? passed ? quiet : [{after: 5000, run: async () => { more.passing?.(); passed = await b.cli("thr_group", "send", "--answer", id, "--text", "Номер 2.7"); }, tool}, ...quiet]
     : at === "thr_other" ? [{after: 1500, run: async () => {
         heard.words = JSON.stringify(words); more.before?.();
         const r = heard.check = await b.cli("thr_other", "check-data-access"); heard.people = JSON.parse(r.stdout || "{}").people;
+        await more.run?.();
         if (more.also) heard.other = await b.cli("thr_other", ...more.also);
       }, tool}, ...quiet] : quiet;
   for (const one of who) { b.say(one, "@bot номер 2.7", from(one), GROUP); await b.pass(700); }
@@ -78,6 +79,18 @@ inBench("the owner answered in the other group: the tools serve the turn, but it
   assert.notEqual(h.other.exitCode, 0, "nothing irreversible on such an answer");
   assert.doesNotMatch(h.words!, /Пишет [^"]{0,40}владелец/);
 });
+inBench("whoever answered, nobody is said to have asked: an assignment, a wait and the shared rules get no name from it", async b => {
+  for (const who of [OWNER, MIRA, HELPER]) {
+    let of: any; const h = await answered(b, await ask(b), [who], {run: async () => { of = await b.host.harness.behavior.callRpc("resolveThreadCaller", {threadId: "thr_other", askedBy: true}); }});
+    assert.ok(open(h), h.check.stderr); assert.equal(of.chatKind, "group"); assert.equal(of.askedBy, undefined, String(who)); assert.deepEqual(h.people, []);
+  }
+});
+inBench("a colleague may be asked in such a turn, and the later check of it names nobody", async b => {
+  const other = 302; b.put(`chat:agent-name:${other}`, "other_bot"); let sent: any;
+  await answered(b, await ask(b), [MIRA], {run: async () => { sent = await b.cli("thr_other", "send", "--chat", String(OTHER), "--text", "@other_bot проверь номер"); }});
+  assert.equal(sent.exitCode, 0, sent.stderr);
+  const [call] = b.rows("colleague:call:").map(row => row.value as any); assert.deepEqual([call.to, call.by], [[other], []]);
+}, {agentBots: `${HELPER},302`});
 inBench("only people with access may call the agent there: a colleague's answer is not lost", async b => {
   b.access(OTHER, {data: "internal", workingTools: true, who: "access"});
   const h = await answered(b, await ask(b), [HELPER]); assert.ok(open(h), h.check.stderr);

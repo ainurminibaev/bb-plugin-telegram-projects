@@ -5,6 +5,8 @@ import { scheduleRequesterForEdit, scheduleRequesterKey } from "../send-command"
 import type { Store } from "../model";
 import { answerMarkerText, recordAnswer } from "../owner-ask";
 import { peopleOfRequest } from "../delete-command";
+import { askedBy } from "../assignment-ends";
+import { readerStart } from "../reader";
 import { ReplyRoutes } from "../reply-routing";
 import { peopleOfRepeat } from "../repeat-people";
 import { acceptSaid, acceptWindowCallback, askWindow, queueMoved, showWindows, windowState } from "../owner-window";
@@ -530,6 +532,17 @@ test("С185: an answer from another group counts by its authors, for their acces
     assert.equal(await w.refusal(), code, String(authors));
     assert.equal(peopleOfRequest(w.store, "thr_group", request as any), "bridge", "nobody's word for everything else");
     assert.equal((await turnReaders(w.deps, "thr_group")).people, undefined, "nothing is shown as theirs");
+  }
+  for (const by of [OWNER, FRIEND, COLLEAGUE]) {
+    const w = world("internal"), { turn } = answered(w, [by]), asked = await turnAskers(w.deps, "thr_group");
+    assert.deepEqual([[...asked.people], [...asked.authors!], asked.unknown.length], [[], [by], 1], "kept apart from those who asked");
+    assert.equal(await askedBy(w.deps, "thr_group", turn), null, "an assignment gets no name from it");
+    w.parents.set("thr_read", "thr_group");
+    assert.deepEqual(await readerStart({ ...w.deps, everywhere: true }, "thr_read", "thr_group"), { ok: false, reason: "asker_unknown" });
+    const o = world("internal"); answered(o, [by], "thr_owner");
+    const known = { id: "auto_b", projectId: "proj_a", name: "Сводка", execution: { mode: "script" } };
+    const sdk = { plugins: { callRpc: async () => known } } as any;
+    assert.equal((await allowSchedule(["allow-schedule", "--automation", "auto_b", "--project", "proj_a"], { ...o.deps, sdk }, "thr_owner")).exitCode, 1, "no consent of the owner's");
   }
   // Outside «Только свои» a colleague is an outsider, as when it writes there itself.
   const outside = world("insiders"); answered(outside, [COLLEAGUE]); assert.equal(await outside.refusal(), "person");

@@ -61,9 +61,9 @@ async function authorOf(deps:NoteDeps,s:z.infer<typeof listed>,since:number):Pro
   // Without a record anybody there could have changed a schedule aimed at the group: their words must not go on under its author's name.
   const untouched=(one:z.infer<typeof listed>|undefined)=>!!one && (one.execution.mode==="script" || one.updatedAt===one.createdAt);
   if (!untouched(s)) return "never";
-  const {people,schedules,unknown,forwarded,handed,relayed}=await turnAskersAt(deps,thread,s.createdAt);
+  const {people,schedules,unknown,forwarded,handed}=await turnAskersAt(deps,thread,s.createdAt);
   const [by]=people;
-  if (people.size!==1 || schedules.size || unknown.length || forwarded || handed || relayed || (by!==owner && !hasAccess(store,bot,owner,by))) return "never";
+  if (people.size!==1 || schedules.size || unknown.length || forwarded || handed || (by!==owner && !hasAccess(store,bot,owner,by))) return "never";
   // BB was asked for a while: the schedule is read anew, right before the record.
   return s.execution.mode==="script" || untouched((await deps.schedules()).find(one=>one.id===s.id)) ? by : "never";
 }
@@ -80,6 +80,6 @@ export async function mayAsBefore(deps:AskersDeps,threadId:string,id:string,stop
   const prefix=`schedule:req:${bot}:`, targets=store.list(prefix).filter(({key})=>key.endsWith(":"+id)).map(({key})=>key.slice(prefix.length,-id.length-1));
   if (!targets.length || targets.some(target=>target===PROGRAM || !sameHome(placeOfThread(store,target),place))) return false;
   if (place.kind==="person") return place.subject===by;
-  const {people,unknown,forwarded,relayed}=await turnAskersAt(deps,threadId);
-  return people.size>0 && !unknown.length && !forwarded && !relayed && [...people].every(one=>one===owner || one===by);
+  const {people,unknown,forwarded}=await turnAskersAt(deps,threadId);
+  return people.size>0 && !unknown.length && !forwarded && [...people].every(one=>one===owner || one===by);
 }

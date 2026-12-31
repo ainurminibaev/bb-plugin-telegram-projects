@@ -40,8 +40,11 @@ export type Askers = {
   schedules: Map<string, number | undefined>;
   /** Something in the turn has no known author. */
   unknown: string[];
-  /** An answer given in another group is in the turn: its authors are among `people` for their access only, it is nobody's word here. */
-  relayed?: true;
+  /**
+   * С185: who gave an answer from another group that is in the turn. Never among `people`, and `unknown` says ELSEWHERE beside it: for
+   * whoever does not ask by `withAuthors`, such a turn stays nobody's. It counts for access only and is no word of theirs here.
+   */
+  authors?: Set<number>;
   /** An awaited answer, a failed schedule or an ended assignment began the work: `people` names who asked for it, not whose words it carries. */
   service?: true;
 };
@@ -246,6 +249,14 @@ export const stalledMarks = (data: Request): (string | undefined)[] => data.orig
     return id && automationIdPattern.test(id) ? id : undefined;
   });
 
+const ELSEWHERE = "answer_elsewhere";
+/**
+ * С185: the same turn with the authors of an answer from another group counted in. Only for judging access: whether the working tools
+ * serve the turn, whether it may ask a colleague, whose words it passes on. Never for whose order, consent or name it is.
+ */
+const withAuthors = (asked: Askers): Askers => !asked.authors ? asked :
+  {...asked, people: new Set([...asked.people, ...asked.authors]), unknown: asked.unknown.filter(why => why !== ELSEWHERE)};
+
 /** Whoever asked for the work of this thread's current turn. */
 export const turnAskers = async (deps: AskersDeps, threadId: string) => (await askersOf(deps, threadId)).asked;
 /** The same with where the words came from; `at` — of the turn that was running at that moment (or the turn of that ID), also when it is over by now. */
@@ -275,6 +286,12 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
   const out: Askers = {people: new Set(), schedules: new Map(), unknown: []}, seen = new Set<string>();
   // Turns already read together with the thread's history cost nothing: hours of failed attempts leave the repeat its people.
   let followed = 0, forwarded = false, handed = false;
+  const ofElsewhere = (authors: readonly number[]) => {
+    out.authors ??= new Set();
+    for (const one of authors) out.authors.add(one);
+    if (!out.unknown.includes(ELSEWHERE)) out.unknown.push(ELSEWHERE);
+    return true;
+  };
   const threadOf = async (id: string) => await threads.get({threadId: id, signal}) as {parentThreadId?: string | null; createdAt?: number};
   const parentOf = async (id: string) => (await threadOf(id)).parentThreadId ?? undefined;
 
@@ -324,7 +341,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
         const data = chain?.request?.data ?? given, answer = answerOfRequest(store, thread, data);
         if (answer) out.people.add(answer.by);
         const group = groupAnswerAuthors(store, thread, {request: data});
-        if (group) { out.relayed = true; for (const one of group) out.people.add(one); }
+        if (group) ofElsewhere(group);
         // The same work handed on inside the owner's threads. A guest conversation is not followed: its message here is the owner's to judge.
         if (tellsOfChild(data)) for (const child of childrenOf(data)) await follow(child, at);
         const from = data.senderThreadId ?? (!data.originPluginId && data.source === "spawn" ? await parentOf(thread) : undefined);
@@ -399,9 +416,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
     if (answered) {
       // A repeat reads this request again; its record of people keeps the answer as nobody's word.
       if (id === threadId) words.unknown = true;
-      out.relayed = true;
-      for (const one of answered) out.people.add(one);
-      return true;
+      return ofElsewhere(answered);
     }
     const from = peopleOfRequest(store, id, data, conversationOfThread(store, id)?.kind === "owner" ? owner : undefined);
     if (id === threadId) if (typeof from === "number") words.people.add(from); else if (from === "unknown") words.unknown = true;
@@ -514,7 +529,7 @@ export async function turnReaders(deps: AskersDeps, threadId: string): Promise<{
   if (place === "unknown") return {place};
   const asked = await turnAskers(deps, threadId), people = new Set(asked.people);
   if (found?.kind === "person") people.add(found.subject);
-  return {place, ...(found?.kind === "group" && {chat: found.chat}), ...(asked.people.size && !asked.unknown.length && !asked.relayed && {people: [...people]})};
+  return {place, ...(found?.kind === "group" && {chat: found.chat}), ...(asked.people.size && !asked.unknown.length && {people: [...people]})};
 }
 
 /**
@@ -523,7 +538,7 @@ export async function turnReaders(deps: AskersDeps, threadId: string): Promise<{
  * work handed over from the owner's own thread.
  */
 export async function answerAuthors(deps: AskersDeps, threadId: string): Promise<number[] | undefined> {
-  const {people, schedules, unknown, service, forwarded, handed} = await turnAskersAt(deps, threadId);
+  const {forwarded, handed, service, ...asked} = await turnAskersAt(deps, threadId), {people, schedules, unknown} = withAuthors(asked);
   return !people.size || schedules.size || unknown.length || service || forwarded || handed || [...people].some(id => !(id > 0)) ? undefined : [...people];
 }
 
@@ -538,7 +553,7 @@ export async function toolsRefusal(deps: AskersDeps, threadId: string, chat: num
   // «Только свои»: a colleague agent of that chat works like the people there; anywhere else it is an outsider.
   const colleagues = groupSettings(store, bot, chat)?.data === "internal" ? agentBots(store) : [];
   const approved = (id: number) => id === owner || hasToolsIn(store, bot, owner, chat, id) || colleagues.includes(id);
-  asked ??= await turnAskers(deps, threadId);
+  asked = withAuthors(asked ?? await turnAskers(deps, threadId));
   const strangers = [...asked.people].filter(id => !approved(id));
   const schedules = [...asked.schedules].filter(([, by]) => by === undefined ||
     // A schedule lives on access to the agent itself: «свои в этом чате» ask here and now.
@@ -552,9 +567,11 @@ export async function toolsRefusal(deps: AskersDeps, threadId: string, chat: num
 export const mayAskColleague = (store: Store, bot: number, owner: number, chat: number, id: number) =>
   id === owner || agentBots(store).includes(id) || hasToolsIn(store, bot, owner, chat, id);
 /** The same for a turn's work: for everyone in it, and with nobody unknown. A schedule lives on access to the agent itself. */
-export const askersMayAskColleague = (store: Store, bot: number, owner: number, chat: number, asked: Askers) =>
-  asked.people.size > 0 && !asked.unknown.length && [...asked.people].every(id => mayAskColleague(store, bot, owner, chat, id)) &&
-  [...asked.schedules.values()].every(by => by !== undefined && (by === owner || agentBots(store).includes(by) || hasAccess(store, bot, owner, by)));
+export const askersMayAskColleague = (store: Store, bot: number, owner: number, chat: number, turn: Askers) => {
+  const asked = withAuthors(turn);
+  return asked.people.size > 0 && !asked.unknown.length && [...asked.people].every(id => mayAskColleague(store, bot, owner, chat, id)) &&
+    [...asked.schedules.values()].every(by => by !== undefined && (by === owner || agentBots(store).includes(by) || hasAccess(store, bot, owner, by)));
+};
 
 /**
  * The owner asks for something to be sent, and a colleague agent's lines join the turn: in a «Только свои» group with working
@@ -615,7 +632,7 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
   const asked = await turnAskers(deps, threadId), refusal = await toolsRefusal(deps, threadId, place.chat, asked);
   // Whose word it is: a change of the rules every conversation works by is written down with the name.
   // An answer from another group opens the tools, not the shared rules.
-  if (!refusal) return {exitCode: 0, stdout: named(asked.relayed ? [] : asked.people)};
+  if (!refusal) return {exitCode: 0, stdout: named(asked.authors ? [] : asked.people)};
   for (const id of refusal.code === "schedule" ? refusal.schedules : []) {
     const key = `schedule:no-rights:${bot}:${id}`;
     if (Date.now() - (store.get<number>(key) ?? 0) < SILENT_MS) continue;
