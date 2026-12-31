@@ -35,3 +35,37 @@ for (const [words, kind] of [["Разрешить один раз", "approval"],
     assert.equal(b.interactions[0].status, "resolved"); assert.equal(reached(b).length, 0);
   }));
 }
+
+// Codex asks through its own form; a word reaches it only by a button or a reply to the question.
+const codexAsks = (b: Bridge, at = Date.now(), title = "Сколько досок заказать?") => b.interactions.push({id: "codex", threadId: "thr_owner", status: "pending", createdAt: at, expiresAt: at + 3600_000,
+  origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"}, payload: {kind: "plugin", title, data: {questions: [{title, options: ["10", "20"]}]}}});
+const state = (b: Bridge, id: string) => b.interactions.find(i => i.id === id)!.status;
+const lateFor = async (b: Bridge, words: string | undefined, asks: () => void, extra: any = {}) => {
+  let away502 = true; b.sending = async (a, give) => { if (away502) throw away(); return give(a); };
+  b.say(OWNER, words, extra); await b.pass(8000); assert.equal(reached(b).length, 0);
+  asks(); away502 = false; await b.pass(200_000, 500);
+  const got = reached(b); assert.equal(got.length, 1); return got[0];
+};
+const NOTE = /написано раньше твоего вопроса или запроса/;
+
+test("Codex asked after the words were written: the note names its question, which stays open", bench(async b => {
+  const got = await lateFor(b, "двадцать", () => codexAsks(b));
+  assert.ok(got.includes("двадцать")); assert.match(got, NOTE); assert.ok(got.includes("«Сколько досок заказать?»")); assert.equal(state(b, "codex"), "pending");
+}));
+test("Codex asked before the words: they go as they are, without the note", bench(async b => {
+  codexAsks(b, Date.now() - 300); b.say(OWNER, "двадцать"); await b.pass(9000);
+  const got = reached(b); assert.equal(got.length, 1); assert.ok(got[0].includes("двадцать")); assert.doesNotMatch(got[0], NOTE); assert.equal(state(b, "codex"), "pending");
+}));
+test("when Codex asked is not known: as before, without the note", bench(async b => {
+  const got = await lateFor(b, "двадцать", () => { codexAsks(b); delete b.interactions[0].createdAt; });
+  assert.doesNotMatch(got, NOTE); assert.equal(state(b, "codex"), "pending");
+}));
+test("a permission, the word for it, then a question of Codex: the word decides the permission", bench(async b => {
+  ask(b, "approval", Date.now() - 300); b.say(OWNER, "Разрешить один раз"); codexAsks(b, Date.now() + 1500); await b.pass(9000);
+  assert.equal(state(b, "asked"), "resolved"); assert.equal(state(b, "codex"), "pending"); assert.equal(reached(b).length, 0);
+}));
+test("a permission and a question of Codex, both after the words: both stay open and both are named", bench(async b => {
+  const got = await lateFor(b, "Разрешить один раз", () => { ask(b, "approval"); codexAsks(b); });
+  assert.equal(state(b, "asked"), "pending"); assert.equal(state(b, "codex"), "pending");
+  assert.match(got, NOTE); assert.ok(got.includes("«удалить файл»")); assert.ok(got.includes("«Сколько досок заказать?»")); assert.doesNotMatch(got, /словами, а не кнопкой/);
+}));
