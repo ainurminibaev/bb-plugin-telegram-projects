@@ -4,7 +4,7 @@ import type {Store} from "./model";
 import {conversationOf, conversationOfThread, movedConversationOf, type Conversation} from "./archive-access";
 import {channelThreadKey} from "./channels/scope";
 import {threadMissing} from "./archived-thread";
-import {answerOfRequest} from "./owner-ask";
+import {answerOfRequest, groupAnswerAuthors} from "./owner-ask";
 import {peopleOfRequest,turnMixedKey,turnParticipantsKey,type TurnRequest} from "./delete-command";
 import {agentBots, groupOnModeration, groupSettings, hasAccess, hasFullAccess, hasToolsIn, mayChangeRules} from "./rights";
 import {ReplyRoutes} from "./reply-routing";
@@ -40,6 +40,10 @@ export type Askers = {
   schedules: Map<string, number | undefined>;
   /** Something in the turn has no known author. */
   unknown: string[];
+  /** An answer given in another group is in the turn: its authors are among `people` for their access only, it is nobody's word here. */
+  relayed?: true;
+  /** An awaited answer, a failed schedule or an ended assignment began the work: `people` names who asked for it, not whose words it carries. */
+  service?: true;
 };
 
 const MAX_TURNS = 24, PAGE = "100";
@@ -319,6 +323,8 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
         for (const one of chain?.turns ?? []) await look(thread, one, true);
         const data = chain?.request?.data ?? given, answer = answerOfRequest(store, thread, data);
         if (answer) out.people.add(answer.by);
+        const group = groupAnswerAuthors(store, thread, {request: data});
+        if (group) { out.relayed = true; for (const one of group) out.people.add(one); }
         // The same work handed on inside the owner's threads. A guest conversation is not followed: its message here is the owner's to judge.
         if (tellsOfChild(data)) for (const child of childrenOf(data)) await follow(child, at);
         const from = data.senderThreadId ?? (!data.originPluginId && data.source === "spawn" ? await parentOf(thread) : undefined);
@@ -388,6 +394,15 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
   /** False: a service note, nobody's words. */
   async function ofRequest(id: string, {seq, at, data}: {seq: number; at: number; data: Request}): Promise<boolean> {
     if (data.retryOfRequestId) return ofRepeat(id, data.retryOfRequestId, seq);
+    const route = new ReplyRoutes(store).requestedRoute(id, data);
+    const answered = groupAnswerAuthors(store, id, route?.kind === "telegram" ? {update: Number(route.updateId)} : {request: data});
+    if (answered) {
+      // A repeat reads this request again; its record of people keeps the answer as nobody's word.
+      if (id === threadId) words.unknown = true;
+      out.relayed = true;
+      for (const one of answered) out.people.add(one);
+      return true;
+    }
     const from = peopleOfRequest(store, id, data, conversationOfThread(store, id)?.kind === "owner" ? owner : undefined);
     if (id === threadId) if (typeof from === "number") words.people.add(from); else if (from === "unknown") words.unknown = true;
     if (typeof from === "number") return !!out.people.add(from);
@@ -418,7 +433,7 @@ async function askersOf(given: AskersDeps, threadId: string, repeats?: string, m
       const ends = endMarks(data);
       for (const by of ends.flatMap(one => one?.by ?? [])) out.people.add(by);
       if (!ends.every(Boolean)) out.unknown.push("assignment");
-      if (waited.length || marks.length || ends.length) return true;
+      if (waited.length || marks.length || ends.length) return out.service = true;
     }
     if (data.originPluginId === "personal-assistant" || data.originPluginId === "telegram-projects") return false;
     if (data.senderThreadId) {
@@ -499,7 +514,17 @@ export async function turnReaders(deps: AskersDeps, threadId: string): Promise<{
   if (place === "unknown") return {place};
   const asked = await turnAskers(deps, threadId), people = new Set(asked.people);
   if (found?.kind === "person") people.add(found.subject);
-  return {place, ...(found?.kind === "group" && {chat: found.chat}), ...(asked.people.size && !asked.unknown.length && {people: [...people]})};
+  return {place, ...(found?.kind === "group" && {chat: found.chat}), ...(asked.people.size && !asked.unknown.length && !asked.relayed && {people: [...people]})};
+}
+
+/**
+ * Whose words this turn passes on to the conversation that asked: everyone in it, told from the turn itself, never named by the
+ * agent. Undefined — somebody is not known, or the words may be another's: a schedule's run, an awaited answer, a forwarded text,
+ * work handed over from the owner's own thread.
+ */
+export async function answerAuthors(deps: AskersDeps, threadId: string): Promise<number[] | undefined> {
+  const {people, schedules, unknown, service, forwarded, handed} = await turnAskersAt(deps, threadId);
+  return !people.size || schedules.size || unknown.length || service || forwarded || handed || [...people].some(id => !(id > 0)) ? undefined : [...people];
 }
 
 /** С112: what is set up in a turn someone without access joined is that person's, not the one's who began it. */
@@ -589,7 +614,8 @@ export async function checkTools(deps: CheckDeps, threadId: string): Promise<{ex
   if (place?.kind !== "group" || place.chat === undefined) return {exitCode: 1, stderr: refusalOf.unknown, ...also};
   const asked = await turnAskers(deps, threadId), refusal = await toolsRefusal(deps, threadId, place.chat, asked);
   // Whose word it is: a change of the rules every conversation works by is written down with the name.
-  if (!refusal) return {exitCode: 0, stdout: named(asked.people)};
+  // An answer from another group opens the tools, not the shared rules.
+  if (!refusal) return {exitCode: 0, stdout: named(asked.relayed ? [] : asked.people)};
   for (const id of refusal.code === "schedule" ? refusal.schedules : []) {
     const key = `schedule:no-rights:${bot}:${id}`;
     if (Date.now() - (store.get<number>(key) ?? 0) < SILENT_MS) continue;

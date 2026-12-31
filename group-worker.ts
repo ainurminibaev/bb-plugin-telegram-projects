@@ -17,7 +17,7 @@ import {lineKey,lineOf,notHeld,startLine,takeLine} from "./late-line";
 import {groupThreadMatches,isSharedOwnerPolicy,sharedGroupScopeKey,sharedGroupThreadKey} from "./group-binding";
 import {isolatedFile,localFileInput,maxEncodedImages,maxGroupAttachments,readSavedImage,opaqueAttachmentInput,opaqueFileReference,readOpaqueAttachment,type ImageAttachment,type IsolatedAttachment} from "./group-attachments";
 import {awaitProjectProposal} from "./owner-selection";
-import {answerOfUpdate} from "./owner-ask";
+import {answerOfUpdate,groupAnswerAuthors} from "./owner-ask";
 import {NO_REPLY} from "./group-result";
 import {sendLater, tellUnsure, type Unsure} from "./unsure";
 import {ownSends,sameWords} from "./own-send";
@@ -32,7 +32,7 @@ import {absoluteArtifactLinks,artifactWords,cleanAssistantText,localArtifacts,re
 import {readGroupImage,readGroupPdf,readGroupDocument} from "./group-pdf";
 import {asksColleague,outboundMessagePayload,plainFromHtml} from "./outbound-message";
 import {hasColleagues,NO_RELAY_NOTE,NOT_PASSED,ofPerson,ofTurn,turnMayAsk} from "./colleague-ask";
-import {mayAskColleague} from "./turn-askers";
+import {leastTrusted,mayAskColleague} from "./turn-askers";
 import {routedArtifactKind,routedCaption} from "./routed-message";
 import {ReplyRoutes, splitBusyAnswers, stripTelegramMarkers} from "./reply-routing";
 import {extractPromiseAnswers, markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel, type PromiseWatch} from "./promise-labels";
@@ -51,6 +51,11 @@ import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideC
 import {voiceHeader,acknowledge,reactByMeaning,react,SERVICE_REACTIONS,stepLabel,firstLine,progressText,DEFAULT_REACTION_OPTIONS,type ReactionChooser,type ReactionOption,type Stage} from "./turn-feedback";
 
 type GroupInput = Extract<Ingress,{kind:"group"}>;
+/** The role its sender has in this chat. For an answer from another group its authors are judged, by this chat's settings: the least of them counts for all. */
+function roleHere(store:Store,botId:number,owner:number|undefined,r:GroupInput,provider?:string) {
+  const roles=(groupAnswerAuthors(store,r.threadId,{update:r.updateId}) ?? [r.senderId]).map(id=>senderRole(store,botId,owner,r.chatId,id,provider));
+  return roles.find(role=>role==="none") ?? roles.find(role=>role==="member") ?? "access";
+}
 /** Its work was cut off in a thread that no longer leads the chat. */
 const CUT_OFF="Работа по этому сообщению началась и оборвалась, а разговор пришлось начать новый. Что успело сделаться, я не вижу: проверьте и, если ещё нужно, напишите снова.";
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
@@ -410,7 +415,7 @@ export function groupTyping(store:Store, owner:()=>number|undefined, bot:()=>num
       const key=`group:policy:${r.chatId}:${r.topicId}`;
       const policy=store.get<GroupTopicPolicy>(key);
       if (policy?.botId===botId && job.ownerId===ownerId && (policy.ownerId===undefined || policy.ownerId===ownerId) &&
-          policy.revision===job.revision && policy.threadId===successor(store,r.threadId) && (policy.isolated===true ? canInvokeGroup(policy,ownerId,r.senderId) : senderRole(store,botId,ownerId,r.chatId,r.senderId)!=="none"))
+          policy.revision===job.revision && policy.threadId===successor(store,r.threadId) && (policy.isolated===true ? canInvokeGroup(policy,ownerId,r.senderId) : roleHere(store,botId,ownerId,r)!=="none"))
         topics.set(key,r);
     }
     if (!topics.size) return;
@@ -961,7 +966,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const p=store.get<GroupTopicPolicy>(`group:policy:${r.chatId}:${r.topicId}`);
       sourceDenied=!sourcesVisible(p?.deliverySources,botId,r.chatId,r.topicId);
       return !isTopicPaused(store,botId,r.chatId,r.topicId) && !albumChanged(store,r.albumKey) && !sourceDenied && p?.botId===botId && p.revision===job.revision && (p.ownerId===undefined || p.ownerId===owner) && p.chatId===r.chatId && p.topicId===r.topicId && p.threadId===successor(store,r.threadId) &&
-        owner===job.ownerId && (p.isolated===true || p.ownerTopic || p.ownerSharedProject ? canInvokeGroup(p,owner,r.senderId) : senderRole(store,botId,owner,r.chatId,r.senderId)!=="none");
+        owner===job.ownerId && (p.isolated===true || p.ownerTopic || p.ownerSharedProject ? canInvokeGroup(p,owner,r.senderId) : roleHere(store,botId,owner,r)!=="none");
     };
     if (!allowed()) {finish("revoked");continue;}
     if ((job.late || job.held) && job.repliedBefore===undefined && botMessagesAfter) {
@@ -1347,7 +1352,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       if (thread.deletedAt) throw Error("thread_not_found");
       if (!belongsToGroup(thread)) {finish("revoked");continue;}
       const provider=(thread as {providerId?:string}).providerId;
-      const role=senderRole(store,botId,owner,r.chatId,r.senderId,provider);
+      const role=roleHere(store,botId,owner,r,provider), authors=groupAnswerAuthors(store,r.threadId,{update:r.updateId});
+      // The owner among them is not named as the one who writes: this is no word of his here.
+      const least=authors && leastTrusted(store,botId,owner,[...authors]),writer=least===undefined || least===owner ? r.senderId : least;
       if (role==="none") {finish("revoked");continue;}
       const returned=await live(thread);
       if (!returned) continue;
@@ -1363,9 +1370,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
         ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.${(rule=>rule && " "+rule)(channelRule(store,botId,owner,r.senderId))}\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,sender:r.senderId,status:authorStatus(store,botId,owner,r.senderId),channelRule:channelRule(store,botId,owner,r.senderId),
+        : rulesNote({title,settings,role,senderName,sender:writer,status:authorStatus(store,botId,owner,writer),channelRule:channelRule(store,botId,owner,writer),
             byPeople:!!store.channel && dataByPeople(store,botId,r.chatId)});
-      const people=policy.privateChat ? "" : peopleNote(store,botId,owner,r.senderId);
+      const people=policy.privateChat ? "" : peopleNote(store,botId,owner,writer);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
       // С105: a message that comes while the thread works joins the turn when that opens nothing more to anybody, else has its own.
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
@@ -1378,9 +1385,9 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const unaddressed=r.ownerUnaddressed ? "Владелец написал в группе без отметки. Если сообщение обращено не к тебе (он говорит с другими людьми), "+leave+"." : "";
       const leader=r.leaderUnaddressed ? "Сообщение в теме без отметки; ты ведёшь эту тему. Если оно обращено не к тебе или ответ не нужен, "+leave+"." : "";
       // Agents in chats (items 5 and 7): who leads the topic, which colleagues are here, a colleague called once.
-      const passes=policy.privateChat || !otherAgentsInChat(store,botId,r.chatId,agentBots(store)).length || mayAskColleague(store,botId,owner,r.chatId,r.senderId);
+      const passes=policy.privateChat || !otherAgentsInChat(store,botId,r.chatId,agentBots(store)).length || (authors ?? [r.senderId]).every(id=>mayAskColleague(store,botId,owner,r.chatId,id));
       const topic=topicNote(store,policy,agentBots(store),id=>store.get<string>(`chat:agent-name:${id}`),
-        agentBots(store).includes(r.senderId),passes);
+        agentBots(store).includes(writer),passes);
       const relay=passes ? "" : NO_RELAY_NOTE;
       const day=todayOf ? (()=>{try {return todayOf(r.chatId,r.topicId);} catch {return "";}})() : "";
       // 0.9.77: a person changed how the agent answers here since its last turn — one line, so it is not surprised.

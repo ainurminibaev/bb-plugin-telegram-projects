@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { allowSchedule, checkTools, toolsRefusal, turnAskers, leastTrusted, messageWaits } from "../turn-askers";
+import { allowSchedule, answerAuthors, checkTools, toolsRefusal, turnAskers, leastTrusted, messageWaits, noteRepeat, turnReaders } from "../turn-askers";
 import { scheduleRequesterForEdit, scheduleRequesterKey } from "../send-command";
 import type { Store } from "../model";
 import { answerMarkerText, recordAnswer } from "../owner-ask";
+import { peopleOfRequest } from "../delete-command";
+import { ReplyRoutes } from "../reply-routing";
+import { peopleOfRepeat } from "../repeat-people";
 import { acceptSaid, acceptWindowCallback, askWindow, queueMoved, showWindows, windowState } from "../owner-window";
 import { signWords, type WindowKey } from "../window-key";
 
@@ -514,4 +517,47 @@ test("a deleted thread that once wrote to the owner's chat does not take his wor
     w.turn("thr_owner", { senderThreadId: "thr_old" }); w.turn("thr_group", { senderThreadId: "thr_owner" });
     if (ok) assert.equal(await w.refusal(), undefined); else await assert.rejects(w.refusal(), /timeout/);
   }
+});
+
+test("С185: an answer from another group counts by its authors, for their access only", async () => {
+  const MARK = "0f0e0d0c-1111-4222-8333-444455556666", THERE = -902;
+  const request = { originPluginId: "telegram-projects", initiator: "user", input: [{ type: "text", text: "Ответ из группы" },
+    { type: "text", visibility: "agent-only", text: answerMarkerText(MARK) }] };
+  const answered = (w: ReturnType<typeof world>, authors?: number[], thread = "thr_group") => {
+    recordAnswer(w.store, thread, THERE, "a1b2c3d4", MARK, authors); return w.turn(thread, request); };
+  for (const [authors, code] of [[[COLLEAGUE], undefined], [[FRIEND], undefined], [[OWNER], undefined], [[STRANGER], "person"], [[COLLEAGUE, STRANGER], "person"], [undefined, "unknown"], [[], "unknown"]] as const) {
+    const w = world("internal"); answered(w, authors && [...authors]);
+    assert.equal(await w.refusal(), code, String(authors));
+    assert.equal(peopleOfRequest(w.store, "thr_group", request as any), "bridge", "nobody's word for everything else");
+    assert.equal((await turnReaders(w.deps, "thr_group")).people, undefined, "nothing is shown as theirs");
+  }
+  // Outside «Только свои» a colleague is an outsider, as when it writes there itself.
+  const outside = world("insiders"); answered(outside, [COLLEAGUE]); assert.equal(await outside.refusal(), "person");
+  // Its work in a subthread, and in a repeat after a break.
+  const w = world("internal"), first = answered(w, [COLLEAGUE]);
+  w.parents.set("thr_part", "thr_group"); w.turn("thr_part", { senderThreadId: "thr_group" });
+  assert.equal((await toolsRefusal(w.deps, "thr_part", CHAT))?.code, undefined);
+  w.end("thr_group", first.turn);
+  assert.ok(await noteRepeat(w.deps, "thr_group", first.ids[0]));
+  assert.equal(peopleOfRepeat(w.store, "thr_group", first.ids[0]), "unknown", "for everything else the repeat is nobody's word");
+  w.turn("thr_group", { originPluginId: "provider-retry", retryOfRequestId: first.ids[0] });
+  assert.equal(await w.refusal(), undefined, "the repeat is read by the same answer");
+  // The owner's thread asked a group: whoever answered there is in the work it passes on.
+  for (const [by, code] of [[STRANGER, "person"], [FRIEND, undefined]] as const) {
+    const o = world("internal"); answered(o, [by], "thr_owner"); o.turn("thr_group", { senderThreadId: "thr_owner" });
+    assert.equal(await o.refusal(), code);
+  }
+});
+
+test("С185: whose words an answer carries is told by the turn that passes it on; another's words have no author", async () => {
+  const told = async (begin: (w: ReturnType<typeof world>) => unknown) => { const w = world("internal"); begin(w); return answerAuthors(w.deps, "thr_group"); };
+  assert.deepEqual(await told(w => w.message("thr_group", COLLEAGUE)), [COLLEAGUE]);
+  assert.deepEqual(await told(w => w.message("thr_group", STRANGER)), [STRANGER], "a stranger is told, not hidden");
+  assert.deepEqual((await told(w => w.store.put(`group:turn-participants:thr_group:${w.message("thr_group", COLLEAGUE)}`, [STRANGER])))?.sort(), [STRANGER, COLLEAGUE].sort());
+  assert.equal(await told(w => w.message("thr_group", undefined)), undefined, "the author is not recorded");
+  assert.equal(await told(() => {}), undefined, "no turn");
+  assert.equal(await told(w => { w.store.put(scheduleRequesterKey(BOT, "thr_group", "auto_1"), FRIEND); w.turn("thr_group", schedule("auto_1")); }), undefined, "a schedule looks at what somebody wrote");
+  assert.equal(await told(w => w.turn("thr_group", { originPluginId: "personal-assistant", input: [{ type: "text", text: "[подписка w-ab12 · по просьбе 8] Ответили в переписке." }] })), undefined, "an awaited answer names who waited");
+  assert.equal(await told(w => new ReplyRoutes(w.store).markForwardedTurn("thr_group", w.message("thr_group", FRIEND))), undefined, "a forwarded text");
+  assert.equal(await told(w => { w.message("thr_owner", OWNER, OWNER); w.turn("thr_group", { senderThreadId: "thr_owner" }); }), undefined, "handed over from the owner's thread");
 });

@@ -39,10 +39,10 @@ import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
-import {allowSchedule,allowScheduleUsage,checkTools,toolsRefusal,scheduleRights,messageWaits,noteRepeat,turnAskers,turnAskersAt,mayAskColleague,askersMayAskColleague,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
+import {allowSchedule,allowScheduleUsage,checkTools,toolsRefusal,scheduleRights,messageWaits,noteRepeat,answerAuthors,turnAskers,turnAskersAt,mayAskColleague,askersMayAskColleague,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
 import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
-import {askedFor,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
+import {askedFor,groupAnswerAuthors,askLabels,namesAsker,threadAnswerText,lateAskText,acceptOwnerAskCallback,acceptOwnerAskReply,answerMarkerText,answerOutcomeLine,openCardOfThread,parseWithdraw,withdrawAsk,postOutcome,postWaiting,parseOutcome,waitedFor,OUTCOME_USAGE,sweepOutcomes,answerOfRequest,answerOfUpdate,answerTurnText,askButtons,recordAnswer,cleanQuestion,forwardOriginal,ownerQuestion,questionToOwnerForum,queueAnswerTurn,rememberOwnerCard,rememberOwnerRelay,ownerRelayForTurn} from "./owner-ask";
 import {sharedGroupThreads,sharedGroupThreadKey,sharedOwnerForum,verifyOwnerForumState,groupThreadMatches} from "./group-binding";
 import {maxImageBytes} from "./group-attachments";
 import { checkOwnerForum, ownerPrivateTopicInput, ownerTopicInput, ownerTopicTool } from "./owner-topic";
@@ -1832,23 +1832,23 @@ export default async function plugin(rawBb: BbPluginApi) {
   }
   const deliveringAnswers = new Set<string>();
   // С43/С67: a button, a text reply or a manual relay all complete the same open question.
-  async function deliverOwnerAnswer(ask:import("./send-command").Ask,answer:string,via:"button"|"text",who?:string) {
+  async function deliverOwnerAnswer(ask:import("./send-command").Ask,answer:string,via:"button"|"text",who?:string,authors?:readonly number[]) {
     const bot=botId(), owner=ownerId();
     if (!bot || !owner || !answer.trim()) return false;
     const key=`send:ask:${bot}:${ask.id}`;
     if (deliveringAnswers.has(key) || !store.get(key)) return false;
     deliveringAnswers.add(key);
-    try { return await deliverAnswerTurn(bot,owner,ask,answer.trim(),via,who); }
+    try { return await deliverAnswerTurn(bot,owner,ask,answer.trim(),via,who,authors); }
     finally { deliveringAnswers.delete(key); }
   }
-  async function deliverAnswerTurn(bot:number,owner:number,ask:import("./send-command").Ask,answer:string,via:"button"|"text",who?:string) {
+  async function deliverAnswerTurn(bot:number,owner:number,ask:import("./send-command").Ask,answer:string,via:"button"|"text",who?:string,authors?:readonly number[]) {
     if (ask.target===owner) store.waiting?.clear(ask.origin.chat,ask.origin.topic);
     // The question may have been posted in a different topic; deliver to the recorded asking thread.
     if (ask.originThread) {
       const marker=crypto.randomUUID();
       // A person's answer whose asking thread is gone goes to the thread that leads the owner's chat now, not nowhere.
       const threadId=ask.target===owner ? successor(store,ask.originThread) : (await askingThreadNow(owner,ask))!;
-      recordAnswer(store,threadId,ask.target,ask.id,marker);
+      recordAnswer(store,threadId,ask.target,ask.id,marker,authors);
       const topic=ask.postedChat && ask.postedChat<0 && ask.postedTopic!==undefined
         ? `Ответ пришёл из темы Telegram ${ask.postedTopic} в группе ${ask.postedChat}. Если нужен ответ или итог владельцу, отправь его в эту тему.` : "";
       await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
@@ -1860,7 +1860,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     const sender=ask.target===owner ? {id:owner,name:"Владелец"} : {id:ask.target,name:who ?? "Собеседник"};
     let queued=false;
     store.atomic(()=>{
-      queued=queueAnswerTurn(store,bot,owner,ask,answerTurnText(ask,answer,via,who),sender);
+      queued=queueAnswerTurn(store,bot,owner,ask,answerTurnText(ask,answer,via,who),sender,authors);
       if (queued) closeAsk(store,bot,ask.id);
     });
     if (queued) { chatWake?.(); return true; }
@@ -1868,7 +1868,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     const threadId=store.get<GroupTopicPolicy>(`group:policy:${ask.origin.chat}:${ask.origin.topic}`)?.threadId;
     if (!threadId) return false;
     const marker=crypto.randomUUID();
-    recordAnswer(store,threadId,sender.id,ask.id,marker);
+    recordAnswer(store,threadId,sender.id,ask.id,marker,authors);
     await bb.sdk.threads.send({threadId,mode:"queue-if-active",input:[{type:"text",mentions:[],
       text:answerTurnText(ask,answer,via,who)+"\nОтветь человеку явной отправкой (bb telegram-projects send …)."},
       {type:"text",visibility:"agent-only",mentions:[],text:answerMarkerText(marker)}]});
@@ -1903,6 +1903,20 @@ export default async function plugin(rawBb: BbPluginApi) {
     if (Number.isSafeInteger(update)) return answerOfUpdate(store,threadId,update);
     const request=await startingRequest(bb.sdk.threads.events,threadId,turn,lifetime.signal).catch(()=>undefined);
     return request ? answerOfRequest(store,threadId,request) : undefined;
+  }
+  /**
+   * С185: a turn the bridge gave with an answer from another group. A schedule set in it is that of the least trusted of those who
+   * answered or joined; never the owner's, even when he was among them: it is no order of his here.
+   */
+  async function setterByGroupAnswer(threadId:string,turn:NonNullable<Awaited<ReturnType<typeof activeTurn>>>) {
+    const owner=ownerId(),bot=botId(),routes=new ReplyRoutes(store);
+    if (!owner || !bot || turnUnknown(store,threadId,turn.id) || routes.hasForwardedInput(threadId,turn.id)) return undefined;
+    const route=routes.destination(threadId,turn.id);
+    const update=route?.kind==="telegram" ? Number((route as {updateId?:number}).updateId) : undefined;
+    const request=update===undefined ? await startingRequest(bb.sdk.threads.events,threadId,turn,lifetime.signal).catch(()=>undefined) : undefined;
+    const authors=groupAnswerAuthors(store,threadId,{update,request});
+    const by=authors && leastTrusted(store,bot,owner,answerTurnPeople(threadId,turn.id,authors[0]).concat(authors));
+    return by===owner ? undefined : by;
   }
   /** The answerer and anyone whose message joined that turn: the turn's rights are the least trusted of them (С112). */
   function startedBy(threadId:string,turnId:string,ownerChatOwner?:number) {
@@ -3428,7 +3442,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       const owner=ownerId(),bot=botId();
       if (!askedBy || !known || !owner || !bot || store.channel) return known;
       const asked=await turnAskers({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(4_500)])},threadId).catch(()=>undefined);
-      return asked?.people.size && !asked.unknown.length ? {...known,askedBy:[...asked.people]} : known;
+      return asked?.people.size && !asked.unknown.length && !(asked.relayed && asked.people.has(owner)) ? {...known,askedBy:[...asked.people]} : known;
     },
     sendIntegrationDm: async ({telegramUserId,text})=>{
       const owner=ownerId(), bot=botId();
@@ -4283,11 +4297,13 @@ export default async function plugin(rawBb: BbPluginApi) {
         const requester=!caller || !started ? undefined
           : answer ? (answerTurnPeople(thread,started.id,answer.by).length===1 ? answer.by : undefined)
           : byMessage ? startedBy(thread,started.id,caller.kind==="owner" ? owner : undefined) : undefined;
+        // Begun by an answer from another group: a schedule set in this turn may be bound, one set before is not changed by such words.
+        const relayed=caller && started && !byMessage && !answer ? await setterByGroupAnswer(thread,started) : undefined;
         // The owner began the turn and a colleague agent's lines joined it: what he asked for now may report here, and nothing more.
         const beside=!!args.here && !!started && byMessage && caller?.kind==="group" && starterOfTurn(store,thread,started.id)===owner &&
           await ownerBesideColleague(thread,caller.chat,started,requester);
         return bindSchedule(argv,{store,bot,owner,thread,caller,delivery:scheduleDelivery,
-          ...(started && (byMessage || answer) && {turn:{id:started.id,at:started.at,...(beside ? {requester:owner,newOnly:true as const} : {requester})}}),
+          ...(started && (byMessage || answer || relayed) && {turn:{id:started.id,at:started.at,...(beside ? {requester:owner,newOnly:true as const} : relayed ? {requester:relayed,newOnly:true as const} : {requester})}}),
           schedule:(id,subthreads)=>automationInThread(bb.sdk,thread,id,lifetime.signal,movedScheduleProject(store,bot,thread,id),subthreads),
           sameTurn:async()=>started?.id===(await activeTurn(bb.sdk.threads.events,thread,lifetime.signal))?.id && ownerId()===owner && botId()===bot && !stateTransferBusy,
           runOf:async id=>!!started && !byMessage && !answer && ((await automationStartingTurn(bb.sdk.threads.events,thread,started,lifetime.signal))?.id===id ||
@@ -4563,7 +4579,9 @@ export default async function plugin(rawBb: BbPluginApi) {
               return {exitCode:1,stderr:"no_answer_yet: после этого вопроса человек ещё ничего не написал, прежние его слова — не ответ. Напишет — передай"};
             // Nothing is sent: a message there at this very moment would tell that the person has written. The question stays open.
             if (opt["nothing-yet"]) { markNothing(store,bot,opt.answer); return {exitCode:0,stdout:JSON.stringify({recorded:true,note:`Там, где спрашивали, на вопрос об ответе скажут «${NOTHING_YET}». Вопрос открыт: появится что передать — send --answer ${opt.answer} --text "…"`})}; }
-            const delivered=await deliverOwnerAnswer(answer,opt.kept ? keptAnswer(answeredBy) : text ?? "","text",answeredBy);
+            // Asked in a group: whose words these are is told by the turn that passes them on, before the question is closed.
+            const authors=answer.target<0 ? await answerAuthors({store,bot,owner,threads:bb.sdk.threads,signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(15_000)])},threadId).catch(()=>undefined) : undefined;
+            const delivered=await deliverOwnerAnswer(answer,opt.kept ? keptAnswer(answeredBy) : text ?? "","text",answeredBy,authors);
             if (delivered && opt.kept) markKept(store,bot,opt.answer);
             return delivered ? {exitCode:0,stdout:JSON.stringify({sent:true,deliveredTo:"conversation"})} : {exitCode:1,stderr:"asking_conversation_unavailable"};
           }

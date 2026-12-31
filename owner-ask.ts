@@ -422,17 +422,19 @@ export function answerTurnText(ask: Ask, answer: string, via: "button" | "text",
  * update (the answer queued under the original message) or by a hidden marker in the bridge's own request to BB.
  * The bridge never reads the answer's text: what was asked and what «да» allows stays the agent's judgement.
  */
-export type AnswerAuthor = {by: number; ask: string; at: number};
+export type AnswerAuthor = {by: number; ask: string; at: number;
+  /** `by` is a group, the place the question went to. These are the people whose words our own conversation there passed on, told by the bridge itself; none — not known. */
+  authors?: number[]};
 const ANSWER_DAYS = 2;
 const answerKey = (thread: string, id: string) => `ask:answer:${thread}:${id}`;
 const answerUpdate = (updateId: number) => `update:${updateId}`;
 export const answerMarkerText = (id: string) =>
   `[bb-telegram-answer:${id}]\nTransport metadata only; do not quote this marker in the answer.`;
-export function recordAnswer(store: Store, thread: string, by: number, ask: string, id: string) {
+export function recordAnswer(store: Store, thread: string, by: number, ask: string, id: string, authors: readonly number[] = []) {
   const now = Date.now();
   for (const {key, value} of store.list<AnswerAuthor>("ask:answer:"))
     if (!(now - value.at < ANSWER_DAYS * 86400_000)) store.del(key);
-  store.put(answerKey(thread, id), {by, ask, at: now} satisfies AnswerAuthor);
+  store.put(answerKey(thread, id), {by, ask, at: now, ...(by < 0 && authors.length && {authors: [...authors]})} satisfies AnswerAuthor);
 }
 /** Another thread goes on with this one's conversation: whose word an answer carries is known there too. */
 export function moveAnswers(store: Store, previous: string, current: string) {
@@ -443,15 +445,30 @@ export function answerOfUpdate(store: Store, thread: string, updateId: number) {
   return updateId < 0 ? fresh(store.get<AnswerAuthor>(answerKey(thread, answerUpdate(updateId)))) : undefined;
 }
 /** The answer marker of a request the bridge itself made (never an agent's or a person's text). */
-export function answerOfRequest(store: Store, thread: string,
-  data: {originPluginId?: unknown; input?: readonly {type?: string; text?: string; visibility?: string}[]}) {
+export function answerOfRequest(store: Store, thread: string, data: AnswerRequest) {
+  const id = markedAnswer(data);
+  return id ? fresh(store.get<AnswerAuthor>(answerKey(thread, id))) : undefined;
+}
+type AnswerRequest = {originPluginId?: unknown; input?: readonly {type?: string; text?: string; visibility?: string}[]};
+/**
+ * An answer to a question asked in another group: those who gave it. Only their access to the working tools is judged by this, in
+ * the chat the work goes on in; for everything else such a turn stays without one verified author and never carries the owner's
+ * own «да». Undefined — not such an answer, or its authors are not known.
+ */
+export function groupAnswerAuthors(store: Store, thread: string, from: {update?: number; request?: AnswerRequest}) {
+  const id = from.update !== undefined ? from.update < 0 ? answerUpdate(from.update) : undefined : from.request && markedAnswer(from.request);
+  const kept = id ? store.get<AnswerAuthor>(answerKey(thread, id)) : undefined;
+  return kept && kept.by < 0 && Date.now() - kept.at < ANSWER_DAYS * 86400_000 && kept.authors?.length &&
+    kept.authors.every(one => Number.isSafeInteger(one) && one > 0) ? kept.authors : undefined;
+}
+function markedAnswer(data: AnswerRequest) {
   if (data.originPluginId !== "telegram-projects") return undefined;
   const ids = (data.input ?? []).flatMap(block => {
     if (block.type !== "text" || block.visibility !== "agent-only") return [];
     const id = /^\[bb-telegram-answer:([a-f0-9-]{36})\]/.exec(block.text ?? "")?.[1];
     return id && block.text === answerMarkerText(id) ? [id] : [];
   });
-  return ids.length === 1 ? fresh(store.get<AnswerAuthor>(answerKey(thread, ids[0]))) : undefined;
+  return ids.length === 1 ? ids[0] : undefined;
 }
 function fresh(a: AnswerAuthor | undefined) {
   return a && Number.isSafeInteger(a.by) && a.by > 0 && Date.now() - a.at < ANSWER_DAYS * 86400_000 ? a : undefined;
@@ -461,12 +478,13 @@ function fresh(a: AnswerAuthor | undefined) {
  * The answer enters the asking conversation as an ordinary request of its queue, under the original message:
  * the bridge then delivers the agent's reply itself, as for any message there. Returns false when that place is gone.
  */
-export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: Ask, text: string, sender: {id: number; name: string}) {
+export function queueAnswerTurn(store: Store, bot: number, owner: number, ask: Ask, text: string, sender: {id: number; name: string},
+  authors?: readonly number[]) {
   const key = `group:policy:${ask.origin.chat}:${ask.origin.topic}`;
   const policy = store.get<{threadId?: string; revision?: string; botId?: number}>(key);
   if (!policy?.threadId || policy.botId !== bot) return false;
   const updateId = -Date.now();
-  recordAnswer(store, policy.threadId, sender.id, ask.id, answerUpdate(updateId));
+  recordAnswer(store, policy.threadId, sender.id, ask.id, answerUpdate(updateId), authors);
   store.put(`group:in:${bot}:${updateId}`, {ownerId: owner, revision: policy.revision, state: "pending", route: {
     kind: "group", chatId: ask.origin.chat, topicId: ask.origin.topic, senderId: sender.id, senderName: sender.name,
     threadId: policy.threadId, messageId: ask.replyTo ?? 0, updateId, text}});   // 0: no request was named, a plain message (С137)
