@@ -112,7 +112,7 @@ test("С138: a conversation whose own folder switches the guard off stands alone
     await until(() => b.stopped.length === 2, "ход разговора и его подтреда остановлен"); assert.deepEqual([...b.stopped].sort(), [one, "thr_kid"].sort());
     for (const said of [await hook(one), await hook("thr_kid", one)] as any[]) { assert.equal(said.action, "wait"); assert.match(said.reason, /изменены настройки/); } assert.notEqual((await hook(two))?.action, "wait", "соседний разговор идёт");
     assert.match(((await b.harness.behavior.callRpc("status", null)) as any).channels[0].error, /в папке разговора изменены настройки агента/);
-    writeFileSync(join(places.folder, ".claude", "settings.json"), "{}"); assert.notEqual((await hook(one))?.action, "wait", "исправлено");
+    writeFileSync(join(places.folder, ".claude", "settings.json"), "{}"); await until(async () => (await hook(one))?.action !== "wait", "исправлено");
     assert.equal(((await b.harness.behavior.callRpc("status", null)) as any).channels[0].error, null);
     b.guard.knows(false); await until(() => b.stopped.includes(two), "защита пропала посреди хода");
     assert.ok(!b.stopped.includes("thr_mine"), "тред владельца не тронут");
