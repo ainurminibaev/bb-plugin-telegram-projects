@@ -43,7 +43,8 @@ export async function askPeopleGate(store: Store, call: (outputSchema: z.ZodType
   return said.data;
 }
 
-/** `people-gate`: the installer waits for this before it shows the owner the code to connect the bot. */
+/** `people-gate`: the installer waits for `required: true` before it shows the owner the code to connect the bot. Exit code 0 is
+ * not enough: it is also given where nothing is closed (`required: false`). */
 export async function peopleGateCommand(store: Store, ask: () => Promise<PeopleGate | undefined>) {
   const said = await ask(), closed = peopleClosed(store);
   if (!said && !closed) return {exitCode: 1, stderr: "people_gate_unknown: платформа не ответила, закрыты ли люди, неизвестно"};
@@ -63,7 +64,7 @@ function placeOf(update: any) {
  * At the very head of the intake, before the archive: true — the update is not for this installation, nothing of it is
  * kept or answered. The owner learns the reason in their own chat, a stranger gets one neutral line a day, a group nothing.
  */
-export async function closedUpdate(store: Store, owner: number | undefined, update: any, tg: (chat: number) => Say, now = Date.now()) {
+export function closedUpdate(store: Store, owner: number | undefined, update: any, tg: (chat: number) => Say, now = Date.now()) {
   if (!peopleClosed(store)) return false;
   const {kind, body, chat, person} = placeOf(update);
   if (kind && mayWriteHere(store, owner, chat?.id, person)) return false;
@@ -73,18 +74,19 @@ export async function closedUpdate(store: Store, owner: number | undefined, upda
     for (const row of store.list<number>(toldPrefix)) if (now - row.value >= DAY) store.del(row.key);
     store.put(toldPrefix + key, now); return true;
   };
-  const say = (to: number, method: string, body: Record<string, unknown>) => tg(to)(method, body).catch(() => {});
-  if (kind === "callback_query") { await say(chat?.id ?? 0, "answerCallbackQuery", {callback_query_id: body.id, text: OWNER_ONLY}); return true; }
+  // Waited for by nobody: a slow Telegram must not hold the owner's own messages behind it.
+  const say = (to: number, method: string, body: Record<string, unknown>) => { void Promise.resolve().then(() => tg(to)(method, body)).catch(() => {}); };
+  if (kind === "callback_query") { say(chat?.id ?? 0, "answerCallbackQuery", {callback_query_id: body.id, text: OWNER_ONLY}); return true; }
   if (chat?.id < 0 && owner !== undefined) {
     const joined = ["member", "administrator", "creator"], added = kind === "my_chat_member" &&
       joined.includes(body.new_chat_member?.status) && !joined.includes(body.old_chat_member?.status);
     // Every adding is an attempt of its own; the owner's messages in one group are told of once a day.
     if (added) store.put(toldPrefix + chat.id, now);
     if (added || kind === "message" && person === owner && once(String(chat.id)))
-      await say(owner, "sendMessage", {chat_id: owner, text: inGroup(String(chat.title ?? chat.id).slice(0, 100))});
+      say(owner, "sendMessage", {chat_id: owner, text: inGroup(String(chat.title ?? chat.id).slice(0, 100))});
     return true;
   }
   if (kind === "message" && chat?.type === "private" && person !== undefined && !body.from?.is_bot && once(String(person)))
-    await say(chat.id, "sendMessage", {chat_id: chat.id, text: OWNER_ONLY});
+    say(chat.id, "sendMessage", {chat_id: chat.id, text: OWNER_ONLY});
   return true;
 }

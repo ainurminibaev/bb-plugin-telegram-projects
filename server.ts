@@ -3901,7 +3901,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       },
       {
         name: "people-gate",
-        summary: "Whether this installation serves its owner alone, as the platform says and the bridge remembers",
+        summary: "Whether this installation serves its owner alone, as the platform says and the bridge remembers. An installer looks at required: true, not at the exit code: 0 is also given where nothing is closed",
         usage: "bb telegram-projects people-gate",
       },
       {
@@ -5788,7 +5788,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           for (const u of updates) {
             handling = u;
             // Before anything of it is kept: may this person write to the bot here at all.
-            if (await closedUpdate(store,ownerId(),u,chat=>telegram(botToken,signal,15_000,()=>chat,apiRoot))) {
+            if (closedUpdate(store,ownerId(),u,chat=>telegram(botToken,signal,15_000,()=>chat,apiRoot))) {
               store.put("ingress:offset",u.update_id+1);
               continue;
             }

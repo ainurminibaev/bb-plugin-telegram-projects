@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER} from "./whole-bridge";
 import {forgetUsage} from "../limit-wait";
 import {guardWatch} from "../channels/guard";
-import {ADD_REFUSED, CHANNELS_CLOSED, mayWriteHere, PEOPLE_CLOSED, peopleClosed, peopleClosedKey} from "../people-gate";
+import {ADD_REFUSED, CHANNELS_CLOSED, closedUpdate, mayWriteHere, PEOPLE_CLOSED, peopleClosed, peopleClosedKey} from "../people-gate";
 import {hasAccess, hasFullAccess, hasToolsIn, mayChangeRules, senderRole, setAccess, trustIn} from "../rights";
 
 beforeEach(forgetUsage);
@@ -93,7 +93,7 @@ test("the installer hears that it is remembered; afterwards no answer and no oth
   }
 }));
 
-for (const [name, gate] of [["the platform does not know the question", undefined], ["the platform says it is not a new one", {required: false, state: "open"}], ["an answer that is not understood", {required: "да"}], ["an empty one", {}]] as const)
+for (const [name, gate] of [["the platform does not know the question", undefined], ["the platform says it is not a new one", {required: false, state: "open"}], ["the platform's record is broken, yet it is not a new one", {required: false, state: "broken", missing: ["record"]}], ["an answer that is not understood", {required: "да"}], ["an empty one", {}]] as const)
   test(`a standing installation goes on as before: ${name}`, bench(gate, async b => {
     assert.ok(b.gateAsked > 0);
     b.say(MIRA, "@bot сделай", topic, GROUP); await b.pass(20_000);
@@ -106,6 +106,14 @@ test("the owner adds a person with the button of the bot: the reason, and nobody
   assert.ok(sent(b, OWNER).includes(ADD_REFUSED), JSON.stringify(sent(b, OWNER)));
   assert.deepEqual(b.rows(`rights:${BOT}:access`)[0].value.map((p: {id: number}) => p.id), [MIRA]);
 }));
+
+test("a slow or failing Telegram holds nothing: what is said to others is not waited for", () => {
+  const s = memory(); s.put(peopleClosedKey, {at: 1});
+  const from = (id: number) => ({message: {from: {id}, chat: {id, type: "private"}, text: "?"}}), added = {my_chat_member: {chat: {id: GROUP, title: "Отдел"}, from: {id: OWNER}, old_chat_member: {status: "left"}, new_chat_member: {status: "member"}}};
+  for (const tg of [() => async () => { await new Promise(() => {}); }, () => async () => { throw Error("429"); }, () => { throw Error("no transport"); }] as any[])
+    for (const update of [from(MIRA), added]) assert.equal(closedUpdate(s, OWNER, update, tg, 1), true);
+  assert.equal(closedUpdate(s, OWNER, from(OWNER), () => { throw Error("not for the owner"); }, 1), false);
+});
 
 test("other channels do not begin, and nothing is looked at for it; open again — the guard is asked as before", async () => {
   let closed: string | undefined = CHANNELS_CLOSED, looked = 0;
