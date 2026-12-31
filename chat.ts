@@ -2387,13 +2387,16 @@ export class ChatBridge {
       const ownWords = (parts ?? [input]).every(p => !p.forwarded && !p.attachment) ? (parts ?? [input]).map(p => p.text ?? "").join("\n").trim() : undefined;
       // Words written before a question neither answer nor close it and permit nothing. Telegram's time is in whole seconds, rounded down.
       const written = messages.at(-1)!.sentAt, askedAt = (i: unknown) => (i as {createdAt?: number}).createdAt;
-      const later = open.filter(i => written !== undefined && askedAt(i) !== undefined && askedAt(i)! >= (written + 1) * 1000), seen = open.filter(i => !later.includes(i));
+      const afterWords = (i: unknown) => written !== undefined && askedAt(i) !== undefined && askedAt(i)! >= (written + 1) * 1000;
+      const later = open.filter(afterWords), seen = open.filter(i => !later.includes(i));
+      // Codex's own question is answered by a button or a reply to it. Asked after the words it is named too, and decides nothing about them.
+      const asksLater = pending.filter(i => interactionOpen(i) && codexAsyncQuestions(i) && afterWords(i));
       const approval = (open[0] as any)?.payload?.kind === "approval";
       // A permission is not decided by words when either time is not known.
       const theirs = open.length === 1 && !later.length && (!approval || written !== undefined && askedAt(open[0]) !== undefined);
       if (theirs && await this.answerInWords(b.threadId, open[0], text, ownWords)) return;
       if (seen.length) text = text + "\n\n" + openQuestionsNote(seen, theirs && !approval);
-      if (later.length) text = text + "\n\n" + laterQuestionsNote(later);
+      if (later.length || asksLater.length) text = text + "\n\n" + laterQuestionsNote([...later, ...asksLater]);
       const thread = await this.validThread(b, b.threadId);
       this.watchInput(b);
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
