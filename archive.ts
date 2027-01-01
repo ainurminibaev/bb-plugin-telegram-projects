@@ -1,4 +1,4 @@
-import type {BranchLine,TopicArchive} from "./turn-window";
+import {byTranscript,withoutWords,type BranchLine,type TopicArchive} from "./turn-window";
 import {entitiesToMarkdown} from "./entities-markdown";
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import {z} from "zod";
@@ -44,6 +44,9 @@ export function searchText(text:string,name:string) {
   const base=normalize(name+" "+text);
   return [base,cyrToLat(base),latToCyr(base)].join(" ");
 }
+/** A message in words: its text, the transcript of a voice message, or what it is without either. */
+const wordsOf=(r:{text:string;transcript:string|null;file_kind:string|null;file_name:string|null})=>
+  r.text || (r.transcript ? byTranscript(r.transcript) : withoutWords(r.file_kind,r.file_name));
 const trigrams=(word:string)=>{const t:string[]=[];for (let i=0;i+3<=word.length;i++) t.push(word.slice(i,i+3));return t;};
 
 function fileOf(m:any) {
@@ -235,6 +238,10 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
             AND message>0 AND message NOT IN (${marks(except)})`).get(bot,chat,topic,after,before,bot,...except) as {n:number;id:number|null};
           return {count:r.n,...(r.id!==null && {first:{id:r.id,date:(db.prepare("SELECT date FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,r.id) as {date:number}).date}})};
         },
+        lines:(after,before,except,limit)=>(db.prepare(`SELECT message,sender,sender_name,date,reply_to,text,transcript,file_name,file_kind FROM archive
+            WHERE bot=? AND chat=? AND topic=? AND message>? AND message<? AND sender<>? AND message>0 AND message NOT IN (${marks(except)}) ORDER BY message DESC LIMIT ?`)
+          .all(bot,chat,topic,after,before,bot,...except,limit) as any[]).reverse()
+          .map(r=>({id:r.message,sender:r.sender,name:String(r.sender_name).slice(0,80),date:r.date,...(r.reply_to && {replyTo:r.reply_to}),text:wordsOf(r).slice(0,600)})),
         missing:ids=>{
           if (!ids.length) return [];
           const have=new Set((db.prepare(`SELECT message FROM archive WHERE bot=? AND chat=? AND message IN (${marks(ids)})`).all(bot,chat,...ids) as {message:number}[]).map(r=>r.message));
@@ -248,7 +255,7 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
             const r=next.get(bot,chat,topic,id) as any;
             if (!r) break;
             lines.push({id:r.message,sender:r.sender,name:String(r.sender_name).slice(0,80),date:r.date,...(r.reply_to && {replyTo:r.reply_to}),
-              text:r.text || r.transcript || (r.file_name ? `[Файл: ${r.file_name}]` : "[Вложение]"),own:r.sender===bot});
+              text:wordsOf(r),own:r.sender===bot});
             id=r.reply_to ?? null;
           }
           return lines;

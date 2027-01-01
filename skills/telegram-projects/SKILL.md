@@ -369,7 +369,7 @@ When a turn says that messages are not shown, or a person asks what was agreed, 
 `search-history --around <chat>:<message> [--near N]` shows its neighbours, `search-history --replies-to <chat>:<message>` shows the
 answers to it and the answers to those, by time. A decision is changed by an ordinary message too, without «Reply» and in other words:
 after you have found it, or your own earlier answer about it, read what came after its date one after another, without words
-(`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again, or go on with the `--to` it names (always so when you read one after another). If
+(`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. A change is an answer to the decision or what is clear from the messages around it: that is the decision, say it plainly, without reservations. Not clear even so — begin with it (who, when, what; not confirmed) and name the former one second. What you have read yourself before needs no second reading. Nobody asks about what is not shown and the answer does not depend on it — do not read and do not mention it. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again, or go on with the `--to` it names (always so when you read one after another). If
 you have not read everything the answer depends on, say so; do not speak as if you had.
 
 What was said over a period («что было за неделю») is read in a row: `bb telegram-projects search-history --short --chat C [--topic T]
