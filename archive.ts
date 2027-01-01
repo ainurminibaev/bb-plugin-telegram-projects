@@ -13,7 +13,7 @@ type Database=ReturnType<BbPluginApi["storage"]["database"]>;
 export type TailLine={id:number;date:number;own:boolean;name:string;text:string;sender?:number};
 export const voiceTranscripts:{observe?:(chat:number,message:number,transcript:string)=>void}={};
 
-export type ArchiveRow={chat:number;topic:number;message:number;date:number;sender:number;senderName:string;
+export type ArchiveRow={chat:number;topic:number;message:number;date:number;sender:number;senderName:string;/** 0 a person, 1 a bot, 2 a channel or a group in its own name. */ senderKind:0|1|2;
   chatType:string;chatTitle:string;replyTo:number|null;album:string|null;fileId:string|null;fileName:string|null;
   fileKind:string|null;fileSize:number|null;text:string;markdown?:string|null};
 
@@ -75,6 +75,7 @@ export function archiveRow(update:any):ArchiveRow|undefined {
   const topic=m.is_topic_message === true ? (m.message_thread_id ?? 0) : 0;
   return {chat:m.chat.id,topic,message:m.message_id,date:m.date,
     sender:Number.isSafeInteger(sender?.id) ? sender.id : 0,senderName:String(senderName).slice(0,128),
+    senderKind:m.sender_chat || !(m.from?.id>0) ? 2 : m.from.is_bot ? 1 : 0,
     chatType:String(m.chat.type ?? ""),chatTitle:String(m.chat.title ?? senderName ?? "").slice(0,128),
     replyTo:Number.isSafeInteger(m.reply_to_message?.message_id) && m.reply_to_message.message_id!==topic ? m.reply_to_message.message_id : null,
     album:typeof m.media_group_id==="string" ? m.media_group_id : null,
@@ -169,6 +170,8 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
   if (!columns.includes("transcript")) db.exec("ALTER TABLE archive ADD COLUMN transcript TEXT");
   if (!columns.includes("file_removed")) db.exec("ALTER TABLE archive ADD COLUMN file_removed INTEGER");
   if (!columns.includes("markdown")) db.exec("ALTER TABLE archive ADD COLUMN markdown TEXT");
+  // Who wrote it: 0 a person, 1 a bot, 2 a channel or a group in its own name. Empty: written by an older version, not known.
+  if (!columns.includes("sender_kind")) db.exec("ALTER TABLE archive ADD COLUMN sender_kind INTEGER");
   let fts=true;
   try {
     db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(search, content='archive', content_rowid='rowid', tokenize='trigram');
@@ -176,9 +179,9 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
       CREATE TRIGGER IF NOT EXISTS archive_ad AFTER DELETE ON archive BEGIN INSERT INTO archive_fts(archive_fts,rowid,search) VALUES('delete',OLD.rowid,OLD.search); END;
       CREATE TRIGGER IF NOT EXISTS archive_au AFTER UPDATE ON archive BEGIN INSERT INTO archive_fts(archive_fts,rowid,search) VALUES('delete',OLD.rowid,OLD.search); INSERT INTO archive_fts(rowid,search) VALUES(NEW.rowid,NEW.search); END;`);
   } catch { fts=false; }
-  const upsert=db.prepare(`INSERT INTO archive(bot,chat,topic,message,date,sender,sender_name,chat_type,chat_title,reply_to,album,file_id,file_name,file_kind,file_size,text,search,markdown)
-    VALUES(@bot,@chat,@topic,@message,@date,@sender,@senderName,@chatType,@chatTitle,@replyTo,@album,@fileId,@fileName,@fileKind,@fileSize,@text,@search,@markdown)
-    ON CONFLICT(bot,chat,message) DO UPDATE SET text=excluded.text,search=excluded.search,markdown=excluded.markdown,file_id=COALESCE(excluded.file_id,archive.file_id),
+  const upsert=db.prepare(`INSERT INTO archive(bot,chat,topic,message,date,sender,sender_name,chat_type,chat_title,reply_to,album,file_id,file_name,file_kind,file_size,text,search,markdown,sender_kind)
+    VALUES(@bot,@chat,@topic,@message,@date,@sender,@senderName,@chatType,@chatTitle,@replyTo,@album,@fileId,@fileName,@fileKind,@fileSize,@text,@search,@markdown,@senderKind)
+    ON CONFLICT(bot,chat,message) DO UPDATE SET text=excluded.text,search=excluded.search,markdown=excluded.markdown,sender_kind=excluded.sender_kind,file_id=COALESCE(excluded.file_id,archive.file_id),
       file_name=COALESCE(excluded.file_name,archive.file_name),file_kind=COALESCE(excluded.file_kind,archive.file_kind)`);
   const moveChat=db.prepare("UPDATE OR IGNORE archive SET chat=? WHERE bot=? AND chat=?");
   // С119: people's reactions to the bot's own messages, kept next to the message (one row per person: their current
@@ -238,9 +241,10 @@ export function openArchive(db:Database, mayRecord:(bot:number,chat:number)=>boo
             AND message>0 AND message NOT IN (${marks(except)})`).get(bot,chat,topic,after,before,bot,...except) as {n:number;id:number|null};
           return {count:r.n,...(r.id!==null && {first:{id:r.id,date:(db.prepare("SELECT date FROM archive WHERE bot=? AND chat=? AND message=?").get(bot,chat,r.id) as {date:number}).date}})};
         },
-        lines:(after,before,except,limit)=>(db.prepare(`SELECT message,sender,sender_name,date,reply_to,text,transcript,file_name,file_kind FROM archive
-            WHERE bot=? AND chat=? AND topic=? AND message>? AND message<? AND sender<>? AND message>0 AND message NOT IN (${marks(except)}) ORDER BY message DESC LIMIT ?`)
-          .all(bot,chat,topic,after,before,bot,...except,limit) as any[]).reverse()
+        lines:(after,before,except,limit,bots)=>(db.prepare(`SELECT message,sender,sender_name,date,reply_to,text,transcript,file_name,file_kind FROM archive
+            WHERE bot=? AND chat=? AND topic=? AND message>? AND message<? AND sender<>? AND message>0 AND message NOT IN (${marks(except)})
+            AND (sender_kind=0 OR sender_kind=1 AND sender IN (${marks(bots)})) ORDER BY message DESC LIMIT ?`)
+          .all(bot,chat,topic,after,before,bot,...except,...bots,limit) as any[]).reverse()
           .map(r=>({id:r.message,sender:r.sender,name:String(r.sender_name).slice(0,80),date:r.date,...(r.reply_to && {replyTo:r.reply_to}),text:wordsOf(r).slice(0,600)})),
         missing:ids=>{
           if (!ids.length) return [];

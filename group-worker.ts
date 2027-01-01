@@ -1444,7 +1444,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const stood=tail.filter(l=>!l.own && l.text.trim() && !kept.some(k=>k.id===l.id))
         .map(l=>({id:l.id,sender:l.sender ?? 0,name:l.name,date:l.date,text:l.text.slice(0,TAIL_CHARS)}));
       const lines=r.window && handover(store,r.threadId,r.window.own,[...stood,...kept].sort((a,b)=>a.id-b.id),{
-        archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
+        archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),bots:policy.agentBots,files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
         ...((job.resendLost || job.resume || job.unsaid) && r.window.thread===r.threadId && {after:r.window.after}),deleted:message=>!!store.channel?.deleted?.(r.chatId,message)});
       if (lines) Object.assign(r.window!,{after:lines.handed.after,thread:r.threadId});
       const words=lines?.text ? `${lines.text}Текущее обращение от пользователя ${r.senderId}:\n${r.text}` : r.text;

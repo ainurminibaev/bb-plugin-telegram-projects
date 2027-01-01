@@ -21,8 +21,12 @@ export type TopicArchive={
   /** Are messages of this chat up to `id` there: then what came after it was recorded too. */ covers(id:number):boolean;
   /** Messages of others in the topic after one and before another, without the named ones: how many, and the first of them. */
   missed(after:number,before:number,except:number[]):{count:number;first?:{id:number;date:number}};
-  /** The same messages themselves, the newest `limit` of them, oldest first. One without words says what it is. */
-  lines(after:number,before:number,except:number[],limit:number):Omit<TopicLine,"voice">[];
+  /**
+   * The same messages themselves, the newest `limit` of them, oldest first. One without words says what it is. Only of those
+   * whose words the intake keeps as lines of the topic: people and the named bots, not other bots and not what a channel or a
+   * group says in its own name. Where the archive does not know who wrote it, the message is only counted.
+   */
+  lines(after:number,before:number,except:number[],limit:number,bots:number[]):Omit<TopicLine,"voice">[];
   /** Where to read on, as options of the search. */ place:{chat:number;topic:number};
   /** Which of these it does not have. */ missing(ids:number[]):number[];
   /** What the bridge has already made of voice messages. */ transcripts(ids:number[]):Map<number,string>;
@@ -105,7 +109,7 @@ export function markHanded(store:Pick<Store,"get"|"put">,threadId:string,upTo:nu
 /** Stretches of the topic this thread was told of only as «not shown», and what of them it was given later. */
 const gapsKey=(threadId:string)=>`group:context-gaps:${threadId}`;
 type Gaps={spans:[number,number][];given:number[]};
-const GAPS=40, GIVEN=300;
+const GAPS=40, GIVEN=1000;
 
 export type Handed={upTo:number;after:number;gap?:[number,number];given?:number[]};
 
@@ -115,7 +119,7 @@ export type Handed={upTo:number;after:number;gap?:[number,number];given?:number[
  * Nothing is recorded here: `markHandover` does it once the thread has the turn.
  */
 export function handover(store:Pick<Store,"get">,threadId:string,own:number[],kept:TopicLine[],
-  opts:{archive?:TopicArchive;/** Messages whose files go with the turn. */ files?:number[];after?:number;deleted?:(message:number)=>boolean}={}):{text:string;handed:Handed} {
+  opts:{archive?:TopicArchive;/** Messages whose files go with the turn. */ files?:number[];/** Bots whose words are lines of the topic. */ bots?:number[];after?:number;deleted?:(message:number)=>boolean}={}):{text:string;handed:Handed} {
   const {archive}=opts, asked=own;
   own=[...new Set([...own,...opts.files ?? []])];
   const upTo=Math.max(...own);
@@ -140,7 +144,7 @@ export function handover(store:Pick<Store,"get">,threadId:string,own:number[],ke
   branch.sort((a,b)=>a.id-b.id);
   // The bridge keeps only the last lines with words. The archive has the rest: all of it is shown when it fits, so that the agent
   // need not read on; else the last lines, as the bridge keeps them, and between them the messages without words.
-  const known=(from:number,to:number,except:number[])=>(archive?.lines(from,to,except,MORE+1) ?? []).filter(l=>!opts.deleted?.(l.id));
+  const known=(from:number,to:number,except:number[])=>(archive?.lines(from,to,except,MORE+1,opts.bots ?? []) ?? []).filter(l=>!opts.deleted?.(l.id));
   const shownInBranch=(l:{id:number})=>branch.some(b=>b.id===l.id);
   const stretch=known(after,upTo,own), all=[...new Map([...stretch,...fresh].map(l=>[l.id,l] as const)).values()]
     .filter(l=>!shownInBranch(l)).sort((a,b)=>a.id-b.id);
@@ -184,8 +188,10 @@ export function handover(store:Pick<Store,"get">,threadId:string,own:number[],ke
   if (later) parts.push(unread(archive?.place,{count:later,answered:answered!,atLeast:!whole}));
   else if (omitted!==0 && !silent) parts.push(unread(archive?.place,{count:omitted,first:missed?.first}));
   const hole=omitted!==0 && !silent;
+  // Not shown between the lines that are: the whole stretch stays open, and its lines are named as given.
+  const between=hole && !!lines.length && !!archive?.missed(lines[0].id,upTo,[...own,...shown]).count;
   return {text:parts.length ? parts.join("\n")+"\n" : "",handed:{upTo,after,
-    ...(hole && {gap:[after,lines[0]?.id ?? upTo] as [number,number]}),...(branch.length+told.length && {given:[...branch,...told].map(l=>l.id)})}};
+    ...(hole && {gap:[after,between ? upTo : lines[0]?.id ?? upTo] as [number,number]}),...(branch.length+told.length+(between ? 1 : 0) && {given:[...branch,...told,...between ? lines : []].map(l=>l.id)})}};
 }
 
 const minute=(date:number)=>new Date(date*1000).toISOString().slice(0,16);
@@ -194,9 +200,9 @@ const AT_ONCE=200;
 /** One line: how much is not shown and the command that reads it. How to read and what to say of it is in the skill. */
 function unread(place:TopicArchive["place"]|undefined,o:{count?:number;first?:{date:number};answered?:{id:number;date:number}; /** The archive may lack some. */ atLeast?:boolean}) {
   const what=o.count===undefined ? "Показано, возможно, не всё." : `${o.answered ? `После №${o.answered.id} не показано` : "Не показано сообщений"}: ${o.atLeast ? "не меньше " : ""}${o.count}.`;
-  if (!place) return what+" Прочитать остальное отсюда нельзя: ответ зависит от него — скажи, что видел не всё.";
+  if (!place) return what+" Прочитать остальное отсюда нельзя. Если ответ зависит от него, скажи, что видел не всё.";
   const start=o.answered ?? o.first, many=o.count!==undefined && o.count>AT_ONCE, from=many ? "ДАТА" : start && minute(start.date)+"Z";
-  return what+(many ? " Ответ зависит от них — найди решение словами, всё после него прочитай подряд: " : " Ответ зависит от них — сначала прочитай подряд: ")+
+  return what+(many ? " Если ответ зависит от них, найди решение словами и прочитай подряд всё после него: " : " Если ответ зависит от них, сначала прочитай подряд: ")+
     `bb telegram-projects search-history --chat ${place.chat}${place.topic ? " --topic "+place.topic : ""}${from ? " --from "+from : ""} --last ${AT_ONCE}`;
 }
 
