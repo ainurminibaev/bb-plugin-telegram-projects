@@ -719,8 +719,9 @@ test("0.9.66: the agent already wrote into this topic during the turn — the fi
  }
 });
 
-test("0.9.76: a turn the bridge started itself (deferred task) that already sent here by command posts no report; a person's turn and the owner's answer keep their final",async()=>{
- for (const [synthetic,ownerAnswer] of [[true,false],[false,false],[false,true]]) {
+test("0.9.76: in a turn the bridge started itself (deferred task), a person's turn and the owner's answer only the very words sent here by command are not posted again",async()=>{
+ const last="Отправил итог в тему, жду решения.";
+ for (const [synthetic,ownerAnswer,byCommand,posted] of [[true,false,"Итог: всё перевёл.",1],[true,false,"**Отправил** итог в тему, жду решения",0],[false,false,"Итог: всё перевёл.",1],[false,true,"Договор на подпись",1]] as const) {
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
    list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
@@ -736,19 +737,20 @@ test("0.9.76: a turn the bridge started itself (deferred task) that already sent
    event("client/turn/requested",{requestId:"g",originPluginId:"telegram-projects",input:q.input});
    event("turn/input/accepted",{clientRequestId:"g"});
    // After the owner's «да» the agent sends a file with a caption by command; its final explains it — that must go.
-   store.put(sentInTurnKey("t"),{chat:-1001,topic:3,at:Date.now(),sent:[{t:sameWords(ownerAnswer ? "Договор на подпись" : "Итог: всё перевёл."),at:Date.now()}]});
-   event("item/completed",{item:{type:"agentMessage",text:"Отправил итог в тему, жду решения."}});
+   store.put(sentInTurnKey("t"),{chat:-1001,topic:3,at:Date.now(),sent:[{t:sameWords(byCommand),at:Date.now()}]});
+   event("item/completed",{item:{type:"agentMessage",text:last}});
    event("turn/completed",{status:"completed"});
  }}};
  const sent:any[]=[];
  const tick=()=>processGroupInputs(store,sdk as any,7,5,id=>async <T>(_m:string,p:any)=>{if(_m==="setMessageReaction")return {} as T;sent.push([_m,p]);return {message_id:20} as T},new AbortController().signal);
  await tick(); await tick(); await tick();
- assert.equal(sent.filter(([m,p])=>m==="sendMessage" && /Отправил итог/.test(p.text)).length,synthetic ? 0 : 1,synthetic ? "deferred task" : "a person's message");
+ assert.equal(sent.filter(([m,p])=>m==="sendMessage" && /Отправил итог/.test(p.text)).length,posted,`${synthetic ? "deferred task" : "a person's message"}: ${byCommand}`);
  }
 });
 
-test("a deferred task that waited behind a schedule's run: what that run sent here is not the task's own answer",async()=>{
- for (const [when,posted] of [["before its turn",1],["in its turn",0]] as const) {
+test("a deferred task: a short note sent by command does not take the place of its question, the same words do, those of an earlier run do not",async()=>{
+ const question="Договор не подписан. Кого попросить?";
+ for (const [when,byCommand,posted] of [["before its turn",question,1],["in its turn","Статус записан",1],["in its turn",question,0]] as const) {
  const rows=new Map<string,any>();
  const store={get:<T>(k:string)=>rows.get(k) as T,put:(k:string,v:unknown)=>{rows.set(k,v)},del:(k:string)=>{rows.delete(k)},
    list:<T>(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,v])=>({key,value:v as T})),atomic:(fn:()=>void)=>fn()};
@@ -761,13 +763,13 @@ test("a deferred task that waited behind a schedule's run: what that run sent he
    const now=Date.now(), at=when==="in its turn" ? now+20 : now+5;
    const event=(type:string,data:any)=>events.push({type,data,seq:events.length+1,createdAt:now+10,scope:{kind:"turn",turnId:"g"}});
    event("client/turn/requested",{requestId:"g",originPluginId:"telegram-projects",input:q.input}); event("turn/input/accepted",{clientRequestId:"g"});
-   store.put(sentInTurnKey("t"),{chat:-1001,topic:3,at,sent:[{t:sameWords("Статус выпуска"),at}]});
-   event("item/completed",{item:{type:"agentMessage",text:"Напоминаю: договор не подписан."}}); event("turn/completed",{status:"completed"});
+   store.put(sentInTurnKey("t"),{chat:-1001,topic:3,at,sent:[{t:sameWords(byCommand),at}]});
+   event("item/completed",{item:{type:"agentMessage",text:question}}); event("turn/completed",{status:"completed"});
  }}};
  const sent:any[]=[];
  const tick=()=>processGroupInputs(store,sdk as any,7,5,()=>async <T>(m:string,p:any)=>{if(m==="sendMessage")sent.push(p.text);return {message_id:20} as T},new AbortController().signal);
  await tick(); await tick(); await tick();
- assert.equal(sent.filter(t=>/договор не подписан/.test(t)).length,posted,when);
+ assert.equal(sent.filter(t=>/Кого попросить/.test(t)).length,posted,when+": "+byCommand);
  }
 });
 

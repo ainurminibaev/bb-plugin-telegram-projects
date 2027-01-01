@@ -131,6 +131,38 @@ test("each place is counted apart: the last message goes only where the run did 
   assert.deepEqual(f.brief(),[[OTHER,0,"Коротко"],[MIRA,0,"Подробно"]]);
   assert.deepEqual(f.show().places.map((p:any)=>[p.chat,p.state,p.unsentText]),[[OTHER,"delivered","Подробно"],[MIRA,"delivered",undefined]]);
 });
+test("a last message that differs from what the run sent is not posted, and the agent hears so once",async()=>{
+  const last="Отчёт разобран. Кому его передать?";
+  // With a recorded place and in the thread's own chat without a record.
+  for (const [place,to] of [[{chat:OTHER},"--chat "+OTHER],[{chat:MIRA},"--person "+MIRA],[undefined,`--chat ${GROUP} --topic 7`]] as const) {
+    const f=fixture(); if (place) f.to([place]); await f.pass(); f.start("a"); await f.pass();
+    await f.cmd("a",place ?? {chat:GROUP,topic:7},"Дело закрыто"); f.end("a",last); await f.pass(); await f.pass(); f.restart(); await f.pass();
+    assert.equal(f.sent.length,1); assert.equal(f.told.length,1,to); assert.equal(f.told[0][0],"t");
+    assert.match(f.told[0][1],/не ушёл.*«Отчёт разобран\. Кому его передать\?».*NO_REPLY/); assert.ok(f.told[0][1].includes("send "+to+"."),f.told[0][1]);
+    // The turn the note began is no run: nothing is said after it, whatever it ends with.
+    f.ev("t","client/turn/requested",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:f.told[0][1]}]}); f.ev("t","turn/input/accepted",{clientRequestId:"n"},"n");
+    f.end("n",place ? "NO_REPLY" : "Передать некому"); await f.pass(); await f.pass(); assert.equal(f.told.length,1);
+  }
+});
+test("no note when nothing is lost: the same words, NO_REPLY, a place the last message was not meant for, a place that has another thread now",async()=>{
+  for (const last of ["**Дело** закрыто.","NO_REPLY"]) {
+    const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Дело закрыто"); f.end("a",last); await f.pass(); await f.pass();
+    assert.deepEqual(f.told,[],last);
+  }
+  // It wrote to somebody on the way; the last message went where it should.
+  const g=fixture(); g.to([{chat:OTHER}]); await g.pass(); g.start("a"); await g.pass(); await g.cmd("a",{chat:MIRA},"Пришлите счёт"); g.end("a","Счёт запрошен"); await g.pass(); await g.pass();
+  assert.deepEqual(g.brief(),[[MIRA,0,"Пришлите счёт"],[OTHER,0,"Счёт запрошен"]]); assert.deepEqual(g.told,[]);
+  const h=fixture(); h.to([{chat:GROUP,topic:7}]); await h.pass(); h.start("a"); await h.pass(); await h.cmd("a",{chat:GROUP,topic:7},"Дело закрыто"); h.end("a","Кому передать?");
+  h.deaf=true; await h.pass(); h.deaf=false; assert.deepEqual(h.told,[]);
+  h.store.put(`group:policy:${GROUP}:7`,{...h.store.get(`group:policy:${GROUP}:7`),threadId:"new"}); h.time+=61_000; await h.pass(); await h.pass(); assert.deepEqual(h.told,[]);
+});
+test("a file named in the last message is not the words of the command; an unreachable thread is tried again, for a day",async()=>{
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Отчёт готов"); f.end("a","Отчёт готов [отчёт](outputs/a.pdf)");
+  f.deaf=true; await f.pass(); await f.pass(); assert.deepEqual(f.told,[]); f.deaf=false; await f.pass(); assert.deepEqual(f.told,[]);
+  f.time+=61_000; await f.pass(); await f.pass(); assert.equal(f.told.length,1); assert.equal(f.sent.length,1);
+  const g=fixture(); g.to([{chat:OTHER}]); await g.pass(); g.start("a"); await g.pass(); await g.cmd("a",{chat:OTHER},"Коротко"); g.end("a","Подробно"); g.deaf=true; await g.pass();
+  g.time+=25*60*60_000; await g.pass(); await g.pass(); assert.equal(g.logged.length,1); g.deaf=false; g.time+=61_000; await g.pass(); assert.deepEqual(g.told,[]);
+});
 test("a refused command does not count: it may be repeated, or the last message goes there",async()=>{
   const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
   f.fail=()=>refuse("telegram_400"); assert.equal(await f.cmd("a",{chat:OTHER},"Итог"),false); f.fail=undefined;

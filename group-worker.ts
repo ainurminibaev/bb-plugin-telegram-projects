@@ -1575,9 +1575,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // Only an exact repeat (words, without spacing and formatting) of what the agent sent here during this
               // very turn is skipped; a lost answer is worse than a double one, so any doubt publishes.
               const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=(since ?? 0));
-              // A deferred task the bridge started itself (no person waiting): any send here in it is the answer.
-              // The owner's answer to a group's question is a person's turn: only an exact repeat is skipped.
-              const repeated=(inPlace && (job.followUp ? sentNow.length>0 : !!spoken && sentNow.some(x=>x.t===spoken))) ||
+              // The same in a deferred task the bridge started itself: a short note by command may leave a question for the end.
+              const repeated=(inPlace && !!spoken && sentNow.some(x=>x.t===spoken)) ||
                 (!!spoken && !localArtifacts(final!.text,{relative:true}).length && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},since).includes(spoken) ||
                   sameWords(promisedWords(store,r.threadId,r,since) ?? "")===spoken));
               alsoFor(job,answersFor(store,routes,r.threadId,turn,{before:final?.seq,since}).flatMap(route=>route.messageId ?? []));

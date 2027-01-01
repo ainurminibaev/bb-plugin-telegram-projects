@@ -1,8 +1,9 @@
 import {basename} from "node:path";
 import {startOfRequest} from "./repeat-start";
 import {conversationOfThread,type Conversation} from "./archive-access";
-import {sendTurnFiles} from "./turn-files";
+import {sendTurnFiles,sendThere} from "./turn-files";
 import {sameWords} from "./own-send";
+import {messengerName} from "./channels/scope";
 import {loadAddress,loadRun,storeAddress,storeRun,type StoredAddress,type StoredRun} from "./schedule-records";
 import {currentGroup} from "./group-migration";
 import {NO_REPLY} from "./group-result";
@@ -15,7 +16,7 @@ import {accessList,groupOnModeration,hasAccess} from "./rights";
 import {automationOfRequest,startingRequest} from "./schedule-requester";
 import {scheduleRequesterForEdit,sendRefusal} from "./send-command";
 import {sendOutcome} from "./send-outcome";
-import {cleanAssistantText,renderTelegramParts} from "./telegram-ux";
+import {cleanAssistantText,localArtifacts,renderTelegramParts} from "./telegram-ux";
 
 // С147: where a schedule's result goes is recorded with the schedule (bind-schedule). The run may send there itself with
 // the ordinary `send`; to every recorded place it did not write to, the bridge delivers its last message. An outcome is
@@ -30,14 +31,18 @@ export type ScheduleAddress={
   places:(Place&{by:number;told?:string})[]; unplacedTold?:number; at:number;
 };
 export type PlaceState="running"|"waiting"|"delivered"|"unknown"|"failed"|"no_right"|"no_place"|"silent"|"with_answer";
-/** command — the run sent there itself; said — its words, to tell a different last message that stayed unsent. */
-type Out=Place&{by?:number;command?:true;said?:string[];text?:string;unsent?:true;steps?:Step[];state:PlaceState;step:number;sending?:true;tries:number;nextAt?:number;messageIds:number[];reason?:string;at?:number};
+/**
+ * command — the run sent there itself; said — its words, to tell a different last message that stayed unsent; file — and
+ * a file; due — the last message was meant for this place, so the agent hears that it did not go.
+ */
+type Out=Place&{by?:number;command?:true;said?:string[];file?:true;due?:true;text?:string;unsent?:true;steps?:Step[];state:PlaceState;step:number;sending?:true;tries:number;nextAt?:number;messageIds:number[];reason?:string;at?:number};
 type PreparedFile={path:string;name:string;photo:boolean;/** Plays in the chat; absent in what was kept before С186. */video?:true};
 type Step={kind:"text";html:string}|{kind:"file";file:PreparedFile;caption?:string}|{kind:"album";files:PreparedFile[]};
 type Notice={to:number;text:string;tries:number;sending?:true;nextAt?:number};
 export type ScheduleRun={
   automation:string; thread:string; turn:string; at:number; ended?:number; text?:string; state?:PlaceState; reason?:string;
   saved?:number; steps?:Step[]; outs:Out[]; unsent?:string; notice?:Notice; noticed?:true;
+  /** The last message has a link to a file. */ unsentFile?:true; /** The agent was told of it, once. */ reminded?:true; remindAt?:number;
 };
 
 export const RETRY_LIMIT_MS=60*60_000;
@@ -210,7 +215,7 @@ export class ScheduleDelivery {
   private save(bot:number,run:ScheduleRun) {
     this.s.put(runKey(bot,run.thread,run.turn),storeRun(run));
     const open=openPrefix(bot)+run.thread+":"+run.turn;
-    if (!run.ended || run.notice || run.outs.some(o=>o.state==="waiting" || (!run.noticed && badly(o)))) this.s.put(open,{thread:run.thread,turn:run.turn});
+    if (!run.ended || run.notice || this.owed(run).length || run.outs.some(o=>o.state==="waiting" || (!run.noticed && badly(o)))) this.s.put(open,{thread:run.thread,turn:run.turn});
     else this.s.del(open);
   }
   /** Saved while a command of the same run may have been answered: its own record of a place is the newer one. */
@@ -437,7 +442,7 @@ export class ScheduleDelivery {
    */
   command(thread:string,run:CommandRun,place:Place,text:string) {
     const bot=this.d.bot()!, key=[thread,run.turn,place.chat,topicOf(place.topic)].join(":");
-    const ids:number[]=[]; let called=false, unknown=false, part=false;
+    const ids:number[]=[]; let called=false, unknown=false, part=false, file=false;
     this.sending.set(key,(this.sending.get(key) ?? 0)+1);
     const row=()=>this.run(bot,thread,run.turn) ??
       {automation:run.automation,thread,turn:run.turn,at:run.at,outs:[],...(run.joined && {ended:run.at,saved:this.now()})} as ScheduleRun;
@@ -468,6 +473,7 @@ export class ScheduleDelivery {
       if (place.replyTo && reply?.message_id===place.replyTo) body={...body as any,reply_parameters:{...reply,allow_sending_without_reply:true}};
       try {
         const answer:any=await tg(method,body);
+        if (!/^sendMessage$/.test(method)) file=true;
         ids.push(...[answer].flat().map(m=>m?.message_id).filter(Number.isSafeInteger));
         return answer;
       } catch (error) {
@@ -490,6 +496,7 @@ export class ScheduleDelivery {
         delete out.sending; delete out.steps;
         out.messageIds.push(...ids); out.at=this.now();
         out.said=[...(out.said ?? []),sameWords(text).slice(0,UNSENT_LIMIT)].slice(-5);
+        if (file) out.file=true;
         if (text.trim()) out.text=text.trim().slice(0,TEXT_HEAD);
         // A later message that surely went makes the place served; a doubt about a part of it stays in words.
         if (ids.length) this.patchAddress(bot,run.automation,a=>({...a,places:a.places.map(p=>{ const {told:_,...rest}=p; return samePlace(p,place) ? rest : p; })}));
@@ -513,7 +520,39 @@ export class ScheduleDelivery {
     if (!run.unsent) return;
     // Both texts are kept cut: of a long one only the beginning can be compared.
     const words=sameWords(run.unsent), cut=run.unsent.length>=UNSENT_LIMIT;
-    for (const out of run.outs) if (out.command && !out.sending) { if (out.said?.some(said=>said===words || (cut && said.startsWith(words)))) delete out.unsent; else out.unsent=true; }
+    for (const out of run.outs) if (out.command && !out.sending) { if ((!run.unsentFile || out.file) && out.said?.some(said=>said===words || (cut && said.startsWith(words)))) delete out.unsent; else out.unsent=true; }
+  }
+  /** Places the last message was meant for and did not go to: the run had written other words there. */
+  private owed(run:ScheduleRun) {
+    return !this.d.toAgent || !run.ended || !run.unsent || run.reminded ? [] : run.outs.filter(o=>o.due && o.command && o.unsent && !o.sending && o.state==="delivered");
+  }
+  /** The place was this thread's own conversation and has another thread now: nothing more goes there from here. */
+  private taken(bot:number,run:ScheduleRun,place:Place) {
+    if (place.chat===this.d.owner())
+      return conversationOfThread(this.s,run.thread)?.kind==="owner" && !this.s.list<{threadId?:string}>("chat:binding:").some(({value})=>value.threadId===run.thread);
+    const home=scheduleAddress(this.s,bot,run.automation)?.home;
+    if (home && !(home.kind==="group" ? samePlace({chat:home.chat,topic:home.topic ?? 0},place) : home.kind==="person" && home.subject===place.chat)) return false;
+    const now=conversationOfThread(this.s,run.thread);
+    return !(now?.kind==="group" ? samePlace({chat:now.chat,topic:now.topic ?? 0},place) : now?.kind==="person" && now.subject===place.chat);
+  }
+  /**
+   * С147 keeps the last message of a run that wrote itself out of the chat. A question or a conclusion in it would be lost
+   * without a word, so the agent hears once that it did not go. The turn this begins is no run: nothing is said after it.
+   */
+  private async remind(bot:number,run:ScheduleRun) {
+    const owed=this.owed(run); if (!owed.length || (run.remindAt && run.remindAt>this.now())) return;
+    const places=owed.filter(o=>!this.taken(bot,run,o));
+    run.reminded=true; delete run.remindAt; this.sync(bot,run);
+    if (!places.length) return;
+    const words=run.unsent!.replace(/\s+/g," ").trim(), quote=words.length>300 ? words.slice(0,300)+"…" : words;
+    try {
+      await this.d.toAgent!(run.thread,`[Мост ${messengerName()}] Твой последний ответ в чат не ушёл, туда ты уже написал командой: «${quote}». `+
+        `Есть в нём то, чего люди ещё не видели, — отправь командой только это: ${places.map(o=>"bb telegram-projects send "+sendThere(o)).join(" ; ")}. Нет — ответь NO_REPLY.`);
+    } catch {
+      // The thread may be deleted or archived: a day is enough.
+      if (this.now()-(run.saved ?? run.ended!)<DAY_MS) { delete run.reminded; run.remindAt=this.now()+60_000; this.sync(bot,run); }
+      else this.d.log?.(`the agent was not told that its last message did not go: thread=${run.thread} turn=${run.turn}`);
+    }
   }
   /**
    * The result of a run without a recorded place is about to go to its own chat. «busy» — a command there is still being
@@ -524,7 +563,8 @@ export class ScheduleDelivery {
     if (!bot || !run || !out) return false;
     if (out.sending && this.sending.get([thread,turn,place.chat,topicOf(place.topic)].join(":"))) return "busy";
     if (out.sending) { delete out.sending; out.state="unknown"; out.at=this.now(); }
-    run.ended??=this.now(); run.saved??=this.now(); run.unsent=text.slice(0,UNSENT_LIMIT);
+    run.ended??=this.now(); run.saved??=this.now(); run.unsent=text.slice(0,UNSENT_LIMIT); out.due=true;
+    if (localArtifacts(text,{relative:true}).length) run.unsentFile=true;
     this.leftover(run); this.save(bot,run); this.prune(bot,run.automation);
     return true;
   }
@@ -574,7 +614,10 @@ export class ScheduleDelivery {
     // Read again at the end: a command of this run may have been answered meanwhile.
     const end=(more:Partial<ScheduleRun>|((now:ScheduleRun)=>Partial<ScheduleRun>))=>{
       const now=this.run(bot,thread,turn) ?? run;
-      if (status==="completed" && text && text!==NO_REPLY && now.outs.length) { now.unsent=text.slice(0,UNSENT_LIMIT); this.leftover(now); }
+      if (status==="completed" && text && text!==NO_REPLY && now.outs.length) {
+        now.unsent=text.slice(0,UNSENT_LIMIT); if (localArtifacts(said,{relative:true}).length) now.unsentFile=true;
+        this.leftover(now);
+      }
       this.save(bot,{...now,ended:at,saved:this.now(),...(text && {text:text.slice(0,TEXT_HEAD)}),...(typeof more==="function" ? more(now) : more)});
       this.prune(bot,automation);
     };
@@ -596,6 +639,7 @@ export class ScheduleDelivery {
     // The owner sees which group a result in their private chat comes from.
     const origin=from && "Из "+this.d.placeName({chat:from.chat,topic:from.topic ?? 0})+":\n\n";
     end(now=>{
+      for (const out of now.outs) if (out.command && address.places.some(p=>samePlace(out,p))) out.due=true;
       // Where the run has written itself the last message does not go; while Telegram still answers, it waits for the outcome.
       const outs=[...now.outs,...address.places.filter(p=>!now.outs.some(o=>samePlace(o,p))).map(({told:_,...place}):Out=>
         ({...place,state:"waiting",step:0,tries:0,messageIds:[]}))];
@@ -684,6 +728,7 @@ export class ScheduleDelivery {
         try {
           for (const out of run.outs) if (out.state==="waiting" && allowed()) await this.send(bot,run,out);
           await this.tell(bot,run);
+          await this.remind(bot,run);
         } catch (error) { trouble??=error; }   // one run's trouble does not stop the others
       }
       if (trouble) throw trouble;

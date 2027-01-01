@@ -3740,14 +3740,14 @@ export class ChatBridge {
     const began = await this.childBegan(child);
     return began === undefined ? undefined : find(Math.max(began, at - SAID_BY_COMMAND_MS));
   }
-  /** A turn started by a subthread's notice (no person's message in it) in which the conversation already sent
-   * into this route's chat and topic by command. */
-  private noticeTurnSentHere(threadId: string, turnId: string, route: ReplyRoute) {
+  /** A turn started by a subthread's notice (no person's message in it) in which the conversation already sent these very
+   * words into this route's chat and topic by command. Other words go: a lost question is worse than one more line. */
+  private noticeTurnSentHere(threadId: string, turnId: string, route: ReplyRoute, words: string) {
     const since = this.s.get<number | true>("reply:notification-turn:" + threadId + ":" + turnId);
     if (route.kind !== "telegram" || since === undefined || this.s.get("reply:person-in-turn:" + threadId + ":" + turnId)) return false;
-    const wrote = this.s.get<{chat: number; topic: number; sent?: {at: number}[]}>("group:sent-in-turn:" + threadId);   // group-worker sentInTurnKey
-    return !!wrote && wrote.chat === route.chatId && wrote.topic === (route.topicId ?? 0) &&
-      (wrote.sent ?? []).some(x => x.at >= (typeof since === "number" ? since : 0));
+    const wrote = this.s.get<{chat: number; topic: number; sent?: {t: string; at: number}[]}>("group:sent-in-turn:" + threadId);   // group-worker sentInTurnKey
+    return !!words && !!wrote && wrote.chat === route.chatId && wrote.topic === (route.topicId ?? 0) &&
+      (wrote.sent ?? []).some(x => x.t === words && x.at >= (typeof since === "number" ? since : 0));
   }
   /**
    * A turn begun by a person's message lost its address (something the bridge does not know joined it): the answer goes
@@ -4030,7 +4030,7 @@ export class ChatBridge {
                 (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
                   sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
               // In a turn a subthread's word began the agent was told that its last message goes to the chat: a file sent by command does not stand for it.
-              if (given || !word && this.noticeTurnSentHere(b.threadId, turnId, route)) {
+              if (given || !word && !localArtifacts(body, {relative: true}).length && this.noticeTurnSentHere(b.threadId, turnId, route, words)) {
                 this.s.atomic(() => {
                   if (sentAt !== undefined) standsIn(this.s, b.threadId!, sentAt, result!);
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});

@@ -32,6 +32,8 @@ export function turnFilesMayGo(store:Store,thread:string,turn:string) {
   if (row?.held) { delete row.held; store.put(key(thread,turn),row); }
 }
 
+/** The options of `send` that name this place. */
+export const sendThere=(place:{chat:number;topic:number})=>place.chat>0 ? "--person "+place.chat : "--chat "+place.chat+(place.topic ? " --topic "+place.topic : "");
 export async function sendTurnFiles(d:{store:Store;now:()=>number;allowed:()=>boolean;limit:number;temporary:(error:unknown)=>boolean;words:(error:unknown)=>string;
   send:(row:{thread:string;turn:string;chat:number;topic:number},step:unknown)=>Promise<unknown>;tell:(thread:string,text:string)=>Promise<unknown>;log?:(line:string)=>void}) {
   for (const {key:at,value:row} of d.store.list<Row>(PREFIX)) {
@@ -57,7 +59,7 @@ export async function sendTurnFiles(d:{store:Store;now:()=>number;allowed:()=>bo
     }
     if (later) continue;
     if (row.failed.length) {
-      const to=row.private ? "--person "+row.chat : "--chat "+row.chat+(row.topic ? " --topic "+row.topic : "");
+      const to=sendThere(row);
       try { await d.tell(row.thread,`[Мост ${messengerName()}] Файл не приложен: ${row.failed.join("; ")}. Людям ушло только имя файла; если файл нужен — `+
         `положи его копию в outputs/ и пришли командой bb telegram-projects send ${to} --file <путь>. Ответ не повторяй.`); }
       catch {
