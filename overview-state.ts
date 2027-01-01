@@ -5,3 +5,6 @@ export function overviewState(data: {enabled?: boolean; bot?: string; owner?: nu
   if (!data.owner) return "no_owner";
   return data.chatEnabled ? "works" : "no_chat";
 }
+/** Nothing is missing and nothing failed: until then the page reads the state again by itself. */
+export const settled = (data: Parameters<typeof overviewState>[0] & {error?: string | null; chatError?: string | null; ingressError?: string | null}) =>
+  overviewState(data) === "works" && !data.error && !data.chatError && !data.ingressError;

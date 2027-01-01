@@ -2,7 +2,7 @@
 import test, {beforeEach} from "node:test";
 import assert from "node:assert/strict";
 import {bbAddress} from "../bb-address";
-import {overviewState} from "../overview-state";
+import {overviewState, settled} from "../overview-state";
 import {preferencesSchema} from "../settings";
 import {forgetUsage} from "../limit-wait";
 import {Bridge, OWNER} from "./whole-bridge";
@@ -30,6 +30,10 @@ test("the overview says «works» only of a bot that is connected, linked and an
   assert.equal(overviewState({...ready, enabled: false}), "off"); assert.equal(overviewState({...ready, bot: ""}), "no_bot");
   assert.equal(overviewState({...ready, owner: null}), "no_owner"); assert.equal(overviewState({...ready, chatEnabled: false}), "no_chat");
   assert.equal(overviewState({enabled: false, bot: "", owner: null, chatEnabled: false}), "off");
+  // The page goes on reading the state until the bot is ready and no failure is shown.
+  assert.equal(settled({...ready, error: null, chatError: null, ingressError: null}), true);
+  for (const wait of [{enabled: false}, {bot: ""}, {owner: null}, {chatEnabled: false}, {error: "owner_not_paired"}, {chatError: "x"}, {ingressError: "telegram_409"}])
+    assert.equal(settled({...ready, ...wait}), false, JSON.stringify(wait));
 });
 
 /** What the bot says to its owner over a whole day's work: an answer, the chat's menus, the project topics. */
