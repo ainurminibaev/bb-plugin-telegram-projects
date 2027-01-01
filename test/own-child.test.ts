@@ -363,7 +363,7 @@ every("the subthread's open question: the agent is given the form of the answer 
   await working(b, p, false);
   asks("ask-old", [{title: "Прежний", options: ["Да"]}], {status: "resolved"}); asks("ask-kid", [{title: "Какие крючки?", options: ["Малые", "Большие"]}]);
   const text = await told();
-  assert.ok(text.includes(`respond ask-kid ${KID} --value '{"answers":{"question-1":{"selected":["option-N"]}}}'`), text); assert.match(text, /option-2 «Большие»/); assert.doesNotMatch(text, /Прежний/);
+  assert.ok(text.includes(`respond ask-kid ${KID} --value "$(cat <<'JSON'\n{"answers":{"question-1":{"selected":["option-N"]}}}\nJSON\n)"`), text); assert.match(text, /option-2 «Большие»/); assert.doesNotMatch(text, /Прежний/);
   // Two open at once, or a request of another kind: nothing is guessed.
   asks("ask-two", [{title: "Ещё", options: ["Да"]}]); assert.match(await told(), /по навыку провайдера подтреда/);
   b.interactions.splice(0, Infinity, {id: "ask-run", threadId: KID, status: "pending", createdAt: Date.now(), payload: {kind: "approval"}}); assert.match(await told(), /по навыку провайдера подтреда/);

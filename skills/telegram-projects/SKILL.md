@@ -189,10 +189,20 @@ the chat as well; reply exactly NO_REPLY when people do not need it. The answer 
 a message of any other thread stays in BB: use `send` when people need it.
 
 Passing a person's answer to the question of a subthread started by plain `bb thread spawn`: give it in the form the
-skill of its provider names (codex-provider: `{"answers":{"question-1":{"selected":["option-2"]}}}`, numbers in the
-question's order). BB accepts a wrong form in silence and the question cannot be answered again, so then check with
-`bb thread show <subthread>` that it went on. It stands still: send the answer as an ordinary message (`bb thread tell`);
-that did not help either — tell the person.
+skill of its provider names. Codex, with the numbers in the question's order (the person's own words instead of an
+option: `"selected":[],"freeText":"…"`, escaped as JSON):
+
+```bash
+bb thread interactions respond <question> <subthread> --value "$(cat <<'JSON'
+{"answers":{"question-1":{"selected":["option-2"]}}}
+JSON
+)"
+```
+
+Never put a person's words into the command line itself: a quote or `$( )` in them breaks it or is run. BB accepts a
+wrong form in silence and the question cannot be answered again, so then check with `bb thread show <subthread>` that
+it went on. It stands still: send the answer as an ordinary message (`bb thread tell <subthread> --message-file - <<'ANSWER'`);
+that did not help either — tell the person. A request for permission is never answered so: a person decides it.
 
 These methods attach delivery metadata to native send/spawn. BB owns execution,
 queue and retries. Successful submission is not completion: wait for the native

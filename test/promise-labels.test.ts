@@ -172,16 +172,16 @@ test("the note tells the truth about the turn it joins", () => {
   // BB takes an answer of any form, and a question answered so cannot be answered again: the form is given, what came of it is looked at.
   const ask = (questions?: any) => formatRecentLabelsNote([], "attention", questions && {threadId: "thr_kid", interactionId: "int_1", questions});
   const one = ask([{title: "Какие\nкрючки «брать»?", options: ["Малые", "Большие"]}]);
-  assert.ok(one.includes(`\`bb thread interactions respond int_1 thr_kid --value '{"answers":{"question-1":{"selected":["option-N"]}}}'\``), one);
+  assert.ok(one.includes(`\nbb thread interactions respond int_1 thr_kid --value "$(cat <<'JSON'\n{"answers":{"question-1":{"selected":["option-N"]}}}\nJSON\n)"\n`), one);
   assert.match(one, /Вместо option-N — номер того, что выбрал человек; слова подтреда: question-1 «Какие крючки брать \?»: option-1 «Малые», option-2 «Большие»\. /);
-  assert.match(one, /своими словами — "selected":\[\],"freeText":"его слова"\. BB молча примет/);
-  assert.match(one, /проверь, что подтред пошёл дальше \(`bb thread show thr_kid`\)\. Стоит — второй раз на вопрос не отвечай, отправь ответ обычным сообщением \(`bb thread tell thr_kid`\); не помогло — скажи человеку\./);
+  assert.match(one, /своими словами — "selected":\[\],"freeText":"его слова"; кавычки и переносы строк в них экранируй по правилам JSON, в строку команды слова не вставляй\. BB молча примет/);
+  assert.match(one, /проверь, что подтред пошёл дальше \(`bb thread show thr_kid`\)\. Стоит — второй раз на вопрос не отвечай, отправь ответ обычным сообщением \(`bb thread tell thr_kid --message-file - <<'ANSWER'`, слова, последней строкой ANSWER\); не помогло — скажи человеку\./);
   const two = ask([{title: "Цвет", options: ["Белый"]}, {title: "Сколько", options: null}]);
-  assert.ok(two.includes(`'{"answers":{"question-1":{"selected":["option-N"]},"question-2":{"selected":[],"freeText":"ответ"}}}'`), two);
+  assert.ok(two.includes(`\n{"answers":{"question-1":{"selected":["option-N"]},"question-2":{"selected":[],"freeText":"ответ"}}}\n`), two);
   assert.match(two, /option-1 «Белый»; question-2 «Сколько»\. [\s\S]*На все вопросы — одной командой\./);
   // Not read, or too long to be told: an example that cannot be sent as it is, and where the numbers are.
   for (const text of [ask(), ask(Array.from({length: 6}, () => ({title: "Цвет", options: ["Белый"]})))]) {
-    assert.match(text, /по навыку провайдера подтреда \(codex-provider, claude-code-provider\)\. Вопрос Codex: [^`]*`[^`]*"question-N":\{"selected":\["option-N"\]\}\}\}'`, номера возьми из самого вопроса\./);
+    assert.match(text, /по навыку провайдера подтреда \(codex-provider, claude-code-provider\)\. Вопрос Codex:\n```\n[^`]*"question-N":\{"selected":\["option-N"\]\}\}\}\nJSON\n\)"\n```\nНомера возьми из самого вопроса;/);
     assert.doesNotMatch(text, /Цвет/);
   }
   assert.deepEqual([undefined, "child-failed", "child-needs-attention", "child-tomorrow"].map(noticeGoes), [undefined, "ended", "attention", "about"]);

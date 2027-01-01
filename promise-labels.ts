@@ -197,18 +197,19 @@ const quoted = (text: string) => { const line = text.replace(/[\s«»`]+/g, " ")
  * then waits for ever and the question cannot be answered again: the form is given exactly, and the agent looks at what came of it.
  */
 function answerForm(asked?: ChildQuestion): string {
-  const child = asked?.threadId ?? "<подтред>", respond = `bb thread interactions respond ${asked?.interactionId ?? "<вопрос>"} ${child} --value `;
+  const child = asked?.threadId ?? "<подтред>";
   const all = asked?.questions ?? [], told = all.length > 0 && all.length <= 5 && all.every(q => (q.options?.length ?? 0) <= 10);
   const value = {answers: Object.fromEntries((told ? all : [{options: ["?"]}]).map((q, i) =>
     ["question-" + (told ? i + 1 : "N"), q.options?.length ? {selected: ["option-N"]} : {selected: [], freeText: "ответ"}]))};
-  const command = "`" + respond + `'${JSON.stringify(value)}'` + "`";
+  // A person's words are never a part of the command line: an apostrophe or $( ) in them would break it, or be run.
+  const command = `\n\`\`\`\nbb thread interactions respond ${asked?.interactionId ?? "<вопрос>"} ${child} --value "$(cat <<'JSON'\n${JSON.stringify(value)}\nJSON\n)"\n\`\`\`\n`;
   return (told
-    ? `Вид ответа на его открытый вопрос: ${command}. Вместо option-N — номер того, что выбрал человек; слова подтреда: ` +
+    ? `Вид ответа на его открытый вопрос:${command}Вместо option-N — номер того, что выбрал человек; слова подтреда: ` +
       all.map((q, i) => `question-${i + 1} ${quoted(q.title)}` + (q.options?.length ? ": " + q.options.map((o, k) => `option-${k + 1} ${quoted(o)}`).join(", ") : "")).join("; ") + ". " +
-      `Ответил своими словами — "selected":[],"freeText":"его слова". ` + (all.length > 1 ? "На все вопросы — одной командой. " : "")
-    : `Вид ответа — по навыку провайдера подтреда (codex-provider, claude-code-provider). Вопрос Codex: ${command}, номера возьми из самого вопроса. `) +
+      `Ответил своими словами — "selected":[],"freeText":"его слова"; кавычки и переносы строк в них экранируй по правилам JSON, в строку команды слова не вставляй. ` + (all.length > 1 ? "На все вопросы — одной командой. " : "")
+    : `Вид ответа — по навыку провайдера подтреда (codex-provider, claude-code-provider). Вопрос Codex:${command}Номера возьми из самого вопроса; слова человека — в "freeText", по правилам JSON, не в строку команды. `) +
     `BB молча примет и неверный вид, поэтому, передав, проверь, что подтред пошёл дальше (\`bb thread show ${child}\`). Стоит — второй раз на вопрос не отвечай, ` +
-    `отправь ответ обычным сообщением (\`bb thread tell ${child}\`); не помогло — скажи человеку. `;
+    `отправь ответ обычным сообщением (\`bb thread tell ${child} --message-file - <<'ANSWER'\`, слова, последней строкой ANSWER); не помогло — скажи человеку. `;
 }
 /** turn — not given for a turn whose answer goes by a rule of its own (a schedule, BB's word that a subthread ended). */
 export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: TurnGoes, asked?: ChildQuestion): string {
