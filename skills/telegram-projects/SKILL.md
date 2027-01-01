@@ -188,8 +188,10 @@ What you answer to a message your own subthread writes before it is done goes to
 the chat as well; reply exactly NO_REPLY when people do not need it. The answer to
 a message of any other thread stays in BB: use `send` when people need it.
 
-Passing a person's answer to the question of a subthread started by plain `bb thread spawn`: give it in the form the
-skill of its provider names. Codex, with the numbers in the question's order (the person's own words instead of an
+A subthread started by plain `bb thread spawn` asks a person. In a group, a topic or another person's chat the bridge
+closes such a question itself and the subthread hands it back to you: ask the person, and pass the answer with
+`bb thread tell`; `respond` is not available there. In the owner's conversation give the answer in the form the skill
+of the subthread's provider names. Codex, with the numbers in the question's order (the person's own words instead of an
 option: `"selected":[],"freeText":"…"`, escaped as JSON):
 
 ```bash
