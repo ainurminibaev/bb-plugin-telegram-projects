@@ -45,11 +45,11 @@ const tell = async (b: Bridge, from: string | null, to: string, text: string) =>
   return said;
 };
 /** A person's task the subthread works on; the person has their answer, the subthread goes on. */
-const working = async (b: Bridge, p: Place) => {
+const working = async (b: Bridge, p: Place, handedOver = true) => {
   b.thread(KID, {parentThreadId: p.thread});
   const idle = b.agent;
   b.agent = (_words, thread) => thread === KID ? [{after: 100 * 3600_000}] : [{after: 1000, run: async () => {
-    if (p !== OWN) return void await b.begin(KID, [{type: "text", text: "посчитай"}], {initiator: "agent", senderThreadId: p.thread});
+    if (p !== OWN || !handedOver) return void await b.begin(KID, [{type: "text", text: "посчитай"}], {initiator: "agent", senderThreadId: p.thread});
     const token = /\[bb-telegram-reply-route:([a-f0-9-]{36})\]/.exec(inputs(b, p).at(-1)!)![1];
     await rpc(b, "sendDelegated", {parentThreadId: p.thread, routeToken: token, threadId: KID, text: "посчитай", deliveryId: "delivery-1"});
   }}, {after: 1000, say: "Поручил, вернусь."}];
@@ -234,6 +234,70 @@ every("BB does not take the note: told again while the turn goes on; over before
   assert.ok(logged(b).some(line => /the note about where turn .* is answered was not delivered/.test(line)), logged(b).slice(-3).join("\n"));
   await b.pass(60_000); assert.equal(notes(b, p).length, tried, "nothing is sent after the turn, and no turn is begun by it");
 });
+// BB never names the run in what it tells of a subthread: the owner's own chat gives such a turn no address, and the agent must know.
+const NOTICES = [["child-completed", "completed", /Твой подтред завершился\. Обычный итог этого хода в чат не уйдёт/], ["child-failed", "failed", /Твой подтред завершился\./],
+  ["child-interrupted", "interrupted", /Твой подтред завершился\./], ["child-outcome-batch", "completed", /Твой подтред завершился\./],
+  ["child-needs-attention", undefined, /Твой подтред ждёт внимания\. Обычный итог этого хода в чат не уйдёт\. Сначала разберись, что ему нужно/],
+  ["child-of-a-new-kind", undefined, /Пришло сообщение BB о твоём подтреде\. Обычный итог этого хода в чат не уйдёт/]] as const;
+/** BB's word about the subthread, as it is live: the plugin is asked first, and the run has no name. */
+const notice = async (b: Bridge, p: Place, kind = "child-completed", status: string | undefined = "completed", more: object = {}) => {
+  const t = b.threads.get(p.thread)!, input = [{type: "text", text: "[bb system] подтред"}], batch = kind === "child-outcome-batch";
+  const from = {initiator: "system", systemMessageKind: kind, senderThreadId: null, systemMessageSubject: {kind: batch ? "thread-batch" : "thread", ...(!batch && {threadId: KID, threadName: "Счёт"}),
+    ...(status && {outcomes: [KID, ...(batch ? ["thr_second"] : [])].map(threadId => ({threadId, status, ...more}))})}};
+  const said = await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: t.turn ? "join-turn" : "start-turn", input: {blocks: input}, origin: null, originPluginId: null,
+    senderThreadId: null, initiator: "system", queuedMessages: t.turn ? [{systemNotice: {kind, subject: from.systemMessageSubject}}] : []});
+  assert.equal(said.action, "proceed");
+  if (t.turn) b.join(p.thread, input, from); else return b.begin(p.thread, input, from) as unknown as Promise<string>;
+};
+const unsent = (b: Bridge, p: Place) => notes(b, p).filter(text => /этого хода в чат не уйдёт\./.test(text));
+for (const [kind, status, words] of NOTICES) every(`${kind} begins a turn: its plain answer stays in BB, and the agent is told so, with recent messages and without`, async (b, p) => {
+  await working(b, p, false);
+  replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, kind, status); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), []); assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], words); assert.match(notes(b, p)[0], /командой или блоком ниже[\s\S]*метка: /);
+  for (const row of b.rows("promise:label:" + p.thread)) b.del(row.key);
+  await notice(b, p, kind, status); await b.pass(60_000);
+  assert.equal(notes(b, p).length, 2); assert.match(notes(b, p)[1], words); assert.doesNotMatch(notes(b, p)[1], /блоком|метка/); assert.match(notes(b, p)[1], /На эту записку не отвечай\.$/);
+}, [OWN]);
+every("the agent answers by the block the note names: the chat gets it once", async (b, p) => {
+  await working(b, p, false); const label = b.rows("promise:label:" + p.thread)[0].value as any;
+  replies(b, {after: 15_000, say: `[telegram-answer:${label.label}]\nДосок 40.\n[/telegram-answer]`}); await notice(b, p); await b.pass(90_000);
+  assert.deepEqual(answers(b, p), ["Досок 40."]); await b.pass(10 * 60_000, 20_000); assert.equal(answers(b, p).length, 1);
+}, [OWN]);
+for (const [kind, status] of [NOTICES[0], NOTICES[4]]) for (const whose of ["a person's message", "the subthread's own word"])
+  every(`${kind} joins the turn ${whose} began: that turn has its answer, nothing else is claimed`, async (b, p) => {
+    await working(b, p, whose !== "a person's message");
+    replies(b, {after: 20_000, say: "Сорок."}); if (whose === "a person's message") say(b, p, "сколько досок?"); else await tell(b, KID, p.thread, "сорок");
+    await b.pass(6000); assert.ok(b.threads.get(p.thread)!.turn);
+    await notice(b, p, kind, status); await b.pass(60_000);
+    assert.deepEqual(answers(b, p), ["Сорок."]); assert.deepEqual(unsent(b, p), []);
+  }, [OWN]);
+every("BB names the run: its answer goes by itself, and the note does not deny it", async (b, p) => {
+  await working(b, p); const turnId = b.threads.get(KID)!.turn!; (b as any).end(b.threads.get(KID)!, turnId, "completed");
+  replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, "child-completed", "completed", {turnId}); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), ["Досок 40."]); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
+every("a task handed over through the bridge ends: the bridge asks for its result itself, so the note does not ask to send it, and the chat gets it once", async (b, p) => {
+  await working(b, p); const kid = b.threads.get(KID)!; (b as any).end(kid, kid.turn!, "completed");
+  b.agent = words => [{after: 15_000, say: String(words).includes("Для итогового ответа") ? "Досок 40, проверил." : "Досок 40."}];
+  await notice(b, p); await b.pass(10 * 60_000, 20_000);
+  assert.deepEqual(answers(b, p), ["Досок 40, проверил."]); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
+for (const last of ["the notice", "the note that joined it"]) every(`the turn breaks off and is repeated, BB names ${last}: told the same again, and again`, async (b, p) => {
+  await working(b, p, false);
+  replies(b, {after: 15_000, end: "failed"}); await notice(b, p); await b.pass(30_000); assert.equal(unsent(b, p).length, 1);
+  const asked = () => b.threads.get(p.thread)!.events.filter(e => e.type === "client/turn/requested");
+  const of = (note: boolean) => asked().filter(e => JSON.stringify(e.data.input).includes(NOTE) === note).at(-1)!.data.requestId as string;
+  for (const times of [2, 3]) {
+    replies(b, {after: 15_000, ...(times === 2 ? {end: "failed" as const} : {say: "Досок 40."})}); await b.repeat(p.thread, of(last !== "the notice")); await b.pass(40_000);
+    assert.equal(unsent(b, p).length, times); assert.match(unsent(b, p).at(-1)!, /Твой подтред завершился/);
+  }
+  assert.deepEqual(answers(b, p), []);
+}, [OWN]);
+for (const [kind, status] of [NOTICES[0], NOTICES[4], NOTICES[5]]) every(`${kind} in a topic or a person's chat: the note is as it was`, async (b, p) => {
+  await working(b, p, false);
+  replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, kind, status); await b.pass(60_000);
+  assert.deepEqual(unsent(b, p), []);
+}, [PERSON, GROUPS]);
 const logged = (b: Bridge) => ((b.host.harness.inspection as any).logEntries as unknown[]).map(line => JSON.stringify(line));
 every("the rights of such a turn are those it had", async (b, p) => {
   await working(b, p);

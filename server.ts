@@ -131,7 +131,7 @@ import {
 import {WaitingMarks,type WaitingConfig} from "./waiting-mark";
 import {acceptWhatICanCallback,sendPresentation,type IntroMode} from "./group-presentation";
 import {acceptActionButtonCallback,buildActionKeyboard,newActionButtonToken,parseActionButtons,rememberActionButtons} from "./action-buttons";
-import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,mustHear,promiseWatchKey,recentPromiseLabels,type PromiseWatch,type TurnGoes} from "./promise-labels";
+import {PROMISE_NOTE_MARKER,formatRecentLabelsNote,mustHear,noticeGoes,promiseWatchKey,recentPromiseLabels,type PromiseWatch,type TurnGoes} from "./promise-labels";
 import {childMessage,fromOwnChild,type AgentRequest} from "./own-child";
 import {fastDecideEnabledKey} from "./fast-decide";
 import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from "./bot-rights";
@@ -894,7 +894,10 @@ export default async function plugin(rawBb: BbPluginApi) {
   /** С142: where a turn begun by this request is answered, by the very checks its delivery makes. */
   const whereTurnGoes = async (threadId: string, home: ChatOfThread, d: AgentRequest & {requestId?: string; retryOfRequestId?: string}, at: number): Promise<TurnGoes | undefined> => {
     if (d.retryOfRequestId)
-      return (home.policy ? childAsked(home.store, threadId, d.retryOfRequestId) : bridge?.childAsked(threadId, d.retryOfRequestId)) ? "child" : undefined;
+      return (home.policy ? childAsked(home.store, threadId, d.retryOfRequestId) : bridge?.childAsked(threadId, d.retryOfRequestId)) ? "child"
+        : home.ownerDm ? noticeGoes(bridge?.begunByNotice(threadId, d.retryOfRequestId)) : undefined;
+    // С142: only in the owner's own chat does such a turn stay in BB; elsewhere its answer goes to the chat by itself.
+    if (home.ownerDm && d.initiator === "system") return noticeGoes(await bridge?.unansweredNotice(threadId, d, at));
     if (d.initiator === "agent") try {
       const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(4_500)]), {policy} = home;
       // The turn of its own subthread that stays in BB is named so: the rule the agent keeps says such turns go to the chat.
@@ -914,7 +917,9 @@ export default async function plugin(rawBb: BbPluginApi) {
     if (!home) return;
     const labels = home.main ? recentPromiseLabels(store, threadId) : [];
     const starts = ctx.attempt !== "join-turn", retried = (ctx.queuedMessages ?? []).flatMap(({payload}) => payload?.kind === "retry" ? [payload.retryOfTurnRequestId] : [])[0];
-    if (!labels.length && !(starts && (ctx.initiator === "agent" || retried))) return;
+    // What BB itself tells of, it does not say here: the turn's own request does.
+    const told = starts && !retried && !!home.ownerDm && ctx.initiator === "system";
+    if (!labels.length && !told && !(starts && (ctx.initiator === "agent" || retried))) return;
     const bot = botId(), owner = ownerId(), {policy} = home;
     if (labels.length && policy && bot && owner && !store.get(promiseWatchKey(bot, threadId))) {
       const cursor = store.get<number>("group:last-seq:" + threadId) ?? 0;
@@ -926,10 +931,11 @@ export default async function plugin(rawBb: BbPluginApi) {
     const at = Date.now();
     void (async () => {
       // Who begins a turn BB says here and now: a moment later its record may not be written yet.
-      let goes = starts ? await whereTurnGoes(threadId, home, {initiator: ctx.initiator ?? undefined, originPluginId: ctx.originPluginId,
+      let goes = starts && !told ? await whereTurnGoes(threadId, home, {initiator: ctx.initiator ?? undefined, originPluginId: ctx.originPluginId,
         senderThreadId: ctx.senderThreadId, ...(retried && {retryOfRequestId: retried})}, at) : undefined;
       // A turn whose words go to the people must hear it (С142): told again while this very turn goes on. The rest is a help only.
-      const must = mustHear(goes), delays = [120, 250, 500, 1000, 2000];
+      let must = told || mustHear(goes);
+      const delays = [120, 250, 500, 1000, 2000];
       let turnId: string | undefined, failed = "";
       for (let i = 0; i < delays.length || must; i++) {
         await new Promise(r => setTimeout(r, delays[i] ?? 5000));
@@ -944,11 +950,12 @@ export default async function plugin(rawBb: BbPluginApi) {
             continue;
           }
           turnId = turn.id;
-          if (!starts) {
+          if (!starts || told) {
             const began = await startingEvent(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
             // BB may write down a moment later what began the turn; still nothing — said as it is.
             if (!began && i < delays.length - 1) continue;
             goes = began ? await whereTurnGoes(threadId, home, began.data as never, began.at) : "unsure";
+            if (told) must = mustHear(goes);
           }
           const text = formatRecentLabelsNote(labels, goes);
           if (!text) return;
