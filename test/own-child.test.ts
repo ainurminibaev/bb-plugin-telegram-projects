@@ -225,6 +225,72 @@ const notice = async (b: Bridge, p: Place, kind = "child-completed", status: str
   if (t.turn) b.join(p.thread, input, from); else return b.begin(p.thread, input, from) as unknown as Promise<string>;
 };
 const unsent = (b: Bridge, p: Place) => notes(b, p).filter(text => /этого хода в чат не уйдёт\./.test(text));
+/** The message was to join the running turn, which ends before it is taken: BB begins a new one with it and does not ask again. */
+const missed = async (b: Bridge, p: Place, from: Record<string, unknown>, text = "[bb system] подтред") => {
+  const t = b.threads.get(p.thread)!, input = [{type: "text", text}];
+  const said = await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: input}, origin: null, originPluginId: null, senderThreadId: null,
+    queuedMessages: from.systemMessageKind ? [{systemNotice: {kind: from.systemMessageKind, subject: from.systemMessageSubject}}] : [], ...from});
+  assert.equal(said.action, "proceed");
+  return {end: () => (b as any).end(t, t.turn, "completed"), begin: () => b.begin(p.thread, input, from), join: () => b.join(p.thread, input, from)};
+};
+const wordOf = (status = "failed") => ({initiator: "system", systemMessageKind: "child-" + status, senderThreadId: null,
+  systemMessageSubject: {kind: "thread", threadId: KID, threadName: "Счёт", outcomes: [{threadId: KID, status}]}});
+/** Without recent messages the turn is told nothing but what this path says. */
+const unlabelled = (b: Bridge, p: Place) => { for (const row of b.rows("promise:label:" + p.thread)) b.del(row.key); };
+/** A turn of the person's own, still running. */
+const busy = async (b: Bridge, p: Place, after = 20_000) => { replies(b, {after, say: "Запустил, сообщу итог."}); await say(b, p, "ещё вопрос"); await b.pass(6000); assert.ok(b.threads.get(p.thread)!.turn); b.seen["агент " + p.thread] = []; };
+for (const labelled of [true, false]) every(`BB's word about a subthread comes as the turn ends and begins a new one: that turn hears that its answer stays in BB, once${labelled ? "" : " (no recent messages)"}`, async (b, p) => {
+  await working(b, p, false); await busy(b, p); if (!labelled) for (const row of b.rows("promise:label:" + p.thread)) b.del(row.key);
+  const m = await missed(b, p, wordOf()); m.end(); assert.deepEqual(unsent(b, p), []);
+  replies(b, {after: 15_000, say: "Подсчёт не начался."}); await m.begin(); await b.pass(60_000);
+  assert.equal(unsent(b, p).length, 1); assert.match(unsent(b, p)[0], /Твой подтред завершился/);
+  await b.pass(40 * 60_000, 20_000); assert.equal(unsent(b, p).length, 1);
+}, [OWN]);
+every("BB's word about a subthread joined the running turn, at once or minutes later: nothing is said, and the person is answered meanwhile", async (b, p) => {
+  await working(b, p, false); await busy(b, p);
+  (await missed(b, p, wordOf())).join(); await b.pass(60_000); assert.deepEqual(unsent(b, p), []);
+  await busy(b, p, 5 * 60_000); const m = await missed(b, p, wordOf("completed"), "[bb system] второй"); await b.pass(3 * 60_000, 10_000); m.join(); await b.pass(10 * 60_000, 10_000);
+  assert.deepEqual(unsent(b, p), []); assert.ok(!notes(b, p).some(text => /мост не узнал/.test(text)));
+}, [OWN]);
+every("the bridge waits to learn which turn took the message: the owner writes and is answered as ever", async (b, p) => {
+  await working(b, p, false); await busy(b, p); await missed(b, p, wordOf()); await b.pass(60_000);
+  const before = answers(b, p).length; replies(b, {after: 4000, say: "Да, на месте."}); await say(b, p, "ты тут?"); await b.pass(30_000);
+  assert.deepEqual(answers(b, p).slice(before), ["Да, на месте."]); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
+every("two messages miss the turn, or BB asks again for the new one: one note for the turn", async (b, p) => {
+  await working(b, p, false); await busy(b, p);
+  const one = await missed(b, p, wordOf()), two = await missed(b, p, wordOf("completed"), "[bb system] второй"); one.end();
+  replies(b, {after: 20_000, say: "Оба закончили."}); await one.begin(); two.join(); await b.pass(60_000); assert.equal(unsent(b, p).length, 1);
+  await busy(b, p); (await missed(b, p, wordOf())).end(); replies(b, {after: 20_000, say: "Упал."}); await notice(b, p, "child-failed", "failed"); await b.pass(60_000);
+  assert.equal(unsent(b, p).length, 1);
+}, [OWN]);
+for (const [name, quiet] of [["BB was silent ten times and then answered", 20_000], ["the message was never taken in half an hour", 0]] as const)
+every(`${name}, and the running turn is the owner's own: no note in it, one answer`, async (b, p) => {
+  await working(b, p, false); const before = answers(b, p).length; await busy(b, p, quiet ? 120_000 : 50 * 60_000); unlabelled(b, p); let silent = !!quiet;
+  b.reading = (_what, id) => { if (silent && id === p.thread) throw Error("503"); };
+  await missed(b, p, wordOf()); await b.pass(quiet || 35 * 60_000, 5000); silent = false; await b.pass(20 * 60_000, 10_000);
+  assert.ok(!notes(b, p).some(x => /мост не узнал|завершился/.test(x)), notes(b, p).join("\n")); assert.deepEqual(answers(b, p).slice(before), ["Запустил, сообщу итог."]);
+  assert.equal(logged(b).filter(line => /which turn took a message about a subthread is not known/.test(line)).length, quiet ? 0 : 1);
+}, [OWN]);
+every("work handed over through the bridge ends as the turn does: the bridge asks for the result itself and says nothing here", async (b, p) => {
+  await working(b, p); await busy(b, p); const t = b.threads.get(KID)!; (b as any).end(t, t.turn, "completed");
+  const m = await missed(b, p, wordOf("completed")); m.end(); replies(b, {after: 15_000, say: "NO_REPLY"}); await m.begin(); await b.pass(12_000);
+  assert.deepEqual(unsent(b, p), []); assert.ok(!notes(b, p).some(x => /мост не узнал/.test(x)));
+}, [OWN]);
+every("a subthread's own message misses a turn it may join: the note says the truth about its answer, once", async (b, p) => {
+  await working(b, p); replies(b, {after: 20_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(8000); b.seen["агент " + p.thread] = [];
+  const m = await missed(b, p, {initiator: "agent", senderThreadId: KID}, `[bb message from thread:${KID}]\n\nпять гвоздей`); m.end();
+  replies(b, {after: 15_000, say: "Гвоздей 5."}); await m.begin(); await b.pass(60_000);
+  assert.ok(answers(b, p).includes("Гвоздей 5.")); assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /начал твой подтред: последнее сообщение хода уйдёт в чат/);
+}, [OWN]);
+every("BB does not say which turn took the message: the agent hears that it is not known; when BB answers again, the note is the right one", async (b, p) => {
+  await working(b, p, false); await busy(b, p); unlabelled(b, p); let silent = true;
+  b.reading = (_what, id) => { if (silent && id === p.thread) throw Error("503"); };
+  const m = await missed(b, p, wordOf()); m.end(); replies(b, {after: 90_000, say: "Подсчёт не начался."}); await m.begin(); await b.pass(8000);
+  silent = false; await b.pass(20_000); assert.equal(unsent(b, p).length, 1); await b.pass(120_000);
+  await busy(b, p, 30_000); unlabelled(b, p); silent = true; const n = await missed(b, p, wordOf(), "[bb system] ещё"); n.end(); replies(b, {after: 120_000, say: "Упал."}); await n.begin(); await b.pass(60_000);
+  assert.equal(notes(b, p).filter(text => /мост не узнал/.test(text)).length, 1); silent = false; await b.pass(120_000); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
 for (const [kind, status, words] of NOTICES) every(`${kind} begins a turn: its plain answer stays in BB, and the agent is told so, with recent messages and without`, async (b, p) => {
   await working(b, p, false);
   replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, kind, status); await b.pass(60_000);
