@@ -166,11 +166,11 @@ export const noticeGoes = (kind: string | undefined): Notice | undefined =>
  * Where the last message of the turn goes: "chat" — to the person's message, "child" — to the chat, the thread's own
  * subthread began the turn (С142), "kept" — its own subthread began it, but the answer stays in BB, "nowhere" — stays in
  * BB, "ended", "attention", "about" — BB's word about its own subthread began it in the owner's chat, and the answer stays
- * in BB, "unsure" — BB did not say who began it.
+ * in BB, "wrote" — its own subthread wrote into a turn that has no address in the chat, "unsure" — BB did not say who began it.
  */
-export type TurnGoes = "chat" | "child" | "kept" | "nowhere" | Notice | "unsure";
+export type TurnGoes = "chat" | "child" | "kept" | "wrote" | "nowhere" | Notice | "unsure";
 /** Said in every such turn, recent messages or not: the standing rule alone would let the agent believe something else. */
-export const mustHear = (goes: TurnGoes | undefined): goes is "child" | "kept" | Notice | "unsure" =>
+export const mustHear = (goes: TurnGoes | undefined): goes is "child" | "kept" | "wrote" | Notice | "unsure" =>
   goes !== undefined && goes !== "chat" && goes !== "nowhere";
 const UNSENT = "Обычный итог этого хода в чат не уйдёт. Что нужно человеку и ещё не сказано — отправь командой{block}; нечего — ответь NO_REPLY. ";
 const GOES: Record<TurnGoes, string> = {
@@ -179,6 +179,7 @@ const GOES: Record<TurnGoes, string> = {
   child: "Этот ход начал твой подтред: последнее сообщение хода уйдёт в чат людям. Промежуточное, что людям не нужно, — ответь ровно NO_REPLY. " +
     "Когда подтред завершится, уже сказанное не повторяй. ",
   kept: "Этот ход начал твой подтред, но его итог в чат не уйдёт. Нужно людям — отправь командой. ",
+  wrote: "Твой подтред написал. " + UNSENT,
   ended: "Твой подтред завершился. " + UNSENT,
   attention: "Твой подтред ждёт внимания. Обычный итог этого хода в чат не уйдёт. Сначала разберись, что ему нужно. " +
     "Его вопрос человеку и запрос разрешения мост показывает в чате сам, только если ты передал поручение командой моста: тогда второй раз " +

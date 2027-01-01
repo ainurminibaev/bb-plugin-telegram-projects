@@ -929,15 +929,17 @@ export default async function plugin(rawBb: BbPluginApi) {
       try {
         const asked = (await events.list({threadId, order: "desc", limit: "50", types: ["client/turn/requested"], signal}))
           .flatMap(e => e.type === "client/turn/requested" && e.createdAt >= at - 1000 && e.data.initiator === ctx.initiator &&
-            (ctx.initiator !== "agent" || e.data.senderThreadId === ctx.senderThreadId) && same(words(e.data.input)) ? [e.data.requestId] : []);
+            (ctx.initiator !== "agent" || e.data.senderThreadId === ctx.senderThreadId) && same(words(e.data.input)) ? [{id: e.data.requestId, data: e.data, at: e.createdAt}] : []);
         // Read before the running turn: a turn that took the message later than this is met on the next look.
         const taken = !asked.length ? [] : (await events.list({threadId, order: "desc", limit: "100", types: ["turn/input/accepted"], signal}))
-          .flatMap(e => e.type === "turn/input/accepted" && e.scope.kind === "turn" && asked.includes(e.data.clientRequestId) ? [e.scope.turnId] : []);
+          .flatMap(e => { const request = e.type === "turn/input/accepted" && e.scope.kind === "turn" && asked.find(a => a.id === e.data.clientRequestId);
+            return request ? [{turn: (e.scope as {turnId: string}).turnId, request}] : []; });
         const turn = await activeTurn(events, threadId, signal);
-        if (turn && taken.includes(turn.id)) {
+        const joined = turn && taken.find(t => t.turn === turn.id)?.request;
+        if (turn && joined) {
           const began = await startingEvent(events, threadId, turn, signal);
-          if (began && asked.includes(began.data.requestId)) return noteNonTelegramTurn(ctx, {at: turn.at});
           if (!began) { if (++blind >= 5) return void await ask(); continue; }
+          return noteNonTelegramTurn(ctx, {at: turn.at, ...(!asked.some(a => a.id === began.data.requestId) && {joined})});
         }
         if (asked.length && taken.length >= asked.length) return;   // it joined the turn it was meant for, or its own is over
         blind = 0; idle = turn ? 0 : idle + 1;
@@ -950,8 +952,23 @@ export default async function plugin(rawBb: BbPluginApi) {
     await ask().catch(() => {});
     bb.log.warn(`Thread ${threadId}: which turn took a message about a subthread is not known`);
   };
-  /** late — the message was to join a turn and began this one. */
-  const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1], late?: {at: number}) => {
+  /**
+   * The running turn has no address in the chat: none of the messages it took is a person's from there, and what began it has no place of its own —
+   * a service message of the bridge or of the platform, another thread's. The owner who began it in BB reads the answer in BB; a schedule has its place.
+   */
+  const unaddressed = async (threadId: string, home: ChatOfThread, turn: {id: string}, began: NonNullable<Awaited<ReturnType<typeof startingEvent>>>) => {
+    const d = began.data, signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(4_500)]), events = bb.sdk.threads.events;
+    if (d.originPluginId === "automations" || d.retryOfRequestId) return false;
+    const goes = await whereTurnGoes(threadId, home, d as never, began.at);
+    if (goes !== undefined && !(goes === "nowhere" && d.initiator === "agent")) return false;
+    const taken = (await events.list({threadId, order: "desc", limit: "100", types: ["turn/input/accepted"], signal}))
+      .flatMap(e => e.type === "turn/input/accepted" && e.scope.kind === "turn" && e.scope.turnId === turn.id ? [e.data.clientRequestId] : []);
+    const routes = new ReplyRoutes(home.store);
+    return !(await events.list({threadId, order: "desc", limit: "100", types: ["client/turn/requested"], signal}))
+      .some(e => e.type === "client/turn/requested" && taken.includes(e.data.requestId) && routes.requestedRoute(threadId, e.data as never)?.kind === "telegram");
+  };
+  /** late — the message was to join a turn and began this one, or (joined) is in a running turn that something else began. */
+  const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1], late?: {at: number; joined?: NonNullable<Awaited<ReturnType<typeof startingEvent>>>}) => {
     if (ctx.originPluginId === "telegram-projects" || (ctx.originPluginId === "personal-assistant" &&
         ctx.input.blocks.some(b=>b.type==="text" && b.visibility==="agent-only" && b.text.startsWith("[platform conversation refresh: ")))) return;
     const threadId = ctx.thread.id, home = chatOfThread(threadId);
@@ -996,8 +1013,13 @@ export default async function plugin(rawBb: BbPluginApi) {
             const began = await startingEvent(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
             // BB may write down a moment later what began the turn; still nothing — said as it is.
             if (!began && i < delays.length - 1) continue;
-            goes = began ? await whereTurnGoes(threadId, home, began.data as never, began.at) : "unsure";
-            const subject = (began?.data as {systemMessageSubject?: {kind?: string; threadId?: string} | null} | undefined)?.systemMessageSubject;
+            if (late?.joined && (!began || !await unaddressed(threadId, home, turn, began))) return;
+            const word = late?.joined ?? began;
+            goes = word ? await whereTurnGoes(threadId, home, word.data as never, word.at) : "unsure";
+            if (late?.joined && (goes === "child" || goes === "kept")) goes = "wrote";
+            // followJoin says it in one note, with the recent messages.
+            if (!late && !starts && goes === undefined && began && home.ownerDm && (ctx.initiator === "system" || ctx.initiator === "agent") && await unaddressed(threadId, home, turn, began)) return;
+            const subject = (word?.data as {systemMessageSubject?: {kind?: string; threadId?: string} | null} | undefined)?.systemMessageSubject;
             if (subject?.kind === "thread") child = subject.threadId;
             if (told) must = mustHear(goes);
             if (late && !must) return;
@@ -1008,7 +1030,8 @@ export default async function plugin(rawBb: BbPluginApi) {
           if (!text) return;
           let noted = promiseNoted.get(threadId);
           if (noted?.turn !== turn.id) promiseNoted.set(threadId, noted = {turn: turn.id, told: new Set()});
-          if (noted.told.has(goes) || late && noted.told.size) return;
+          // A list of recent messages alone does not say where the turn's words go.
+          if (noted.told.has(goes) || late && [...noted.told].some(said => said !== undefined)) return;
           noted.told.add(goes);
           try { await bb.sdk.threads.send({threadId, mode: "steer", input: [{type: "text", visibility: "agent-only", mentions: [], text}]}); }
           catch (error) { noted.told.delete(goes); throw error; }

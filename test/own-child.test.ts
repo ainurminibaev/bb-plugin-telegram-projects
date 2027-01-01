@@ -257,8 +257,8 @@ const missed = async (b: Bridge, p: Place, from: Record<string, unknown>, text =
   // As it is live: the plugin is asked about a letter in its bare words, the record has BB's line above them.
   const said = await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: [{type: "text", text}]}, origin: null, originPluginId: null, senderThreadId: null,
     queuedMessages: from.systemMessageKind ? [{systemNotice: {kind: from.systemMessageKind, subject: from.systemMessageSubject}}] : [], ...from});
-  assert.equal(said.action, "proceed");
-  return {end: () => (b as any).end(t, t.turn, "completed"), begin: () => b.begin(p.thread, input, from), join: () => b.join(p.thread, input, from)};
+  if (!(letter && said.action === "wait")) assert.equal(said.action, "proceed");
+  return {held: said.action === "wait", end: () => (b as any).end(t, t.turn, "completed"), begin: () => b.begin(p.thread, input, from), join: () => b.join(p.thread, input, from)};
 };
 const wordOf = (status = "failed") => ({initiator: "system", systemMessageKind: "child-" + status, senderThreadId: null,
   systemMessageSubject: {kind: "thread", threadId: KID, threadName: "Счёт", outcomes: [{threadId: KID, status}]}});
@@ -349,6 +349,59 @@ every("a task handed over through the bridge ends: the bridge asks for its resul
   b.agent = words => [{after: 15_000, say: String(words).includes("Для итогового ответа") ? "Досок 40, проверил." : "Досок 40."}];
   await notice(b, p); await b.pass(10 * 60_000, 20_000);
   assert.deepEqual(answers(b, p), ["Досок 40, проверил."]); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
+// A letter of the subthread the bridge itself holds until the turn ends, when it is a message of the bridge's or a person's turn.
+// A turn that a service message began has no address in the chat: what the subthread says into it would stay in BB, and nobody would be told.
+const SERVICE: [string, Record<string, unknown>][] = [["the bridge's own message", {initiator: "user", originPluginId: "telegram-projects"}],
+  ["the platform's message", {initiator: "user", originPluginId: "personal-assistant"}], ["another thread's message", {initiator: "agent", senderThreadId: "thr_other"}]];
+const service = async (b: Bridge, p: Place, from: Record<string, unknown>, after = 30_000, text = "[Мост] расписания теперь запускаются здесь") => {
+  b.seen["агент " + p.thread] = []; replies(b, {after, say: "Какие полки брать?"}); await b.begin(p.thread, [{type: "text", text}], from); await b.pass(3000); assert.ok(b.threads.get(p.thread)!.turn); };
+const waits = {initiator: "system", systemMessageKind: "child-needs-attention", senderThreadId: null, systemMessageSubject: {kind: "thread", threadId: KID, threadName: "Счёт"}};
+const letter = {initiator: "agent", senderThreadId: KID};
+const into = async (m: Awaited<ReturnType<typeof missed>>) => { if (!m.held) m.join(); };
+const WORDS: [string, Record<string, unknown>, RegExp][] = [["waits", waits, /Твой подтред ждёт внимания\. Обычный итог этого хода в чат не уйдёт\./],
+  ["ended", wordOf("completed"), /Твой подтред завершился\. Обычный итог этого хода в чат не уйдёт\./], ["wrote", letter, /Твой подтред написал\. Обычный итог этого хода в чат не уйдёт\. Что нужно человеку/]];
+every("a subthread's word joins a running turn that has no address in the chat: the agent is told once, in the words of what joined", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  for (const [who, from] of SERVICE) for (const [what, word, said] of WORDS) {
+    await service(b, p, from); const m = await missed(b, p, word, "слово " + who + what); if (m.held) { await b.pass(60_000); continue; } m.join(); await b.pass(60_000);
+    assert.equal(unsent(b, p).length, 1, who + ", " + what + ": " + JSON.stringify(inputs(b, p))); assert.match(unsent(b, p)[0], said); assert.doesNotMatch(unsent(b, p)[0], /Этот ход начал/);
+  }
+  // With recent messages in the chat it is one note as well, and it says both.
+  say(b, p, "посчитай ещё"); await b.pass(60_000); await service(b, p, SERVICE[0][1]); (await missed(b, p, waits, "при обращениях")).join(); await b.pass(60_000);
+  assert.equal(notes(b, p).length, 1, JSON.stringify(notes(b, p))); assert.match(notes(b, p)[0], /ждёт внимания[\s\S]*метка: /); unlabelled(b, p);
+  // Two words in one turn: one note.
+  await service(b, p, SERVICE[0][1], 60_000); (await missed(b, p, waits, "раз")).join(); await b.pass(8000); (await missed(b, p, wordOf("completed"), "два")).join(); await b.pass(90_000);
+  assert.equal(unsent(b, p).length, 1);
+}, [OWN]);
+every("the turn has an address or is read elsewhere: nothing more is said to it", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  for (const [, word] of WORDS) {
+    await busy(b, p, 30_000); unlabelled(b, p); await into(await missed(b, p, word, "слово в ход человека " + word.systemMessageKind)); await b.pass(60_000); assert.deepEqual(unsent(b, p), [], "a person's turn");
+    await service(b, p, {initiator: "user", originPluginId: "automations"}, 30_000, "[bb automation due:auto_demo]\nпроверь"); await into(await missed(b, p, word, "в запуск " + word.systemMessageKind)); await b.pass(60_000);
+    assert.deepEqual(unsent(b, p), [], "a schedule's run");
+    await service(b, p, {initiator: "user", originPluginId: null}); await into(await missed(b, p, word, "в ход из BB " + word.systemMessageKind)); await b.pass(60_000); assert.deepEqual(unsent(b, p), [], "begun in BB");
+  }
+}, [OWN]);
+every("the owner writes while the service turn goes on: the message waits for a turn of its own and is answered once; one that is in the turn gives it an address", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  const shelves = () => answers(b, p).filter(text => /полки/.test(text)).length;
+  for (const first of [true, false]) {
+    const was = shelves(); await service(b, p, SERVICE[0][1], 40_000);
+    if (first) { await say(b, p, "ещё вопрос"); await b.pass(3000); }
+    (await missed(b, p, waits, "слово " + first)).join(); await b.pass(8000);
+    if (!first) { await say(b, p, "и ещё"); await b.pass(3000); }
+    assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /ждёт внимания\. Обычный итог этого хода в чат не уйдёт/); assert.equal(shelves(), was, "the service turn says nothing to the chat");
+    await b.pass(120_000); assert.equal(shelves(), was + 1, "the owner is answered once, by the turn of that message"); unlabelled(b, p);
+  }
+  // The owner's message as BB keeps it, taken into the service turn itself: its words may go to the chat.
+  const own = b.threads.get(p.thread)!.events.findLast((e: any) => e.type === "client/turn/requested" && e.data.originPluginId === "telegram-projects" && JSON.stringify(e.data.input).includes("и ещё")) as any;
+  await service(b, p, SERVICE[0][1]); b.join(p.thread, own.data.input, {initiator: "user", originPluginId: "telegram-projects"}); await b.pass(1000);
+  (await missed(b, p, waits, "после слова владельца")).join(); await b.pass(25_000); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
+every("a task handed over through the bridge ends within a service turn: its result the bridge asks for itself, nothing is said", async (b, p) => {
+  await working(b, p); unlabelled(b, p); await service(b, p, SERVICE[0][1]);
+  const t = b.threads.get(KID)!, turnId = t.turn!; (b as any).end(t, turnId, "completed"); (await missed(b, p, wordOf("completed"))).join(); await b.pass(25_000); assert.deepEqual(unsent(b, p), []);
 }, [OWN]);
 every("a task handed over through the bridge waits for somebody: nothing comes by itself yet, and the agent is told", async (b, p) => {
   await working(b, p);
