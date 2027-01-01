@@ -256,6 +256,18 @@ every("a task handed over through the bridge ends: the bridge asks for its resul
   await notice(b, p); await b.pass(10 * 60_000, 20_000);
   assert.deepEqual(answers(b, p), ["Досок 40, проверил."]); assert.deepEqual(unsent(b, p), []);
 }, [OWN]);
+every("a task handed over through the bridge waits for somebody: nothing comes by itself yet, and the agent is told", async (b, p) => {
+  await working(b, p);
+  replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), []); assert.equal(unsent(b, p).length, 1); assert.match(unsent(b, p)[0], /Твой подтред ждёт внимания/);
+}, [OWN]);
+every("BB cannot show what the subthread did: the owner's next message is answered all the same", async (b, p) => {
+  await working(b, p, false);
+  let failed = 0; b.looking = thread => { if (thread === KID) { failed++; throw Error("500 BB cannot read it"); } };
+  replies(b, {after: 8000, say: "Досок 40."}); await notice(b, p); await b.pass(30_000); assert.ok(failed > 0);
+  replies(b, {after: 4000, say: "Гвоздей 200."}); say(b, p, "а гвозди?"); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), ["Гвоздей 200."]);
+}, [OWN]);
 for (const last of ["the notice", "the note that joined it"]) every(`the turn breaks off and is repeated, BB names ${last}: told the same again, and again`, async (b, p) => {
   await working(b, p, false);
   replies(b, {after: 15_000, end: "failed"}); await notice(b, p); await b.pass(30_000); assert.equal(unsent(b, p).length, 1);

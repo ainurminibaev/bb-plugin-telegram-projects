@@ -56,6 +56,8 @@ export class Bridge {
   refuse: ((words: string) => boolean) | undefined;
   /** Before the bridge reads a thread's queue or its requests: it may fail. */
   reading: ((what: "queue" | "requests", thread: string) => unknown) | undefined;
+  /** Somebody reads back what a thread did last: BB may fail to show it. */
+  looking: ((thread: string) => void) | undefined;
   /** Before BB is asked about a thread, its questions or its project: it may fail. */
   asking: ((what: "thread" | "questions" | "project" | "threads" | "mark", id: string) => unknown) | undefined;
   /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
@@ -495,6 +497,7 @@ export class Bridge {
           delete: async ({threadId, queuedMessageId}: any) => { const t = find(threadId), had = t.repeats?.length ?? 0, at = t.queue.findIndex(q => q.id === queuedMessageId); if (at >= 0) return void t.queue.splice(at, 1); t.repeats = (t.repeats ?? []).filter(r => r.id !== queuedMessageId); if (t.repeats.length === had) throw Error("queued message not found"); }, setGroupBoundary: async () => {}},
         events: {list: async (q: any) => {
           if (q.types?.join() === "client/turn/requested") await this.reading?.("requests", q.threadId);
+          if (q.order === "desc") await this.looking?.(q.threadId);
           let rows = find(q.threadId).events.filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));
           if (q.order === "desc") rows = [...rows].reverse();
           return structuredClone(rows.slice(0, Number(q.limit ?? 100)));

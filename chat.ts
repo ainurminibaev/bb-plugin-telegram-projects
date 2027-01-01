@@ -12,7 +12,7 @@ import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, sameWords } from "./own-send";
 import { childWork, fromOwnChild, writtenBy, type AgentRequest } from "./own-child";
-import { markPromiseDelivered, normalizePromiseWords, promisedWords, resolvePromiseLabel } from "./promise-labels";
+import { markPromiseDelivered, normalizePromiseWords, noticeGoes, promisedWords, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
@@ -809,13 +809,13 @@ export class ChatBridge {
   /** С142: which word of BB about a subthread begins a turn that is answered nowhere; undefined — the turn has its way to the chat. */
   async unansweredNotice(threadId: string, data: ChildNotice, at: number) {
     if (!childNoticeUnplaced(data)) return;
-    const ends = childEnds(data) ?? [];
-    // The results of tasks handed over through the bridge it asks for itself, in a turn of their own: saying them here too would repeat them.
+    const kind = data.systemMessageKind, ends = childEnds(data) ?? [];
+    if (noticeGoes(kind) !== "ended" || !ends.length) return kind;
+    // The result of a finished task handed over through the bridge it asks for itself, in a turn of its own: saying it here too would repeat it.
     for (const {threadId: child} of ends) {
-      const work = await childWork(this.d.sdk.threads, child, at, this.d.signal);
-      if (!work || this.routes.handedOverBy(child, work.request) !== threadId) return data.systemMessageKind;
+      const work = await childWork(this.d.sdk.threads, child, at, AbortSignal.any([this.d.signal, AbortSignal.timeout(4_500)]));
+      if (!work || this.routes.handedOverBy(child, work.request) !== threadId) return kind;
     }
-    return ends.length ? undefined : data.systemMessageKind;
   }
   begunByNotice(threadId: string, requestId: string) { return this.routes.begunByNotice(threadId, requestId); }
   private async observeChildRoutes(parent: Binding) {
@@ -3730,7 +3730,9 @@ export class ChatBridge {
               // A notice that carries no Telegram task still continues a turn
               // it is steered into; it must not make that turn ambiguous.
               if (!this.routes.inheritOutcomes(b.threadId,event.data.requestId,outcomes))
-                this.routes.unroutedNotice(b.threadId,event.data.requestId,await this.unansweredNotice(b.threadId,event.data,event.createdAt));
+                this.routes.unroutedNotice(b.threadId,event.data.requestId,
+                  // Kept only for a repeat of this turn: what it says to the agent must not hold up the chat.
+                  await this.unansweredNotice(b.threadId,event.data,event.createdAt).catch(() => event.data.systemMessageKind));
               this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
             } else {
               this.routes.requested(b.threadId,event.data);
