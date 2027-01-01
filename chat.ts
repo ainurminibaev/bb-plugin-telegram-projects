@@ -12,7 +12,7 @@ import { newThreadEnvironment } from "./thread-environment";
 import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, tookIt, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
-import { ownSends, sameWords } from "./own-send";
+import { ownSends, sameWords, sentInstead, standsIn } from "./own-send";
 import { childWork, fromOwnChild, writtenBy, type AgentRequest } from "./own-child";
 import { markPromiseDelivered, normalizePromiseWords, noticeGoes, promisedWords, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
@@ -316,6 +316,7 @@ export const saidInShort = (text: string) => {
 };
 /** С79: how many times the bridge hands a subthread's result over again before telling the person it will not come. */
 export const CHILD_REPORT_TRIES = 3;
+const SAID_BY_COMMAND_MS = 10 * 60_000;
 
 export class ChatBridge {
   /** Links and mentions of BB for the owner: off for an employee by default (see bb-mentions.ts). */
@@ -3724,6 +3725,17 @@ export class ChatBridge {
       ? [...result.slice(0, 3), `Ещё задач выполняется: ${result.length - 3}`]
       : result;
   }
+  /**
+   * When the agent sent these very words here by command: not before this turn of the subthread began and not long ago.
+   * undefined — it did not, or the turn's beginning is not known: then the result goes.
+   */
+  private async saidByCommand(threadId: string, child: {threadId: string; turnId: string}, result: string, route: {chatId: number; topicId: number}, words: string, at: number) {
+    const find = (since: number) => sentInstead(this.s, threadId, {chat: route.chatId, topic: route.topicId}, words, result, since);
+    if (find(at - SAID_BY_COMMAND_MS) === undefined) return;
+    const began = (await this.d.sdk.threads.events.list({threadId: child.threadId, order: "desc", limit: "100", types: ["turn/started"], signal: this.d.signal})
+      .catch(() => [])).find(event => event.scope.kind === "turn" && event.scope.turnId === child.turnId)?.createdAt;
+    return began === undefined ? undefined : find(Math.max(began, at - SAID_BY_COMMAND_MS));
+  }
   /** A turn started by a subthread's notice (no person's message in it) in which the conversation already sent
    * into this route's chat and topic by command. */
   private noticeTurnSentHere(threadId: string, turnId: string, route: ReplyRoute) {
@@ -4006,15 +4018,21 @@ export class ChatBridge {
               // The result the bridge asked for, in the very words that answered what the subthread wrote in the same turn of its own.
               const asked = this.routes.reportAsked(b.threadId, this.routes.requestIds(b.threadId, turnId)[0]);
               const repeated = !!words && !!asked && !localArtifacts(body, {relative: true}).length && this.routes.sameAsWord(b.threadId, asked, words);
-              const given = again || repeated || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
+              // Or in the very words the agent itself sent here by command since that turn of the subthread began.
+              const result = asked && JSON.stringify([asked.threadId, asked.turnId]);
+              const sentAt = asked && result && words && !again && !repeated && !localArtifacts(body, {relative: true}).length
+                ? await this.saidByCommand(b.threadId, asked, result, route, words, writtenAt ?? event.createdAt) : undefined;
+              const given = again || repeated || sentAt !== undefined || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
                 (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
                   sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
               // In a turn a subthread's word began the agent was told that its last message goes to the chat: a file sent by command does not stand for it.
               if (given || !word && this.noticeTurnSentHere(b.threadId, turnId, route)) {
                 this.s.atomic(() => {
+                  if (sentAt !== undefined) standsIn(this.s, b.threadId!, sentAt, result!);
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});
                   this.routes.finalDelivered(outboxKey);
                 });
+                if (sentAt !== undefined) this.d.log?.(`requested result not sent again, the same words went by command: topic=${b.topicId} turn=${turnId}`);
               } else if (hasAssistantReply(body)) {
                 this.s.atomic(() => {
                   this.routes.claimFinal(b.threadId!, turnId, claims, {route, outboxKey, writtenAt});

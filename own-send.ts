@@ -6,7 +6,7 @@ import type {Store} from "./model";
 /** Words only: spacing, punctuation and formatting do not make a text a different one. */
 export const sameWords=(text:string)=>text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
 
-type Sent={chat:number;topic:number;t:string;at:number};
+type Sent={chat:number;topic:number;t:string;at:number;/** The requested result this message already stood in for. */ for?:string};
 const key=(threadId:string)=>"send:own-chat:"+threadId;
 const KEEP_MS=6*3600_000;
 
@@ -23,4 +23,16 @@ export function sentHere(store:Store,threadId:string,place:{chat:number;topic?:n
   const wrote=store.get<{chat:number;topic:number;sent?:{t:string;at:number}[]}>("group:sent-in-turn:"+threadId);
   const there=since!==undefined && wrote?.chat===place.chat && wrote.topic===(place.topic ?? 0) ? wrote.sent ?? [] : [];
   return [...ownSends(store,threadId,place,since),...there.filter(x=>x.at>=since!).map(x=>x.t)];
+}
+/**
+ * The command's message that already said the result the bridge asked for, in these very words. One message stands in for
+ * one result: another subthread's equal words still go. The same result asked again after a break finds its own message.
+ */
+export function sentInstead(store:Store,threadId:string,place:{chat:number;topic?:number},words:string,result:string,since:number) {
+  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since &&
+    !!words && x.t===words && (x.for===undefined || x.for===result)).sort((a,b)=>Number(!!a.for)-Number(!!b.for) || a.at-b.at).at(-1)?.at;
+}
+export function standsIn(store:Store,threadId:string,at:number,result:string) {
+  const rows=store.get<Sent[]>(key(threadId)) ?? [], row=rows.find(x=>x.at===at && (x.for===undefined || x.for===result));
+  if (row) store.put(key(threadId),rows.map(x=>x===row ? {...x,for:result} : x));
 }
