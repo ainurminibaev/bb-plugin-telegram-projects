@@ -355,6 +355,19 @@ every("a task handed over through the bridge waits for somebody: nothing comes b
   replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000);
   assert.deepEqual(answers(b, p), []); assert.equal(unsent(b, p).length, 1); assert.match(unsent(b, p)[0], /Твой подтред ждёт внимания/);
 }, [OWN]);
+every("the subthread's open question: the agent is given the form of the answer with its own numbers; not read — the note goes without them", async (b, p) => {
+  const asks = (id: string, questions: object[], more: object = {}) => b.interactions.push({id, threadId: KID, status: "pending", createdAt: Date.now(),
+    origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"}, payload: {kind: "plugin", data: {questions}}, ...more});
+  const told = async () => { const had = unsent(b, p).length; replies(b, {after: 15_000, say: "NO_REPLY"});
+    await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000); const all = unsent(b, p); assert.equal(all.length, had + 1); return all.at(-1)!; };
+  await working(b, p, false);
+  asks("ask-old", [{title: "Прежний", options: ["Да"]}], {status: "resolved"}); asks("ask-kid", [{title: "Какие крючки?", options: ["Малые", "Большие"]}]);
+  const text = await told();
+  assert.ok(text.includes(`respond ask-kid ${KID} --value '{"answers":{"question-1":{"selected":["option-N"]}}}'`), text); assert.match(text, /option-2 «Большие»/); assert.doesNotMatch(text, /Прежний/);
+  // Two open at once, or a request of another kind: nothing is guessed.
+  asks("ask-two", [{title: "Ещё", options: ["Да"]}]); assert.match(await told(), /по навыку провайдера подтреда/);
+  b.interactions.splice(0, Infinity, {id: "ask-run", threadId: KID, status: "pending", createdAt: Date.now(), payload: {kind: "approval"}}); assert.match(await told(), /по навыку провайдера подтреда/);
+}, [OWN]);
 every("BB cannot show what the subthread did: the owner's next message is answered all the same", async (b, p) => {
   await working(b, p, false);
   let failed = 0; b.looking = thread => { if (thread === KID) { failed++; throw Error("500 BB cannot read it"); } };

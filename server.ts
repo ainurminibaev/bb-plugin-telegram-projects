@@ -137,7 +137,7 @@ import {fastDecideEnabledKey} from "./fast-decide";
 import {checkBotGroupRights,formatBotRightsReport,type BotGroupRightsCheck} from "./bot-rights";
 import {knowledgeCommand,knowledgeUsage} from "./knowledge-command";
 import {formatGroupMembers,groupMembers,neverOfGroup,type GroupMembers} from "./group-members";
-import {interactionOpen,codexAsyncQuestions} from "./codex-async-question";
+import {interactionOpen,codexAsyncQuestions,openChildQuestion} from "./codex-async-question";
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import {basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -978,7 +978,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       // A turn whose words go to the people must hear it (С142): told again while this very turn goes on. The rest is a help only.
       let must = told || mustHear(goes);
       const delays = [120, 250, 500, 1000, 2000];
-      let turnId: string | undefined, failed = "";
+      let turnId: string | undefined, child: string | undefined, failed = "";
       for (let i = 0; i < delays.length || must; i++) {
         await new Promise(r => setTimeout(r, delays[i] ?? 5000));
         if (lifetime.signal.aborted) return;
@@ -997,10 +997,14 @@ export default async function plugin(rawBb: BbPluginApi) {
             // BB may write down a moment later what began the turn; still nothing — said as it is.
             if (!began && i < delays.length - 1) continue;
             goes = began ? await whereTurnGoes(threadId, home, began.data as never, began.at) : "unsure";
+            const subject = (began?.data as {systemMessageSubject?: {kind?: string; threadId?: string} | null} | undefined)?.systemMessageSubject;
+            if (subject?.kind === "thread") child = subject.threadId;
             if (told) must = mustHear(goes);
             if (late && !must) return;
           }
-          const text = formatRecentLabelsNote(labels, goes);
+          // Its question is only a help with the form of an answer: not read — the note goes without it.
+          const asked = goes === "attention" && child ? await openChildQuestion(bb.sdk.threads, child, AbortSignal.any([lifetime.signal, AbortSignal.timeout(3_000)])).catch(() => undefined) : undefined;
+          const text = formatRecentLabelsNote(labels, goes, asked);
           if (!text) return;
           let noted = promiseNoted.get(threadId);
           if (noted?.turn !== turn.id) promiseNoted.set(threadId, noted = {turn: turn.id, told: new Set()});

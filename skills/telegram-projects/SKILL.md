@@ -188,6 +188,12 @@ What you answer to a message your own subthread writes before it is done goes to
 the chat as well; reply exactly NO_REPLY when people do not need it. The answer to
 a message of any other thread stays in BB: use `send` when people need it.
 
+Passing a person's answer to the question of a subthread started by plain `bb thread spawn`: give it in the form the
+skill of its provider names (codex-provider: `{"answers":{"question-1":{"selected":["option-2"]}}}`, numbers in the
+question's order). BB accepts a wrong form in silence and the question cannot be answered again, so then check with
+`bb thread show <subthread>` that it went on. It stands still: send the answer as an ordinary message (`bb thread tell`);
+that did not help either — tell the person.
+
 These methods attach delivery metadata to native send/spawn. BB owns execution,
 queue and retries. Successful submission is not completion: wait for the native
 child result and verify it. Never bypass an uncertain delivery error by changing

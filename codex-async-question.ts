@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import type { ChildQuestion } from "./promise-labels";
 
 type Threads = BbPluginApi["sdk"]["threads"];
 type Interaction = Awaited<ReturnType<Threads["interactions"]["get"]>>;
@@ -21,6 +22,13 @@ export function codexAsyncQuestions(interaction: Interaction) {
 export function interactionOpen(interaction: Interaction) {
   return interaction.status === "pending" &&
     (interaction.expiresAt == null || interaction.expiresAt > Date.now());
+}
+
+/** The open question of a subthread as Codex numbers it, for the agent that passes a person's answer on; anything else — not given. */
+export async function openChildQuestion(threads: Threads, threadId: string, signal: AbortSignal): Promise<ChildQuestion | undefined> {
+  const open = (await threads.interactions.list({threadId, signal})).filter(interactionOpen);
+  const questions = open.length === 1 ? codexAsyncQuestions(open[0]) : undefined;
+  return questions && {threadId, interactionId: open[0].id, questions};
 }
 
 export function codexAsyncAnswer(questions: NonNullable<ReturnType<typeof codexAsyncQuestions>>,
