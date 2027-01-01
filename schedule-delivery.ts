@@ -1,5 +1,7 @@
+import {basename} from "node:path";
 import {startOfRequest} from "./repeat-start";
 import {conversationOfThread,type Conversation} from "./archive-access";
+import {sendTurnFiles} from "./turn-files";
 import {sameWords} from "./own-send";
 import {loadAddress,loadRun,storeAddress,storeRun,type StoredAddress,type StoredRun} from "./schedule-records";
 import {currentGroup} from "./group-migration";
@@ -183,7 +185,9 @@ export type DeliveryDeps={
   placeName:(place:{chat:number;topic:number})=>string;
   scheduleName:(automation:string,thread:string)=>Promise<string|undefined>;
   /** Links to files resolved: what goes with the text, and the names of files that may not go. */
-  files:(thread:string,home:Conversation,text:string,since:number)=>Promise<{text:string;files:PreparedFile[]}>;
+  files:(thread:string,home:Conversation,text:string,since?:number)=>Promise<{text:string;files:PreparedFile[]}>;
+  /** A line to the agent of this thread. */
+  toAgent?:(thread:string,text:string)=>Promise<unknown>;
   read:(file:PreparedFile)=>Promise<OutboundFile>;
   queued:(thread:string)=>Promise<readonly unknown[]>;
   /** The schedules BB has for this thread; undefined when it cannot be asked. */
@@ -664,6 +668,8 @@ export class ScheduleDelivery {
     let trouble:unknown;
     try {
       await this.tellHeld();
+      await sendTurnFiles({store:this.s,now:()=>this.now(),allowed:()=>!signal.aborted && allowed(),limit:RETRY_LIMIT_MS,temporary,words:failureWords,
+        send:(row,step)=>this.step(row,step as Step,row),tell:async(thread,text)=>{ await this.d.toAgent?.(thread,text); }});
       await this.sweep(bot);
       for (const {key,value} of this.s.list<{thread:string;turn:string}>(openPrefix(bot))) {
         if (signal.aborted || !allowed()) return;
@@ -725,7 +731,14 @@ export class ScheduleDelivery {
     this.settle(bot,run,out,"delivered");
     if (out.chat<0 && out.messageIds.length) this.s.waiting?.delivered(out.chat,topicOf(out.topic),out.messageIds.at(-1)!,run.text ?? "",run.thread,run.turn);
   }
-  private async step(run:ScheduleRun,step:Step,out:Out,replyTo?:number):Promise<number[]> {
+  /** What a turn nobody's message began sends after its text: the files its last message links to. */
+  async filesOf(thread:string,text:string,since:number|undefined) {
+    const home=conversationOfThread(this.s,thread);
+    if (!home) return {text,steps:[]};
+    const {text:rest,files}=await this.d.files(thread,home,text,since);
+    return {text:rest,steps:this.steps({text:"",files},"").map(step=>({step,names:(step.kind==="file" ? [step.file] : step.kind==="album" ? step.files : []).map(f=>basename(f.path))}))};
+  }
+  private async step(run:{thread:string;turn:string},step:Step,out:{chat:number;topic:number},replyTo?:number):Promise<number[]> {
     const tg=ofTurn(this.d.tg(out.chat),out.chat,run.thread,run.turn), to={chatId:out.chat,topicId:topicOf(out.topic)};
     // Telegram refused (nothing was posted): the next form is tried — plain words, then without the reply.
     const forms=async(tries:(()=>Promise<number[]>)[])=>{

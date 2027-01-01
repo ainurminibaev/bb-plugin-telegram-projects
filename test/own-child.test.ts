@@ -413,3 +413,21 @@ test("one message by command stands in for one result; the same result asked aga
   assert.equal(sentInstead(store, "t", {chat: 2, topic: 0}, "готово", "a", 0), undefined); assert.equal(sentInstead(store, "t", {chat: 1, topic: 7}, "готово", "a", 0), undefined);
   rememberOwnSend(store, "t", place, "👍"); assert.equal(sentInstead(store, "t", place, "", "d", 0), undefined, "empty words are not compared");
 });
+
+// A turn BB's word about a subthread began: the file its last message links to goes after the text; one that cannot go is named to the agent.
+const files = (b: Bridge, p: Place) => ((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendDocument");
+for (const how of ["its file", "no such file", "Telegram refuses it"]) every(`a subthread ended, the answer links to a file: ${how}`, async (b, p) => {
+  await working(b, p); mkdirSync(b.dir + "/outputs", {recursive: true});
+  if (how.startsWith("Telegram")) b.fail = m => m === "sendDocument" ? {code: 400, description: "Bad Request: file is wrong"} : undefined;
+  b.agent = words => String(words).includes("Файл не приложен") ? [{after: 1000, say: "NO_REPLY"}] :
+    [{after: 2000, run: async () => { if (how !== "no such file") writeFileSync(b.dir + "/outputs/смета.pdf", "доски"); }}, {after: 1000, say: "Готово: [смета](outputs/смета.pdf)."}];
+  await notice(b, p); await b.pass(3 * 60_000, 20_000);
+  assert.equal(answers(b, p).length, 1); assert.match(answers(b, p)[0], how === "no such file" ? /^Готово: смета \(файл не приложен\)\.$/ : /^Готово: смета\.$/);
+  assert.equal(files(b, p).length, how === "its file" ? 1 : 0);
+  const told = inputs(b, p).filter(text => text.includes("Файл не приложен")); assert.equal(told.length, how === "its file" ? 0 : 1); if (told[0]) assert.match(told[0], /смета\.pdf/);
+}, [PERSON, GROUPS]);
+every("the result the bridge asked for links to a file: it goes", async (b, p) => {
+  await working(b, p); mkdirSync(b.dir + "/outputs", {recursive: true}); writeFileSync(b.dir + "/outputs/смета.pdf", "доски");
+  speaks(b, "", "Готово: [смета](" + b.dir + "/outputs/смета.pdf)."); await over(b, p); await b.pass(3 * 60_000, 20_000);
+  assert.equal(files(b, p).length, 1);
+}, [OWN]);

@@ -25,7 +25,7 @@ function fixture() {
   store.put(`group:policy:${GROUP}:7`,{chatId:GROUP,topicId:7,threadId:"t",botId:BOT,ownerId:OWNER});
   store.put("group:thread:t",`group:policy:${GROUP}:7`);
   const events:Record<string,any[]>={t:[{seq:1,type:"turn/completed",scope:{kind:"turn",turnId:"old"},data:{status:"completed"},createdAt:1}]};
-  const f:any={store,events,sent:[] as any[],fail:undefined as undefined|((method:string,body:any)=>unknown),time:1_000_000,right:async()=>({}),reachable:()=>true,filesOf:[] as any[],queue:[] as any[],known:[{id:AUTO}] as any[]};
+  const f:any={store,events,sent:[] as any[],told:[] as any[],fail:undefined as undefined|((method:string,body:any)=>unknown),time:1_000_000,right:async()=>({}),reachable:()=>true,filesOf:[] as any[],queue:[] as any[],known:[{id:AUTO}] as any[]};
   const ev=(thread:string,type:string,data:any,turnId?:string)=>(events[thread]??=[]).push({seq:(events[thread].length ?? 0)+1,type,data,createdAt:f.time,
     scope:turnId ? {kind:"turn",turnId} : {kind:"thread"}});
   const list=async(q:any)=>{
@@ -44,7 +44,7 @@ function fixture() {
     return row;
   }) as any;
   const make=()=>new ScheduleDelivery({store,bot:()=>BOT,owner:()=>OWNER,tg,events:list,now:()=>f.time,right:(a,p)=>f.right(a,p),reachable:p=>f.reachable(p),
-    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),queued:async()=>f.queue,schedules:async()=>f.known,
+    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),toAgent:async(thread:string,text:string)=>{ f.told.push([thread,text]); },queued:async()=>f.queue,schedules:async()=>f.known,
     read:async x=>{ const data=new Blob(["data"]); return {name:x.name,kind:x.photo ? "photo" : "document",data,sha256:"0",bytes:data.size}; }});
   f.d=make(); f.restart=()=>{f.d=make();};
   f.read=()=>deliverScheduledResults(store,{threads:{events:{list},get:async()=>({id:"child",parentThreadId:"t"})}} as any,tg,signal,()=>true,undefined,f.d);
@@ -172,6 +172,18 @@ test("without a record the run's own chat works the same: written by command, th
 test("the failed turn of a run that had written stays failed; the place shows what went",async()=>{
   const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Итог"); f.end("a","обрыв","t","failed"); await f.pass();
   assert.equal(f.show().state,"failed"); assert.equal(f.show().places[0].state,"delivered"); assert.equal(f.sent.length,1);
+});
+test("a turn a subthread's end began: its file waits out a refusal for now, is not repeated after a stop, and the agent is told",async()=>{
+  const f=fixture(), child=(turn:string,text:string)=>{ f.time+=1; f.ev("t","client/turn/requested",{requestId:"r"+turn,initiator:"system",systemMessageKind:"child-completed",input:[]}); f.ev("t","turn/input/accepted",{clientRequestId:"r"+turn},turn); f.end(turn,text); };
+  const sent=()=>f.sent.filter((m:any)=>m.method==="sendDocument").length;
+  f.filesOf=[{path:"/x/a.pdf",name:"a.pdf",photo:false}]; await f.read();
+  f.fail=(m:string)=>m==="sendDocument" ? new TelegramFailure("telegram_429",5) : undefined;
+  child("a","Вот [смета](/x/a.pdf)"); await f.pass(); assert.equal(sent(),0); assert.equal(f.sent.filter((m:any)=>m.method==="sendMessage").length,1);
+  f.fail=undefined; await f.pass(); assert.equal(sent(),0,"not before its time"); f.time+=31_000; f.restart(); await f.pass(); await f.pass();
+  assert.equal(sent(),1); assert.equal(f.told.length,0); assert.equal(f.sent.filter((m:any)=>m.method==="sendMessage").length,1);
+  child("b","Вот [смета](/x/a.pdf)"); await f.read(); const [row]=f.store.list("group:turn-files:"); f.store.put(row.key,{...row.value,sending:true});
+  f.restart(); await f.pass(); await f.pass(); assert.equal(sent(),1); assert.deepEqual(f.told.map((t:any)=>t[0]),["t"]); assert.match(f.told[0][1],/a\.pdf: доставка не подтверждена, повтор не делался/);
+  assert.equal(f.store.list("group:turn-files:").length,0);
 });
 test("files go with the text: a caption, an album, a document",async()=>{
   const photo=(n:number)=>({path:`/x/${n}.png`,name:`${n}.png`,photo:true});

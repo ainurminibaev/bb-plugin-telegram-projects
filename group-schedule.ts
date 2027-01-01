@@ -8,6 +8,7 @@ import {ofTurn} from "./colleague-ask";
 import {childMessage,gone,type Child} from "./own-child";
 import {localArtifacts} from "./telegram-ux";
 import {sameWords,sentHere} from "./own-send";
+import {turnFilesMayGo,withTurnFiles} from "./turn-files";
 import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
@@ -157,18 +158,19 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;
           if (wrote==="busy") return;
           const settle=(state:"unknown"|"failed",reason?:string,messageIds?:number[])=>{
-            store.del(partKey(threadId,turnId));
+            store.del(partKey(threadId,turnId)); turnFilesMayGo(store,threadId,turnId);
             delivery?.undelivered(threadId,turnId,place,{state,text,reason,messageIds});
           };
           // The bridge stopped while Telegram was answering: not repeated, and the one who asked is told.
           if (trying && store.get(sentKey(threadId,turnId))) settle("unknown",undefined,trying.ids);
           if (own && !wrote && allowed()) {
+            const shown=delivery ? await withTurnFiles(store,policy,threadId,turnId,text,now(),one=>delivery.filesOf(threadId,one,run[1].at)) : text;
             store.put(partKey(threadId,turnId),trying ?? {parts:0,ids:[],at:now()});
             store.put(sentKey(threadId,turnId),Date.now());
             const tg=ofTurn(transport(policy.chatId),policy.chatId,threadId,turnId);
             let ids:number[]|undefined;
             try {
-              ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:text,posted:trying});
+              ids=await sendFormattedText(tg,{chatId:policy.chatId,topicId:policy.privateChat ? 0 : policy.topicId,markdown:shown,posted:trying});
             } catch (error) {
               const cause=(error as {cause?:unknown}).cause ?? error, failure=cause instanceof TelegramFailure ? cause : undefined;
               const went=error instanceof TextPartFailure ? {parts:error.index,ids:error.ids} : {parts:trying?.parts ?? 0,ids:trying?.ids ?? []};
@@ -185,7 +187,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
               }
             }
             if (ids) {
-              store.del(partKey(threadId,turnId));
+              store.del(partKey(threadId,turnId)); turnFilesMayGo(store,threadId,turnId);
               if (run[1].told) store.put(childSaidKey(threadId),{about:run[1].about,words:sameWords(text),at:now()} satisfies ChildSaid);
               if (automation) delivery?.own(threadId,turnId,place,{state:"delivered",messageIds:ids,text});
               store.waiting?.delivered(policy.chatId,policy.topicId,ids.at(-1),text);
