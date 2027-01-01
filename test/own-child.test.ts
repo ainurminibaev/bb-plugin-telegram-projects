@@ -1,5 +1,6 @@
 // С142: a subthread writes to its parent before it is done. The turn it begins is answered in the conversation's chat, once;
 // what another thread writes stays in BB, and the agent is told which of the two it is.
+import {rememberOwnSend, sentInstead, standsIn} from "../own-send";
 import test, {beforeEach} from "node:test";
 import assert from "node:assert/strict";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
@@ -341,4 +342,41 @@ every("the rights of such a turn are those it had", async (b, p) => {
   const asked = await turnAskers({store, bot: BOT, owner: OWNER, threads: bb.sdk.threads} as any, p.thread);
   assert.deepEqual([[...asked.people], asked.unknown.length], [[p === OWN ? OWNER : MIRA], 0]);
   const other = await b.cli(p.thread, "send", "--chat", String(GUEST), "--text", "x"); assert.notEqual(other.exitCode, 0);
+});
+
+// The result may have gone by command already (a case closed with its answer): the bridge's request does not repeat the same words.
+const command = (b: Bridge, p: Place, text: string) => b.cli(p.thread, "send", "--person", "owner", "--text", text).then(r => assert.equal(r.exitCode, 0, String(r.stderr)));
+/** In the turn of BB's word that a subthread ended the agent sends these by command; to the bridge's request it says `result`. */
+const sends = (b: Bridge, p: Place, texts: string[], result: string) => {
+  b.agent = words => /^Для итогового/.test(String(words)) ? [{after: 6000, say: result}] : /^\[bb system\]|^готово/.test(String(words)) && texts.length
+    ? [{after: 3000, run: async () => { for (const text of texts.splice(0)) await command(b, p, text); }}, {after: 1000, say: "NO_REPLY"}] : [{after: 3000, say: "NO_REPLY"}]; };
+const hung = (b: Bridge, p: Place) => ((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendMessage" && /^⏳/.test(m.text)).length -
+  ((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "deleteMessage").length;
+every("sent by command, then the same words to the request: once; other words come", async (b, p) => {
+  await working(b, p); sends(b, p, ["Досок 40."], "**Досок** 40"); await over(b, p); await b.pass(10 * 60_000, 20_000);
+  assert.deepEqual(answers(b, p), ["Досок 40."]); assert.equal(asks(b, p).length, 1, "the request is closed"); assert.ok(hung(b, p) <= 0);
+  b.agent = () => [{after: 3000, say: "Досок 40."}]; say(b, p, "сколько досок?"); await b.pass(60_000);
+  assert.deepEqual(answers(b, p), ["Досок 40.", "Досок 40."], "a person's own question is answered in the same words");
+}, [OWN]);
+every("sent by command, then other words to the request: both come", async (b, p) => {
+  await working(b, p); sends(b, p, ["Досок 40."], "Досок 40, две с трещиной."); await over(b, p); await b.pass(10 * 60_000, 20_000);
+  assert.deepEqual(answers(b, p), ["Досок 40.", "Досок 40, две с трещиной."]);
+}, [OWN]);
+for (const why of ["before the subthread's turn", "its beginning is not known", "long ago"]) every(`the same words by command, ${why}: the result comes`, async (b, p) => {
+  if (why.startsWith("before")) { await command(b, p, "Готово."); await b.pass(5000); b.seen["чат " + p.chat] = []; }
+  await working(b, p);
+  if (why === "long ago") { await command(b, p, "Готово."); await b.pass(11 * 60_000, 20_000); }
+  if (why.startsWith("its")) b.looking = thread => { if (thread === KID) throw Error("500 BB cannot read it"); };
+  sends(b, p, why.startsWith("its") ? ["Готово."] : [], "Готово."); await over(b, p); await b.pass(5 * 60_000, 20_000);
+  assert.deepEqual(answers(b, p), why.startsWith("before") ? ["Готово."] : ["Готово.", "Готово."]);
+}, [OWN]);
+test("one message by command stands in for one result; the same result asked again finds its own", () => {
+  const rows = new Map<string, any>(), store = {get: (k: string) => rows.get(k), put: (k: string, v: any) => void rows.set(k, v)} as any, place = {chat: 1, topic: 0};
+  const silent = (result: string, since = 0) => { const at = sentInstead(store, "t", place, "готово", result, since); if (at !== undefined) standsIn(store, "t", at, result); return at !== undefined; };
+  rememberOwnSend(store, "t", place, "Готово", Date.now() - 2000);
+  assert.deepEqual([silent("a"), silent("b"), silent("a")], [true, false, true]);
+  rememberOwnSend(store, "t", place, "Готово!", Date.now() - 1000);
+  assert.deepEqual([silent("a"), silent("b"), silent("c")], [true, true, false], "a repeat spends nothing, two messages stand in for two results");
+  assert.equal(sentInstead(store, "t", {chat: 2, topic: 0}, "готово", "a", 0), undefined); assert.equal(sentInstead(store, "t", {chat: 1, topic: 7}, "готово", "a", 0), undefined);
+  rememberOwnSend(store, "t", place, "👍"); assert.equal(sentInstead(store, "t", place, "", "d", 0), undefined, "empty words are not compared");
 });
