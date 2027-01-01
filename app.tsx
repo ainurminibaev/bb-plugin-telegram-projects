@@ -11,6 +11,7 @@ import type { rpcContract } from "./server";
 import type { z } from "zod";
 import type { preferencesSchema, Diagnosis } from "./settings";
 import type { EventKind, Events } from "./events";
+import { overviewState } from "./overview-state";
 import { BOT_COMMANDS, type BotCommand } from "./commands";
 type Preferences = z.infer<typeof preferencesSchema>;
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
@@ -78,12 +79,12 @@ function Panel() {
   }
   async function savePreferences(next: Preferences) {
     try {
-      if (new URL(next.appUrl).protocol !== "https:") throw 0;
+      if (next.appUrl && new URL(next.appUrl).protocol !== "https:") throw 0;
     } catch {
       setNotice(
         t(
-          "Укажи полный адрес BB с https://",
-          "Enter the full BB URL starting with https://",
+          "Укажи полный адрес BB с https:// или оставь поле пустым",
+          "Enter the full BB URL starting with https:// or leave the field empty",
         ),
       );
       return;
@@ -310,6 +311,13 @@ function Overview(props: {
   if (!data) return null;
   const chatCount = data.chatBindings?.length ?? 0;
   const personalChatConnected = data.chatEnabled && chatCount > 0;
+  const state = overviewState(data);
+  const unready = {
+    off: t("Бот ещё не подключён: он выключен в настройках.", "The bot is not connected yet: it is off in the settings."),
+    no_bot: t("Бот ещё не подключён: на вкладке «Подключение» укажи токен от BotFather.", "The bot is not connected yet: enter the BotFather token on the Connection tab."),
+    no_owner: t("Бот подключён, но ещё не привязан к тебе: код привязки — на вкладке «Подключение».", "The bot is connected but not linked to you yet: the code is on the Connection tab."),
+    no_chat: t("Бот подключён и присылает уведомления. Общение с агентом из Telegram выключено.", "The bot is connected and sends notifications. Chatting with the agent from Telegram is off."),
+  };
   const problems = [data.error, data.chatError, data.ingressError,
     ...(data.channels ?? []).flatMap((c: { name: string; title: string; error: string | null; aside: number; asideWhy?: string }) => [c.error && `${c.title || c.name || "channels"}: ${c.error}`, c.aside ? t(`${c.title}: не обработано сообщений за неделю — ${c.aside}, последнее: ${c.asideWhy}`, `${c.title}: messages not handled this week — ${c.aside}, the last one: ${c.asideWhy}`) : null])].filter(
     (code) => Boolean(code) && !(code === "topics_not_initialized" && personalChatConnected),
@@ -361,6 +369,8 @@ function Overview(props: {
               </li>
             ))}
           </ul>
+        ) : state !== "works" ? (
+          <p role="status" className="tg-inner text-sm">{unready[state]}</p>
         ) : (
           <p className="tg-pill tg-pill-success">
             {t("Всё работает", "Everything works")}
@@ -1081,6 +1091,7 @@ function ConnectionTab(props: {
           <input
             type="url"
             className="tg-input block w-full mt-2"
+            placeholder="https://bb.example.com"
             value={form.appUrl}
             onChange={(e) => props.setForm({ ...form, appUrl: e.target.value })}
           />

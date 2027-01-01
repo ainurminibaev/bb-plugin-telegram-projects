@@ -9,6 +9,7 @@ import {activeTurn, automationOfRequest, automationIdPattern, automationInThread
 import {noteScheduleHomes,expectScheduleMove,movedScheduleProject,permissionThreads,recoverSchedulePermissions,moveSchedulePermissions,legacyScheduleChat,legacyScheduleMigrationKey,legacyScheduleTargetAllowed,migrateLegacyGroupSchedules,scheduleRequesterRefusal} from "./legacy-group-schedules";
 import {childAsked,deliverScheduledResults} from "./group-schedule";
 import {bbMentionsOn,bbText,type BbMentionsSetting} from "./bb-mentions";
+import {bbAddress} from "./bb-address";
 import {learnTopicName,rememberForumName,describeForumTopic,inheritedForumPolicy,inheritableForumTopic,forumDefaults,forumDefaultsKey,forumOptOutKey,forumAutoOffKey,forumAutoKey,reviveArchivedForumTopic,type ForumDefaults} from "./forum-defaults";
 import {handleDelegatedForumCommand} from "./forum-delegation";
 import {applyForumTopicChange,handleOwnerForumCommand,missingRightRefusal} from "./forum-commands";
@@ -752,7 +753,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     appUrl: {
       type: "string",
       label: "Публичный адрес BB",
-      default: bb.server.experimental_appUrl || "https://vechkasov.getbb.app",
+      default: bb.server.experimental_appUrl || "",
     },
     reportMode: {
       type: "select",
@@ -2465,6 +2466,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     const me = await checkBot(tg, botId());
     if (!botId()) store.put("bot:id", me.id);
     username = me.username;
+    topicsEnabled = me.topics;
     store.put("bot:username", me.username);
     store.put(privacyKey(me.id), !me.readsAllGroups);
     if (!ownerId()) {
@@ -2615,9 +2617,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     }
     await reconcileProjects(store, tg, visible, cfg.deleteTopics, Date.now(), made);
     await collectThreadEvents(ev, visible, folders.folders, hidden);
-    const base = new URL(cfg.appUrl);
-    if (base.protocol !== "https:")
-      throw new Error("public_https_url_required");
+    const address = bbAddress(cfg.appUrl, bb.server.experimental_appUrl), linked = bbOn && address !== undefined;
     for (const { value: topic } of projectTopics(store)) {
       if (!topic.threadId || topic.missingSince) continue;
       let text =
@@ -2644,15 +2644,15 @@ export default async function plugin(rawBb: BbPluginApi) {
               );
       // The BB iPhone app claims /projects/* links; the bare origin opens only in a browser.
       const open = topic.key.startsWith("proj_")
-        ? base.origin + "/projects/" + encodeURIComponent(topic.key)
-        : base.origin;
-      const intro = text + "\n" + open;
+        ? address + "/projects/" + encodeURIComponent(topic.key)
+        : address ?? "";
+      const intro = text + "\n" + (linked ? open : "");
       if (topic.introText === intro) continue;
       const payload = {
         text,
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
-        ...(bbOn && {reply_markup: {
+        ...(linked && {reply_markup: {
           inline_keyboard: [[{ text: tr("Открыть BB"), url: open }]],
         }}),
       };
@@ -2707,15 +2707,15 @@ export default async function plugin(rawBb: BbPluginApi) {
                     (k) => k !== undefined,
                   )
                 : []),
-              // Every link here opens BB: without BB mentions there is no button.
-              ...(bbOn ? [{
+              // Every link here opens BB: without BB mentions or its address there is no button.
+              ...(linked ? [{
                 text: e.thread
                   ? tr("Открыть в BB")
                   : e.kind === "test"
                     ? tr("Открыть Telegram Projects")
                     : tr("Открыть ") + String(e.key) + "",
                 url:
-                  base.origin +
+                  address +
                   (e.thread
                     ? "/projects/" +
                       encodeURIComponent(e.projectId) +
@@ -3610,6 +3610,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             c[k as keyof typeof c],
           ]),
         ) as z.infer<typeof preferencesSchema>),
+        appUrl: bbAddress(c.appUrl, bb.server.experimental_appUrl) ?? "",
         tokenPresent: (await tokenSource()) !== "none",
         tokenSource: await tokenSource(),
         tokenEnv: c.tokenEnv,
@@ -5440,7 +5441,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         ? makeChatControlPublisher(join(companion, "telegram-chat.json"))
         : async () => {};
       let rich = true;
-      let currentUrl = "";
+      let currentUrl: string | undefined;
       let language: "ru" | "en" = "ru";
       let employeeProjectSetting = "";
       let newThreadsInCheckout = false;
@@ -5487,7 +5488,7 @@ export default async function plugin(rawBb: BbPluginApi) {
           configureWaiting(cfg);
           if (cfg.enabled && cfg.chatEnabled && !stateTransferBusy) {
             rich = cfg.richReplies;
-            currentUrl = new URL(cfg.appUrl).origin;
+            currentUrl = bbAddress(cfg.appUrl, bb.server.experimental_appUrl);
             language = cfg.language as "ru" | "en";
             try { setUploadLimit(cfg.telegramApiRoot); } catch { /* invalid setting: cloud limit stays */ }
             bbMentions = cfg.bbMentions as BbMentionsSetting;
@@ -5998,13 +5999,12 @@ export default async function plugin(rawBb: BbPluginApi) {
               if (String(cfg.employeeProject ?? "").trim()) store.put("owner-chat:bind-employee-project",true);
               // С102: an employee's owner hears the organization and the employee's name, not the setup's details.
               const employeeInstall=cfg.installKind==="employee";
-              if (employeeInstall) bb.log.info("Telegram setup: "+privacySummary(store, botId()!));
-              else await tg("sendMessage", {
-                text: translate(
-                  cfg.language as "ru" | "en",
-                  "✅ Бот привязан к BB. Темы проектов появятся в этом чате в течение минуты.",
-                ) + "\n" + privacySummary(store, botId()!),
-              });
+              bb.log.info("Telegram setup: "+privacySummary(store, botId()!));
+              if (!employeeInstall) await tg("sendMessage", {text: [
+                cfg.chatEnabled ? "✅ Готово, бот привязан к тебе. Напиши сюда, в этот чат, любой вопрос или задачу — отвечу здесь же."
+                  : "✅ Готово, бот привязан к тебе. Сюда будут приходить уведомления. Чтобы писать агенту отсюда, включи в настройках бота общение из Telegram.",
+                ...(topicsEnabled && store.get("topicsBootstrapped") ? ["Темы проектов появятся здесь в течение минуты."] : []),
+              ].map(line => translate(cfg.language as "ru" | "en", line)).join("\n")});
               if(profilePath!==undefined) {
                 const p=readEmployeeProfile(profilePath);
                 if(p.botId===botId() && p.owner===route.userId)
