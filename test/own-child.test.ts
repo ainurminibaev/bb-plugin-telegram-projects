@@ -253,8 +253,9 @@ const notice = async (b: Bridge, p: Place, kind = "child-completed", status: str
 const unsent = (b: Bridge, p: Place) => notes(b, p).filter(text => /этого хода в чат не уйдёт\./.test(text));
 /** The message was to join the running turn, which ends before it is taken: BB begins a new one with it and does not ask again. */
 const missed = async (b: Bridge, p: Place, from: Record<string, unknown>, text = "[bb system] подтред") => {
-  const t = b.threads.get(p.thread)!, input = [{type: "text", text}];
-  const said = await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: input}, origin: null, originPluginId: null, senderThreadId: null,
+  const t = b.threads.get(p.thread)!, letter = from.initiator === "agent", input = [{type: "text", text: letter ? `[bb message from thread:${from.senderThreadId}]\n\n${text}` : text}];
+  // As it is live: the plugin is asked about a letter in its bare words, the record has BB's line above them.
+  const said = await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: [{type: "text", text}]}, origin: null, originPluginId: null, senderThreadId: null,
     queuedMessages: from.systemMessageKind ? [{systemNotice: {kind: from.systemMessageKind, subject: from.systemMessageSubject}}] : [], ...from});
   assert.equal(said.action, "proceed");
   return {end: () => (b as any).end(t, t.turn, "completed"), begin: () => b.begin(p.thread, input, from), join: () => b.join(p.thread, input, from)};
@@ -303,9 +304,9 @@ every("work handed over through the bridge ends as the turn does: the bridge ask
   const m = await missed(b, p, wordOf("completed")); m.end(); replies(b, {after: 15_000, say: "NO_REPLY"}); await m.begin(); await b.pass(12_000);
   assert.deepEqual(unsent(b, p), []); assert.ok(!notes(b, p).some(x => /мост не узнал/.test(x)));
 }, [OWN]);
-every("a subthread's own message misses a turn it may join: the note says the truth about its answer, once", async (b, p) => {
-  await working(b, p); replies(b, {after: 20_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(8000); b.seen["агент " + p.thread] = [];
-  const m = await missed(b, p, {initiator: "agent", senderThreadId: KID}, `[bb message from thread:${KID}]\n\nпять гвоздей`); m.end();
+for (const labelled of [true, false]) every(`a subthread's own message misses a turn it may join: the note says the truth about its answer, once${labelled ? "" : " (no recent messages)"}`, async (b, p) => {
+  await working(b, p); replies(b, {after: 20_000, say: "Досок 40."}); await tell(b, KID, p.thread, "сорок"); await b.pass(8000); b.seen["агент " + p.thread] = []; if (!labelled) unlabelled(b, p);
+  const m = await missed(b, p, {initiator: "agent", senderThreadId: KID}, "пять гвоздей"); m.end();
   replies(b, {after: 15_000, say: "Гвоздей 5."}); await m.begin(); await b.pass(60_000);
   assert.ok(answers(b, p).includes("Гвоздей 5.")); assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /начал твой подтред: последнее сообщение хода уйдёт в чат/);
 }, [OWN]);
