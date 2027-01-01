@@ -304,6 +304,12 @@ const states: Record<string, string> = {
 
 const adoptedKey=(parent:string,worker:string)=>"reply:adopted:"+parent+":"+worker;
 
+const SAID_MAX = 1000;
+/** What is in the chat already, for a line to the agent: one line, no marks of the bridge, cut at the limit and said so. */
+export const saidInShort = (text: string) => {
+  const line = text.replace(/[\[\]<>]/g, " ").replace(/[«»]/g, '"').replace(/\s+/g, " ").trim(), all = [...line];
+  return "«" + all.slice(0, SAID_MAX).join("") + (all.length > SAID_MAX ? "…» (показано начало)" : "»");
+};
 /** С79: how many times the bridge hands a subthread's result over again before telling the person it will not come. */
 export const CHILD_REPORT_TRIES = 3;
 
@@ -774,13 +780,18 @@ export class ChatBridge {
         this.s.put(key,{...value,state:queued ? "submitted" : "uncertain-reported",startedAt:Date.now()});
         continue;
       }
+      // С142: what the subthread wrote before it ended may be answered in the chat already: the agent is told what, so as not to say it twice.
+      const told = this.routes.wordDelivered(binding.threadId, value);
+      if (told === "wait") continue;
       const startedAt = Date.now();
       this.s.put(key,{...value,state:"submitting",startedAt});
       try {
         await this.d.sdk.threads.send({threadId:binding.threadId,mode:"queue-if-active",
           input:[{type:"text",mentions:[],text:
             `Для итогового ответа по поручению из Telegram проверь конкретный ход ${value.turnId} ` +
-            `в рабочем треде ${value.threadId} (статус ${value.status}). Сообщи результат этого хода. ` +
+            `в рабочем треде ${value.threadId} (статус ${value.status}). ` +
+            (told ? `Владельцу уже отправлено: ${told}. Сверь с результатом этого хода. ` +
+              "Есть новое или другое — напиши только его; всё уже сказано — ответь ровно NO_REPLY. " : "Сообщи результат этого хода. ") +
             (value.mixed ? "В этот ход попали несколько отдельных сообщений, поэтому точный адресат не определён: " +
               "ответь владельцу по каждому из них в этом ответе. " : "") +
             "Поручение уже завершилось. Не запускай его повторно."},value.marker]});
@@ -3909,7 +3920,10 @@ export class ChatBridge {
               // The same words already went to this chat in this turn, by command or as a promised answer: not a second time.
               const words = sameWords(cleanAssistantText(body));
               const again = !!words && said?.words === words && native.some(one => one.threadId === said.child.threadId && one.turnId === said.child.turnId);
-              const given = again || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
+              // The result the bridge asked for, in the very words that answered what the subthread wrote in the same turn of its own.
+              const asked = this.routes.reportAsked(b.threadId, this.routes.requestIds(b.threadId, turnId)[0]);
+              const repeated = !!words && !!asked && !localArtifacts(body, {relative: true}).length && this.routes.sameAsWord(b.threadId, asked, words);
+              const given = again || repeated || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
                 (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
                   sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
               if (given || this.noticeTurnSentHere(b.threadId, turnId, route)) {
@@ -3923,7 +3937,10 @@ export class ChatBridge {
                   this.routes.claimBroken(b.threadId!, turnId, broken, {route, outboxKey, writtenAt});
                   this.routes.claimFinal(b.threadId!, turnId, native, {route, outboxKey, native:true});
                   this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length),quote);
-                  if (word) this.s.put(wordKey, {child: word, words});
+                  if (word) {
+                    this.s.put(wordKey, {child: word, words});
+                    this.routes.wordAnswered(b.threadId!, word, {outboxKey, text: saidInShort(cleanAssistantText(body)), words});
+                  }
                 });
               }
             }
