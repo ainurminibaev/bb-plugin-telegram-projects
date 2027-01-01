@@ -25,7 +25,7 @@ function fixture() {
   store.put(`group:policy:${GROUP}:7`,{chatId:GROUP,topicId:7,threadId:"t",botId:BOT,ownerId:OWNER});
   store.put("group:thread:t",`group:policy:${GROUP}:7`);
   const events:Record<string,any[]>={t:[{seq:1,type:"turn/completed",scope:{kind:"turn",turnId:"old"},data:{status:"completed"},createdAt:1}]};
-  const f:any={store,events,sent:[] as any[],told:[] as any[],fail:undefined as undefined|((method:string,body:any)=>unknown),time:1_000_000,right:async()=>({}),reachable:()=>true,filesOf:[] as any[],queue:[] as any[],known:[{id:AUTO}] as any[]};
+  const f:any={store,events,sent:[] as any[],told:[] as any[],logged:[] as string[],fail:undefined as undefined|((method:string,body:any)=>unknown),time:1_000_000,right:async()=>({}),reachable:()=>true,filesOf:[] as any[],queue:[] as any[],known:[{id:AUTO}] as any[]};
   const ev=(thread:string,type:string,data:any,turnId?:string)=>(events[thread]??=[]).push({seq:(events[thread].length ?? 0)+1,type,data,createdAt:f.time,
     scope:turnId ? {kind:"turn",turnId} : {kind:"thread"}});
   const list=async(q:any)=>{
@@ -44,7 +44,7 @@ function fixture() {
     return row;
   }) as any;
   const make=()=>new ScheduleDelivery({store,bot:()=>BOT,owner:()=>OWNER,tg,events:list,now:()=>f.time,right:(a,p)=>f.right(a,p),reachable:p=>f.reachable(p),
-    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),toAgent:async(thread:string,text:string)=>{ f.told.push([thread,text]); },queued:async()=>f.queue,schedules:async()=>f.known,
+    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),log:(line:string)=>{ f.logged.push(line); },toAgent:async(thread:string,text:string)=>{ if (f.deaf) throw Error("404"); f.told.push([thread,text]); },queued:async()=>f.queue,schedules:async()=>f.known,
     read:async x=>{ const data=new Blob(["data"]); return {name:x.name,kind:x.photo ? "photo" : "document",data,sha256:"0",bytes:data.size}; }});
   f.d=make(); f.restart=()=>{f.d=make();};
   f.read=()=>deliverScheduledResults(store,{threads:{events:{list},get:async()=>({id:"child",parentThreadId:"t"})}} as any,tg,signal,()=>true,undefined,f.d);
@@ -184,6 +184,8 @@ test("a turn a subthread's end began: its file waits out a refusal for now, is n
   child("b","Вот [смета](/x/a.pdf)"); await f.read(); const [row]=f.store.list("group:turn-files:"); f.store.put(row.key,{...row.value,sending:true});
   f.restart(); await f.pass(); await f.pass(); assert.equal(sent(),1); assert.deepEqual(f.told.map((t:any)=>t[0]),["t"]); assert.match(f.told[0][1],/a\.pdf: доставка не подтверждена, повтор не делался/);
   assert.equal(f.store.list("group:turn-files:").length,0);
+  f.deaf=true; f.filesOf=[]; child("c","Вот [смета](/x/b.pdf)"); await f.pass(); f.time+=3600_000; await f.pass(); assert.equal(f.store.list("group:turn-files:").length,1,"the agent is told later");
+  f.time+=24*3600_000; await f.pass(); assert.equal(f.store.list("group:turn-files:").length,0,"not for ever"); assert.equal(f.logged.length,1); assert.equal(f.told.length,1);
 });
 test("files go with the text: a caption, an album, a document",async()=>{
   const photo=(n:number)=>({path:`/x/${n}.png`,name:`${n}.png`,photo:true});

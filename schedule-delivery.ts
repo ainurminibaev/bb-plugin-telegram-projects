@@ -188,6 +188,7 @@ export type DeliveryDeps={
   files:(thread:string,home:Conversation,text:string,since?:number)=>Promise<{text:string;files:PreparedFile[]}>;
   /** A line to the agent of this thread. */
   toAgent?:(thread:string,text:string)=>Promise<unknown>;
+  log?:(line:string)=>void;
   read:(file:PreparedFile)=>Promise<OutboundFile>;
   queued:(thread:string)=>Promise<readonly unknown[]>;
   /** The schedules BB has for this thread; undefined when it cannot be asked. */
@@ -669,7 +670,7 @@ export class ScheduleDelivery {
     try {
       await this.tellHeld();
       await sendTurnFiles({store:this.s,now:()=>this.now(),allowed:()=>!signal.aborted && allowed(),limit:RETRY_LIMIT_MS,temporary,words:failureWords,
-        send:(row,step)=>this.step(row,step as Step,row),tell:async(thread,text)=>{ await this.d.toAgent?.(thread,text); }});
+        send:(row,step)=>this.step(row,step as Step,row),tell:async(thread,text)=>{ await this.d.toAgent?.(thread,text); },log:this.d.log});
       await this.sweep(bot);
       for (const {key,value} of this.s.list<{thread:string;turn:string}>(openPrefix(bot))) {
         if (signal.aborted || !allowed()) return;

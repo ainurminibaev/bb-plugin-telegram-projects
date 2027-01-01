@@ -2061,6 +2061,7 @@ export default async function plugin(rawBb: BbPluginApi) {
     scheduleName:async(id,thread)=>(await schedulesOfThread(thread)).find(s=>s.id===id)?.name as string|undefined,
     queued:thread=>bb.sdk.threads.queuedMessages.list({threadId:thread}),
     schedules:thread=>schedulesOfThread(thread),
+    log:line=>bb.log.warn("Telegram Projects: "+line),
     toAgent:(thread,text)=>bb.sdk.threads.send({threadId:thread,mode:"queue-if-active",input:[{type:"text",mentions:[],text}]}),
     async files(thread,home,answer,since) {
       let text=answer;

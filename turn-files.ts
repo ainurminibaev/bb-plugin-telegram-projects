@@ -33,7 +33,7 @@ export function turnFilesMayGo(store:Store,thread:string,turn:string) {
 }
 
 export async function sendTurnFiles(d:{store:Store;now:()=>number;allowed:()=>boolean;limit:number;temporary:(error:unknown)=>boolean;words:(error:unknown)=>string;
-  send:(row:{thread:string;turn:string;chat:number;topic:number},step:unknown)=>Promise<unknown>;tell:(thread:string,text:string)=>Promise<unknown>}) {
+  send:(row:{thread:string;turn:string;chat:number;topic:number},step:unknown)=>Promise<unknown>;tell:(thread:string,text:string)=>Promise<unknown>;log?:(line:string)=>void}) {
   for (const {key:at,value:row} of d.store.list<Row>(PREFIX)) {
     if (row.held) { if (d.now()-row.at>7*24*60*60_000) d.store.del(at); continue; }
     if (row.nextAt && row.nextAt>d.now()) continue;
@@ -60,7 +60,11 @@ export async function sendTurnFiles(d:{store:Store;now:()=>number;allowed:()=>bo
       const to=row.private ? "--person "+row.chat : "--chat "+row.chat+(row.topic ? " --topic "+row.topic : "");
       try { await d.tell(row.thread,`[Мост ${messengerName()}] Файл не приложен: ${row.failed.join("; ")}. Людям ушло только имя файла; если файл нужен — `+
         `положи его копию в outputs/ и пришли командой bb telegram-projects send ${to} --file <путь>. Ответ не повторяй.`); }
-      catch { row.nextAt=d.now()+60_000; save(); continue; }
+      catch {
+        // The thread may be deleted or archived: a day is enough.
+        if (d.now()-row.at<24*60*60_000) { row.nextAt=d.now()+60_000; save(); continue; }
+        d.log?.(`the agent was not told of files that did not go: thread=${row.thread} turn=${row.turn} files=${row.failed.length}`);
+      }
     }
     d.store.del(at);
   }

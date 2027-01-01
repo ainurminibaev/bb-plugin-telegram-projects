@@ -321,7 +321,7 @@ every("a word that is the result, then the end: the request names what was sent,
   await working(b, p); speaks(b, "Досок «40»,\n[шт].", "NO_REPLY");
   await tell(b, KID, p.thread, "сорок"); await b.pass(30_000); await over(b, p); await b.pass(20 * 60_000, 20_000);
   assert.deepEqual(answers(b, p), ["Досок «40»,\n[шт]."]); assert.equal(asks(b, p).length, 1, "NO_REPLY closes the request");
-  assert.ok(asks(b, p)[0].includes(`(статус completed). С начала этой работы владельцу отправлено: «Поручил, вернусь.»; «Досок "40", шт .». Если результата этого хода среди них нет или он другой — сообщи его. Есть — ответь ровно NO_REPLY. `), asks(b, p)[0]);
+  assert.ok(asks(b, p)[0].includes(`(статус completed). С начала этой работы владельцу отправлено: «Поручил, вернусь.»; «Досок "40", шт .». Если результата этого хода среди них нет или он другой — сообщи его. Есть — ответь ровно NO_REPLY. Владельцу нужен один ответ. Отправил результат в этом ходе командой, в том числе закрытием дела, — закончи ход ровно NO_REPLY. Не отправлял — напиши его последним сообщением. `), asks(b, p)[0]);
   assert.doesNotMatch(asks(b, p)[0], /Сообщи результат/);
 }, [OWN]);
 every("the same words to the request do not go again; a lone mark is not compared", async (b, p) => {
