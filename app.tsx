@@ -11,7 +11,7 @@ import type { rpcContract } from "./server";
 import type { z } from "zod";
 import type { preferencesSchema, Diagnosis } from "./settings";
 import type { EventKind, Events } from "./events";
-import { overviewState } from "./overview-state";
+import { overviewState, settled } from "./overview-state";
 import { BOT_COMMANDS, type BotCommand } from "./commands";
 type Preferences = z.infer<typeof preferencesSchema>;
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
@@ -61,6 +61,17 @@ function Panel() {
   useEffect(() => {
     void load();
   }, []);
+  // Saved settings restart the bridge and the owner is linked in Telegram: the page learns of both by itself. Only the state
+  // is read, never the form: what is typed stays. An action in progress brings its own state.
+  const ready = Boolean(data) && settled(data);
+  useEffect(() => {
+    if (busy) return;
+    let gone = false;
+    const read = () => void rpc.call("status", null).then((s) => { if (!gone) setData(s); }, () => {});
+    if (tab === "overview") read();
+    const timer = ready ? undefined : setInterval(read, 3000);
+    return () => { gone = true; clearInterval(timer); };
+  }, [tab, busy, ready]);
   async function action(fn: () => Promise<void>) {
     setBusy(true);
     setNotice("");
