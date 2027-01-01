@@ -166,6 +166,8 @@ test("the note tells the truth about the turn it joins", () => {
   for (const goes of ["child", "kept", "ended", "attention", "about", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка|блоком|[{}]/);
   for (const goes of ["ended", "attention", "about"] as const) assert.match(said(goes), /итог этого хода в чат не уйдёт\.[\s\S]*командой или блоком ниже[\s\S]*NO_REPLY[\s\S]*На эту записку не отвечай\.$/);
   // Waiting for somebody is not a reason to keep silent: first what it needs, then whom to ask.
-  assert.match(said("attention"), /Сначала разберись, что ему нужно\. Его вопрос человеку[^.]*мост показывает в чате сам: второй раз не спрашивай\. Нужно от человека другое — спроси командой/);
+  // The bridge shows the question of a subthread only when the work was handed over through it: the other one nobody would see.
+  assert.match(said("attention"), /Сначала разберись, что ему нужно\. Его вопрос человеку[^.]*мост показывает в чате сам, только если ты передал поручение командой моста: тогда второй раз не спрашивай\. Запустил его обычной командой BB или не помнишь как — в чате их не видно: чего не решаешь сам, спроси у человека командой/);
+  assert.match(said("attention"), /Разрешение на действие сам не давай, его даёт человек\. Нужно от человека другое — тоже спроси\. NO_REPLY — только если людям сказать нечего\./);
   assert.deepEqual([undefined, "child-failed", "child-needs-attention", "child-tomorrow"].map(noticeGoes), [undefined, "ended", "attention", "about"]);
 });
