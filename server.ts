@@ -140,7 +140,7 @@ import {formatGroupMembers,groupMembers,neverOfGroup,type GroupMembers} from "./
 import {interactionOpen,codexAsyncQuestions} from "./codex-async-question";
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import {dirname, isAbsolute, join, resolve } from "node:path";
+import {basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomInt } from "node:crypto";
 import {failedForGood,putAside} from "./intake";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -4908,7 +4908,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             store.put(sentInTurnKey(threadId),{chat:target.chat,topic:target.topic,at:Date.now(),
               sent:[...(same ? (prev.sent ?? []).filter(x=>Date.now()-x.at<6*3600_000) : []),{t:sameWords(text),at:Date.now()}].slice(-10)});
           } else if (!ask && !opt.answer && (caller?.kind==="person" ? caller.subject===target.chat : caller?.kind==="owner" && target.chat===owner))
-            rememberOwnSend(store,threadId,target,text ?? "");
+            rememberOwnSend(store,threadId,target,text ?? "",Date.now(),{file:opt.file && basename(opt.file)});
+          else if (opt.answer && !ask && target.chat===owner) rememberOwnSend(store,threadId,target,text ?? "",Date.now(),{other:true,file:opt.file && basename(opt.file)});
           const waits=!ask && !opt.answer && caller && target.chat>0 && target.chat!==owner && !(caller.kind==="person" && caller.subject===target.chat) &&
             !!text && looksLikeQuestion(text);
           const incomplete=mismatches.some(m=>m.incomplete);

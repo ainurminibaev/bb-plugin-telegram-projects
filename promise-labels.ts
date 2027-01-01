@@ -1,3 +1,4 @@
+import {rememberOwnSend} from "./own-send";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./model";
 import { splitBusyAnswers, type BusyAnswer } from "./reply-routing";
@@ -147,6 +148,7 @@ export function markPromiseDelivered(store: Store, threadId: string, label: stri
   const entry = store.get<PromiseLabel>(key);
   if (!entry) return;
   store.put(key, { ...entry, lastDeliveredWords: normalizePromiseWords(body), lastDeliveredAt: Date.now() });
+  if (entry.chatId > 0) rememberOwnSend(store, threadId, {chat: entry.chatId, topic: entry.topicId}, body, Date.now(), {other: true});
 }
 
 /** The words delivered since then as a promised answer to this message, if any. */

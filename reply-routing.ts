@@ -583,17 +583,9 @@ export class ReplyRoutes {
   }
   private wordKey(parent: string, child: ChildResult) { return "reply:child-answered:" + JSON.stringify([parent, child.threadId, child.turnId]); }
   /** An answer to what the subthread wrote in this turn of its own goes to the chat as this outbox row. */
-  wordAnswered(parent: string, child: ChildResult, answer: {outboxKey: string; text: string; words: string}) {
+  wordAnswered(parent: string, child: ChildResult, answer: {outboxKey: string; words: string}) {
     const key = this.wordKey(parent, child);
     this.store.put(key, [...(this.store.get<(typeof answer)[]>(key) ?? []).filter(one => one.outboxKey !== answer.outboxKey), answer].slice(-5));
-  }
-  /** The last such answer that did reach the chat; "wait" — one is still on its way. */
-  wordDelivered(parent: string, child: ChildResult): string | "wait" | undefined {
-    const rows = (this.store.get<{outboxKey: string; text: string}[]>(this.wordKey(parent, child)) ?? [])
-      .map(({outboxKey, text}) => ({text, row: this.store.get<{sentId?: number}>(outboxKey)}));
-    if (rows.some(({row}) => row && !row.sentId)) return "wait";
-    const sent = rows.filter(({row}) => (row?.sentId ?? 0) > 0).at(-1);
-    return sent?.text;
   }
   sameAsWord(parent: string, child: ChildResult, words: string) {
     return (this.store.get<{outboxKey: string; words: string}[]>(this.wordKey(parent, child)) ?? [])

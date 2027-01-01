@@ -6,17 +6,30 @@ import type {Store} from "./model";
 /** Words only: spacing, punctuation and formatting do not make a text a different one. */
 export const sameWords=(text:string)=>text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
 
-type Sent={chat:number;topic:number;t:string;at:number;/** The requested result this message already stood in for. */ for?:string};
+type Sent={chat:number;topic:number;t:string;at:number;/** The requested result this message already stood in for. */ for?:string;
+  /** The text itself, for the line to the agent about what is in the chat already. */ said?:string;
+  /** Not by a plain command: a turn's last message, a block, `send --answer`. Only the list below reads these. */ other?:true};
 const key=(threadId:string)=>"send:own-chat:"+threadId;
 const KEEP_MS=6*3600_000;
 
-export function rememberOwnSend(store:Store,threadId:string,place:{chat:number;topic:number},text:string,now=Date.now()) {
+export function rememberOwnSend(store:Store,threadId:string,place:{chat:number;topic:number},text:string,now=Date.now(),more:{other?:true;file?:string}={}) {
+  const said=[text.trim() && saidInShort(text),more.file && `файл «${more.file.replace(/[\[\]<>«»\s]+/g," ").trim().slice(0,100)}»`].filter(Boolean).join(", ");
   store.put(key(threadId),[...(store.get<Sent[]>(key(threadId)) ?? []).filter(x=>now-x.at<KEEP_MS),
-    {chat:place.chat,topic:place.topic,t:sameWords(text),at:now}].slice(-10));
+    {chat:place.chat,topic:place.topic,t:sameWords(text),at:now,said,...(more.other && {other:true as const})}].slice(-20));
 }
+/** What the thread said in this chat since then, in whatever way, the latest last. */
+export function saidSince(store:Store,threadId:string,place:{chat:number;topic?:number},since:number) {
+  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since && x.said).map(x=>x.said!).slice(-5);
+}
+const SAID_MAX=1000;
+/** What is in the chat already, for a line to the agent: one line, no marks of the bridge, cut at the limit and said so. */
+export const saidInShort=(text:string)=>{
+  const line=text.replace(/[\[\]<>]/g," ").replace(/[«»]/g,'"').replace(/\s+/g," ").trim(), all=[...line];
+  return "«"+all.slice(0,SAID_MAX).join("")+(all.length>SAID_MAX ? "…» (показано начало)" : "»");
+};
 export function ownSends(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined) {
   if (since===undefined) return [];
-  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since).map(x=>x.t);
+  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since && !x.other).map(x=>x.t);
 }
 /** The same for a group or a topic, whose sends are kept with the turn (sentInTurnKey), and for a person's chat. */
 export function sentHere(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined) {
@@ -29,7 +42,7 @@ export function sentHere(store:Store,threadId:string,place:{chat:number;topic?:n
  * one result: another subthread's equal words still go. The same result asked again after a break finds its own message.
  */
 export function sentInstead(store:Store,threadId:string,place:{chat:number;topic?:number},words:string,result:string,since:number) {
-  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since &&
+  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since && !x.other &&
     !!words && x.t===words && (x.for===undefined || x.for===result)).sort((a,b)=>Number(!!a.for)-Number(!!b.for) || a.at-b.at).at(-1)?.at;
 }
 export function standsIn(store:Store,threadId:string,at:number,result:string) {

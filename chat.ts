@@ -12,7 +12,7 @@ import { newThreadEnvironment } from "./thread-environment";
 import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, tookIt, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
-import { ownSends, sameWords, sentInstead, standsIn } from "./own-send";
+import { ownSends, rememberOwnSend, saidSince, sameWords, sentInstead, standsIn } from "./own-send";
 import { childWork, fromOwnChild, writtenBy, type AgentRequest } from "./own-child";
 import { markPromiseDelivered, normalizePromiseWords, noticeGoes, promisedWords, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
@@ -308,12 +308,6 @@ const states: Record<string, string> = {
 
 const adoptedKey=(parent:string,worker:string)=>"reply:adopted:"+parent+":"+worker;
 
-const SAID_MAX = 1000;
-/** What is in the chat already, for a line to the agent: one line, no marks of the bridge, cut at the limit and said so. */
-export const saidInShort = (text: string) => {
-  const line = text.replace(/[\[\]<>]/g, " ").replace(/[«»]/g, '"').replace(/\s+/g, " ").trim(), all = [...line];
-  return "«" + all.slice(0, SAID_MAX).join("") + (all.length > SAID_MAX ? "…» (показано начало)" : "»");
-};
 /** С79: how many times the bridge hands a subthread's result over again before telling the person it will not come. */
 export const CHILD_REPORT_TRIES = 3;
 const SAID_BY_COMMAND_MS = 10 * 60_000;
@@ -785,9 +779,13 @@ export class ChatBridge {
         this.s.put(key,{...value,state:queued ? "submitted" : "uncertain-reported",startedAt:Date.now()});
         continue;
       }
-      // С142: what the subthread wrote before it ended may be answered in the chat already: the agent is told what, so as not to say it twice.
-      const told = this.routes.wordDelivered(binding.threadId, value);
-      if (told === "wait") continue;
+      // С142: the result may be in the chat already, whatever way it went: the agent is shown what the thread said here since the work began.
+      // Asked once its running turn is over and read here: what that turn says or sends by command belongs to the line too.
+      const [now, [end]] = await Promise.all([this.d.sdk.threads.get({threadId: binding.threadId, signal: this.d.signal}).catch(() => undefined) as Promise<{status?: string} | undefined>,
+        this.d.sdk.threads.events.list({threadId: binding.threadId, order: "desc", limit: "1", types: ["turn/completed"], signal: this.d.signal}).catch(() => [])]);
+      if (["active", "starting", "pending", "stopping"].includes(now?.status ?? "") || end && end.seq > binding.cursor) continue;
+      if (this.s.list<Outbox>("chat:out:event:").some(({value: o}) => o.topicId === binding.topicId && o.revision === binding.revision && !o.sentId)) continue;
+      const began = await this.childBegan(value), told = began === undefined ? [] : saidSince(this.s, binding.threadId, {chat: owner, topic: binding.topicId}, began);
       const startedAt = Date.now();
       this.s.put(key,{...value,state:"submitting",startedAt});
       try {
@@ -795,8 +793,8 @@ export class ChatBridge {
           input:[{type:"text",mentions:[],text:
             `Для итогового ответа по поручению из Telegram проверь конкретный ход ${value.turnId} ` +
             `в рабочем треде ${value.threadId} (статус ${value.status}). ` +
-            (told ? `Владельцу уже отправлено: ${told}. Сверь с результатом этого хода. ` +
-              "Есть новое или другое — напиши только его; всё уже сказано — ответь ровно NO_REPLY. " : "Сообщи результат этого хода. ") +
+            (told.length ? `С начала этой работы владельцу отправлено: ${told.join("; ")}. Если результата этого хода среди них нет или он другой — ` +
+              "сообщи его. Есть — ответь ровно NO_REPLY. " : "Сообщи результат этого хода. ") +
             (value.mixed ? "В этот ход попали несколько отдельных сообщений, поэтому точный адресат не определён: " +
               "ответь владельцу по каждому из них в этом ответе. " : "") +
             "Поручение уже завершилось. Не запускай его повторно."},value.marker]});
@@ -3725,6 +3723,11 @@ export class ChatBridge {
       ? [...result.slice(0, 3), `Ещё задач выполняется: ${result.length - 3}`]
       : result;
   }
+  /** When this turn of a subthread began; undefined — not known. */
+  private async childBegan(child: {threadId: string; turnId: string}) {
+    return (await this.d.sdk.threads.events.list({threadId: child.threadId, order: "desc", limit: "100", types: ["turn/started"], signal: this.d.signal})
+      .catch(() => [])).find(event => event.scope.kind === "turn" && event.scope.turnId === child.turnId)?.createdAt;
+  }
   /**
    * When the agent sent these very words here by command: not before this turn of the subthread began and not long ago.
    * undefined — it did not, or the turn's beginning is not known: then the result goes.
@@ -3732,8 +3735,7 @@ export class ChatBridge {
   private async saidByCommand(threadId: string, child: {threadId: string; turnId: string}, result: string, route: {chatId: number; topicId: number}, words: string, at: number) {
     const find = (since: number) => sentInstead(this.s, threadId, {chat: route.chatId, topic: route.topicId}, words, result, since);
     if (find(at - SAID_BY_COMMAND_MS) === undefined) return;
-    const began = (await this.d.sdk.threads.events.list({threadId: child.threadId, order: "desc", limit: "100", types: ["turn/started"], signal: this.d.signal})
-      .catch(() => [])).find(event => event.scope.kind === "turn" && event.scope.turnId === child.turnId)?.createdAt;
+    const began = await this.childBegan(child);
     return began === undefined ? undefined : find(Math.max(began, at - SAID_BY_COMMAND_MS));
   }
   /** A turn started by a subthread's notice (no person's message in it) in which the conversation already sent
@@ -4041,7 +4043,7 @@ export class ChatBridge {
                   this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length),quote);
                   if (word) {
                     this.s.put(wordKey, {child: word, words});
-                    this.routes.wordAnswered(b.threadId!, word, {outboxKey, text: saidInShort(cleanAssistantText(body)), words});
+                    this.routes.wordAnswered(b.threadId!, word, {outboxKey, words});
                   }
                 });
               }
@@ -4605,6 +4607,8 @@ export class ChatBridge {
         this.s.atomic(() => {
           this.s.put(key, { ...o, sentId: last || -1, text: "", keys: undefined, error: lost ? "outcome_unknown" : undefined });
           if ((last > 0 || lost) && o.coversChildResults) this.routes.finalDelivered(key);
+          const from = last > 0 && key.startsWith("chat:out:event:") && key.includes(":turn-") && this.bindings().find(one => one.topicId === o.topicId && one.revision === o.revision);
+          if (from && from.threadId) rememberOwnSend(this.s, from.threadId, {chat: o.taskRoute?.kind === "telegram" ? o.taskRoute.chatId : this.d.owner() ?? 0, topic: o.topicId}, cleanAssistantText(o.text), Date.now(), {other: true});
         });
         // A delivery to the conversation where the last error was clears it.
         if (last > 0 && this.lastError && (this.lastError.topicId === undefined || this.lastError.topicId === o.topicId))
