@@ -236,6 +236,7 @@ export class Bridge {
       return ok(ready());
     }
     if (method === "getMe") return ok({id: BOT, username: "bot", ...(this.forums.size && {is_bot: true}), has_topics_enabled: this.forums.has(OWNER), can_read_all_group_messages: true});
+    if (method === "getMyCommands") return ok([]);
     if (method === "getChatMember" && body.user_id === BOT && this.forums.has(body.chat_id)) return ok({status: "administrator", can_manage_topics: true, can_delete_messages: true, user: {id: BOT, is_bot: true, first_name: "Бот"}});
     if (method === "getForumTopicIconStickers") return ok(this.icons);
     if (method === "getChatMember") return ok({status: this.member(body.chat_id, body.user_id), user: {id: body.user_id, first_name: people[body.user_id] ?? "Бот"}});

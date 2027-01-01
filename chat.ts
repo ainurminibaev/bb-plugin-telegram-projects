@@ -315,7 +315,7 @@ export class ChatBridge {
   /** Links and mentions of BB for the owner: off for an employee by default (see bb-mentions.ts). */
   private bbOn = () => this.d.bbMentions?.() ?? true;
   private tr = (s: string) => bbText(t => translate(this.d.language?.() ?? "ru", t), this.d.language?.() ?? "ru", this.bbOn(), s);
-  private linkRows = (threadId: string): Key[][] => this.bbOn() ? [[this.link(threadId)]] : [];
+  private linkRows = (threadId: string): Key[][] => this.bbOn() && this.d.baseUrl ? [[this.link(threadId)]] : [];
   private navigation = new AsyncLocalStorage<{
     topicId: number;
     messageId: number;
@@ -399,7 +399,8 @@ export class ChatBridge {
       /** Optional companion spool; the plugin's own receiver writes to storage directly. */
       spool?: string;
       collectMs?: number;
-      baseUrl: string;
+      /** BB's public address; without it no message has a link to BB. */
+      baseUrl: string | undefined;
       signal: AbortSignal;
       wake?: () => void;
       language?: () => Language;

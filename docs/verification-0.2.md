@@ -6,7 +6,7 @@ TypeScript и сборка BB проходят. 26 тестов плагина +
 
 ## Сквозной тест на настоящем Telegram
 
-От аккаунта владельца отправлено `/project` в отдельную тестовую тему. Нажатием выбраны BB-сервис → Codex → GPT-5.6-Luna. Сообщение создало видимый BB thread `thr_hu4b3kfw2r` в `/Users/vechkasov/Documents/BB-сервис`. Агент вернул `BB_TELEGRAM_OK`; в Telegram подтверждён native RichMessage с этим текстом.
+От аккаунта владельца отправлено `/project` в отдельную тестовую тему. Нажатием выбраны BB-сервис → Codex → GPT-5.6-Luna. Сообщение создало видимый BB thread `thr_example001` в `/Users/example/Documents/BB-сервис`. Агент вернул `BB_TELEGRAM_OK`; в Telegram подтверждён native RichMessage с этим текстом.
 
 Через `/disconnect` → `/chats` → карточка → «Подключиться» повторно выбран тот же thread. Синтетическое голосовое OGG/Opus прошло Telegram → штатная BB transcription → та же сессия. Транскрипт совпал с тестовой фразой, ответ `voice test complete` вернулся native RichMessage. Отдельных credentials для транскрибации не вводилось. Привязка и доставка сохранились через reload.
 

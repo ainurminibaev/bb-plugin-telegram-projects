@@ -16,10 +16,10 @@ export const preferencesSchema = z
     timeZone: z.string().max(64),
     smsTopic: z.boolean(),
     companionDir: z.string().max(500),
+    // Empty: no links to BB in the messages.
     appUrl: z
       .string()
-      .url()
-      .refine((v) => new URL(v).protocol === "https:", "https_required"),
+      .refine((v) => !v || (URL.canParse(v) && new URL(v).protocol === "https:"), "https_required"),
   })
   .strict();
 export const diagnosisSchema = z.object({
