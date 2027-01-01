@@ -783,7 +783,7 @@ export class ChatBridge {
       // Asked once its running turn is over and read here: what that turn says or sends by command belongs to the line too.
       const [now, [end]] = await Promise.all([this.d.sdk.threads.get({threadId: binding.threadId, signal: this.d.signal}).catch(() => undefined) as Promise<{status?: string} | undefined>,
         this.d.sdk.threads.events.list({threadId: binding.threadId, order: "desc", limit: "1", types: ["turn/completed"], signal: this.d.signal}).catch(() => [])]);
-      if (["active", "starting", "pending", "stopping"].includes(now?.status ?? "") || end && end.seq > binding.cursor) continue;
+      if (["active", "starting", "pending", "stopping"].includes(now?.status ?? "") || end?.type === "turn/completed" && end.seq > binding.cursor) continue;
       if (this.s.list<Outbox>("chat:out:event:").some(({value: o}) => o.topicId === binding.topicId && o.revision === binding.revision && !o.sentId)) continue;
       const began = await this.childBegan(value), told = began === undefined ? [] : saidSince(this.s, binding.threadId, {chat: owner, topic: binding.topicId}, began);
       const startedAt = Date.now();
@@ -3728,7 +3728,7 @@ export class ChatBridge {
   /** When this turn of a subthread began; undefined — not known. */
   private async childBegan(child: {threadId: string; turnId: string}) {
     return (await this.d.sdk.threads.events.list({threadId: child.threadId, order: "desc", limit: "100", types: ["turn/started"], signal: this.d.signal})
-      .catch(() => [])).find(event => event.scope.kind === "turn" && event.scope.turnId === child.turnId)?.createdAt;
+      .catch(() => [])).find(event => event.type === "turn/started" && event.scope.kind === "turn" && event.scope.turnId === child.turnId)?.createdAt;
   }
   /**
    * When the agent sent these very words here by command: not before this turn of the subthread began and not long ago.
