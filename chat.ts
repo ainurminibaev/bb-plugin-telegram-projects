@@ -39,7 +39,7 @@ import { translate, type Language } from "./locale";
 import { markdownExcerpt } from "./events";
 import { ownerAskNotes } from "./send-command";
 import { answerRecord, answerOfRequest, closedCardNote, settleChatLines, takeChatLines } from "./owner-ask";
-import { Behind, FILE_NOT_SAVED, OWN_TRIES, SETTLING, Settling, bbFailed, closedNote, fromBb, markCalls, maybeNote, notHanded, ownFault, passes, passing, sameAnswer, when, writtenNote, type Asked } from "./before-hand-over";
+import { Behind, FILE_NOT_SAVED, OWN_TRIES, SETTLING, Settling, bbFailed, closedNote, fromBb, markCalls, maybeNote, notHanded, ownFault, passes, passing, closedWith, when, writtenNote, type Asked } from "./before-hand-over";
 import { bbText } from "./bb-mentions";
 import { localArtifacts, renderTelegramParts, cleanAssistantText, publicActivity, ARTIFACT_EXTENSIONS, artifactWords, withoutArtifactLink, withoutArtifactLinks } from "./telegram-ux";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
@@ -3390,7 +3390,10 @@ export class ChatBridge {
       return asked.answer ? {about, note: maybeNote(title)} : closed(false);
     }
     if ((asked.answer as {cancel?: true} | undefined)?.cancel && i.status !== "resolved") return {about, note: openQuestionsNote([i], true)};
-    if (asked.answer && i.status === "resolved" && sameAnswer((i as any).resolution, asked.answer)) {
+    const ours = asked.answer && i.status === "resolved" ? closedWith((i as any).resolution, asked.answer) : false;
+    // BB broke off while it took the answer and does not tell whose answer closed the question: the words go on as words.
+    if (ours === undefined) return {about, note: maybeNote(title)};
+    if (ours) {
       if (asked.turnId && codexAsyncQuestions(i)) {
         this.routes.questionAnswered(asked.threadId, asked.turnId);
         this.answerGiven(b, i, (asked.answer as {value?: any}).value, asked.turnId, asked.at ?? i.createdAt);

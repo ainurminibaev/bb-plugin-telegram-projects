@@ -1,5 +1,5 @@
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
-import {sameAnswer} from "./before-hand-over";
+import {closedWith} from "./before-hand-over";
 import {codexAsyncQuestions} from "./codex-async-question";
 import {threadMissing} from "./archived-thread";
 import type {Store} from "./model";
@@ -105,8 +105,9 @@ export async function checkAnswers(d: AnswerCheck) {
       if (now() - row.at > DAY_MS || may === "no") { await lost(); continue; }
       if (may === "later" || !there || now() - row.upAt! < WAIT_MS) continue;
       const question = await d.sdk.threads.interactions.get({threadId: row.threadId, interactionId: row.interactionId}) as any;
-      // Closed by somebody else, or with other words: that answer is not the bridge's business.
-      if (question?.status !== "resolved" || !sameAnswer(question.resolution, {kind: "request_answer", value: row.value})) { d.store.del(key); continue; }
+      // Closed with other words: that answer is not the bridge's business. Where BB does not tell the words, the row itself is the
+      // proof: it is written only after BB has taken this answer, and a question is answered once.
+      if (question?.status !== "resolved" || closedWith(question.resolution, {kind: "request_answer", value: row.value}) === false) { d.store.del(key); continue; }
       const how = await d.give(row, answerWords(row), (token) => save({sent: {token, at: now()}}), key);
       if (how === "no") await lost();
     } catch (e) {

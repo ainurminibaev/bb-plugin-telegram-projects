@@ -459,7 +459,7 @@ export class Bridge {
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: this.provider, visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: this.archived.has(t.id) ? START : null, deletedAt: null, createdAt: this.born.get(t.id) ?? START, originPluginId: this.born.has(t.id) ? "telegram-projects" : null});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
-    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; row.resolution = how; this.note("BB", {вопрос: id, решено: how}); };
+    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; row.resolution = row.origin ? {kind: "plugin_submitted", description: {title: "Answered"}} : how; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,

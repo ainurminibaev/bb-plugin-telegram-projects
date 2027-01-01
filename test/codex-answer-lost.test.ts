@@ -93,6 +93,16 @@ test("the bridge is restarted while the answer waits and right after it was give
   await b.restart(); await b.pass(300_000, 500); assert.equal(given(b).length, 1); assert.deepEqual(lines(b, OWNER), []);
 }));
 
+test("the connection broke while BB took an answer in words: BB does not tell whose answer it has, so the words go on as words, once, and are not called somebody else's", () => bench(async b => {
+  await asked(b, OWNER, OWNER); b.loseAnswer = true; const q = b.interactions[0], at = Number(b.rows("chat:question:")[0].key.split(":").at(-1));
+  b.deaf = () => { if (q.status === "pending") { q.status = "resolved"; q.resolution = {kind: "plugin_submitted", description: {title: "Answered"}}; } return true; };
+  b.say(OWNER, "зелёный", {reply_to_message: {message_id: at, chat: {id: OWNER}, from: {id: 1, is_bot: true}, text: "❓ Вопрос"}});
+  await b.pass(9000); b.deaf = () => false; await b.pass(300_000, 500);
+  const got = main(b).events.filter((e: any) => e.type === "client/turn/requested" && /зелёный/.test(JSON.stringify(e.data.input)));
+  assert.equal(got.length, 1); assert.match(JSON.stringify(got[0].data.input), /возможно, ты уже получил эти слова как ответ на вопрос/); assert.doesNotMatch(JSON.stringify(got[0].data.input), /другим ответом/);
+  assert.deepEqual(b.rows("codex-answer:"), []);
+}));
+
 test("BB breaks off while it takes the answer: not given again, one line that it is not known", () => bench(async b => {
   await asked(b, OWNER, OWNER); b.loseAnswer = true; b.pressAs(OWNER, "Синий", OWNER); let tried = 0;
   b.sending = async (a: any, give: any) => { if (/> Какой цвет/.test(JSON.stringify(a.input))) { tried++; throw Error("socket hang up"); } return give(a); };
