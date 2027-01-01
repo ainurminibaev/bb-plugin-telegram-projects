@@ -123,6 +123,10 @@ test("a run that sent its result itself and ended with «отправил» give
     assert.deepEqual(f.brief(),[[OTHER,0,"**Итог** готов"]],last);
     const [place]=f.show().places; assert.equal(f.show().state,"delivered"); assert.deepEqual(place.messageIds,[1]); assert.equal(place.sentByRun,true);
     assert.equal(place.unsentText,unsent ? last : undefined);
+    // The agent hears of it once; its NO_REPLY to that is the end.
+    assert.equal(f.told.length,unsent ? 1 : 0,last);
+    if (unsent) { f.ev("t","client/turn/requested",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:f.told[0][1]}]}); f.ev("t","turn/input/accepted",{clientRequestId:"n"},"n"); f.end("n","NO_REPLY"); }
+    await f.pass(); await f.pass(); assert.equal(f.sent.length,1); assert.equal(f.told.length,unsent ? 1 : 0);
   }
 });
 test("each place is counted apart: the last message goes only where the run did not write",async()=>{
