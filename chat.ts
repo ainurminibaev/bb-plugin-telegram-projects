@@ -3391,8 +3391,8 @@ export class ChatBridge {
     }
     if ((asked.answer as {cancel?: true} | undefined)?.cancel && i.status !== "resolved") return {about, note: openQuestionsNote([i], true)};
     const ours = asked.answer && i.status === "resolved" ? closedWith((i as any).resolution, asked.answer) : false;
-    // BB broke off while it took the answer and does not tell whose answer closed the question: the words go on as words.
-    if (ours === undefined) return {about, note: maybeNote(title)};
+    // BB broke off while it took the answer and does not tell whose answer closed the question: the words go on as words, and are never a permission.
+    if (ours === undefined) return kind === "approval" ? closed(false) : {about, note: maybeNote(title, true)};
     if (ours) {
       if (asked.turnId && codexAsyncQuestions(i)) {
         this.routes.questionAnswered(asked.threadId, asked.turnId);

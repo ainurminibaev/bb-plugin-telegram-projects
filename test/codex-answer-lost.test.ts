@@ -6,7 +6,7 @@ import {turnParticipantsKey} from "../delete-command";
 import {turnAskersAt} from "../turn-askers";
 import {BOT, Bridge, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
 
-const codex = {kind: "plugin", origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"}, data: {questions: [{title: "Какой цвет?", options: ["Красный", "Синий"]}]}};
+const codex = {kind: "plugin", title: "Какой цвет?", origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"}, data: {questions: [{title: "Какой цвет?", options: ["Красный", "Синий"]}]}};
 const texts = (b: Bridge, id: number) => (b.seen["чат " + id] ?? []).filter((m: any) => m.method === "sendMessage").map((m: any) => m.text as string);
 const lines = (b: Bridge, id: number) => texts(b, id).filter(t => /ответ на вопрос «Какой цвет\?»/.test(t));
 const main = (b: Bridge) => [...b.threads.values()].find((t: any) => t.events.length)! as any;
@@ -99,7 +99,7 @@ test("the connection broke while BB took an answer in words: BB does not tell wh
   b.say(OWNER, "зелёный", {reply_to_message: {message_id: at, chat: {id: OWNER}, from: {id: 1, is_bot: true}, text: "❓ Вопрос"}});
   await b.pass(9000); b.deaf = () => false; await b.pass(300_000, 500);
   const got = main(b).events.filter((e: any) => e.type === "client/turn/requested" && /зелёный/.test(JSON.stringify(e.data.input)));
-  assert.equal(got.length, 1); assert.match(JSON.stringify(got[0].data.input), /возможно, ты уже получил эти слова как ответ на вопрос/); assert.doesNotMatch(JSON.stringify(got[0].data.input), /другим ответом/);
+  assert.equal(got.length, 1); assert.match(JSON.stringify(got[0].data.input), /возможно, ты уже получил эти слова как ответ на вопрос «Какой цвет\?»\. Вопрос уже закрыт, этими ли словами — BB не сообщает/); assert.doesNotMatch(JSON.stringify(got[0].data.input), /другим ответом/);
   assert.deepEqual(b.rows("codex-answer:"), []);
 }));
 
