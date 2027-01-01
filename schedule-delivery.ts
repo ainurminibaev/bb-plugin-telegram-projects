@@ -2,7 +2,7 @@ import {basename} from "node:path";
 import {startOfRequest} from "./repeat-start";
 import {conversationOfThread,type Conversation} from "./archive-access";
 import {sendTurnFiles,sendThere} from "./turn-files";
-import {sameWords} from "./own-send";
+import {saidInShort,sameWords} from "./own-send";
 import {messengerName} from "./channels/scope";
 import {loadAddress,loadRun,storeAddress,storeRun,type StoredAddress,type StoredRun} from "./schedule-records";
 import {currentGroup} from "./group-migration";
@@ -544,9 +544,8 @@ export class ScheduleDelivery {
     const places=owed.filter(o=>!this.taken(bot,run,o));
     run.reminded=true; delete run.remindAt; this.sync(bot,run);
     if (!places.length) return;
-    const words=run.unsent!.replace(/\s+/g," ").trim(), quote=words.length>300 ? words.slice(0,300)+"…" : words;
     try {
-      await this.d.toAgent!(run.thread,`[Мост ${messengerName()}] Твой последний ответ в чат не ушёл, туда ты уже написал командой: «${quote}». `+
+      await this.d.toAgent!(run.thread,`[Мост ${messengerName()}] Твой последний ответ в чат не ушёл, туда ты уже написал командой: ${saidInShort(run.unsent!,300)}. `+
         `Есть в нём то, чего люди ещё не видели, — отправь командой только это: ${places.map(o=>"bb telegram-projects send "+sendThere(o)).join(" ; ")}. Нет — ответь NO_REPLY.`);
     } catch {
       // The thread may be deleted or archived: a day is enough.

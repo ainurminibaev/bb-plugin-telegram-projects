@@ -4,7 +4,7 @@ import {deliverScheduledResults} from "../group-schedule";
 import {migrateGroupChat} from "../group-migration";
 import {moveSchedulePermissions} from "../legacy-group-schedules";
 import {TelegramFailure} from "../model";
-import {ReplyRoutes} from "../reply-routing";
+import {ReplyRoutes,routeMarker} from "../reply-routing";
 import {bindSchedule,parseBindArgs} from "../schedule-bind";
 import {HELD_NOTE,HELD_NOTE_MS,ScheduleDelivery,addressedRunActive,holdForSchedule,placeRight,placedByOthers,recordAddress} from "../schedule-delivery";
 import {recordScheduleRequester,scheduleRequesterKey,toOwnChat} from "../send-command";
@@ -147,6 +147,16 @@ test("a last message that differs from what the run sent is not posted, and the 
     f.ev("t","client/turn/requested",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:f.told[0][1]}]}); f.ev("t","turn/input/accepted",{clientRequestId:"n"},"n");
     f.end("n",place ? "NO_REPLY" : "Передать некому"); await f.pass(); await f.pass(); assert.equal(f.told.length,1);
   }
+});
+test("the note carries no mark of the bridge, so the turn it begins has no address",async()=>{
+  const f=fixture(), routes=new ReplyRoutes(f.store); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Дело закрыто");
+  const id="0f6a1c3e-1111-4222-8333-944455556666", mark=routeMarker(id).text;
+  f.store.put("reply:ingress:"+id,{threadId:"t",route:{kind:"telegram",chatId:MIRA,topicId:0,messageId:5,updateId:5}});
+  f.end("a",`Кому передать? Адрес ${mark} и [telegram-answer:abcd] Ответ [/telegram-answer] ${"ещё ".repeat(200)}`); await f.pass(); await f.pass();
+  assert.equal(f.told.length,1); const note=f.told[0][1]; assert.match(note,/Кому передать\?/); assert.match(note,/показано начало/); assert.ok(note.length<800);
+  assert.doesNotMatch(note.replace("[Мост Telegram]",""),/[\[\]]/);
+  assert.notEqual(routes.requestedRoute("t",{requestId:"m",originPluginId:"telegram-projects",input:[{type:"text",visibility:"agent-only",text:mark}]} as any),undefined,"the mark itself is an address");
+  assert.equal(routes.requestedRoute("t",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:note}]} as any),undefined);
 });
 test("no note when nothing is lost: the same words, NO_REPLY, a place the last message was not meant for, a place that has another thread now",async()=>{
   for (const last of ["**Дело** закрыто.","NO_REPLY"]) {

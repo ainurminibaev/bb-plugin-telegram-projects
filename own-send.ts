@@ -23,9 +23,9 @@ export function saidSince(store:Store,threadId:string,place:{chat:number;topic?:
 }
 const SAID_MAX=1000;
 /** What is in the chat already, for a line to the agent: one line, no marks of the bridge, cut at the limit and said so. */
-export const saidInShort=(text:string)=>{
+export const saidInShort=(text:string,max=SAID_MAX)=>{
   const line=text.replace(/[\[\]<>]/g," ").replace(/[«»]/g,'"').replace(/\s+/g," ").trim(), all=[...line];
-  return "«"+all.slice(0,SAID_MAX).join("")+(all.length>SAID_MAX ? "…» (показано начало)" : "»");
+  return "«"+all.slice(0,max).join("")+(all.length>max ? "…» (показано начало)" : "»");
 };
 export function ownSends(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined) {
   if (since===undefined) return [];
