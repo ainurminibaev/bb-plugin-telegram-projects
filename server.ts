@@ -910,15 +910,54 @@ export default async function plugin(rawBb: BbPluginApi) {
     if (d.requestId && new ReplyRoutes(home.store).requestedRoute(threadId, d as never)?.kind === "telegram") return "chat";
     return !d.originPluginId && d.initiator !== "system" ? "nowhere" : undefined;
   };
-  const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1]) => {
+  /**
+   * A subthread's word, or BB's about it, was to join the running turn of the owner's chat. That turn may end just then, and BB
+   * begins a new one with the message without asking again: it must hear where its words go as well. Which turn took the
+   * message only BB's record says. Nobody waits for this.
+   */
+  const followJoin = async (ctx: Parameters<typeof handoffDispatch>[1], threadId: string) => {
+    const words = (blocks: readonly {type: string; text?: string}[] | undefined) => JSON.stringify((blocks ?? []).flatMap(b => b.type === "text" ? [b.text] : []));
+    const at = Date.now(), mine = words(ctx.input.blocks), events = bb.sdk.threads.events, signal = lifetime.signal;
+    // The record does not help: the running turn is asked itself. Another's stays as it is; "unsure" only when it cannot be read.
+    const ask = async () => { const turn = await activeTurn(events, threadId, signal); if (turn) noteNonTelegramTurn(ctx, {at: turn.at}); };
+    let idle = 0, blind = 0;
+    for (let i = 0; Date.now() - at < 30 * 60_000; i++) {
+      await new Promise(r => setTimeout(r, [120, 250, 500, 1000, 2000][i] ?? (i < 100 ? 3000 : 5000)));
+      if (signal.aborted) return;
+      try {
+        const asked = (await events.list({threadId, order: "desc", limit: "50", types: ["client/turn/requested"], signal}))
+          .flatMap(e => e.type === "client/turn/requested" && e.createdAt >= at - 1000 && e.data.initiator === ctx.initiator && words(e.data.input) === mine ? [e.data.requestId] : []);
+        // Read before the running turn: a turn that took the message later than this is met on the next look.
+        const taken = !asked.length ? [] : (await events.list({threadId, order: "desc", limit: "100", types: ["turn/input/accepted"], signal}))
+          .flatMap(e => e.type === "turn/input/accepted" && e.scope.kind === "turn" && asked.includes(e.data.clientRequestId) ? [e.scope.turnId] : []);
+        const turn = await activeTurn(events, threadId, signal);
+        if (turn && taken.includes(turn.id)) {
+          const began = await startingEvent(events, threadId, turn, signal);
+          if (began && asked.includes(began.data.requestId)) return noteNonTelegramTurn(ctx, {at: turn.at});
+          if (!began) { if (++blind >= 5) return void await ask(); continue; }
+        }
+        if (asked.length && taken.length >= asked.length) return;   // it joined the turn it was meant for, or its own is over
+        blind = 0; idle = turn ? 0 : idle + 1;
+        if (idle >= 20) return;
+      } catch {
+        if (signal.aborted) return;
+        if (++blind === 10) await ask().catch(() => { blind--; });
+      }
+    }
+    await ask().catch(() => {});
+    bb.log.warn(`Thread ${threadId}: which turn took a message about a subthread is not known`);
+  };
+  /** late — the message was to join a turn and began this one. */
+  const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1], late?: {at: number}) => {
     if (ctx.originPluginId === "telegram-projects" || (ctx.originPluginId === "personal-assistant" &&
         ctx.input.blocks.some(b=>b.type==="text" && b.visibility==="agent-only" && b.text.startsWith("[platform conversation refresh: ")))) return;
     const threadId = ctx.thread.id, home = chatOfThread(threadId);
     if (!home) return;
     const labels = home.main ? recentPromiseLabels(store, threadId) : [];
-    const starts = ctx.attempt !== "join-turn", retried = (ctx.queuedMessages ?? []).flatMap(({payload}) => payload?.kind === "retry" ? [payload.retryOfTurnRequestId] : [])[0];
+    const starts = !!late || ctx.attempt !== "join-turn", retried = (ctx.queuedMessages ?? []).flatMap(({payload}) => payload?.kind === "retry" ? [payload.retryOfTurnRequestId] : [])[0];
     // What BB itself tells of, it does not say here: the turn's own request does.
-    const told = starts && !retried && !!home.ownerDm && ctx.initiator === "system";
+    const told = starts && !retried && !!home.ownerDm && (!!late || ctx.initiator === "system");
+    if (!starts && home.ownerDm && (ctx.initiator === "system" || ctx.initiator === "agent")) void followJoin(ctx, threadId);
     if (!labels.length && !told && !(starts && (ctx.initiator === "agent" || retried))) return;
     const bot = botId(), owner = ownerId(), {policy} = home;
     if (labels.length && policy && bot && owner && !store.get(promiseWatchKey(bot, threadId))) {
@@ -928,7 +967,7 @@ export default async function plugin(rawBb: BbPluginApi) {
       } satisfies PromiseWatch);
       wake?.();
     }
-    const at = Date.now();
+    const at = late?.at ?? Date.now();
     void (async () => {
       // Who begins a turn BB says here and now: a moment later its record may not be written yet.
       let goes = starts && !told ? await whereTurnGoes(threadId, home, {initiator: ctx.initiator ?? undefined, originPluginId: ctx.originPluginId,
@@ -956,12 +995,13 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (!began && i < delays.length - 1) continue;
             goes = began ? await whereTurnGoes(threadId, home, began.data as never, began.at) : "unsure";
             if (told) must = mustHear(goes);
+            if (late && !must) return;
           }
           const text = formatRecentLabelsNote(labels, goes);
           if (!text) return;
           let noted = promiseNoted.get(threadId);
           if (noted?.turn !== turn.id) promiseNoted.set(threadId, noted = {turn: turn.id, told: new Set()});
-          if (noted.told.has(goes)) return;
+          if (noted.told.has(goes) || late && noted.told.size) return;
           noted.told.add(goes);
           try { await bb.sdk.threads.send({threadId, mode: "steer", input: [{type: "text", visibility: "agent-only", mentions: [], text}]}); }
           catch (error) { noted.told.delete(goes); throw error; }
