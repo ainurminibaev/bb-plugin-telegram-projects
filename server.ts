@@ -956,16 +956,14 @@ export default async function plugin(rawBb: BbPluginApi) {
    * The running turn has no address in the chat: none of the messages it took is a person's from there, and what began it has no place of its own —
    * a service message of the bridge or of the platform, another thread's. The owner who began it in BB reads the answer in BB; a schedule has its place.
    */
-  const unaddressed = async (threadId: string, home: ChatOfThread, turn: {id: string}, began: NonNullable<Awaited<ReturnType<typeof startingEvent>>>) => {
+  const unaddressed = async (threadId: string, home: ChatOfThread, turn: NonNullable<Awaited<ReturnType<typeof activeTurn>>>, began: NonNullable<Awaited<ReturnType<typeof startingEvent>>>) => {
     const d = began.data, signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(4_500)]), events = bb.sdk.threads.events;
     if (d.originPluginId === "automations" || d.retryOfRequestId) return false;
     const goes = await whereTurnGoes(threadId, home, d as never, began.at);
     if (goes !== undefined && !(goes === "nowhere" && d.initiator === "agent")) return false;
-    const taken = (await events.list({threadId, order: "desc", limit: "100", types: ["turn/input/accepted"], signal}))
-      .flatMap(e => e.type === "turn/input/accepted" && e.scope.kind === "turn" && e.scope.turnId === turn.id ? [e.data.clientRequestId] : []);
-    const routes = new ReplyRoutes(home.store);
-    return !(await events.list({threadId, order: "desc", limit: "100", types: ["client/turn/requested"], signal}))
-      .some(e => e.type === "client/turn/requested" && taken.includes(e.data.requestId) && routes.requestedRoute(threadId, e.data as never)?.kind === "telegram");
+    // Everything this turn took, as BB itself tells; not known for sure — no note: the turn would be answered twice.
+    const requests = await requestsOfTurn(events, threadId, turn, signal);
+    return !!requests?.length && bridge?.answersInChat(threadId, turn.id, d, requests) === false;
   };
   /** late — the message was to join a turn and began this one, or (joined) is in a running turn that something else began. */
   const noteNonTelegramTurn = (ctx: Parameters<typeof handoffDispatch>[1], late?: {at: number; joined?: NonNullable<Awaited<ReturnType<typeof startingEvent>>>}) => {
@@ -1022,7 +1020,8 @@ export default async function plugin(rawBb: BbPluginApi) {
             const subject = (word?.data as {systemMessageSubject?: {kind?: string; threadId?: string} | null} | undefined)?.systemMessageSubject;
             if (subject?.kind === "thread") child = subject.threadId;
             if (told) must = mustHear(goes);
-            if (late && !must) return;
+            // What joined asks for no words of its own: the recent messages are still told of, as in any such turn.
+            if (late && !must && !(late.joined && labels.length)) return;
           }
           // Its question is only a help with the form of an answer: not read — the note goes without it.
           const asked = goes === "attention" && child ? await openChildQuestion(bb.sdk.threads, child, AbortSignal.any([lifetime.signal, AbortSignal.timeout(3_000)])).catch(() => undefined) : undefined;

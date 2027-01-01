@@ -825,6 +825,21 @@ export class ChatBridge {
     const route = data && answerRecord(this.s, b.threadId!, {request: data})?.goes;
     return route && route.chatId === this.d.owner() && route.topicId === b.topicId ? {route} : undefined;
   }
+  /**
+   * Whether the words of this turn go to the chat, asked where the delivery asks: its outlet, and the addresses of what it took, also before
+   * they are read here. A subthread's word gives its address only to the turn it began, a person's answer the bridge brought — to any.
+   * undefined — the thread does not lead this chat now.
+   */
+  answersInChat(threadId: string, turnId: string, began: {requestId: string}, requests: readonly Parameters<ReplyRoutes["requestedRoute"]>[1][]) {
+    const b = this.bindings().find(one => one.threadId === threadId);
+    if (!b) return;
+    const chat = (route: ReplyRoute | undefined) => route?.kind === "telegram";
+    return chat(this.routes.outlet(threadId, turnId)) || requests.some(data => {
+      const word = this.routes.spokenBy(threadId, data.requestId);
+      return chat(this.routes.requestedRoute(threadId, data)) || chat(this.answerAddress(b, data as never)?.route) ||
+        (data.requestId === began.requestId || !word?.child) && chat(word?.route);
+    });
+  }
   /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
   childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId)?.child; }
   /** С142: which word of BB about a subthread begins a turn that is answered nowhere; undefined — the turn has its way to the chat. */
