@@ -469,7 +469,7 @@ export class ReplyRoutes {
         (ingress.requestId && ingress.requestId !== data.requestId)) return false;
     this.record(threadId, data.requestId, ingress.route);
     this.store.put("reply:ingress:" + token, {...ingress, requestId: data.requestId});
-    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again})});
+    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again}), ...(ingress.reportKey && {report: ingress.reportKey})});
     // A persisted native request proves BB accepted the submission even if the
     // original SDK response was lost. Replaying this event is idempotent.
     if (ingress.reportKey) this.store.del(ingress.reportKey);
@@ -573,6 +573,31 @@ export class ReplyRoutes {
   }
   private auxiliaryKey(threadId: string, requestId: string) {
     return "reply:auxiliary:" + JSON.stringify([threadId, requestId]);
+  }
+  /** The subthread's turn whose result the bridge asked for with this request, or with the one it repeats. */
+  reportAsked(threadId: string, requestId: string | undefined): ChildResult | undefined {
+    const key = requestId && this.store.get<{report?: string}>(this.givenKey(threadId, this.workOf(threadId, requestId)))?.report;
+    if (!key) return undefined;
+    const [, child, turnId] = JSON.parse(key.slice("reply:child-report:".length)) as string[];
+    return {threadId: child, turnId};
+  }
+  private wordKey(parent: string, child: ChildResult) { return "reply:child-answered:" + JSON.stringify([parent, child.threadId, child.turnId]); }
+  /** An answer to what the subthread wrote in this turn of its own goes to the chat as this outbox row. */
+  wordAnswered(parent: string, child: ChildResult, answer: {outboxKey: string; text: string; words: string}) {
+    const key = this.wordKey(parent, child);
+    this.store.put(key, [...(this.store.get<(typeof answer)[]>(key) ?? []).filter(one => one.outboxKey !== answer.outboxKey), answer].slice(-5));
+  }
+  /** The last such answer that did reach the chat; "wait" — one is still on its way. */
+  wordDelivered(parent: string, child: ChildResult): string | "wait" | undefined {
+    const rows = (this.store.get<{outboxKey: string; text: string}[]>(this.wordKey(parent, child)) ?? [])
+      .map(({outboxKey, text}) => ({text, row: this.store.get<{sentId?: number}>(outboxKey)}));
+    if (rows.some(({row}) => row && !row.sentId)) return "wait";
+    const sent = rows.filter(({row}) => (row?.sentId ?? 0) > 0).at(-1);
+    return sent?.text;
+  }
+  sameAsWord(parent: string, child: ChildResult, words: string) {
+    return (this.store.get<{outboxKey: string; words: string}[]>(this.wordKey(parent, child)) ?? [])
+      .some(one => one.words === words && (this.store.get<{sentId?: number}>(one.outboxKey)?.sentId ?? 0) > 0);
   }
   /** The thread that handed this task over through the bridge: the bridge itself asks it for the result (reserveChildReports). */
   handedOverBy(threadId: string, data: {requestId: string; input?: readonly {type: string; text?: string; visibility?: string}[]}) {
