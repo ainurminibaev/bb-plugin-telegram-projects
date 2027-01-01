@@ -27,7 +27,7 @@ import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml,videoOrFil
 import {routedCaption} from "./routed-message";
 import {MAKING_MS, UNBEGUN_MS, waitedUnbegun, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
-import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, ReplyRoutes, routeMarker, type ReplyRoute } from "./reply-routing";
+import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, childEnds, childNoticeUnplaced, ReplyRoutes, type ChildNotice, routeMarker, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
 import { TelegramHandoff, type HandoffJob } from "./handoff";
@@ -806,6 +806,18 @@ export class ChatBridge {
   }
   /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
   childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId); }
+  /** С142: which word of BB about a subthread begins a turn that is answered nowhere; undefined — the turn has its way to the chat. */
+  async unansweredNotice(threadId: string, data: ChildNotice, at: number) {
+    if (!childNoticeUnplaced(data)) return;
+    const ends = childEnds(data) ?? [];
+    // The results of tasks handed over through the bridge it asks for itself, in a turn of their own: saying them here too would repeat them.
+    for (const {threadId: child} of ends) {
+      const work = await childWork(this.d.sdk.threads, child, at, this.d.signal);
+      if (!work || this.routes.handedOverBy(child, work.request) !== threadId) return data.systemMessageKind;
+    }
+    return ends.length ? undefined : data.systemMessageKind;
+  }
+  begunByNotice(threadId: string, requestId: string) { return this.routes.begunByNotice(threadId, requestId); }
   private async observeChildRoutes(parent: Binding) {
     let caughtUp = true;
     const parents = [parent.threadId!];
@@ -3713,16 +3725,12 @@ export class ChatBridge {
         const observingKey = "reply:observing-turn:" + b.threadId;
         for (const event of events) {
           if (event.type === "client/turn/requested") {
-            const subject = event.data.systemMessageSubject;
-            if (event.data.initiator === "system" && event.data.systemMessageKind?.startsWith("child-") &&
-                (subject?.kind === "thread" || subject?.kind === "thread-batch")) {
-              const outcomes = subject.outcomes ?? (subject.kind === "thread" ? [{threadId:subject.threadId,
-                status:event.data.systemMessageKind === "child-completed" ? "completed" :
-                  event.data.systemMessageKind === "child-failed" ? "failed" : "interrupted"}] : []);
+            const outcomes = childEnds(event.data);
+            if (outcomes) {
               // A notice that carries no Telegram task still continues a turn
               // it is steered into; it must not make that turn ambiguous.
               if (!this.routes.inheritOutcomes(b.threadId,event.data.requestId,outcomes))
-                this.routes.unroutedNotice(b.threadId,event.data.requestId);
+                this.routes.unroutedNotice(b.threadId,event.data.requestId,await this.unansweredNotice(b.threadId,event.data,event.createdAt));
               this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
             } else {
               this.routes.requested(b.threadId,event.data);

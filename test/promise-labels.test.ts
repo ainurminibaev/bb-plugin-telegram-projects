@@ -5,6 +5,7 @@ import {
   extractPromiseAnswer,
   formatRecentLabelsNote,
   markPromiseDelivered,
+  noticeGoes,
   promiseWatchKey,
   recentPromiseLabels,
   recordPromiseLabel,
@@ -162,5 +163,9 @@ test("the note tells the truth about the turn it joins", () => {
   // Without recent messages only what must be known is said.
   assert.deepEqual(["chat", "nowhere", undefined].map(goes => formatRecentLabelsNote([], goes as never)), ["", "", ""]);
   assert.match(said("kept"), /начал твой подтред, но его итог в чат не уйдёт\. Нужно людям — отправь командой[\s\S]*На эту записку не отвечай\.$/);
-  for (const goes of ["child", "kept", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка/);
+  for (const goes of ["child", "kept", "ended", "attention", "about", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка|блоком|[{}]/);
+  for (const goes of ["ended", "attention", "about"] as const) assert.match(said(goes), /итог этого хода в чат не уйдёт\.[\s\S]*командой или блоком ниже[\s\S]*NO_REPLY[\s\S]*На эту записку не отвечай\.$/);
+  // Waiting for somebody is not a reason to keep silent: first what it needs, then whom to ask.
+  assert.match(said("attention"), /Сначала разберись, что ему нужно\. Его вопрос человеку[^.]*мост показывает в чате сам: второй раз не спрашивай\. Нужно от человека другое — спроси командой/);
+  assert.deepEqual([undefined, "child-failed", "child-needs-attention", "child-tomorrow"].map(noticeGoes), [undefined, "ended", "attention", "about"]);
 });

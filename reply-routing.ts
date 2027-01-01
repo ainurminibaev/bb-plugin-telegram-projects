@@ -131,6 +131,23 @@ type Disposition = "wait" | "delivered" | undefined;
 
 // This ledger requires a proven native request ID. It never guesses from the
 // most recent message, text equality, a binding, or the currently active UI.
+type ChildEnd = {threadId: string; status: string; turnId?: string | null};
+export type ChildNotice = {initiator?: string; systemMessageKind?: string;
+  systemMessageSubject?: {kind: string; threadId?: string; outcomes?: readonly ChildEnd[]} | null};
+/** What BB tells of the thread's own subthreads in this request; undefined — it tells of something else. */
+export function childEnds(data: ChildNotice): readonly ChildEnd[] | undefined {
+  const subject = data.systemMessageSubject;
+  if (data.initiator !== "system" || !data.systemMessageKind?.startsWith("child-") ||
+      (subject?.kind !== "thread" && subject?.kind !== "thread-batch")) return undefined;
+  return subject.outcomes ?? (subject.kind === "thread" ? [{threadId: subject.threadId!,
+    status: data.systemMessageKind === "child-completed" ? "completed" : data.systemMessageKind === "child-failed" ? "failed" : "interrupted"}] : []);
+}
+/** BB does not say which run it tells of: whose task it was cannot be told. */
+const runUnknown = (ends: readonly ChildEnd[]) => !ends.length || ends.some(end => !end.turnId);
+/** BB's word about a subthread that gives a turn no address, of whatever kind; asked by the delivery and by the note to the agent. */
+export const childNoticeUnplaced = (data: ChildNotice) =>
+  data.initiator === "system" && !!data.systemMessageKind?.startsWith("child-") && runUnknown(childEnds(data) ?? []);
+
 export class ReplyRoutes {
   constructor(private readonly store: Store) {}
   sameTask(a: ReplyRoute | undefined, b: ReplyRoute | undefined) {
@@ -346,11 +363,11 @@ export class ReplyRoutes {
     return this.sameTask(this.destination(threadId, turnId),
       this.store.get<ReplyRoute>(this.requestKey(threadId, originalRequestId)));
   }
-  inheritOutcomes(threadId: string, requestId: string, outcomes: readonly {threadId: string; status: string; turnId?: string | null}[]) {
-    if (!outcomes.length || new Set(outcomes.map(o => o.threadId)).size !== outcomes.length) return false;
+  inheritOutcomes(threadId: string, requestId: string, outcomes: readonly ChildEnd[]) {
+    if (new Set(outcomes.map(o => o.threadId)).size !== outcomes.length) return false;
     // Stock BB can omit the run ID even for a delayed or pre-turn notice.
     // A single unconsumed ledger row does not identify that notice.
-    if (outcomes.some(outcome => !outcome.turnId)) return false;
+    if (runUnknown(outcomes)) return false;
     const consumer = threadId + ":" + requestId;
     const rows: {key: string; value: Outcome}[] = [];
     for (const outcome of outcomes) {
@@ -431,7 +448,7 @@ export class ReplyRoutes {
     if (data.originPluginId !== "telegram-projects") {
       this.record(threadId, data.requestId, {kind: "bb"});
       if (data.initiator === "system" && data.systemMessageKind?.startsWith("child-"))
-        this.unroutedNotice(threadId, data.requestId);
+        this.unroutedNotice(threadId, data.requestId, data.systemMessageKind);
       else if (data.initiator === "agent" && data.senderThreadId)
         this.store.put(this.auxiliaryKey(threadId, data.requestId), {kind: "agent", senderThreadId: data.senderThreadId});
       // С48: a person typing in BB into a thread busy with a Telegram task adds to it; the task keeps its destination.
@@ -547,11 +564,20 @@ export class ReplyRoutes {
     this.store.put(key, turn);
   }
   /** A notice about the thread's own child that carries no Telegram task. */
-  unroutedNotice(threadId: string, requestId: string) {
-    this.store.put(this.auxiliaryKey(threadId, requestId), {kind: "child-notice"});
+  unroutedNotice(threadId: string, requestId: string, about?: string) {
+    this.store.put(this.auxiliaryKey(threadId, requestId), {kind: "child-notice", ...(about && {about})});
+  }
+  /** The kind of BB's word about a subthread that began the work this request goes on with and gave it no address. */
+  begunByNotice(threadId: string, requestId: string) {
+    return this.store.get<{about?: string}>(this.auxiliaryKey(threadId, this.workOf(threadId, requestId)))?.about;
   }
   private auxiliaryKey(threadId: string, requestId: string) {
     return "reply:auxiliary:" + JSON.stringify([threadId, requestId]);
+  }
+  /** The thread that handed this task over through the bridge: the bridge itself asks it for the result (reserveChildReports). */
+  handedOverBy(threadId: string, data: {requestId: string; input?: readonly {type: string; text?: string; visibility?: string}[]}) {
+    const token = this.markerId(data.input ?? []), ingress = token ? this.store.get<Ingress>("reply:ingress:" + token) : undefined;
+    return (ingress?.threadId === threadId ? ingress.delegatedBy : undefined) ?? this.parentOf(threadId, data.requestId);
   }
   private parentOf(threadId: string, requestId: string) {
     return this.store.get<string>("reply:request-parent:" + this.requestKey(threadId, requestId));

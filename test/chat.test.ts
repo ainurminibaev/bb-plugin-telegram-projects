@@ -1423,7 +1423,8 @@ test("late child acknowledgement is silent until it actually performs work", asy
   assert.equal(f.sent.filter(x=>x.text==="FOLLOW-UP-RESULT").length,1);
  }finally{f.cleanup();}
 });
-for (const sentByCommand of [true,false]) test(`0.9.76: a turn started by a subthread's completion ${sentByCommand ? "that already sent here by command posts no report" : "without a send posts its final"}`, async () => {
+// As BB tells of it live: the run has no name, so the turn has no chat. What it says by itself stays in BB (the agent is told: own-child).
+for (const sentByCommand of [true,false]) test(`0.9.76: a turn started by a subthread's completion ${sentByCommand ? "that already sent here by command posts no report" : "without a send keeps its final in BB"}`, async () => {
  const f=fixture();try{
   await f.bridge.handle(f.input("Research"));
   f.acceptTelegramTurn("parent");f.acceptTelegramTurn("child-turn","child");
@@ -1431,19 +1432,20 @@ for (const sentByCommand of [true,false]) test(`0.9.76: a turn started by a subt
   f.thread.status="active";
   const scope={kind:"turn",turnId:"notice-turn"};
   const events:any[]=[
-   {seq:1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"notice",initiator:"system",systemMessageKind:"child-completed",systemMessageSubject:{kind:"thread",threadId:"child",outcomes:[{threadId:"child",status:"completed",turnId:"child-turn"}]}}},
+   {seq:1,type:"client/turn/requested",scope:{kind:"thread"},data:{requestId:"notice",initiator:"system",systemMessageKind:"child-completed",systemMessageSubject:{kind:"thread",threadId:"child",outcomes:[{threadId:"child",status:"completed"}]}}},
    {seq:2,type:"turn/input/accepted",scope,data:{clientRequestId:"notice"}},
    {seq:3,type:"turn/started",scope,data:{}},
   ];
   f.setEvents(events);await f.bridge.observe();await f.bridge.flush();
-  const route=routes.destination("thr_one","notice-turn") as any;
-  assert.equal(route?.kind,"telegram");
+  assert.equal(routes.destination("thr_one","notice-turn"),undefined);
+  assert.equal(routes.begunByNotice("thr_one","notice"),"child-completed");
+  const route=routes.destination("thr_one","parent") as any;
   // The conversation sends the result here by command (as `send` records it), then reports about it in its final.
   if (sentByCommand) f.store.put("group:sent-in-turn:thr_one",{chat:route.chatId,topic:route.topicId ?? 0,at:Date.now(),sent:[{t:"итог",at:Date.now()}]});
   events.push({seq:4,type:"item/completed",scope,data:{item:{type:"agentMessage",text:"Отправил Айнуру итог в тему."}}},
    {seq:5,type:"turn/completed",scope,data:{status:"completed"}});
   f.thread.status="idle";f.setEvents(events);await f.bridge.observe();await f.bridge.flush();
-  assert.equal(f.sent.filter(x=>x.text==="Отправил Айнуру итог в тему.").length,sentByCommand ? 0 : 1);
+  assert.equal(f.sent.filter(x=>x.text==="Отправил Айнуру итог в тему.").length,0);
   await f.bridge.observe();await f.bridge.flush();
   assert.equal(f.sent.filter(x=>/child-turn|Worker/.test(x.text ?? "")).length,0,"no separate child report afterwards");
  }finally{f.cleanup();}
