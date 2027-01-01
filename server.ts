@@ -914,17 +914,20 @@ export default async function plugin(rawBb: BbPluginApi) {
    * message only BB's record says. Nobody waits for this.
    */
   const followJoin = async (ctx: Parameters<typeof handoffDispatch>[1], threadId: string) => {
-    const words = (blocks: readonly {type: string; text?: string}[] | undefined) => JSON.stringify((blocks ?? []).flatMap(b => b.type === "text" ? [b.text] : []));
+    const words = (blocks: readonly {type: string; text?: string}[] | undefined) => (blocks ?? []).flatMap(b => b.type === "text" ? [b.text ?? ""] : []);
     const at = Date.now(), mine = words(ctx.input.blocks), events = bb.sdk.threads.events, signal = lifetime.signal;
     // The record does not help: the running turn is asked itself. Another's stays as it is; "unsure" only when it cannot be read.
     const ask = async () => { const turn = await activeTurn(events, threadId, signal); if (turn) noteNonTelegramTurn(ctx, {at: turn.at}); };
+    // BB asks about a thread's message in its bare words and records it with a line above: "[bb message from thread:…]".
+    const same = (said: string[]) => said.length === mine.length && said.every((text, i) => text === mine[i] || ctx.initiator === "agent" && text.endsWith("]\n\n" + mine[i]));
     let idle = 0, blind = 0;
     for (let i = 0; Date.now() - at < 30 * 60_000; i++) {
       await new Promise(r => setTimeout(r, [120, 250, 500, 1000, 2000][i] ?? (i < 100 ? 3000 : 5000)));
       if (signal.aborted) return;
       try {
         const asked = (await events.list({threadId, order: "desc", limit: "50", types: ["client/turn/requested"], signal}))
-          .flatMap(e => e.type === "client/turn/requested" && e.createdAt >= at - 1000 && e.data.initiator === ctx.initiator && words(e.data.input) === mine ? [e.data.requestId] : []);
+          .flatMap(e => e.type === "client/turn/requested" && e.createdAt >= at - 1000 && e.data.initiator === ctx.initiator &&
+            (ctx.initiator !== "agent" || e.data.senderThreadId === ctx.senderThreadId) && same(words(e.data.input)) ? [e.data.requestId] : []);
         // Read before the running turn: a turn that took the message later than this is met on the next look.
         const taken = !asked.length ? [] : (await events.list({threadId, order: "desc", limit: "100", types: ["turn/input/accepted"], signal}))
           .flatMap(e => e.type === "turn/input/accepted" && e.scope.kind === "turn" && asked.includes(e.data.clientRequestId) ? [e.scope.turnId] : []);
