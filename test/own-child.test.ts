@@ -582,7 +582,8 @@ for (const how of ["its file", "no such file", "Telegram refuses it"]) every(`a 
   b.agent = words => String(words).includes("Файл не приложен") ? [{after: 1000, say: "NO_REPLY"}] :
     [{after: 2000, run: async () => { if (how !== "no such file") writeFileSync(b.dir + "/outputs/смета.pdf", "доски"); }}, {after: 1000, say: "Готово: [смета](outputs/смета.pdf)."}];
   await notice(b, p); await b.pass(3 * 60_000, 20_000);
-  assert.equal(answers(b, p).length, 1); assert.match(answers(b, p)[0], how === "no such file" ? /^Готово: смета \(файл не приложен\)\.$/ : /^Готово: смета\.$/);
+  // Telegram's refusal is told to people too, once, where they wait for the file.
+  assert.deepEqual(answers(b, p).slice(1), how.startsWith("Telegram") ? ["Не отправилось: смета.pdf. Telegram не принял этот файл."] : []); assert.match(answers(b, p)[0], how === "no such file" ? /^Готово: смета \(файл не приложен\)\.$/ : /^Готово: смета\.$/);
   assert.equal(files(b, p).length, how === "its file" ? 1 : 0);
   const told = inputs(b, p).filter(text => text.includes("Файл не приложен")); assert.equal(told.length, how === "its file" ? 0 : 1); if (told[0]) assert.match(told[0], /смета\.pdf/);
 }, [PERSON, GROUPS]);

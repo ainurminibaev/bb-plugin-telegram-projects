@@ -717,6 +717,8 @@ export class ScheduleDelivery {
     try {
       await this.tellHeld();
       await sendTurnFiles({store:this.s,now:()=>this.now(),allowed:()=>!signal.aborted && allowed(),limit:RETRY_LIMIT_MS,temporary,words:failureWords,
+        split:step=>(step as Extract<Step,{kind:"album"}>).files.map(file=>({step:{kind:"file",file},names:[basename(file.path)]})),
+        say:text=>({kind:"text",html:renderTelegramParts(text)[0]}),
         send:(row,step)=>this.step(row,step as Step,row),tell:async(thread,text)=>{ await this.d.toAgent?.(thread,text); },log:this.d.log});
       await this.sweep(bot);
       for (const {key,value} of this.s.list<{thread:string;turn:string}>(openPrefix(bot))) {
