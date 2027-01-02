@@ -44,7 +44,7 @@ function fixture() {
     return row;
   }) as any;
   const make=()=>new ScheduleDelivery({store,bot:()=>BOT,owner:()=>OWNER,tg,events:list,now:()=>f.time,right:(a,p)=>f.right(a,p),reachable:p=>f.reachable(p),
-    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),log:(line:string)=>{ f.logged.push(line); },toAgent:async(thread:string,text:string)=>{ if (f.deaf) throw Error("404"); f.told.push([thread,text]); },queued:async()=>f.queue,schedules:async()=>f.known,
+    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),log:(line:string)=>{ f.logged.push(line); },toAgent:async(thread:string,text:string,mark?:string)=>{ if (f.deaf) throw Error("404"); f.told.push([thread,text,mark]); },queued:async()=>f.queue,schedules:async()=>f.known,
     read:async x=>{ const data=new Blob(["data"]); return {name:x.name,kind:x.photo ? "photo" : "document",data,sha256:"0",bytes:data.size}; }});
   f.d=make(); f.restart=()=>{f.d=make();};
   f.read=()=>deliverScheduledResults(store,{threads:{events:{list},get:async()=>({id:"child",parentThreadId:"t"})}} as any,tg,signal,()=>true,undefined,f.d);
@@ -67,6 +67,10 @@ function fixture() {
     if (o.hold) return {go,done:()=>c.done()};
     try { await go; return true; } catch { return false; } finally { c.done(); }
   };
+  /** The note begins a turn of its own (or joins `into`), and the agent ends it with these words. */
+  f.note=(turn:string,into=turn,thread="t")=>{ const [,text,mark]=f.told.at(-1); ev(thread,"client/turn/requested",{requestId:"n"+turn,originPluginId:"telegram-projects",input:[{type:"text",text},{type:"text",visibility:"agent-only",text:mark}]});
+    ev(thread,"turn/input/accepted",{clientRequestId:"n"+turn},into); };
+  f.reply=async(turn:string,text:string,thread="t")=>{ f.note(turn,turn,thread); f.end(turn,text,thread); await f.pass(); await f.pass(); };
   f.brief=()=>f.sent.map((p:any)=>[p.chat_id,p.message_thread_id ?? 0,p.text]);
   return f;
 }
@@ -142,11 +146,31 @@ test("a last message that differs from what the run sent is not posted, and the 
     const f=fixture(); if (place) f.to([place]); await f.pass(); f.start("a"); await f.pass();
     await f.cmd("a",place ?? {chat:GROUP,topic:7},"Дело закрыто"); f.end("a",last); await f.pass(); await f.pass(); f.restart(); await f.pass();
     assert.equal(f.sent.length,1); assert.equal(f.told.length,1,to); assert.equal(f.told[0][0],"t");
-    assert.match(f.told[0][1],/не ушёл.*«Отчёт разобран\. Кому его передать\?».*NO_REPLY/); assert.ok(f.told[0][1].includes("send "+to+"."),f.told[0][1]);
-    // The turn the note began is no run: nothing is said after it, whatever it ends with.
-    f.ev("t","client/turn/requested",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:f.told[0][1]}]}); f.ev("t","turn/input/accepted",{clientRequestId:"n"},"n");
-    f.end("n",place ? "NO_REPLY" : "Передать некому"); await f.pass(); await f.pass(); assert.equal(f.told.length,1);
+    assert.match(f.told[0][1],/не ушло: «Отчёт разобран\. Кому его передать\?».*NO_REPLY/); assert.match(f.told[0][1],/любой другой текст уйдёт в чат/);
+    // Its plain answer goes to that place, once, and nothing is said after it.
+    await f.reply("n","Кому передать отчёт?"); f.restart(); await f.pass(); assert.equal(f.told.length,1);
+    assert.deepEqual(f.brief().slice(1),[[place?.chat ?? GROUP,place ? 0 : 7,"Кому передать отчёт?"]],to);
   }
+});
+test("the answer to the note: NO_REPLY, nothing and the words already sent do not go; a turn it only joined, a broken one and one that wrote itself say nothing",async()=>{
+  const asked=async(places:any[]=[{chat:OTHER}])=>{ const f=fixture(); f.to(places); await f.pass(); f.start("a"); await f.pass(); for (const p of places) await f.cmd("a",p,"Дело закрыто"); f.end("a","Дело закрыто. Кому передать?"); await f.pass(); await f.pass();
+    assert.equal(f.told.length,1); f.sent.length=0; return f; };
+  for (const text of ["NO_REPLY","","**Дело** закрыто."]) { const f=await asked(); await f.reply("n",text); assert.deepEqual(f.brief(),[],text); assert.equal(f.told.length,1); }
+  const joined=await asked(); joined.start("b",{automation:"auto_other"}); joined.note("n","b"); joined.end("b","Чужой итог"); await joined.pass(); await joined.pass(); assert.ok(!joined.brief().some((x:any)=>x[0]===OTHER));
+  const broken=await asked(); broken.note("n"); broken.end("n","Кому?","t","failed"); await broken.pass(); assert.deepEqual(broken.brief(),[]);
+  // BB repeats the broken turn: the answer is the same note's.
+  broken.ev("t","client/turn/requested",{requestId:"again",originPluginId:null,initiator:"system",retryOfRequestId:"nn",input:[]}); broken.ev("t","turn/input/accepted",{clientRequestId:"again"},"n2"); broken.end("n2","Кому?"); await broken.pass(); await broken.pass();
+  assert.deepEqual(broken.brief(),[[OTHER,0,"Кому?"]]);
+  const wrote=await asked(); wrote.note("n"); wrote.store.put("group:sent-in-turn:t",{chat:OTHER,topic:0,sent:[{t:"кому передать",at:wrote.time+1}]}); wrote.time+=5; wrote.end("n","Спросил, кому передать."); await wrote.pass(); await wrote.pass();
+  assert.deepEqual(wrote.brief(),[]); assert.equal(wrote.told.length,1);
+});
+test("the answer to the note goes only to the places it was about, by the right checked anew; a place taken away gets nothing and the log says so",async()=>{
+  const two=async()=>{ const f=fixture(); f.to([{chat:OTHER},{chat:MIRA}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Дело закрыто"); f.end("a","Кому передать?"); await f.pass(); await f.pass(); f.sent.length=0; return f; };
+  const f=await two(); await f.reply("n","Кому?"); assert.deepEqual(f.brief(),[[OTHER,0,"Кому?"]]);
+  const g=await two(); g.to([{chat:MIRA}]); await g.reply("n","Кому?"); assert.deepEqual(g.brief(),[]); assert.ok(g.logged.some((line:string)=>/no longer a place/.test(line)));
+  const h=await two(); h.right=async()=>({reason:"group_not_allowed: x"}); await h.reply("n","Кому?"); assert.ok(!h.brief().some((x:any)=>x[0]===OTHER));
+  // The note gives the turn a place for its words, not the run's rights to write by command.
+  const k=await two(); k.note("n"); await k.pass(); assert.deepEqual(await k.d.commandRuns("t",{id:"n",at:k.time}),[]); assert.equal(await k.d.ofTurn("t",{id:"n",at:k.time}),undefined);
 });
 test("the note carries no mark of the bridge, so the turn it begins has no address",async()=>{
   const f=fixture(), routes=new ReplyRoutes(f.store); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Дело закрыто");

@@ -154,3 +154,27 @@ own("the rights of such a turn are those it has without an address", async b => 
   await b.begin(KID, [{type: "text", text: "сам"}], {initiator: "user", senderThreadId: null}); over(b); await word(b); await b.pass(6000); assert.deepEqual(await who(), addressed);
   await b.pass(60_000); assert.equal(answers(b).length, 1);
 });
+
+// After /new the former thread still has its subthreads, and their result belongs to the chat it was asked in.
+const fresh = async (b: Bridge) => { await b.say(OWNER, "/new"); await b.pass(8000); replies(b, {after: 1000, say: "Слушаю."}); await b.say(OWNER, "новое"); await b.pass(20_000); clear(b); };
+own("after /new: the result comes once under its task, named as the former conversation's, and the agent knows that it goes", async b => {
+  const task = await given(b); await fresh(b); assert.deepEqual(inputs(b), []);
+  over(b); replies(b, {after: 15_000, say: "Досок 40."}); await word(b); await b.pass(60_000); await b.restart(); await b.pass(5 * 60_000, 20_000);
+  assert.deepEqual(answers(b), ["К прежнему разговору:\n\nДосок 40."]); assert.deepEqual(under(b), [task]);
+  assert.equal(notes(b).length, 1); assert.match(notes(b)[0], /уйдёт в чат — ответом на поручение/);
+});
+own("after /new, the topic has another project now: nothing is sent, and the log says so", async b => {
+  await given(b); await fresh(b); const [row] = b.rows("chat:binding:"); b.put(row.key, {...row.value as object, projectId: "other"});
+  over(b); replies(b, {after: 5000, say: "Досок 40."}); await word(b); await b.pass(30_000);
+  assert.deepEqual(answers(b), []); assert.ok(((b.host.harness.inspection as any).logEntries as unknown[]).some(line => /no longer of thr_owner/.test(JSON.stringify(line))));
+});
+own("the bridge restarts before the agent is asked about the words that did not go: asked once", async b => {
+  await given(b); over(b);
+  b.agent = words => String(words).includes("в чат не ушло") ? [{after: 3000, say: "Какой срок?"}] : [{after: 3000, run: async () => command(b, "Дело закрыто.")}, {after: 3000, say: "Какой срок ставим?"}];
+  await word(b); await b.pass(5000); await b.restart(); await b.pass(60_000); await b.restart(); await b.pass(20 * 60_000, 20_000);
+  assert.equal(asked(b).length, 1); assert.deepEqual(answers(b), ["Дело закрыто.", "Какой срок?"]);
+});
+own("the task was stopped: its subthread's end has no address", async b => {
+  await given(b); const task = b.rows("reply:").map(r => r.value as any).flatMap(v => v?.kind === "telegram" ? [v] : v?.route?.kind === "telegram" ? [v.route] : []).at(-1);
+  b.put("reply:cancelled:" + JSON.stringify([task.chatId, task.topicId, task.updateId]), true); over(b); await stays(b);
+});

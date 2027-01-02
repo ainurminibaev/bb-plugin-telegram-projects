@@ -200,8 +200,8 @@ const GOES: Record<TurnGoes, string> = {
 };
 /** A subthread's open question: what its agent asks and the numbers BB knows it by. */
 export type ChildQuestion = {threadId: string; interactionId: string; questions: readonly {title: string; options: readonly string[] | null}[]};
-/** Asked once about the last message of a turn that had already written to the chat by command. */
-export const unsentNote = (text: string) => `Твоё последнее сообщение после завершения подтреда в чат не ушло: ${saidInShort(text, 300)}. Людям уже отправлено то, что ты послал командой. ` +
+/** Asked once about the last message of a turn (or of a schedule's run) that had already written to the chat by command: a plain answer to it goes there. */
+export const unsentNote = (text: string, of = "после завершения подтреда") => `Твоё последнее сообщение ${of} в чат не ушло: ${saidInShort(text, 300)}. Людям уже отправлено то, что ты послал командой. ` +
   "Нового для них нет — ответь ровно NO_REPLY, «отправил» и «готово» не пиши: любой другой текст уйдёт в чат. Есть новое — напиши только его.";
 const quoted = (text: string) => { const line = text.replace(/[\s«»`]+/g, " ").trim(); return "«" + (line.length > 80 ? line.slice(0, 79) + "…" : line) + "»"; };
 /**
