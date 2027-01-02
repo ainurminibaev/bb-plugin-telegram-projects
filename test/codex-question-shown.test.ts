@@ -60,3 +60,13 @@ test("an installation that does not name BB: the line about a question that coul
   lost(b); b.access(GROUP, {data: "internal"}); b.say(MIRA, "@bot спроси", {}, GROUP); await b.pass(120_000, 500);
   const about = chat(b, GROUP).filter(m => /показать его здесь не вышло/.test(m.text)); assert.equal(about.length, 1); assert.doesNotMatch(about[0].text, /BB/);
 }, {installKind: "employee"}));
+
+// Found on the stand of 0.9.133: the refusal for a question of an unknown turn is for Codex's late questions alone.
+test("a group: Claude's question whose turn BB does not name is shown, not refused", () => bench(async b => {
+  const claude = {kind: "user_question", questions: [{id: "colour", prompt: "Какой цвет?", options: [{label: "Красный", value: "red"}, {label: "Синий", value: "blue"}], multiSelect: false, allowFreeText: true}]};
+  b.agent = (() => [{after: 1000, ask: claude}, {after: 1000, say: "Спросил."}]) as any;
+  const add = b.interactions.push.bind(b.interactions); b.interactions.push = (...rows: any[]) => { for (const r of rows) delete r.turnId; return add(...rows); };
+  const real = (b as any).event.bind(b); (b as any).event = (t: any, type: string, ...rest: any[]) => type === "turn/started" && t.id === "thr_group" ? undefined : real(t, type, ...rest);
+  b.say(MIRA, "@bot спроси", {}, GROUP); await b.pass(30_000, 500);
+  assert.equal(cards(b, GROUP).length, 1, JSON.stringify(chat(b, GROUP).map(m => m.text))); assert.equal(open(b), 1);
+}));
