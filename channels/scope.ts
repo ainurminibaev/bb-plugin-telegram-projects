@@ -26,6 +26,7 @@ export function scopedStore(base: Store): Store {
     put: (key, value) => at().put(key, value),
     del: key => at().del(key),
     list: prefix => at().list(prefix),
+    unsent: () => { const s = at(); return (s.unsent ? s.unsent() : s.list("chat:out:")) as any; },
     atomic: fn => at().atomic(fn),
   };
 }

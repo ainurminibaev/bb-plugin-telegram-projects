@@ -39,6 +39,7 @@ import {ChannelHost,readChannelSettings,scopedEntries} from "./channels/host";
 import type {ChannelPort} from "./channels/port";
 import {channelCallInput,channelEvent,channelHello,remoteChannel} from "./channels/remote";
 import {channelScope,messengerName,scopedStore} from "./channels/scope";
+import {stateStore} from "./state-store";
 import {acceptSaid,acceptWindowCallback,askWindow,queueMoved,showWindows,windowInputs,windowState} from "./owner-window";
 import {allowSchedule,allowScheduleUsage,checkTools,toolsRefusal,scheduleRights,messageWaits,noteRepeat,answerAuthors,turnAskers,turnAskersAt,mayAskColleague,askersMayAskColleague,turnReaders,leastTrusted,ownerAmongColleagues,colleagueTurnReaches} from "./turn-askers";
 import {followConversations,formerThreads,scheduleNames} from "./conversation-address";
@@ -833,31 +834,7 @@ export default async function plugin(rawBb: BbPluginApi) {
         return archive.topic(bot,chat,topic);
       } catch { return undefined; }
     },
-    get<T>(key: string) {
-      const r = db.prepare("SELECT value FROM state WHERE key=?").get(key) as
-        { value: string } | undefined;
-      return r ? (JSON.parse(r.value) as T) : undefined;
-    },
-    put(key, value) {
-      db.prepare(
-        "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      ).run(key, JSON.stringify(value));
-    },
-    del(key) {
-      db.prepare("DELETE FROM state WHERE key=?").run(key);
-    },
-    list<T>(prefix: string) {
-      // GLOB uses the binary primary-key index for literal prefixes. Escape
-      // pattern characters because callers supply an exact prefix, not a glob.
-      const pattern = prefix.replace(/[[*?]/g, c => "[" + c + "]") + "*";
-      return (
-        db.prepare("SELECT key,value FROM state WHERE key GLOB ? ORDER BY key")
-          .all(pattern) as { key: string; value: string }[]
-      ).map((r) => ({ key: r.key, value: JSON.parse(r.value) as T }));
-    },
-    atomic(fn) {
-      db.transaction(fn)();
-    },
+    ...stateStore(db),
   };
   const store = scopedStore(telegramStore);
   let archive:Archive|undefined;
