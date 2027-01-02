@@ -187,6 +187,9 @@ thread, which answers in its chat as usual.
 What you answer to a message your own subthread writes before it is done goes to
 the chat as well; reply exactly NO_REPLY when people do not need it. The answer to
 a message of any other thread stays in BB: use `send` when people need it.
+In the owner's chat the same holds when a subthread you started while answering the owner ends: your last message goes
+under that task by itself. When it will not, the bridge's note in that turn says so. Sent a part by command and ended
+with other words — the bridge asks once what of them is new: your plain answer to that goes to the chat.
 
 End a turn with NO_REPLY only when people have already been told everything: once the turn has sent something here by
 command, an answer or a question written next to that word does not reach the chat.

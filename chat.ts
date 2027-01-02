@@ -13,8 +13,10 @@ import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBegin
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
 import { ownSends, rememberOwnSend, saidSince, sameWords, sentHere, sentInstead, standsIn } from "./own-send";
+import { endedTask } from "./ended-task";
+import { messengerName } from "./channels/scope";
 import { childWork, fromOwnChild, writtenBy, type AgentRequest } from "./own-child";
-import { markPromiseDelivered, normalizePromiseWords, noticeGoes, promisedWords, resolvePromiseLabel } from "./promise-labels";
+import { markPromiseDelivered, normalizePromiseWords, noticeGoes, promisedWords, resolvePromiseLabel, unsentNote } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
 import { uploadLimit } from "./telegram-files";
 import {messageExcerpt,voiceTranscripts} from "./archive";
@@ -29,7 +31,7 @@ import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml,videoOrFil
 import {routedCaption} from "./routed-message";
 import {MAKING_MS, UNBEGUN_MS, waitedUnbegun, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
-import { answerOf, splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, childEnds, childNoticeUnplaced, ReplyRoutes, type ChildNotice, routeMarker, type ReplyRoute } from "./reply-routing";
+import { answerOf, splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, childEnds, childNoticeUnplaced, ReplyRoutes, type ChildNotice, type Ended, routeMarker, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
 import { TelegramHandoff, type HandoffJob } from "./handoff";
@@ -254,6 +256,9 @@ type QuestionDelivery = {
   turnId?: string;
   route?: ReplyRoute;
 };
+/** The last message of a turn that had written to the chat by command: kept until the agent is asked about it. */
+type Unsent = {id: string; at: number; ended: Ended; text: string; givenAt?: number; tries?: number};
+const UNSENT_MARK = /^\[bb-telegram-unsent:([a-f0-9-]{36})\]/;
 type Outbox = {
   /** The place, with its rights: where the turn was begun from. */
   taskRoute?: ReplyRoute;
@@ -843,11 +848,11 @@ export class ChatBridge {
     return chat(this.routes.outlet(threadId, turnId)) || requests.some(data => {
       const word = this.routes.spokenBy(threadId, data.requestId);
       return chat(this.routes.requestedRoute(threadId, data)) || chat(this.answerAddress(b, data as never)?.route) ||
-        (data.requestId === began.requestId || !word?.child) && chat(word?.route);
+        (data.requestId === began.requestId || !word?.child && (!word?.ended || !!childEnds(began as ChildNotice))) && chat(word?.route);
     });
   }
   /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
-  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId)?.child; }
+  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, this.routes.startOf(threadId, requestId))?.child; }
   /** С142: which word of BB about a subthread begins a turn that is answered nowhere; undefined — the turn has its way to the chat. */
   async unansweredNotice(threadId: string, data: ChildNotice, at: number) {
     if (!childNoticeUnplaced(data)) return;
@@ -859,6 +864,42 @@ export class ChatBridge {
       if (!work || this.routes.handedOverBy(child, work.request) !== threadId) return kind;
     }
   }
+  /** Being looked for now: the note to the agent and the delivery ask at the same time. */
+  private finding = new Map<string, Promise<void>>();
+  /**
+   * Whether the words of a turn begun by this word of BB go to the chat: to the owner's tasks its subthreads were given in this very topic.
+   * Decided once and kept, for the delivery and the note alike; BB not answering decides too — no address, and the agent is told so.
+   */
+  async endedAddress(threadId: string, data: ChildNotice & {requestId?: string}, at: number): Promise<boolean> {
+    const id = data.requestId, ends = childNoticeUnplaced(data) ? childEnds(data) ?? [] : [];
+    if (!id || !ends.length) return false;
+    const key = threadId + ":" + id;
+    if (!this.routes.endedOf(threadId, id)) {
+      if (!this.finding.has(key)) this.finding.set(key, this.findEnded(threadId, {...data, requestId: id}, ends, at).finally(() => this.finding.delete(key)));
+      await this.finding.get(key);
+    }
+    return !!this.routes.spokenBy(threadId, id)?.ended;
+  }
+  private async findEnded(threadId: string, data: ChildNotice & {requestId: string}, ends: readonly {threadId: string}[], at: number) {
+    const own = this.bindings().find(one => one.threadId === threadId), b = own ?? this.deliveryWatches().find(w => !w.questionOnly && w.threadId === threadId);
+    // After /new the answer still goes to the topic it was asked in, unless the topic is gone or has another project now.
+    const topic = b && (own || this.binding(b.topicId)?.projectId === b.projectId) ? b.topicId : undefined;
+    const found: Ended = {routes: [], ends: [], since: at}, signal = AbortSignal.any([this.d.signal, AbortSignal.timeout(4_500)]);
+    if (topic === undefined) { if (b) this.d.log?.(`a subthread's result stays in BB: topic ${b.topicId} is no longer of ${threadId}`); }
+    else for (const {threadId: child} of ends) {
+      const task = await endedTask(this.d.sdk.threads, threadId, child, {requestId: data.requestId, at, attention: noticeGoes(data.systemMessageKind) !== "ended"}, signal)
+        .catch(error => { this.d.log?.(`whose task a subthread of ${threadId} ended is not read: ${(error as Error)?.name ?? "error"}`); return undefined; });
+      if (!task) continue;
+      const begun = task.byRequest as {requestId: string} | undefined;
+      const route = this.routes.requestIds(threadId, task.by).length ? this.routes.outlet(threadId, task.by)
+        : begun && (this.routes.spokenBy(threadId, begun.requestId)?.route ?? this.routes.requestedRoute(threadId, begun));
+      if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== topic || this.routes.cancelled(route)) continue;
+      found.routes.push(route); found.ends.push({threadId: child, turnId: task.turn});
+    }
+    if (!this.routes.endedOf(threadId, data.requestId)) this.routes.ended(threadId, data.requestId, found);
+  }
+  /** The same for a repeat of a broken turn: BB names the last request it took, often the bridge's own note, not the one that began it. */
+  endedAsked(threadId: string, requestId: string) { const ended = this.routes.spokenBy(threadId, this.routes.startOf(threadId, requestId))?.ended; return !!ended && !ended.note; }
   begunByNotice(threadId: string, requestId: string) { return this.routes.begunByNotice(threadId, requestId); }
   private async observeChildRoutes(parent: Binding) {
     let caughtUp = true;
@@ -3710,7 +3751,8 @@ export class ChatBridge {
     }
     const retryLabel = retry ? this.retryWords(retry) :
       queueKnown ? "Автоповтор сейчас не запланирован. Перед повтором действия проверьте, успело ли оно выполниться." : "Пока не удалось проверить, запланирован ли автоповтор.";
-    const route = this.routes.destination(threadId,turnId);
+    // Only where the words go: a turn a subthread's end began has no request of the owner, but its failure is theirs to hear.
+    const route = this.routes.outlet(threadId,turnId);
     if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
     const title = threadId === b.threadId ? "Помощник" : cleanAssistantText(threadTitle || "Отдельная задача").replace(/\s+/g, " ").slice(0,140);
     this.enqueue(b.topicId, `⚠️ ${title}: ${reason}. Итог поручения не подтверждён.\n${retryLabel}`, undefined,
@@ -3795,6 +3837,35 @@ export class ChatBridge {
     const wrote = this.s.get<{chat: number; topic: number; sent?: {t: string; at: number}[]}>("group:sent-in-turn:" + threadId);   // group-worker sentInTurnKey
     return !!words && !!wrote && wrote.chat === route.chatId && wrote.topic === (route.topicId ?? 0) &&
       (wrote.sent ?? []).some(x => x.t === words && x.at >= (typeof since === "number" ? since : 0));
+  }
+  private unsentKey(threadId: string, turnId = "") { return "chat:unsent:" + threadId + ":" + turnId; }
+  private keepUnsent(threadId: string, turnId: string, ended: Ended, text: string) {
+    if (!this.s.get(this.unsentKey(threadId, turnId)))
+      this.s.put(this.unsentKey(threadId, turnId), {id: randomUUID(), at: Date.now(), ended, text: text.slice(0, 2_000)} satisfies Unsent);
+  }
+  /** The question about a last message that did not go has reached the agent: its plain answer goes where that message would have gone. */
+  private unsentAsked(threadId: string, data: {requestId: string; originPluginId?: string | null; input?: readonly {type: string; text?: string}[]}) {
+    const id = data.originPluginId === "telegram-projects" && data.input?.flatMap(part => UNSENT_MARK.exec(part.text ?? "")?.[1] ?? [])[0];
+    const row = id && this.s.list<Unsent>(this.unsentKey(threadId)).find(({value}) => value.id === id);
+    if (!row) return;
+    this.s.atomic(() => { this.routes.ended(threadId, data.requestId, {...row.value.ended, note: true}); this.s.del(row.key); });
+  }
+  /** Asks the agent once. Whether BB took the question is read from its record before it is ever asked again. */
+  private async askUnsent(threadId: string) {
+    for (const {key, value: row} of this.s.list<Unsent>(this.unsentKey(threadId))) {
+      if (row.givenAt !== undefined) {
+        if (Date.now() - row.givenAt < 120_000) continue;
+        const [queued, asked] = await Promise.all([this.d.sdk.threads.queuedMessages.list({threadId}),
+          this.d.sdk.threads.events.list({threadId, order: "desc", limit: "50", types: ["client/turn/requested"], signal: this.d.signal})]);
+        if (JSON.stringify([queued, asked]).includes(row.id)) continue;
+      }
+      if ((row.tries ?? 0) >= 3 || Date.now() - row.at > 86_400_000) {
+        this.d.log?.(`the agent was not told that its last message did not go: thread=${threadId}`); this.s.del(key); continue;
+      }
+      this.s.put(key, {...row, givenAt: Date.now(), tries: (row.tries ?? 0) + 1});
+      await this.d.sdk.threads.send({threadId, mode: "queue-if-active", input: [{type: "text", mentions: [], text: `[Мост ${messengerName()}] ` + unsentNote(row.text)},
+        {type: "text", visibility: "agent-only", mentions: [], text: `[bb-telegram-unsent:${row.id}]\nTransport metadata only; do not quote this marker in the answer.`}]});
+    }
   }
   /**
    * A turn begun by a person's message lost its address (something the bridge does not know joined it): the answer goes
@@ -3888,9 +3959,11 @@ export class ChatBridge {
                 this.routes.unroutedNotice(b.threadId,event.data.requestId,
                   // Kept only for a repeat of this turn: what it says to the agent must not hold up the chat.
                   await this.unansweredNotice(b.threadId,event.data,event.createdAt).catch(() => event.data.systemMessageKind));
+              if (this.s.get("reply:auxiliary:" + JSON.stringify([b.threadId, event.data.requestId]))) await this.endedAddress(b.threadId, event.data, event.createdAt);
               this.s.put("reply:notification-request:" + b.threadId + ":" + event.data.requestId, true);
             } else {
               this.routes.requested(b.threadId,event.data);
+              this.unsentAsked(b.threadId, event.data);
               const by = await this.childAddress(b.threadId, event.data, event.createdAt);
               const to = by ?? this.answerAddress(b, event.data);
               if (to) this.routes.spoken(b.threadId, event.data.requestId, to);
@@ -4062,6 +4135,9 @@ export class ChatBridge {
               // The subthread may end inside the turn its word began: the answer written after that tells of the end too.
               const native = word ? this.routes.outcomesBefore(b.threadId, turnId, final!.seq) : this.routes.nativeOutcomes(b.threadId, turnId);
               const quote = answerTo(this.s, this.routes, b.threadId, turnId, {before: final!.seq, since: b.turnStartedAt, skip: to => this.albumIsChanged({taskRoute: to})});
+              // BB's word that a subthread ended began the turn: what the agent sends here by command from that word on is part of its answer.
+              const ended = word ? undefined : this.routes.endedIn(b.threadId, turnId), since = ended ? Math.min(ended.since, b.turnStartedAt ?? ended.since) : b.turnStartedAt;
+              const files = localArtifacts(body, {relative: true}).length > 0;
               const id = "event:" + b.revision + ":turn-" + turnId;
               const outboxKey = "chat:out:" + id;
               // A turn started by a subthread's completion, not by a person: if the conversation already wrote here by
@@ -4071,18 +4147,22 @@ export class ChatBridge {
               const again = !!words && said?.words === words && native.some(one => one.threadId === said.child.threadId && one.turnId === said.child.turnId);
               // The result the bridge asked for, in the very words that answered what the subthread wrote in the same turn of its own.
               const asked = this.routes.reportAsked(b.threadId, this.routes.requestIds(b.threadId, turnId)[0]);
-              const repeated = !!words && !!asked && !localArtifacts(body, {relative: true}).length && this.routes.sameAsWord(b.threadId, asked, words);
+              const repeated = !!words && !files && (asked ? [asked] : ended?.ends ?? []).some(one => this.routes.sameAsWord(b.threadId!, one, words));
               // Or in the very words the agent itself sent here by command since that turn of the subthread began.
               const result = asked && JSON.stringify([asked.threadId, asked.turnId]);
-              const sentAt = asked && result && words && !again && !repeated && !localArtifacts(body, {relative: true}).length
+              const sentAt = asked && result && words && !again && !repeated && !files
                 ? await this.saidByCommand(b.threadId, asked, result, route, words, writtenAt ?? event.createdAt) : undefined;
-              const given = again || repeated || sentAt !== undefined || !!words && route.chatId === this.d.owner() && !localArtifacts(body, {relative: true}).length &&
-                (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, b.turnStartedAt).includes(words) ||
-                  sameWords(promisedWords(this.s, b.threadId, quote ?? route, b.turnStartedAt) ?? "") === words);
+              const given = again || repeated || sentAt !== undefined || !!words && route.chatId === this.d.owner() && !files &&
+                (ownSends(this.s, b.threadId, {chat:route.chatId,topic:route.topicId}, since).includes(words) ||
+                  sameWords(promisedWords(this.s, b.threadId, quote ?? route, since) ?? "") === words);
+              // It has written here by command, and its last message says something else: not one more message, the agent is asked once what of it is new.
+              const unsent = !given && !!ended && !files && hasAssistantReply(body) && !this.routes.requestIds(b.threadId, turnId).some(one => this.routes.routeOf(b.threadId!, one)?.kind === "telegram") &&
+                sentHere(this.s, b.threadId, {chat: route.chatId, topic: route.topicId}, ended.note ? b.turnStartedAt : since, event.createdAt).length > 0;
               // In a turn a subthread's word began the agent was told that its last message goes to the chat: a file sent by command does not stand for it.
-              if (given || !word && !localArtifacts(body, {relative: true}).length && this.noticeTurnSentHere(b.threadId, turnId, route, words)) {
+              if (given || unsent || !word && !ended && !files && this.noticeTurnSentHere(b.threadId, turnId, route, words)) {
                 this.s.atomic(() => {
                   if (sentAt !== undefined) standsIn(this.s, b.threadId!, sentAt, result!);
+                  if (unsent && !ended!.note) this.keepUnsent(b.threadId!, turnId, {...ended!, since: since!}, body);
                   this.routes.claimFinal(b.threadId!, turnId, [...claims, ...native], {route, outboxKey, native:true});
                   this.routes.finalDelivered(outboxKey);
                 });
@@ -4092,7 +4172,7 @@ export class ChatBridge {
                   this.routes.claimFinal(b.threadId!, turnId, claims, {route, outboxKey, writtenAt});
                   this.routes.claimBroken(b.threadId!, turnId, broken, {route, outboxKey, writtenAt});
                   this.routes.claimFinal(b.threadId!, turnId, native, {route, outboxKey, native:true});
-                  this.enqueue(b.topicId,body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length),quote);
+                  this.enqueue(b.topicId,ended && !bound ? this.tr("К прежнему разговору:") + "\n\n" + body : body,undefined,id,false,undefined,route,Boolean(claims.length || broken.length || native.length),quote);
                   if (word) {
                     this.s.put(wordKey, {child: word, words});
                     this.routes.wordAnswered(b.threadId!, word, {outboxKey, words});
@@ -4128,6 +4208,7 @@ export class ChatBridge {
         try { await this.observeFailures(b, t); } catch { /* Keep delivery alive when status is unavailable. */ }
         if (bound && events.length < 100 && ["idle", "error"].includes(t.status) && !this.s.get("reply:separate-queue:" + b.threadId))
           try { if (await settleOwed(this.owedDeps(b), b.threadId)) this.busyThreads.add(b.threadId); } catch { /* the next look tells */ }
+        if (events.length < 100) try { await this.askUnsent(b.threadId); } catch { /* the next look asks */ }
         let delegated: string[] = [];
         const activeTurn = this.s.get<string>("reply:active-turn:" + b.threadId);
         const deliverActive = this.canDeliver(b, activeTurn);

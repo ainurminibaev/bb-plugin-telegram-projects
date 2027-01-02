@@ -55,6 +55,8 @@ export class Bridge {
   /** BB does not take a message with these words now. */
   refuse: ((words: string) => boolean) | undefined;
   /** Before the bridge reads a thread's queue or its requests: it may fail. */
+  /** BB does not show what this thread did. */
+  unread?: string;
   reading: ((what: "queue" | "requests", thread: string) => unknown) | undefined;
   /** Somebody reads back what a thread did last: BB may fail to show it. */
   looking: ((thread: string) => void) | undefined;
@@ -531,6 +533,7 @@ export class Bridge {
         queuedMessages: {list: async ({threadId}: any) => (await this.reading?.("queue", threadId), 0) || [...find(threadId).queue.map(q => ({id: q.id, input: q.input, content: q.input, payload: {kind: "input"}})), ...structuredClone(find(threadId).repeats ?? [])],
           delete: async ({threadId, queuedMessageId}: any) => { const t = find(threadId), had = t.repeats?.length ?? 0, at = t.queue.findIndex(q => q.id === queuedMessageId); if (at >= 0) return void t.queue.splice(at, 1); t.repeats = (t.repeats ?? []).filter(r => r.id !== queuedMessageId); if (t.repeats.length === had) throw Error("queued message not found"); }, setGroupBoundary: async () => {}},
         events: {list: async (q: any) => {
+          if (q.threadId === this.unread) throw Error("503");
           if (q.types?.join() === "client/turn/requested") await this.reading?.("requests", q.threadId);
           if (q.order === "desc") await this.looking?.(q.threadId);
           let rows = find(q.threadId).events.filter(e => (q.afterSeq === undefined || e.seq > Number(q.afterSeq)) && (q.beforeSeq === undefined || e.seq < Number(q.beforeSeq)) && (!q.types || q.types.includes(e.type)));

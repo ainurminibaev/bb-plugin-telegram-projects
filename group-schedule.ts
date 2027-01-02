@@ -11,7 +11,7 @@ import {sameWords,sentHere} from "./own-send";
 import {turnFilesMayGo,withTurnFiles} from "./turn-files";
 import {answerOf,ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
-import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
+import {failureWords,noteAbout,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
 
 // A schedule set in a group or a person's chat runs as an ordinary turn of that conversation's thread; a subthread's
 // outcome wakes it the same way, and so does a message its own subthread writes before it is done (С142). The result goes
@@ -97,10 +97,10 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
         if (child) runs[d.requestId]={told:true,about:[child]};
       }
       if (e.type==="client/turn/requested" && (d.originPluginId==="automations" ||
-          (d.initiator==="system" && d.systemMessageKind?.startsWith("child-")) || (delivery && (d as {retryOfRequestId?:string}).retryOfRequestId))) {
+          (d.initiator==="system" && d.systemMessageKind?.startsWith("child-")) || (delivery && noteAbout(d)) || (delivery && (d as {retryOfRequestId?:string}).retryOfRequestId))) {
         const automation=await delivery?.requested(threadId,d);
         // A retry of anything but a schedule's run is delivered by its own task.
-        if (automation || !(d as {retryOfRequestId?:string}).retryOfRequestId) runs[d.requestId]={...(automation && {automation}),...(d.initiator==="system" && {about:childrenIn((d as {systemMessageSubject?:unknown}).systemMessageSubject)})};
+        if (automation || !(d as {retryOfRequestId?:string}).retryOfRequestId && !noteAbout(d)) runs[d.requestId]={...(automation && {automation}),...(d.initiator==="system" && {about:childrenIn((d as {systemMessageSubject?:unknown}).systemMessageSubject)})};
       }
       if (e.scope.kind==="turn") {
         const turnId=e.scope.turnId;
@@ -110,7 +110,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           if (!(before?.scope.kind==="turn" && before.scope.turnId===turnId)) run.began=true;
           // It joined a turn that something else began: that turn's own rule says where its answer goes.
           if (run.told && !run.began) delete runs[e.data.clientRequestId];
-          else if (delivery && run.automation && delivery.addressed(run.automation)) {
+          else if (delivery && run.automation && (delivery.addressed(run.automation) || delivery.asksAbout(threadId,e.data.clientRequestId))) {
             if (await delivery.took(threadId,e,turnId,run.automation)) run.turnId=turnId;
             else delete runs[e.data.clientRequestId];
           } else {
@@ -133,7 +133,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           const automation=run[1].automation;
           // A result already on its way stays this turn's own: whoever writes here, or names a place, before the next attempt.
           const trying=store.get<{parts:number;ids:number[];at:number}>(partKey(threadId,turnId));
-          if (delivery && automation && !trying && delivery.addressed(automation)) {
+          if (delivery && automation && !trying && (delivery.addressed(automation) || delivery.answers(threadId,turnId))) {
             await delivery.finished(threadId,turnId,automation,e.data.status,ending(false),e.createdAt,ending(true));
             cursor={seq:e.seq,runs};
             store.put(cursorKey(threadId),cursor);

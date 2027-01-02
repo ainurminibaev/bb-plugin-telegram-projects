@@ -1,8 +1,9 @@
 import {basename} from "node:path";
 import {startOfRequest} from "./repeat-start";
 import {conversationOfThread,type Conversation} from "./archive-access";
-import {sendTurnFiles,sendThere} from "./turn-files";
-import {saidInShort,sameWords} from "./own-send";
+import {sendTurnFiles} from "./turn-files";
+import {sameWords,sentHere} from "./own-send";
+import {unsentNote} from "./promise-labels";
 import {messengerName} from "./channels/scope";
 import {loadAddress,loadRun,storeAddress,storeRun,type StoredAddress,type StoredRun} from "./schedule-records";
 import {currentGroup} from "./group-migration";
@@ -43,6 +44,7 @@ export type ScheduleRun={
   automation:string; thread:string; turn:string; at:number; ended?:number; text?:string; state?:PlaceState; reason?:string;
   saved?:number; steps?:Step[]; outs:Out[]; unsent?:string; notice?:Notice; noticed?:true;
   /** The last message has a link to a file. */ unsentFile?:true; /** The agent was told of it, once. */ reminded?:true; remindAt?:number;
+  /** Not a run but the agent's answer to being told that the last message of this one did not go: its plain words go to those places, by no right of their own. */ about?:string;
 };
 
 export const RETRY_LIMIT_MS=60*60_000;
@@ -64,6 +66,11 @@ const joinedKey=(thread:string,automation:string)=>`schedule:joined:${thread}:${
 const activeKey=(thread:string)=>"schedule:active:"+thread;
 const heldPrefix="schedule:held:";
 
+const MARK=/^\[bb-telegram-run-unsent:([^\]\s]+)\]/;
+/** The run whose last message did not go, when this request is the bridge's note about it. */
+export const noteAbout=(data:{originPluginId?:string|null;input?:readonly any[]})=>data.originPluginId!=="telegram-projects" ? undefined :
+  (data.input ?? []).flatMap(part=>MARK.exec(part?.text ?? "")?.[1] ?? [])[0];
+type OfRequest={automation:string;at:number;about?:string};
 const topicOf=(topic:number|undefined)=>(topic ?? 0)<=1 ? 0 : topic!;
 export const samePlace=(a:{chat:number;topic:number},b:{chat:number;topic:number})=>a.chat===b.chat && topicOf(a.topic)===topicOf(b.topic);
 
@@ -191,8 +198,8 @@ export type DeliveryDeps={
   scheduleName:(automation:string,thread:string)=>Promise<string|undefined>;
   /** Links to files resolved: what goes with the text, and the names of files that may not go. */
   files:(thread:string,home:Conversation,text:string,since?:number)=>Promise<{text:string;files:PreparedFile[]}>;
-  /** A line to the agent of this thread. */
-  toAgent?:(thread:string,text:string)=>Promise<unknown>;
+  /** A line to the agent of this thread; `mark` — for the bridge alone, to know the turn it begins. */
+  toAgent?:(thread:string,text:string,mark?:string)=>Promise<unknown>;
   log?:(line:string)=>void;
   read:(file:PreparedFile)=>Promise<OutboundFile>;
   queued:(thread:string)=>Promise<readonly unknown[]>;
@@ -330,6 +337,8 @@ export class ScheduleDelivery {
   admitted(ctx:HookContext) {
     const bot=this.d.bot(); if (!bot) return;
     const thread=ctx.thread.id, automation=this.dispatched(thread,ctx);
+    // The thread may have been busy for longer than it is read.
+    if (noteAbout({originPluginId:ctx.originPluginId,input:ctx.input.blocks})) return this.resume(bot,thread);
     const notice=ctx.queuedMessages.some(row=>row.systemNotice?.kind?.startsWith("child-"));
     if (!automation) {
       // Work handed over by a run that has ended comes back to a thread that may no longer be read.
@@ -348,21 +357,31 @@ export class ScheduleDelivery {
   /** The schedule a request belongs to: its own run, a retry of it, or the outcome of work the run handed to a subthread. */
   async requested(thread:string,data:Requested):Promise<string|undefined> {
     const key=requestKey(thread,data.requestId);
-    const known=this.s.get<{automation:string}>(key)?.automation;
+    const known=this.s.get<OfRequest>(key)?.automation;
     if (known) return known;
-    const automation=data.retryOfRequestId ? this.s.get<{automation:string}>(requestKey(thread,await startOfRequest(args=>this.d.events(args),thread,data.retryOfRequestId)))?.automation
+    const bot=this.d.bot(), asks=bot && noteAbout(data), of=asks ? this.run(bot,thread,asks) : undefined;
+    if (asks) { if (of?.automation) this.s.put(key,{automation:of.automation,at:this.now(),about:asks} satisfies OfRequest); return of?.automation || undefined; }
+    const first=data.retryOfRequestId ? this.s.get<OfRequest>(requestKey(thread,await startOfRequest(args=>this.d.events(args),thread,data.retryOfRequestId))) : undefined;
+    if (first?.about) { this.s.put(key,{...first,at:this.now()}); return first.automation; }
+    const automation=data.retryOfRequestId ? first?.automation
       : automationOfRequest(data as never) ??
         (data.initiator==="system" && data.systemMessageKind?.startsWith("child-") ? await this.handedOver(thread,data.systemMessageSubject,data.requestId) : undefined);
     if (automation) this.s.put(key,{automation,at:this.now()});
     return automation;
   }
+  /** This turn is the agent's answer to such a note. */
+  answers(thread:string,turn:string) { const bot=this.d.bot(); return !!(bot && this.run(bot,thread,turn)?.about); }
+  /** Whether this request is the note about a last message that did not go, or a repeat of it. */
+  asksAbout(thread:string,request:string) { return this.s.get<OfRequest>(requestKey(thread,request))?.about; }
   /** The schedule the current turn belongs to, a retry and a subthread's outcome included. */
   async ofTurn(thread:string,turn:NonNullable<Parameters<typeof startingRequest>[2]>) {
     const bot=this.d.bot(); if (!bot) return;
     const run=this.run(bot,thread,turn.id);
-    if (run) return run.automation;
+    if (run) return run.about ? undefined : run.automation;
     const request=await startingRequest({list:this.d.events} as never,thread,turn);
-    return request && this.requested(thread,request as Requested);
+    const automation=request && await this.requested(thread,request as Requested);
+    // The note gives its turn a place for the words, not the rights of the run.
+    return request && this.asksAbout(thread,(request as Requested).requestId) ? undefined : automation;
   }
   /** С142: this subthread works for a schedule whose results go to other places than this one: its words are not said here. */
   async elsewhere(thread:string,child:{id:string;turn?:string},here:{chat:number;topic:number}) {
@@ -537,16 +556,16 @@ export class ScheduleDelivery {
   }
   /**
    * С147 keeps the last message of a run that wrote itself out of the chat. A question or a conclusion in it would be lost
-   * without a word, so the agent hears once that it did not go. The turn this begins is no run: nothing is said after it.
+   * without a word, so the agent hears once that it did not go. Its plain answer goes to those places (answered); nothing is said after it.
    */
   private async remind(bot:number,run:ScheduleRun) {
     const owed=this.owed(run); if (!owed.length || (run.remindAt && run.remindAt>this.now())) return;
     const places=owed.filter(o=>!this.taken(bot,run,o));
-    run.reminded=true; delete run.remindAt; this.sync(bot,run);
+    run.reminded=true; delete run.remindAt; this.sync(bot,run); this.watch(bot,run.thread);
     if (!places.length) return;
     try {
-      await this.d.toAgent!(run.thread,`[Мост ${messengerName()}] Твой последний ответ в чат не ушёл, туда ты уже написал командой: ${saidInShort(run.unsent!,300)}. `+
-        `Есть в нём то, чего люди ещё не видели, — отправь командой только это: ${places.map(o=>"bb telegram-projects send "+sendThere(o)).join(" ; ")}. Нет — ответь NO_REPLY.`);
+      await this.d.toAgent!(run.thread,`[Мост ${messengerName()}] ${unsentNote(run.unsent!,"в запуске расписания")}`,
+        `[bb-telegram-run-unsent:${run.turn}]\nTransport metadata only; do not quote this marker in the answer.`);
     } catch {
       // The thread may be deleted or archived: a day is enough.
       if (this.now()-(run.saved ?? run.ended!)<DAY_MS) { delete run.reminded; run.remindAt=this.now()+60_000; this.sync(bot,run); }
@@ -568,9 +587,16 @@ export class ScheduleDelivery {
     return true;
   }
   /** BB took the request into a turn. False when that turn had begun without it: its last message is not this run's. */
-  async took(thread:string,event:{seq:number;createdAt:number},turn:string,automation:string) {
+  async took(thread:string,event:{seq:number;createdAt:number;data?:{clientRequestId?:string}},turn:string,automation:string) {
     const bot=this.d.bot(); if (!bot) return true;
     const [before]=await this.d.events({threadId:thread,order:"desc",limit:"1",beforeSeq:String(event.seq),types:["turn/input/accepted"]});
+    const about=event.data?.clientRequestId && this.asksAbout(thread,event.data.clientRequestId);
+    if (about) {
+      // It joined a turn of something else: the words of that turn are not the answer to the note.
+      if (before?.scope?.turnId===turn) return false;
+      this.save(bot,{...this.accepted(thread,turn,automation,event.createdAt)!,about,reminded:true});
+      return true;
+    }
     if (before?.scope?.turnId!==turn) { this.accepted(thread,turn,automation,event.createdAt); return true; }
     this.watch(bot,thread);
     if (this.run(bot,thread,turn)?.automation===automation || this.run(bot,thread,turn+"+"+event.seq)) return false;
@@ -627,9 +653,11 @@ export class ScheduleDelivery {
     const address=scheduleAddress(this.s,bot,automation);
     if (status!=="completed") return end({state:"failed",reason:"ход не завершился ("+status+")"});
     if (!text || text===NO_REPLY) return end({state:"silent"});
-    if (!address) return end({state:"no_place"});
+    if (!address && !run.about) return end({state:"no_place"});
     // Should not happen (such messages wait): the turn belongs to a person's message, whose answer goes to that person.
     if (new ReplyRoutes(this.s).destination(thread,turn)?.kind==="telegram") return end({state:"with_answer"});
+    if (run.about) return this.answered(bot,owner,run,said,text,at,end);
+    if (!address) return;
     if (!address.places.length) {
       const first=!address.unplacedTold;
       if (first) this.patchAddress(bot,automation,row=>({...row,unplacedTold:this.now()}));
@@ -649,6 +677,21 @@ export class ScheduleDelivery {
       for (const out of outs) if (origin && out.chat===owner && out.state==="waiting") out.steps=this.steps(prepared,origin);
       return {outs,steps:this.steps(prepared,"")};
     });
+  }
+  /** The agent's answer to the note: to the places the note was about, while they are still the schedule's, and nothing said there before. */
+  private async answered(bot:number,owner:number,run:ScheduleRun,said:string,text:string,at:number,end:(more:(now:ScheduleRun)=>Partial<ScheduleRun>)=>void) {
+    const first=this.run(bot,run.thread,run.about!), address=scheduleAddress(this.s,bot,run.automation), words=sameWords(text);
+    const places=(first?.outs ?? []).filter(o=>o.due && o.command && o.unsent).filter(o=>{
+      const wrote=sentHere(this.s,run.thread,{chat:o.chat,topic:topicOf(o.topic)},run.at,at).length>0 || o.said?.some(one=>one===words || one.length>=UNSENT_LIMIT && words.startsWith(one));
+      const left=this.taken(bot,run,o) || !!address && !address.places.some(p=>samePlace(p,o));
+      if (left && !wrote) this.d.log?.(`an answer about a run's last message is not sent: ${o.chat}/${topicOf(o.topic)} is no longer a place of ${run.automation}`);
+      return !wrote && !left;
+    });
+    if (!places.length) return end(()=>({state:"silent"}));
+    const home=(address ?? this.unrecorded(bot,run,owner)).home, {text:rest,files}=await this.d.files(run.thread,home,said,run.at);
+    const prepared={text:cleanAssistantText(rest).trim(),files}, origin=home.kind==="group" ? "Из "+this.d.placeName({chat:home.chat,topic:home.topic ?? 0})+":\n\n" : "";
+    end(now=>({steps:this.steps(prepared,""),outs:[...now.outs,...places.filter(p=>!now.outs.some(o=>samePlace(o,p))).map(({channel,chat,topic,replyTo,by}):Out=>
+      ({channel,chat,topic,...(replyTo && {replyTo}),...(by && {by}),state:"waiting",step:0,tries:0,messageIds:[],...(origin && chat===owner && {steps:this.steps(prepared,origin)})}))]}));
   }
   private steps({text,files}:{text:string;files:PreparedFile[]},origin:string):Step[] {
     const body=origin+text.trim();
@@ -757,7 +800,7 @@ export class ScheduleDelivery {
     // The bridge stopped while Telegram was answering: it may have been posted, so it is not sent again.
     if (out.sending) return this.settle(bot,run,out,"unknown");
     if (out.nextAt && out.nextAt>this.now()) return;
-    const address=scheduleAddress(this.s,bot,run.automation);
+    const address=scheduleAddress(this.s,bot,run.automation) ?? (run.about ? this.unrecorded(bot,run,this.d.owner()!) : undefined);
     if (!address) return this.settle(bot,run,out,"failed","расписание больше не привязано");
     const right:Right=await this.d.right({by:out.by ?? address.by,home:address.home},out).catch(()=>({retry:true,reason:"не удалось проверить права"}));
     if (right.retry) return this.later(bot,run,out,right.reason ?? "не удалось проверить права");
@@ -893,7 +936,7 @@ export class ScheduleDelivery {
     const address=scheduleAddress(this.s,bot,automation);
     const view=(p:{chat:number;topic:number;replyTo?:number})=>({place:this.d.placeName(p),chat:p.chat,topic:topicOf(p.topic),...(p.replyTo && {replyTo:p.replyTo})});
     const rank:PlaceState[]=["running","waiting","unknown","failed","no_right","no_place","with_answer","delivered","silent"];
-    const runs=this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===automation && (!only || r.turn===only))
+    const runs=this.runs(runPrefix(bot)).map(r=>r.value).filter(r=>r.automation===automation && (!only || r.turn===only) && (!r.about || r.outs.length))
       .sort((a,b)=>b.at-a.at).slice(0,SHOW_RUNS).map(r=>{
         const overall=!r.ended ? "running" as const : r.state==="failed" || !r.outs.length ? r.state : undefined;
         const listed:(Place&Partial<Out>)[]=[...r.outs,...(address?.places ?? []).filter(p=>(!r.ended || r.state || !r.outs.length) && !r.outs.some(o=>samePlace(o,p)))];

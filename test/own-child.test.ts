@@ -251,6 +251,9 @@ const notice = async (b: Bridge, p: Place, kind = "child-completed", status: str
   assert.equal(said.action, "proceed");
   if (t.turn) b.join(p.thread, input, from); else return b.begin(p.thread, input, from) as unknown as Promise<string>;
 };
+/** The subthread goes on with what the owner asked of it in BB: no task of the chat. What has an address is in ended-task.test.ts. */
+const apart = async (b: Bridge) => { const t = b.threads.get(KID)!; (b as any).end(t, t.turn, "completed"); const idle = b.agent; b.agent = () => [{after: 100 * 3600_000}];
+  await b.begin(KID, [{type: "text", text: "а гвозди?"}], {initiator: "user", senderThreadId: null}); await b.pass(3000); b.agent = idle; };
 const unsent = (b: Bridge, p: Place) => notes(b, p).filter(text => /этого хода в чат не уйдёт\./.test(text));
 /** The message was to join the running turn, which ends before it is taken: BB begins a new one with it and does not ask again. */
 const missed = async (b: Bridge, p: Place, from: Record<string, unknown>, text = "[bb system] подтред") => {
@@ -320,7 +323,7 @@ every("BB does not say which turn took the message: the agent hears that it is n
   assert.equal(notes(b, p).filter(text => /мост не узнал/.test(text)).length, 1); silent = false; await b.pass(120_000); assert.deepEqual(unsent(b, p), []);
 }, [OWN]);
 for (const [kind, status, words] of NOTICES) every(`${kind} begins a turn: its plain answer stays in BB, and the agent is told so, with recent messages and without`, async (b, p) => {
-  await working(b, p, false);
+  await working(b, p, false); if (!status) await apart(b);
   replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, kind, status); await b.pass(60_000);
   assert.deepEqual(answers(b, p), []); assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], words); assert.match(notes(b, p)[0], /командой или блоком ниже[\s\S]*метка: /);
   for (const row of b.rows("promise:label:" + p.thread)) b.del(row.key);
@@ -438,8 +441,8 @@ every("a task handed over through the bridge waits for somebody: nothing comes b
 every("the subthread's open question: the agent is given the form of the answer with its own numbers; not read — the note goes without them", async (b, p) => {
   const asks = (id: string, questions: object[], more: object = {}) => b.interactions.push({id, threadId: KID, status: "pending", createdAt: Date.now(),
     origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"}, payload: {kind: "plugin", data: {questions}}, ...more});
-  const told = async () => { const had = unsent(b, p).length; replies(b, {after: 15_000, say: "NO_REPLY"});
-    await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000); const all = unsent(b, p); assert.equal(all.length, had + 1); return all.at(-1)!; };
+  const told = async () => { const had = notes(b, p).length; replies(b, {after: 15_000, say: "NO_REPLY"});
+    await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000); const all = notes(b, p); assert.equal(all.length, had + 1); return all.at(-1)!; };
   await working(b, p, false);
   asks("ask-old", [{title: "Прежний", options: ["Да"]}], {status: "resolved"}); asks("ask-kid", [{title: "Какие крючки?", options: ["Малые", "Большие"]}]);
   const text = await told();
