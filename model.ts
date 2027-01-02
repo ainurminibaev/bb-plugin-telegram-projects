@@ -69,6 +69,8 @@ export interface Store {
   put(key: string, value: unknown): void;
   del(key: string): void;
   list<T>(prefix: string): { key: string; value: T }[];
+  /** The rows of chat:out: that are not marked as sent: the base looks through them, they are not read one by one. */
+  unsent?<T>(): { key: string; value: T }[];
   atomic(fn: () => void): void;
 }
 export const escapeHtml = (s: string) =>

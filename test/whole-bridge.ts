@@ -139,6 +139,7 @@ export class Bridge {
     bench = {dir: b.dir, started: []};
     b.program("bb", "exit 1"); b.program("decide", "cat > /dev/null; exit 1");
     mock.timers.enable({apis: ["setTimeout", "setInterval", "Date"], now: START});
+    b.watchTimers();
     b.host = createFakePluginHost({pluginId: "telegram-projects", settings: {enabled: true, chatEnabled: true, botToken: BOT + ":fixture", appUrl: "https://bb.example",
         cliPath: join(b.dir, "bb"), decideCommand: join(b.dir, "decide"), ...settings},
       sdk: b.sdk() as any} as any);
@@ -170,10 +171,24 @@ export class Bridge {
   thread(id: string, extra: Partial<Thread> = {}) { const t = {id, projectId: "proj", title: id, status: "idle", events: [], seq: 0, queue: [], ...extra}; this.threads.set(id, t); return t; }
 
   start() { for (const s of ["telegram-ingress", "telegram-chat", "rights-consent"]) this.services.push(this.host.harness.behavior.runService(s)); }
+  /** When each timer of the bridge and of this bench goes off: time in which none does is passed at once. */
+  alarms = new Map<unknown, number>();
+  watchTimers() {
+    const {setTimeout: once, setInterval: every, clearTimeout: drop, clearInterval: stop} = globalThis as any, due = this.alarms;
+    Object.assign(globalThis, {
+      setTimeout: (run: any, ms = 0, ...a: any[]) => { const t = once((...x: any[]) => { due.delete(t); run(...x); }, ms, ...a); due.set(t, Date.now() + Math.max(1, ms || 0)); return t; },
+      setInterval: (run: any, ms = 0, ...a: any[]) => { const t = every((...x: any[]) => { due.set(t, Date.now() + Math.max(1, ms || 0)); run(...x); }, ms, ...a); due.set(t, Date.now() + Math.max(1, ms || 0)); return t; },
+      clearTimeout: (t: any) => { due.delete(t); drop(t); }, clearInterval: (t: any) => { due.delete(t); stop(t); },
+    });
+  }
   /** Lets time go by. The clock stands while a file is read or a program answers: how fast this machine is must not show. */
   async pass(ms: number, step = 100) {
     const busy = () => (process as any).getActiveResourcesInfo().some((r: string) => /^(FSReq|FileHandle|ProcessWrap|Process$|WorkReq|ZLIB)/i.test(r));
     for (let t = 0; t < ms; t += step) {
+      // Steps in which no timer goes off change nothing but the date. No leap while a program is running: it may ask for a moment at any time;
+      // nor at the very beginning: what was asked just before this has not set its timers yet.
+      const idle = this.commands || !t ? 0 : Math.min(Math.floor((Math.min(...this.alarms.values()) - Date.now() - 1) / step), Math.ceil((ms - t) / step) - 1);
+      if (idle > 0) { mock.timers.tick(idle * step); t += idle * step; }
       mock.timers.tick(Math.min(step, ms - t));
       const end = performance.now() + 10_000;
       for (let quiet = 0; quiet < 6 && performance.now() < end; quiet++) { await new Promise(r => setImmediate(r)); if (busy()) quiet = -1; }

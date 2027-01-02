@@ -383,6 +383,7 @@ export class ChatBridge {
   private work = new Set<Promise<void>>();
   private observed = false;
   private flushing = false;
+  private sweptAt = 0;
   private handoffPolling = false;
   private nextHandoffPoll = 0;
   private readonly handoffs: TelegramHandoff;
@@ -1757,32 +1758,11 @@ export class ChatBridge {
       const p = this.flush().finally(() => {
         this.flushing = false;
         this.work.delete(p);
-        if (
-          this.s
-            .list<Outbox>("chat:out:")
-            .some(({ value: o }) => !o.sentId && o.retryAt <= Date.now())
-        )
-          this.d.wake?.();
+        if (this.unsent().some(({ value: o }) => o.retryAt <= Date.now())) this.d.wake?.();
       });
       this.work.add(p);
     }
-    for (const { key, value } of this.s.list<{ at?: number; expires?: number }>(
-      "chat:",
-    ))
-      if (
-        ((key.startsWith("chat:in:") && (value as Inbox).state === "done") ||
-          (key.startsWith("chat:out:") && (value as Outbox).sentId) ||
-          key.startsWith("chat:async-question:") || key.startsWith("chat:question-unshown:")) &&
-        value.at &&
-        value.at < Date.now() - 7 * 86400_000
-      )
-        this.s.del(key);
-      else if (
-        key.startsWith("chat:button:") &&
-        value.expires &&
-        value.expires < Date.now()
-      )
-        this.s.del(key);
+    this.sweep();
   }
   async dispose() {
     this.disposed = true;
@@ -4569,11 +4549,26 @@ export class ChatBridge {
   }
   /** Where the owner is told about an answer that may not have arrived: its own topic. */
   private unsureAt(o: {topicId: number}) { return {chatId: this.d.owner()!, ...(o.topicId && {topicId: o.topicId})}; }
+  /** Removes old records: at the start and once an hour. They are kept for days; looking for them at every pass only keeps the processor busy. */
+  private sweep() {
+    const now = Date.now(); if (now - this.sweptAt < 3600_000) return;
+    this.sweptAt = now;
+    try {
+      for (const { key, value } of this.s.list<{ at?: number; expires?: number }>("chat:")) {
+        const old = value?.at && value.at < now - 7 * 86400_000 && (key.startsWith("chat:in:") && (value as Inbox).state === "done" ||
+          key.startsWith("chat:out:") && (value as Outbox).sentId || key.startsWith("chat:async-question:") || key.startsWith("chat:question-unshown:"));
+        if (old || key.startsWith("chat:button:") && value?.expires && value.expires < now) this.s.del(key);
+      }
+    } catch (e) {   // holds nothing else up; the next hour tries again. Only the error's name: its text may quote the record
+      this.d.log?.(`old records not removed: ${(e as Error)?.name ?? "error"}`);
+    }
+  }
+  /** What still waits to be sent. The rows already sent stay for a week, hundreds of them: the base leaves them out itself. */
+  private unsent() { return (this.s.unsent?.<Outbox>() ?? this.s.list<Outbox>("chat:out:")).filter(({value: o}) => !o.sentId); }
   async flush() {
     await this.flushOwnerNotices();
     let count = 0;
-    for (const { key } of this.s
-      .list<Outbox>("chat:out:")
+    for (const { key } of this.unsent()
       .sort((a, b) => a.value.at - b.value.at)) {
       if (this.disposed || this.d.signal.aborted || count >= 8) break;
       // A final delivered earlier in this batch may have cancelled queued progress.
