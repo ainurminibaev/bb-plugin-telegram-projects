@@ -1566,6 +1566,8 @@ export class ChatBridge {
         const note = handoverNote(this.s, threadId, {tail: this.d.tail?.(this.d.owner()!, r.topicId, r.route?.messageId ?? Number.MAX_SAFE_INTEGER), people: true, named: true});
         const current = this.binding(r.topicId);
         if (this.lanes.has(r.topicId) || current?.threadId !== threadId || current.revision !== b.revision) continue;
+        // Called off while BB was being asked.
+        if (!this.s.get(key) || r.route && this.routes.cancelled(r.route)) continue;
         this.watchInput(b);
         const marker = r.route && this.routes.ingress(threadId, r.route);
         const token = /^\[bb-telegram-(?:reply-route|answer):([a-f0-9-]{36})\]/.exec(marker?.text ?? (request.data.input as {text?: string}[]).find(part => part.text?.startsWith("[bb-telegram-answer:"))?.text ?? "")![1];

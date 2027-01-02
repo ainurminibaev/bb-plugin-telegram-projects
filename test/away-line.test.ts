@@ -103,6 +103,21 @@ test("the failure is met before the bridge has read the request itself: the mess
   assert.equal(tries(b).length, 3, "the one that began, the lost one, and the one given again"); assert.equal(told(b).length, 1);
 }));
 
+test("called off while the words are read from BB, the last thing before it goes: it does not go", () => bench(async b => {
+  await lost(b); b.say(OWNER, "/stop"); await b.pass(3000); let pressed = false;
+  b.reading = async (what: string) => { if (pressed || what !== "requests" || b.machine !== "connected") return;
+    pressed = true; b.pressAs(OWNER, "Не отправлять: первое", OWNER); await new Promise(r => setTimeout(r, 4000)); };
+  back(b); await b.pass(300_000, 500); assert.ok(pressed); assert.ok(texts(b).includes("Хорошо, это сообщение не отправлю."));
+  assert.equal(tries(b).length, 1); assert.deepEqual(given(b), []); assert.deepEqual(b.rows("chat:refused:"), []);
+}));
+
+test("another conversation is chosen while it waits: it is not carried there, one line", () => bench(async b => {
+  const one = await lost(b); b.say(OWNER, "/chats"); await b.pass(3000, 200);
+  b.press(OWNER, "thr_owner"); await b.pass(3000, 200); b.press(OWNER, "Подключиться"); await b.pass(5000); back(b); await b.pass(300_000, 1000);
+  assert.equal((b.rows("chat:binding:")[0].value as any).threadId, "thr_owner"); assert.equal(tries(b).length, 1); assert.deepEqual(given(b), []);
+  assert.deepEqual(told(b), [[AWAY, one], [NOT_GOT_LEFT, one]]); assert.deepEqual(b.rows("chat:refused:"), []);
+}));
+
 test("a failure older than an hour, met after an update, is left", () => bench(async b => {
   b.say(OWNER, "первое"); await b.pass(15_000); await b.stop(); unbegun(b, request(b, /первое/), "Host is not connected").events.at(-1).createdAt -= 2 * 3600_000;
   await b.restart(); await b.pass(300_000, 1000); assert.equal(tries(b).length, 2, "the one that began and its failed copy"); assert.deepEqual(told(b), []);
