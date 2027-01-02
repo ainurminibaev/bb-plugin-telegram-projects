@@ -188,6 +188,9 @@ What you answer to a message your own subthread writes before it is done goes to
 the chat as well; reply exactly NO_REPLY when people do not need it. The answer to
 a message of any other thread stays in BB: use `send` when people need it.
 
+End a turn with NO_REPLY only when people have already been told everything: once the turn has sent something here by
+command, an answer or a question written next to that word does not reach the chat.
+
 A subthread started by plain `bb thread spawn` asks a person. In a group, a topic or another person's chat the bridge
 closes such a question itself and the subthread hands it back to you: ask the person, and pass the answer with
 `bb thread tell`; `respond` is not available there. In the owner's conversation give the answer in the form the skill
