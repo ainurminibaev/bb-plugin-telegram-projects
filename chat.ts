@@ -21,7 +21,7 @@ import {messageExcerpt,voiceTranscripts} from "./archive";
 import {endLines, lineAwaited, lineKey, notHeld, startLine} from "./late-line";
 import {maxEncodedImages,readSavedImage,type ImageAttachment} from "./group-attachments";
 import {albumCaption,albumKind,albumKey,albumChanged,albumChangedNotice,collectAlbum,copyAlbum,releaseAlbums,sendAlbum,videoTypeOf, type AlbumMedia} from "./media-album";
-import {sendOutcome} from "./send-outcome";
+import {refusedByTelegram,refusedWords,sendOutcome} from "./send-outcome";
 import {sayUnsure,sendBegins,sendEnds,sendLater} from "./unsure";
 import {sharedGroupThreads} from "./group-binding";
 import {NO_REPLY} from "./group-result";
@@ -4238,7 +4238,7 @@ export class ChatBridge {
     if (!found.length) return {text, lastMediaId};
     const binding = this.deliveryBinding(o.topicId, o.revision);
     const sourceThreadId = o.sourceThreadId ?? binding?.threadId;
-    const notAttached: string[] = [];
+    const notAttached: string[] = [], refused = new Set<string>();
     const roots: string[] = [];
     if (sourceThreadId) {
       const threads = [await this.d.sdk.threads.get({threadId: sourceThreadId, signal: this.d.signal}),
@@ -4288,8 +4288,10 @@ export class ChatBridge {
     const kind=albumKind(distinct,link=>link.asDocument || !/\.(mp4|mov|png|jpe?g|webp|gif)$/i.test(link.path)
       ? "document" : imagePaths.includes(link.path) ? "photo" : undefined);
     const addressedAlbumKey="chat:album:"+key+":addressed";
-    const recorded=this.s.get<{state:"uncertain"|"delivered";messageIds?:number[]}>(addressedAlbumKey);
-    if (target && kind && (recorded || distinct.every(link=>!this.s.get(receiptFor(link.path))))) {
+    const recorded=this.s.get<{state:"uncertain"|"delivered"|"single";messageIds?:number[]}>(addressedAlbumKey);
+    // Telegram answers for a set as a whole: refused for one file, its files go one by one (answerless calls do not).
+    const singleKey="chat:album:"+key+":single";
+    if (target && kind && recorded?.state!=="single" && (recorded || distinct.every(link=>!this.s.get(receiptFor(link.path))))) {
       let receipt=recorded;
       if (!receipt) {
         let totalBytes=0;
@@ -4318,17 +4320,20 @@ export class ChatBridge {
             this.s.del(addressedAlbumKey);
             throw error;
           }
+          if (refusedByTelegram(error)) this.s.put(addressedAlbumKey,{state:"single"});
         }
       }
-      if (receipt?.state==="delivered") lastMediaId=receipt.messageIds?.at(-1)??0;
-      const rest=withoutArtifactLinks(text,links).trim();
-      return {text:receipt?.state==="delivered" ? rest : [rest,"Не удалось подтвердить доставку альбома."].filter(Boolean).join("\n"),
-        lastMediaId};
+      if (this.s.get<{state:string}>(addressedAlbumKey)?.state!=="single") {
+        if (receipt?.state==="delivered") lastMediaId=receipt.messageIds?.at(-1)??0;
+        const rest=withoutArtifactLinks(text,links).trim();
+        return {text:receipt?.state==="delivered" ? rest : [rest,"Не удалось подтвердить доставку альбома."].filter(Boolean).join("\n"),
+          lastMediaId};
+      }
     }
     for (const [linkIndex, link] of links.entries()) {
       // Group only contiguous photos, preserving the position of explicit documents.
       // A receipt on any item is a boundary: never regroup an uncertain prior send.
-      if (!target && !this.s.get(receiptFor(link.path)) && !link.asDocument && imagePaths.includes(link.path)) {
+      if (!target && !this.s.get(singleKey) && !this.s.get(receiptFor(link.path)) && !link.asDocument && imagePaths.includes(link.path)) {
         const group: typeof links = [];
         const seen = new Set<string>();
         for (const candidate of links.slice(linkIndex)) {
@@ -4368,7 +4373,12 @@ export class ChatBridge {
               });
               throw error;
             }
-            this.s.atomic(() => {
+            // Refused as a set: each goes by itself, so only the bad one is missing.
+            if (refusedByTelegram(error)) this.s.atomic(() => {
+              this.s.del(albumKey); this.s.put(singleKey, {state: "single"});
+              for (const item of group) this.s.del(receiptFor(item.path));
+            });
+            else this.s.atomic(() => {
               for (const item of group) {
                 const receipt = receiptFor(item.path);
                 if (!this.s.get(receipt)) this.s.put(receipt, "failed");
@@ -4435,7 +4445,7 @@ export class ChatBridge {
           if (sendLater(e)) {
             this.s.del(receipt); throw e;
           }
-          state = this.s.get<string>(receipt) === "uncertain" ? "uncertain" : "failed";
+          state = this.s.get<string>(receipt) !== "uncertain" ? "failed" : refusedByTelegram(e) ? "refused" : "uncertain";
           this.s.put(receipt, state);
         }
       }
@@ -4443,9 +4453,10 @@ export class ChatBridge {
         lastMediaId=state;
         if (addressedFile && bodyCaption) return {text:"",lastMediaId};
       }
-      // No service words to the person: a file that did not go stays its name; the agent gets the reason.
+      // A file that did not go stays its name and the agent gets the reason; Telegram's refusal is told to the person too.
+      if (state === "refused") refused.add(basename(link.path));
       if (typeof state !== "number" && !notAttached.some(n => n.startsWith(basename(link.path)+":")))
-        notAttached.push(basename(link.path)+(state === "uncertain" ? ": доставка не подтверждена Telegram, повтор не делался" : ": не удалось прочитать или отправить файл"));
+        notAttached.push(basename(link.path)+(state === "uncertain" ? ": доставка не подтверждена Telegram, повтор не делался" : state === "refused" ? ": Telegram не принял файл" : ": не удалось прочитать или отправить файл"));
       // The link's label stays as the agent's words (21.12); a file not sent stays its name.
       const label = (inline: boolean) => typeof state !== "number" ? basename(link.path) :
         !(addressedFile || isImage || isVideo) ? basename(link.path) + " — файл отправлен выше" : inline ? artifactWords(link) : "";
@@ -4455,8 +4466,9 @@ export class ChatBridge {
     if (notAttached.length && sourceThreadId && !this.s.get("chat:not-attached:"+key)) {
       this.s.put("chat:not-attached:"+key, Date.now());
       await this.d.sdk.threads.send({threadId: sourceThreadId, mode: "queue-if-active", input: [{type: "text", mentions: [],
-        text: "[Мост Telegram] Файл не приложен: " + notAttached.join("; ") + ". Человеку ушло только имя файла; если файл нужен — положи его копию в папку результатов и пришли ссылкой снова."}]}).catch(() => undefined);
+        text: "[Мост Telegram] Файл не приложен: " + notAttached.join("; ") + ". " + (refused.size ? "Человеку сказано, что Telegram не принял: " + [...refused].join(", ") : "Человеку ушло только имя файла") + "; если файл нужен — положи его копию в папку результатов и пришли ссылкой снова."}]}).catch(() => undefined);
     }
+    if (refused.size) text = [text.trim(), refusedWords([...refused])].filter(Boolean).join("\n\n");
     return {text, lastMediaId};
   }
   /**

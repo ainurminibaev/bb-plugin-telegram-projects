@@ -55,3 +55,8 @@ export function unsettledSendText(args:{went:string; outcome:Exclude<SendOutcome
       `НЕ повторяй отправку: мост их не видит (Telegram не прислал ответа), а в чате они могут уже быть. Скажи в чате, что файлы могли `+
       `прийти, и попроси написать, если их нет; отправить ещё раз — только тогда, с --again (${rest.join(" ")}).`;
 }
+
+/** Telegram itself answered «no» to this very call: nothing of it is in the chat, and the same would be refused again. */
+export const refusedByTelegram=(error:unknown):error is TelegramFailure=>error instanceof TelegramFailure && sendOutcome(error)==="rejected";
+/** What people read, where they waited for the files. */
+export const refusedWords=(names:string[])=>`Не отправилось: ${names.join(", ")}. Telegram не принял ${names.length===1 ? "этот файл" : "эти файлы"}.`;
