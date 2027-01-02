@@ -2,7 +2,7 @@ import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {holdRepeat} from "./repeat-people";
-import {AWAY,messageGiven,NOT_BEGUN,NOT_BEGUN_AWAY,outageTold,startFailed,tellAway} from "./away-line";
+import {AWAY,messageGiven,NOT_BEGUN,NOT_BEGUN_AWAY,NOT_GOT,NOT_GOT_AWAY,outageTold,startFailed,tellAway} from "./away-line";
 import {answerGiven,checkAnswers,notReached,type GivenAnswer} from "./codex-answer-check";
 import {noteRepeat} from "./turn-askers";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
@@ -3601,7 +3601,8 @@ export class ChatBridge {
         const none = await startFailed(this.d.sdk, t.id, this.d.signal), key = "chat:start-failed:" + t.id;
         if (none && this.s.get<number>(key) !== none.seq) this.s.atomic(() => {
           this.s.put(key, none.seq);
-          this.enqueue(b.topicId, this.tr(none.away ? NOT_BEGUN_AWAY : NOT_BEGUN), undefined, `start-failed:${t.id}:${none.seq}`);
+          const to = none.request && this.routes.requestedRoute(t.id, none.request), mine = to?.kind === "telegram" && to.chatId === this.d.owner() && to.topicId === b.topicId && to.messageId ? to : undefined;
+          this.enqueue(b.topicId, this.tr(mine ? none.away ? NOT_GOT_AWAY : NOT_GOT : none.away ? NOT_BEGUN_AWAY : NOT_BEGUN), undefined, `start-failed:${t.id}:${none.seq}`, false, undefined, mine);
         });
         if (none) continue;
       }

@@ -1,5 +1,6 @@
 import type {BbPluginApi} from "@get-bb/plugin-sdk";
 import type {Store} from "./model";
+import type {ReplyRoutes} from "./reply-routing";
 
 /**
  * BB takes a message for a thread whose machine is away and keeps it until the machine is back; the person sees nothing of it.
@@ -40,11 +41,18 @@ export async function tellAway(d: {store: Store; sdk: Sdk; signal: AbortSignal;
   for (const {key} of store.list(outageKey(""))) if (await look(key.slice(outageKey("").length)) === false) store.del(key);
 }
 
-/** BB could not make the thread ready for its first message and began no turn: which failure it was, by its place in the history. An old one, met after an update, is left. */
+/** BB could not make the thread ready for its first message and began no turn: which failure it was, by its place in the history, and the request it is about. BB does not give that request again. An old one, met after an update, is left. */
 export async function startFailed(sdk: Sdk, threadId: string, signal: AbortSignal) {
-  const [last] = await sdk.threads.events.list({threadId, order: "desc", limit: "1", types: ["system/error", "turn/started"], signal}) as unknown as {type: string; seq: number; createdAt: number; data: {code?: string; message?: string; detail?: string}}[];
+  type Row = {type: string; seq: number; createdAt: number; data: {code?: string; message?: string; detail?: string}};
+  const [last] = await sdk.threads.events.list({threadId, order: "desc", limit: "1", types: ["system/error", "turn/started"], signal}) as unknown as Row[];
   if (last?.type !== "system/error" || last.data.code !== "thread_provisioning_failed" || Date.now() - last.createdAt > 3600_000) return undefined;
-  return {seq: last.seq, away: /not connected|disconnected|offline/i.test(`${last.data.message ?? ""} ${last.data.detail ?? ""}`)};
+  // The request the failure is about: the last one before it, and no turn has begun since. Sent again in vain, it is the new one.
+  const [asked] = await sdk.threads.events.list({threadId, order: "desc", limit: "1", beforeSeq: String(last.seq), types: ["client/turn/requested", "turn/started"], signal}) as unknown as Row[];
+  return {seq: last.seq, away: /not connected|disconnected|offline/i.test(`${last.data.message ?? ""} ${last.data.detail ?? ""}`),
+    request: asked?.type === "client/turn/requested" ? asked.data as unknown as Parameters<ReplyRoutes["requestedRoute"]>[1] : undefined};
 }
-export const NOT_BEGUN_AWAY = "Агент не начал работу: его машина была не на связи. Сообщение сохранилось. Когда связь вернётся, напиши сюда что-нибудь, и агент увидит всё сразу.";
-export const NOT_BEGUN = "Агент не начал работу: не удалось подготовить для него рабочее место. Сообщение сохранилось. Напиши сюда ещё раз, и агент увидит всё сразу.";
+export const NOT_GOT_AWAY = "Агент не получил это сообщение: его машина была не на связи. Отправь его ещё раз, лучше через пару минут.";
+export const NOT_GOT = "Агент не получил это сообщение: не удалось подготовить для него рабочее место. Отправь его ещё раз.";
+/** Which message it was is not known, or no person began the conversation: nobody is asked to send anything. */
+export const NOT_BEGUN_AWAY = "Агент не начал работу: его машина была не на связи.";
+export const NOT_BEGUN = "Агент не начал работу: не удалось подготовить для него рабочее место.";

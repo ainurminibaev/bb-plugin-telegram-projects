@@ -1,6 +1,8 @@
 // The machine of the agent is away: who hears that a message waits, how often; a conversation that has not begun; the button for messages that go together.
 import test from "node:test";
 import assert from "node:assert/strict";
+import {NOT_BEGUN, NOT_BEGUN_AWAY, NOT_GOT, NOT_GOT_AWAY} from "../away-line";
+import {translate} from "../locale";
 import {Bridge, OWNER} from "./whole-bridge";
 
 const texts = (b: Bridge) => (b.seen["чат " + OWNER] ?? []).filter((m: any) => m.method === "sendMessage").map((m: any) => m.text as string);
@@ -28,14 +30,36 @@ test("BB does not say whether the machine is there: no line", () => bench(async 
   b.asking = (what: string) => { if (what === "host") throw Error("BB is not answering"); }; await b.pass(400_000, 1000); assert.deepEqual(waits(b), []);
 }));
 
-test("a conversation that has not begun: said once, an old one is left", () => bench(async b => {
-  const t = [...b.threads.values()][0] as any, fail = (message: string) => { t.status = "error"; t.turn = undefined; (b as any).event(t, "system/error", {code: "thread_provisioning_failed", message}); };
-  const told = () => texts(b).filter(x => /^Агент не начал работу/.test(x));
-  fail("Host is not connected"); await b.pass(60_000, 500); assert.equal(told().length, 1); assert.match(told()[0], /машина была не на связи/);
-  await b.restart(); await b.pass(60_000, 500); assert.equal(told().length, 1);
-  fail("git worktree failed"); t.events.at(-1).createdAt -= 2 * 3600_000; await b.pass(60_000, 500); assert.equal(told().length, 1);
-  fail("git worktree failed"); await b.pass(60_000, 500); assert.equal(told().length, 2); assert.doesNotMatch(told()[1], /на связи/);
+const notices = (b: Bridge) => (b.seen["чат " + OWNER] ?? []).filter((m: any) => m.method === "sendMessage" && /^Агент не (получил|начал)/.test(m.text))
+  .map((m: any) => [m.text, m.reply_parameters?.message_id]);
+const GONE = "Агент не получил это сообщение: его машина была не на связи. Отправь его ещё раз, лучше через пару минут.", ROOM = "Агент не получил это сообщение: не удалось подготовить для него рабочее место. Отправь его ещё раз.";
+/** BB took this request, could not make the machine ready and began no turn. */
+const unbegun = (b: Bridge, data: any, message: string) => {
+  const t = b.threads.get("thr_owner") as any; t.status = "error"; t.turn = undefined;
+  if (data) (b as any).event(t, "client/turn/requested", data); (b as any).event(t, "system/error", {code: "thread_provisioning_failed", message: "Provisioning thread failed", detail: message});
+  return t;
+};
+const request = (b: Bridge, words: RegExp) => structuredClone([...b.threads.values()].flatMap((t: any) => t.events).filter((e: any) => e.type === "client/turn/requested" && words.test(JSON.stringify(e.data.input))).at(-1).data);
+
+test("a message that did not get to the agent: said once, as a reply to that very message", () => bench(async b => {
+  const one = b.say(OWNER, "первое"); await b.pass(15_000); unbegun(b, request(b, /первое/), "Host is not connected"); await b.pass(60_000, 500);
+  assert.deepEqual(notices(b), [[GONE, one]]); await b.restart(); await b.pass(60_000, 500); assert.equal(notices(b).length, 1, "after a restart too");
+  // Sent again and lost again: the new one is named, not the first.
+  const two = b.say(OWNER, "второе"); await b.pass(15_000); unbegun(b, request(b, /второе/), "git worktree failed"); await b.pass(60_000, 500);
+  assert.deepEqual(notices(b).slice(1), [[ROOM, two]]);
+  unbegun(b, request(b, /второе/), "git worktree failed").events.at(-1).createdAt -= 2 * 3600_000; await b.pass(60_000, 500); assert.equal(notices(b).length, 2, "an old failure is left");
 }));
+
+test("which message it was is not known, or no person wrote it: no message is pointed at, nothing is asked for", () => bench(async b => {
+  unbegun(b, {requestId: "creq_foreign", input: [{type: "text", text: "пора"}]}, "Host is not connected"); await b.pass(60_000, 500);
+  b.say(OWNER, "ещё"); await b.pass(15_000); unbegun(b, undefined, "git worktree failed"); await b.pass(60_000, 500);
+  assert.deepEqual(notices(b), [["Агент не начал работу: его машина была не на связи.", undefined], ["Агент не начал работу: не удалось подготовить для него рабочее место.", undefined]]);
+}));
+
+test("the notices have both languages and promise nothing that does not happen", () => {
+  for (const text of [GONE, ROOM, NOT_BEGUN_AWAY, NOT_BEGUN]) { const en = translate("en", text); assert.match(en, /^The agent did not /); assert.doesNotMatch(text + en, /сохранилось|увидит|kept|at once/); }
+  assert.deepEqual([NOT_GOT_AWAY, NOT_GOT], [GONE, ROOM]);
+});
 
 test("messages that go together: the button names how many and calls off exactly them", () => bench(async b => {
   b.asking = (what: string) => { if (what === "questions") throw Object.assign(Error("HTTP 502: host is not connected"), {status: 502}); };
