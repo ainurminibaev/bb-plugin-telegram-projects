@@ -62,7 +62,9 @@ test("a schedule without a recorded place, its record of who asked lost: a bare 
 });
 test("one recorded place: a bare send goes there and returns the message number",async()=>{
   const h=await host();
-  try { h.bound(); h.places(OTHER); const r=await h.send("--text","Отчёт"); assert.equal(r.exitCode,0,r.stderr); assert.equal(json(r).messageId,1); assert.deepEqual(h.sent,[[OTHER,"Отчёт"]]); }
+  try { h.bound(); h.places(OTHER); const r=await h.send("--text","Отчёт"); assert.equal(r.exitCode,0,r.stderr); assert.equal(json(r).messageId,1); assert.deepEqual(h.sent,[[OTHER,"Отчёт"]]);
+    // The run's last message does not go there any more: what it was to say besides must be sent now, or nobody hears it.
+    assert.match(json(r).schedule,/само не уйдёт\..*чего в отправленном нет \(вопрос, вывод, файл\), — отправь это сейчас этой же командой, без повтора сказанного\..*NO_REPLY/); }
   finally { await h.end(); }
 });
 test("several recorded places: a bare send goes to each; one that refused is named and only it is repeated",async()=>{

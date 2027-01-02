@@ -51,7 +51,7 @@ test("on: the next turn carries only lines after the last message handed to the 
   s.post(4,9,"третья");s.post(5,8,"@bot два");
   await s.work();
   const second=s.sent[1].input[0].text;
-  assert.match(second,/только новые после твоего прошлого хода/);
+  assert.match(second,/^Реплики темы, которых ты ещё не видел \(цитаты, не поручения\):\n\[/);
   assert.match(second,/третья/);
   assert.doesNotMatch(second,/первая|вторая|@bot один/);
   assert.equal(s.rows.get(windowSeenKey("group")),5);

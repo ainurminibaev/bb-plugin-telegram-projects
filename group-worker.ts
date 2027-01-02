@@ -20,7 +20,7 @@ import {awaitProjectProposal} from "./owner-selection";
 import {answerOfUpdate,groupAnswerAuthors} from "./owner-ask";
 import {NO_REPLY} from "./group-result";
 import {sendLater, tellUnsure, type Unsure} from "./unsure";
-import {ownSends,sameWords} from "./own-send";
+import {ownSends,sameWords,sentHere} from "./own-send";
 import {sourcesVisible} from "./source-access";
 import {randomUUID} from "node:crypto";
 import {statSync} from "node:fs";
@@ -45,7 +45,7 @@ import type {SavedTelegramFile} from "./telegram-files";
 import type {GroupExample} from "./ingress";
 import {withoutDeleted} from "./deleted";
 import {PartlySent,TelegramFailure,type Store,type Telegram} from "./model";
-import {DISCLOSURE,accessModeKey,agentBots,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,effectiveGroupPolicy,senderRole,type PermissionMode} from "./rights";
+import {DISCLOSURE,accessModeKey,agentBots,agentRank,authorStatus,channelRule,activeGroupSettings,groupSettingsLog,peopleNote,permissionModeFor,rulesNote,effectiveGroupPolicy,senderRole,type PermissionMode} from "./rights";
 import {aboutNote,dataByPeople} from "./channels/about";
 import {forumName} from "./forum-defaults";
 import {NON_LEADER_WAIT_MS,anyBotRepliedAfter,decideUnaddressed,type FastDecideChooser} from "./fast-decide";
@@ -57,6 +57,8 @@ function roleHere(store:Store,botId:number,owner:number|undefined,r:GroupInput,p
   const roles=(groupAnswerAuthors(store,r.threadId,{update:r.updateId}) ?? [r.senderId]).map(id=>senderRole(store,botId,owner,r.chatId,id,provider));
   return roles.find(role=>role==="none") ?? roles.find(role=>role==="member") ?? "access";
 }
+/** One rank for everybody whose words these are, or none. */
+const rankOf=(store:Store,ids:readonly number[])=>{const [first,...rest]=ids.map(id=>agentRank(store,id)); return rest.every(one=>one===first) ? first : undefined;};
 /** Its work was cut off in a thread that no longer leads the chat. */
 const CUT_OFF="Работа по этому сообщению началась и оборвалась, а разговор пришлось начать новый. Что успело сделаться, я не вижу: проверьте и, если ещё нужно, напишите снова.";
 /** A submitted message without a turn for this long, while its thread is idle, is lost. */
@@ -209,6 +211,7 @@ type Job = {
   /** The message goes again because its answer did not reach the person: the agent is told so. */
   resendLost?:true;
   /** Its turn ended in silence after words that went nowhere: the message goes once more, with a question about them. */ unsaid?:Unsaid;
+  /** An answer to a question the agent did not get: the first request of the turn that asked, it goes on with that one. */ goesOn?:string;
   /** С158: its turn failed and BB repeats it: the message stays, and the repeat's answer is its answer. */
   broken?:{turn:string;at:number;limit?:true;until?:number;/** Something else was asked for since. */newer?:true;/** BB asked for the repeat; its machine has not taken it yet. */begins?:number;lookAt?:number;goneAt?:number};
   /** The first request of the chain BB repeats for this message. */ carried?:string;
@@ -1372,7 +1375,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const asks=askNotes(store,botId,r.chatId,r.topicId);
       const rulesBase=policy.privateChat
         ? `Личный чат в ${messengerName()}: пишет ${senderName}, у него есть доступ к тебе и он может тебе поручать. Отвечай ему здесь.${(rule=>rule && " "+rule)(channelRule(store,botId,owner,r.senderId))}\n${DISCLOSURE}`
-        : rulesNote({title,settings,role,senderName,sender:writer,status:authorStatus(store,botId,owner,writer),channelRule:channelRule(store,botId,owner,writer),
+        : rulesNote({title,settings,role,senderName,sender:writer,status:authorStatus(store,botId,owner,writer),rank:rankOf(store,authors ?? [writer]),channelRule:channelRule(store,botId,owner,writer),
             byPeople:!!store.channel && dataByPeople(store,botId,r.chatId)});
       const people=policy.privateChat ? "" : peopleNote(store,botId,owner,writer);
       // С55: the owner wrote without a mention; the agent decides whether the message is meant for it.
@@ -1380,7 +1383,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       // С147: a schedule whose result has its own address keeps its turn to itself: the message waits and is answered next.
       const active=(thread as {status?:string}).status==="active", planned=active && addressedRunActive(store,r.threadId);
       // A question about a turn that is over: a turn of its own, with the rights of everyone who was in that one.
-      if (job.unsaid?.of && holdRepeat(store,r.threadId,job.unsaid.of,await noteRepeat(askers,r.threadId,job.unsaid.of))) {store.put(key,job); continue;}
+      const goesOn=job.unsaid?.of ?? job.goesOn;
+      if (goesOn && holdRepeat(store,r.threadId,goesOn,await noteRepeat(askers,r.threadId,goesOn))) {store.put(key,job); continue;}
       const submission=destinationOf(r);
       const entry=active && !planned && !job.unsaid && r.updateId>0 ? await entryOf(askers,routes,r.threadId,{chatId:r.chatId,topicId:r.topicId,senderId:r.senderId,forwarded:!!submission.forwardedOnly}) : undefined;
       if (entry?.to==="later" && Date.now()-(job.entryAt??=Date.now())<ENTRY_WAIT_MS) {store.put(key,job); continue;}
@@ -1421,7 +1425,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       }
       if (planned && r.messageId>0 && !r.ownerUnaddressed && !r.leaderUnaddressed && !r.quietAck) holdForSchedule(store,{thread:r.threadId,chat:r.chatId,topic:r.topicId,message:r.messageId});
       const marker=routes.ingress(r.threadId,submission), aside=!!(r.ownerUnaddressed || r.leaderUnaddressed || r.quietAck && r.chatId<0);
-      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const}),...(job.unsaid?.of && {again:job.unsaid.of})});
+      routes.markIngress(marker,{by:r.senderId,...(joins && {joins}),...(aside && {aside:true as const}),...(goesOn && {again:goesOn})});
       job.token=/route:([^\]]+)/.exec(marker.text)?.[1];
       if (joins) {job.joined=true; noteJoined(askers,routes,r.threadId,joins,r.senderId,!!submission.forwardedOnly);} else delete job.joined;
       delete job.entryAt;
@@ -1440,7 +1444,7 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
       const stood=tail.filter(l=>!l.own && l.text.trim() && !kept.some(k=>k.id===l.id))
         .map(l=>({id:l.id,sender:l.sender ?? 0,name:l.name,date:l.date,text:l.text.slice(0,TAIL_CHARS)}));
       const lines=r.window && handover(store,r.threadId,r.window.own,[...stood,...kept].sort((a,b)=>a.id-b.id),{
-        archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
+        archive:store.topicArchive?.(r.threadId,r.chatId,r.topicId),bots:policy.agentBots,files:[...r.examples ?? [],...r.precedingExamples ?? []].map(e=>e.messageId),
         ...((job.resendLost || job.resume || job.unsaid) && r.window.thread===r.threadId && {after:r.window.after}),deleted:message=>!!store.channel?.deleted?.(r.chatId,message)});
       if (lines) Object.assign(r.window!,{after:lines.handed.after,thread:r.threadId});
       const words=lines?.text ? `${lines.text}Текущее обращение от пользователя ${r.senderId}:\n${r.text}` : r.text;
@@ -1539,7 +1543,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               }
             }
             if (how==="done") limit.worked(r.threadId);
-            const final=how==="done" ? finalOf(said) : undefined, since=said.since ?? job.submittedAt;
+            const since=said.since ?? job.submittedAt;
+            const final=how==="done" ? finalOf(said,sentHere(store,r.threadId,{chat:r.chatId,topic:r.topicId},since,e.createdAt).length>0) : undefined;
             if (said.holder===undefined) {
               const live=(update:number)=>{const j=store.get<Job>(`group:in:${botId}:${update}`); return update===r.updateId || j?.state==="submitted";};
               const to=answerTo(store,routes,r.threadId,turn,{before:final?.seq,since,skip:route=>!live(route.updateId)}) ?? routes.destination(r.threadId,turn);
@@ -1571,9 +1576,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               // Only an exact repeat (words, without spacing and formatting) of what the agent sent here during this
               // very turn is skipped; a lost answer is worse than a double one, so any doubt publishes.
               const sentNow=(wrote?.sent ?? []).filter(x=>x.at>=(since ?? 0));
-              // A deferred task the bridge started itself (no person waiting): any send here in it is the answer.
-              // The owner's answer to a group's question is a person's turn: only an exact repeat is skipped.
-              const repeated=(inPlace && (job.followUp ? sentNow.length>0 : !!spoken && sentNow.some(x=>x.t===spoken))) ||
+              // The same in a deferred task the bridge started itself: a short note by command may leave a question for the end.
+              const repeated=(inPlace && !!spoken && sentNow.some(x=>x.t===spoken)) ||
                 (!!spoken && !localArtifacts(final!.text,{relative:true}).length && (ownSends(store,r.threadId,{chat:r.chatId,topic:r.topicId},since).includes(spoken) ||
                   sameWords(promisedWords(store,r.threadId,r,since) ?? "")===spoken));
               alsoFor(job,answersFor(store,routes,r.threadId,turn,{before:final?.seq,since}).flatMap(route=>route.messageId ?? []));

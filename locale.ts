@@ -134,6 +134,27 @@ export const english: Record<string, string> = {
   "Следующие твои сообщения уйдут туда сами.": "Your next messages go there by themselves.",
   "BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю.":
     "BB made a new chat for this message but has not begun work in it. Whether it will later is not known. I will not send it a second time.",
+  "Сообщение принято и ждёт: машина, на которой работает агент, не на связи. Оно уйдёт агенту само, когда связь вернётся.": "The message is taken and waits: the machine the agent works on is not connected. It goes to the agent by itself when the connection is back.",
+  "Агент не получил это сообщение: его машина была не на связи. Отправь его ещё раз, лучше через пару минут.": "The agent did not get this message: its machine was not connected. Send it again, better in a couple of minutes.",
+  "Агент не получил это сообщение: не удалось подготовить для него рабочее место. Отправь его ещё раз.": "The agent did not get this message: its workspace could not be made ready. Send it again.",
+  "Агент не начал работу: его машина была не на связи.": "The agent did not begin its work: its machine was not connected.",
+  "Агент не начал работу: не удалось подготовить для него рабочее место.": "The agent did not begin its work: its workspace could not be made ready.",
+  "Хорошо, эти сообщения не отправлю.": "All right, I won't send these messages.",
+  "С этим сообщением уйдут и другие, написанные рядом. Отправь /stop: там кнопка, которая отменяет их все.": "Other messages written next to this one go with it. Send /stop: it has a button that calls them all off.",
+  "сообщение": "message",
+  "сообщения": "messages",
+  "сообщений": "messages",
+  ", последнее:": ", the last:",
+  "До агента не дошёл ответ на вопрос": "The agent did not get the answer to the question",
+  "Не знаю, дошёл ли до агента ответ на вопрос": "It is not known whether the agent got the answer to the question",
+  "Если он ещё нужен, напишите его сообщением.": "If it is still needed, send it as a message.",
+  "Агент задал вопрос, но показать его здесь не вышло. Ответить на него можно в BB.": "The agent has asked a question, but it could not be shown here. You can answer it in BB.",
+  "Агент задал вопрос, но показать его здесь не вышло: не удалось узнать, к какой просьбе он относится. Спросите агента сообщением, что он хотел узнать.":
+    "The agent has asked a question, but it could not be shown here: which request it belongs to is not known. Ask the agent in a message what it wanted to know.",
+  "Агент задал вопрос, но показать его здесь не вышло. Спросите агента сообщением, что он хотел узнать.":
+    "The agent has asked a question, but it could not be shown here. Ask the agent in a message what it wanted to know.",
+  "Агент задал вопрос, но показать его здесь не вышло: не удалось узнать, к какой просьбе он относится. Ответить на него можно в BB.":
+    "The agent has asked a question, but it could not be shown here: which request it belongs to is not known. You can answer it in BB.",
   "Для этого сообщения создано несколько чатов, и какой из них верный, я не знаю. Выбери нужный в /menu.":
     "Several chats were made for this message and I do not know which one is right. Choose it in /menu.",
   "Это сообщение агент получил в новом чате, но в теме уже идёт другой разговор. Открыть тот чат можно в /menu.":

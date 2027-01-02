@@ -1,5 +1,5 @@
 import {settleLines} from "../late-line";
-import {rememberOwnSend} from "../own-send";
+import {rememberOwnSend,sameWords} from "../own-send";
 import {tellUnsure} from "../unsure";
 import {recordPromiseLabel} from "../promise-labels";
 import {createHash} from "node:crypto";
@@ -1400,7 +1400,9 @@ for (const exactIdentity of [false, true]) test(`native child completion require
   } finally {f.cleanup();}
 });
 
-test("late child acknowledgement is silent until it actually performs work", async () => {
+// The turn has an address here; only the very words sent by command stand for its last message.
+for (const [byCommand,posted] of [[undefined,1],["Дело закрыто",1],["**FOLLOW-UP-RESULT:** кого спросить?",0]] as const)
+test(`late child acknowledgement is silent until it actually performs work; sent by command: ${byCommand ?? "nothing"}`, async () => {
  const f=fixture();try{
   await f.bridge.handle(f.input("Research"));
   f.acceptTelegramTurn("parent");f.acceptTelegramTurn("child-turn","child");
@@ -1417,10 +1419,12 @@ test("late child acknowledgement is silent until it actually performs work", asy
   events.push({seq:4,type:"item/started",scope,data:{item:{type:"commandExecution"}}});
   f.setEvents(events);await f.bridge.observe();await f.bridge.flush();
   assert.equal(f.sent.filter(x=>x.text?.startsWith("⏳")).length,1);
-  events.push({seq:5,type:"item/completed",scope,data:{item:{type:"agentMessage",text:"FOLLOW-UP-RESULT"}}},
+  events.push({seq:5,type:"item/completed",scope,data:{item:{type:"agentMessage",text:"FOLLOW-UP-RESULT: кого спросить?"}}},
    {seq:6,type:"turn/completed",scope,data:{status:"completed"}});
+  const route=routes.destination("thr_one","parent") as any;
+  if (byCommand) f.store.put("group:sent-in-turn:thr_one",{chat:route.chatId,topic:route.topicId ?? 0,at:Date.now(),sent:[{t:sameWords(byCommand),at:Date.now()}]});
   f.thread.status="idle";f.setEvents(events);await f.bridge.observe();await f.bridge.flush();
-  assert.equal(f.sent.filter(x=>x.text==="FOLLOW-UP-RESULT").length,1);
+  assert.equal(f.sent.filter(x=>x.text==="FOLLOW-UP-RESULT: кого спросить?").length,posted);
  }finally{f.cleanup();}
 });
 // As BB tells of it live: the run has no name, so the turn has no chat. What it says by itself stays in BB (the agent is told: own-child).
@@ -2918,7 +2922,7 @@ test("Codex async forms reach the owner from the root, worker and nested worker"
     willExpire.expiresAt = Date.now() - 1;
     await f.bridge.flush();
     const cards = f.sent.filter(x => x.text?.includes("❓ Вопрос"));
-    assert.equal(cards.length, 3);
+    assert.equal(cards.length, 4);   // the question asked twice in one turn is that turn's (0.9.134)
     for (const card of cards) {
       assert.equal(card.message_thread_id, original.topicId);
       assert.equal(card.reply_parameters.message_id, original.messageId);
@@ -2926,7 +2930,7 @@ test("Codex async forms reach the owner from the root, worker and nested worker"
     const restarted = f.restart();
     await restarted.observe();
     await restarted.flush();
-    assert.equal(f.sent.filter(x => x.text?.includes("❓ Вопрос")).length, 3);
+    assert.equal(f.sent.filter(x => x.text?.includes("❓ Вопрос")).length, 4);
 
     // An ordinary Telegram message is still accepted while the root form is open.
     await restarted.handle(f.input("A separate message"));

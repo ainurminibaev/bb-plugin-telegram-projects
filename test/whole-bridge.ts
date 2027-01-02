@@ -59,7 +59,7 @@ export class Bridge {
   /** Somebody reads back what a thread did last: BB may fail to show it. */
   looking: ((thread: string) => void) | undefined;
   /** Before BB is asked about a thread, its questions or its project: it may fail. */
-  asking: ((what: "thread" | "questions" | "project" | "threads" | "mark", id: string) => unknown) | undefined;
+  asking: ((what: "thread" | "questions" | "project" | "threads" | "mark" | "host", id: string) => unknown) | undefined;
   /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
   sending: ((a: any, give: (a: any) => Promise<any>) => Promise<any>) | undefined;
   /** BB takes a message and refuses it before any turn, with these words. */
@@ -79,6 +79,8 @@ export class Bridge {
   made: (id: string) => unknown = () => {};
   /** Is the machine of the threads connected to BB. */
   machine: "connected" | "disconnected" = "connected";
+  back() { this.machine = "connected"; for (const t of this.threads.values()) if (!t.turn && t.queue.length) { const next = t.queue.shift(); void this.turn(t, next.input, next.from); } }
+  /** The answer to a Codex question is taken by BB and never reaches the agent. */ loseAnswer = false;
   /** Plugin metadata of threads, and when each was made. */
   metadata = new Map<string, any>(); born = new Map<string, number>();
   /** BB does not answer when asked about a thread. */
@@ -91,6 +93,7 @@ export class Bridge {
   deaf: (how: unknown) => boolean = () => false;
   /** The machine takes a repeat this much later than BB asks for it. */
   slowStart = 0;
+  /** How long the folder of a new thread is made ready. */ preparing = 0;
   /** Schedules BB keeps; it may not answer when asked to pause one. */
   schedules: {id: string; name: string; /** "" — a program, aimed at no thread */ thread: string; enabled: boolean; updatedAt?: number; runs?: any[]; createdByThreadId?: string | null; createdAt?: number;
     trigger?: any; lastError?: string | null; lastRunAt?: number; lastRunStatus?: string; failures?: number}[] = [];
@@ -320,6 +323,14 @@ export class Bridge {
         const next = t.queue.shift(); if (next) void this.turn(t, next.input, next.from); }, 1000);
       return request;
     }
+    if (this.preparing && !t.events.some(e => e.type === "turn/started")) {   // a folder of its own is made ready first: BB has the request at once, the turn begins later
+      t.status = "starting"; t.starting = new Promise(r => setTimeout(r, this.preparing));
+      void t.starting.then(() => { t.starting = undefined; t.status = "active"; return this.begun(t, turn, request, input, from); });
+      return request;
+    }
+    return this.begun(t, turn, request, input, from);
+  }
+  private async begun(t: Thread, turn: string, request: string, input: any[], from: Record<string, unknown>) {
     if (this.slowStart && from.retryOfRequestId) { await (t.starting = new Promise(r => setTimeout(r, this.slowStart))); t.starting = undefined; }
     this.event(t, "turn/started", {}, turn); this.event(t, "turn/input/accepted", {clientRequestId: request}, turn);
     const run = from.originPluginId === "automations" && this.schedules.find(s => String(input[0]?.text).startsWith(`[bb automation due:${s.id}]`)); if (run) { run.failures = 0; run.lastRunStatus = "succeeded"; }
@@ -434,6 +445,7 @@ export class Bridge {
       const t = find(a.threadId), from = {originPluginId: "telegram-projects", initiator: "agent"}; if (this.archived.has(t.id)) throw Object.assign(Error("Thread is archived"), {status: 409});
       this.note("агент " + t.id, {mode: a.mode, ...(a.permissionMode && {permission: a.permissionMode}), input: words(a.input)});
       if (this.refuse?.(words(a.input).join?.("\n") ?? JSON.stringify(words(a.input)))) throw Error("BB does not answer");
+      if (this.machine !== "connected") { t.queue.push({id: "queued-" + ++this.n, input: a.input, from}); return; }   // BB keeps it until the machine is back: `back()`
       if (!t.turn) return void await this.turn(t, a.input, from);
       // As BB: the plugin says whether the message may join; one that may not has a turn of its own.
       const joins = a.mode.startsWith("steer") && (await (this.host.harness.inspection as any).registrations.hooks["message.dispatch"]({thread: {id: t.id, projectId: t.projectId, title: t.title}, attempt: "join-turn",
@@ -449,13 +461,13 @@ export class Bridge {
     const shown = (t: Thread) => ({id: t.id, projectId: t.projectId, title: t.title, status: t.status, providerId: this.provider, visibility: "visible", environmentId: "env",
       parentThreadId: t.parentThreadId ?? null, archivedAt: this.archived.has(t.id) ? START : null, deletedAt: null, createdAt: this.born.get(t.id) ?? START, originPluginId: this.born.has(t.id) ? "telegram-projects" : null});
     const words = (input: any[]) => input.map(b => b.text ?? {type: b.type});
-    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; row.resolution = how; this.note("BB", {вопрос: id, решено: how}); };
+    const settle = (id: string, how: unknown) => { if (this.deaf(how)) throw Error("BB is not answering"); const row = this.interactions.find(i => i.id === id); if (!row || row.status !== "pending") throw Error("not pending"); row.status = "resolved"; row.resolution = row.origin ? {kind: "plugin_submitted", description: {title: "Answered"}} : how; this.note("BB", {вопрос: id, решено: how}); };
     const subscribe = ({event, callback}: any) => { if (event === "thread:changed") this.changed.add(callback); return () => { this.changed.delete(callback); }; };
     return {
       subscribe,
       projects: {list: async () => [{id: "proj", name: "Дом", kind: "standard"}], get: async () => { await this.asking?.("project", "proj"); return {id: "proj", name: "Дом", kind: "standard"}; }},
       environments: {get: async () => ({id: "env", path: this.dir, hostId: "host", status: "ready"}), list: async () => []},
-      hosts: {list: async () => [{id: "host", name: "Tru", status: this.machine}], get: async () => ({id: "host", name: "Tru", status: this.machine})},
+      hosts: {list: async () => [{id: "host", name: "Tru", status: this.machine}], get: async () => { await this.asking?.("host", "host"); return {id: "host", name: "Tru", status: this.machine}; }},
       providers: {list: async () => [{id: "claude-code", displayName: "Claude", available: true}], models: async () => ({models: [{model: "model-a", displayName: "Модель А"}], modelLoadError: null})},
       system: {usageLimits: async () => this.numbers?.() ?? (this.limited === undefined ? {providers: []} : {"claude-code": {windows: [{usedPercent: Date.now() < this.limited ? 100 : 3, resetsAt: new Date(Date.now() < this.limited ? this.limited : this.limited + 5 * 3600_000).toISOString()}]}}), transcribeVoice: async () => ({text: "привет, это голосовое"})},
       plugins: {list: async () => ({plugins: []}), callRpc: async ({method, input, outputSchema}: any) => {
@@ -506,11 +518,15 @@ export class Bridge {
           list: async ({threadId}: any) => (await this.asking?.("questions", threadId), find(threadId)) && structuredClone(this.interactions.filter(i => i.threadId === threadId && i.status === "pending")),
           get: async ({interactionId}: any) => structuredClone(this.interactions.find(i => i.id === interactionId)),
           resolve: async (a: any) => settle(a.interactionId, a.resolution), respond: async (a: any) => {
-            settle(a.interactionId, a.value);
+            settle(a.interactionId, {kind: "request_answer", value: a.value});
             const row = this.interactions.find(i => i.id === a.interactionId), t = this.threads.get(row.threadId)!;
-            if (!row.origin || !t.turn) return;   // Codex: the answer joins the running turn as a request of its plugin
+            // Codex: its plugin passes the answer on as one message; it joins the running turn or begins one. The machine away — it is gone.
+            if (!row.origin || this.machine !== "connected" || this.loseAnswer) return;
+            const q = row.payload.data.questions[0], said = a.value.answers["question-1"];
+            const input = [{type: "text", mentions: [], text: `> ${q.title}\n\n${[...said.selected.map((v: string) => q.options[Number(v.slice(7)) - 1]), ...(said.freeText ? [said.freeText] : [])].join("\n")}`}];
+            if (!t.turn) return void this.turn(t, input, {originPluginId: "provider-codex", initiator: "user"});
             const request = `request-${++this.n}`;
-            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input: [], originPluginId: "provider-codex", initiator: "user"});
+            this.event(t, "client/turn/requested", {requestId: request, target: {kind: "steer"}, input, originPluginId: "provider-codex", initiator: "user"});
             this.event(t, "turn/input/accepted", {clientRequestId: request}, t.turn);
           }, cancel: async (a: any) => settle(a.interactionId, "отменён"),
         },

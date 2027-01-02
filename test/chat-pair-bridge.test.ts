@@ -84,6 +84,22 @@ function setup() {
     cleanup: () => rmSync(dir, {recursive: true, force: true})};
 }
 
+test("повтор у другого агента не начал работу: сообщение уже было у первого, отправить его ещё раз не просят", async () => {
+  const f = setup();
+  try {
+    await f.bridge.pairs.configure(0, "thr_claude", "thr_codex");
+    f.ownerTurnLimited("thr_claude", "t1", "Кодовое слово — ласточка. Запомни.");
+    await f.bridge.observe(); await f.bridge.flush();
+    const replay = f.sends.find(s => s.threadId === "thr_codex"), before = f.sent.length; assert.match(replay.input[0].text, /ласточка/);
+    f.events.thr_codex.push({seq: 1, type: "client/turn/requested", createdAt: Date.now(), data: {requestId: "req-codex", originPluginId: "telegram-projects", input: replay.input}},
+      {seq: 2, type: "system/error", createdAt: Date.now(), data: {code: "thread_provisioning_failed", message: "Host is not connected"}});
+    f.threads.thr_codex.status = "error";
+    await f.bridge.observe(); await f.bridge.flush();
+    const told = f.sent.slice(before).filter(m => /^Агент не /.test(String(m.text)));
+    assert.deepEqual(told.map(m => [m.text, m.reply_parameters?.message_id]), [["Агент не начал работу: его машина была не на связи.", undefined]]);
+  } finally { f.cleanup(); }
+});
+
 test("мост: лимит Claude — сообщение уходит в Codex без «⚠️», владельцу одна строка; возврат — со сводкой", async () => {
   const f = setup();
   try {

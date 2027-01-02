@@ -85,11 +85,38 @@ export function splitBusyAnswers(text: string): {answers: BusyAnswer[]; rest: st
   const rest = outside.replace(strayBusyMarker, "").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
   return {answers, rest};
 }
-/** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
 /** The agreed word for «say nothing» with only invisible characters around it (seen 23.12: `NO_REPLY&ZeroWidthSpace;`).
  *  The alternatives must not overlap (`\s` already holds U+FEFF): a character that matches twice doubles the time. */
 const silentWord = /^(?:[\s\u200b-\u200d\u2060]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*NO_REPLY(?:[\s\u200b-\u200d\u2060]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*$/;
 
+/** The text above a last line that holds only the agreed word; undefined — there is no such line. Code and quotes are text. */
+function aboveSilentWord(text: string) {
+  const lines = text.split("\n");
+  let at = lines.length - 1;
+  while (at >= 0 && !stripTelegramMarkers(lines[at]).trim()) at--;
+  if (at <= 0 || /^(?: {4}|\t)/.test(lines[at]) || !silentWord.test(stripTelegramMarkers(lines[at]))) return undefined;
+  let fence = "";
+  for (const line of lines.slice(0, at)) {
+    const mark = /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (mark) fence = !fence ? mark : mark[0] === fence[0] && mark.length >= fence.length ? "" : fence;
+  }
+  return fence ? undefined : lines.filter((_, i) => i !== at).join("\n").trimEnd();
+}
+/**
+ * A last message that ends with the agreed word on a line of its own. The turn has already written to this very place by
+ * command (`sentHere`): the agent says that there is nothing to add, and all of it stays in the thread. It has not: the
+ * words above go without that line, a lost answer is worse than an extra one.
+ */
+export function answerOf(text: string, sentHere: boolean): string {
+  let rest = text;
+  for (let above = aboveSilentWord(rest); above !== undefined; above = aboveSilentWord(rest)) {
+    if (sentHere) return "NO_REPLY";
+    rest = above;
+  }
+  return rest === text || stripTelegramMarkers(rest).trim() ? rest : "NO_REPLY";
+}
+
+/** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
 export function stripTelegramMarkers(text: string) {
   if (silentWord.test(text)) return "NO_REPLY";
   if (!mayHoldMarker.test(text)) return text;
@@ -119,7 +146,7 @@ export function routeMarker(id:string, owner = false) {
         (owner ? ownerResultInstructions() : "")};
 }
 type TurnRoutes = { requestIds: string[]; ambiguous: boolean; /** Where in the thread's events each was accepted. */ at?: Record<string, number> };
-type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true; again?: string};
+type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true; again?: string; about?: true};
 const personIn = ({route, delegatedBy, reportKey}: Ingress) =>
   route.kind === "telegram" && route.updateId > 0 && route.messageId && !delegatedBy && !reportKey ? route : undefined;
 type FinalClaim = { route: ReplyRoute; outboxKey: string; writtenAt?: number; native?: boolean };
@@ -175,9 +202,10 @@ export class ReplyRoutes {
   }
   /**
    * `joins` — the turn this message is meant to join; `by` — who wrote it; `aside` — it was not said to the agent;
+   * `about` — the bridge's own words about a message given before: only its address is borrowed;
    * `again` — the first request of a turn that is over: this one asks about it, and speaks for everyone whose words were there.
    */
-  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true; again?: string}) {
+  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true; again?: string; about?: true}) {
     const key = "reply:ingress:" + this.markerId([{type: "text", visibility: "agent-only", ...marker}]);
     this.store.put(key, {...this.store.get<object>(key)!, ...more});
   }
@@ -202,6 +230,12 @@ export class ReplyRoutes {
     if (ingress) return ingress.threadId === threadId ? personIn(ingress) : undefined;
     const kept = this.store.get<{person?: true}>(this.givenKey(threadId, data.requestId))?.person && this.routeOf(threadId, data.requestId);
     return kept && kept.kind === "telegram" ? kept : undefined;
+  }
+  /** The person's message whose words this very request carries; undefined also for the bridge's question or note about a message given before. */
+  carriedRoute(threadId: string, data: Parameters<ReplyRoutes["personRoute"]>[1]) {
+    const token = this.markerId(data.input ?? []);
+    const row = (token && this.store.get<Ingress>("reply:ingress:" + token)) || this.store.get<{again?: string; about?: true}>(this.givenKey(threadId, data.requestId));
+    return row?.again || row?.about ? undefined : this.personRoute(threadId, data);
   }
   /** The request this one goes on with: BB's own repeat, or the bridge's question about a turn that is over. */
   goesOnWith(threadId: string, data: {requestId: string; retryOfRequestId?: string | null; input?: readonly {type: string; text?: string; visibility?: string}[]}): string | undefined {
@@ -469,7 +503,7 @@ export class ReplyRoutes {
         (ingress.requestId && ingress.requestId !== data.requestId)) return false;
     this.record(threadId, data.requestId, ingress.route);
     this.store.put("reply:ingress:" + token, {...ingress, requestId: data.requestId});
-    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again}), ...(ingress.reportKey && {report: ingress.reportKey})});
+    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again}), ...(ingress.about && {about: true}), ...(ingress.reportKey && {report: ingress.reportKey})});
     // A persisted native request proves BB accepted the submission even if the
     // original SDK response was lost. Replaying this event is idempotent.
     if (ingress.reportKey) this.store.del(ingress.reportKey);
@@ -583,17 +617,9 @@ export class ReplyRoutes {
   }
   private wordKey(parent: string, child: ChildResult) { return "reply:child-answered:" + JSON.stringify([parent, child.threadId, child.turnId]); }
   /** An answer to what the subthread wrote in this turn of its own goes to the chat as this outbox row. */
-  wordAnswered(parent: string, child: ChildResult, answer: {outboxKey: string; text: string; words: string}) {
+  wordAnswered(parent: string, child: ChildResult, answer: {outboxKey: string; words: string}) {
     const key = this.wordKey(parent, child);
     this.store.put(key, [...(this.store.get<(typeof answer)[]>(key) ?? []).filter(one => one.outboxKey !== answer.outboxKey), answer].slice(-5));
-  }
-  /** The last such answer that did reach the chat; "wait" — one is still on its way. */
-  wordDelivered(parent: string, child: ChildResult): string | "wait" | undefined {
-    const rows = (this.store.get<{outboxKey: string; text: string}[]>(this.wordKey(parent, child)) ?? [])
-      .map(({outboxKey, text}) => ({text, row: this.store.get<{sentId?: number}>(outboxKey)}));
-    if (rows.some(({row}) => row && !row.sentId)) return "wait";
-    const sent = rows.filter(({row}) => (row?.sentId ?? 0) > 0).at(-1);
-    return sent?.text;
   }
   sameAsWord(parent: string, child: ChildResult, words: string) {
     return (this.store.get<{outboxKey: string; words: string}[]>(this.wordKey(parent, child)) ?? [])
@@ -741,16 +767,23 @@ export class ReplyRoutes {
    */
   outlet(threadId: string, turnId: string): ReplyRoute | undefined {
     const to = this.destination(threadId, turnId);
-    if (to?.kind === "bb") return this.spokenBy(threadId, this.requestIds(threadId, turnId)[0])?.route ?? to;
+    const first = this.requestIds(threadId, turnId)[0];
+    // An answer the bridge itself brought has no address of its own: the turn has no destination, only this way out.
+    if (to?.kind === "bb" || !to && first && !this.routeOf(threadId, first)) {
+      const word = this.spokenBy(threadId, first);
+      if (word) return word.route;
+    }
+    if (to?.kind === "bb") return to;
     return to ?? (this.stoppedRoute(threadId, turnId) && this.askedIn(threadId, turnId).at(-1));
   }
   private childWordsKey(threadId: string, requestId: string) { return "reply:child-words:" + JSON.stringify([threadId, requestId]); }
-  /** С142: this message was written by the thread's own subthread while it worked on the task with this address. */
-  spoken(threadId: string, requestId: string, by: {route: ReplyRoute; child: ChildResult}) { this.store.put(this.childWordsKey(threadId, requestId), by); }
-  /** The subthread's message this request brought, also through the repeats of a broken turn; nothing for a cancelled task. */
+  /** С142: this message was written by the thread's own subthread while it worked on the task with this address; without `child` — a
+   * person's answer to the question asked in that task. */
+  spoken(threadId: string, requestId: string, by: {route: ReplyRoute; child?: ChildResult}) { this.store.put(this.childWordsKey(threadId, requestId), by); }
+  /** The subthread's message or the answer this request brought, also through the repeats of a broken turn; nothing for a cancelled task. */
   spokenBy(threadId: string, requestId: string | undefined) {
     for (let id = requestId, left = 20; id && left > 0; id = this.repeatOf(threadId, id), left--) {
-      const by = this.store.get<{route: ReplyRoute; child: ChildResult}>(this.childWordsKey(threadId, id));
+      const by = this.store.get<{route: ReplyRoute; child?: ChildResult}>(this.childWordsKey(threadId, id));
       if (by) return this.cancelled(by.route) ? undefined : by;
     }
   }

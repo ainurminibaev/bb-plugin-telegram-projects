@@ -3,10 +3,13 @@
 import {rememberOwnSend, sentInstead, standsIn} from "../own-send";
 import test, {beforeEach} from "node:test";
 import assert from "node:assert/strict";
+import {mkdirSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
 import {Bridge, BOT, GROUP, GUEST, MIRA, OWNER, type Step} from "./whole-bridge";
 import {forgetUsage} from "../limit-wait";
 import {turnAskers} from "../turn-askers";
 import {recordAddress} from "../schedule-delivery";
+import {answerMarkerText, recordAnswer} from "../owner-ask";
 
 beforeEach(forgetUsage);
 const TOPIC = 3, KID = "thr_kid", NOTE = "[bb-telegram-promise-note]";
@@ -127,6 +130,30 @@ every("the turn breaks and BB repeats it: once", async (b, p) => {
   const before = answers(b, p).length;
   replies(b, {after: 4000, say: "Досок 40."}); await b.repeat(p.thread, request); await b.pass(90_000);
   assert.deepEqual(answers(b, p).slice(before), ["Досок 40."]);
+  assert.match(notes(b, p).at(-1)!, /начал твой подтред/, "the repeat is told whose word it is, as the turn was");
+});
+every("a file sent by command does not stand for the final; the same words by command do", async (b, p) => {
+  await working(b, p); const file = join(b.dir, "outputs", "смета.pdf");
+  const by = (...argv: string[]): Step => ({after: 2000, tool: {type: "commandExecution"}, run: async () => {
+    const place = p.chat < 0 ? ["--chat", String(p.chat), "--topic", String(TOPIC)] : ["--person", p === OWN ? "owner" : "Мира"];
+    if (argv[0] === "--file") { mkdirSync(join(b.dir, "outputs"), {recursive: true}); writeFileSync(file, "%PDF-1.4 смета"); }
+    const r = await b.cli(p.thread, "send", ...place, ...argv); assert.equal(r.exitCode, 0, r.stderr); }});
+  const files = () => ((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendDocument").length;
+  replies(b, by("--file", file), {after: 3000, say: "Досок 40, смета выше."}); await tell(b, KID, p.thread, "сорок досок и смета"); await b.pass(60_000);
+  assert.equal(files(), 1); assert.deepEqual(answers(b, p), ["Досок 40, смета выше."]);
+  replies(b, by("--text", "Гвоздей 200."), {after: 3000, say: "Гвоздей 200."}); await tell(b, KID, p.thread, "двести"); await b.pass(60_000);
+  assert.equal(answers(b, p).filter(text => text === "Гвоздей 200.").length, 1);
+});
+every("a mark alone is no words: another mark by command, or a file without a caption, does not silence it", async (b, p) => {
+  await working(b, p); const file = join(b.dir, "outputs", "смета.pdf"); mkdirSync(join(b.dir, "outputs"), {recursive: true}); writeFileSync(file, "%PDF-1.4 смета");
+  const by = (...argv: string[]): Step => ({after: 2000, tool: {type: "commandExecution"}, run: async () => {
+    const r = await b.cli(p.thread, "send", ...(p.chat < 0 ? ["--chat", String(p.chat), "--topic", String(TOPIC)] : ["--person", p === OWN ? "owner" : "Мира"]), ...argv);
+    assert.equal(r.exitCode, 0, r.stderr); }});
+  replies(b, by("--text", "👍"), {after: 3000, say: "✅"}); await tell(b, KID, p.thread, "готово"); await b.pass(60_000);
+  assert.ok(answers(b, p).includes("✅"), JSON.stringify(answers(b, p)));
+  replies(b, by("--file", file), {after: 3000, say: "🎉"}); await tell(b, KID, p.thread, "и смета"); await b.pass(60_000);
+  assert.equal(((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendDocument").length, 1);
+  assert.ok(answers(b, p).includes("🎉"), JSON.stringify(answers(b, p)));
 });
 every("BB does not say whose the sender is: the agent hears that, the next pass delivers", async (b, p) => {
   await working(b, p);
@@ -231,8 +258,8 @@ const missed = async (b: Bridge, p: Place, from: Record<string, unknown>, text =
   // As it is live: the plugin is asked about a letter in its bare words, the record has BB's line above them.
   const said = await hook(b, {thread: {id: p.thread, projectId: t.projectId, title: t.title}, attempt: "join-turn", input: {blocks: [{type: "text", text}]}, origin: null, originPluginId: null, senderThreadId: null,
     queuedMessages: from.systemMessageKind ? [{systemNotice: {kind: from.systemMessageKind, subject: from.systemMessageSubject}}] : [], ...from});
-  assert.equal(said.action, "proceed");
-  return {end: () => (b as any).end(t, t.turn, "completed"), begin: () => b.begin(p.thread, input, from), join: () => b.join(p.thread, input, from)};
+  if (!(letter && said.action === "wait")) assert.equal(said.action, "proceed");
+  return {held: said.action === "wait", end: () => (b as any).end(t, t.turn, "completed"), begin: () => b.begin(p.thread, input, from), join: () => b.join(p.thread, input, from)};
 };
 const wordOf = (status = "failed") => ({initiator: "system", systemMessageKind: "child-" + status, senderThreadId: null,
   systemMessageSubject: {kind: "thread", threadId: KID, threadName: "Счёт", outcomes: [{threadId: KID, status}]}});
@@ -324,10 +351,102 @@ every("a task handed over through the bridge ends: the bridge asks for its resul
   await notice(b, p); await b.pass(10 * 60_000, 20_000);
   assert.deepEqual(answers(b, p), ["Досок 40, проверил."]); assert.deepEqual(unsent(b, p), []);
 }, [OWN]);
+// A letter of the subthread the bridge itself holds until the turn ends, when it is a message of the bridge's or a person's turn.
+// A turn that a service message began has no address in the chat: what the subthread says into it would stay in BB, and nobody would be told.
+const SERVICE: [string, Record<string, unknown>][] = [["the bridge's own message", {initiator: "user", originPluginId: "telegram-projects"}],
+  ["the platform's message", {initiator: "user", originPluginId: "personal-assistant"}], ["another thread's message", {initiator: "agent", senderThreadId: "thr_other"}]];
+const service = async (b: Bridge, p: Place, from: Record<string, unknown>, after = 30_000, text = "[Мост] расписания теперь запускаются здесь") => {
+  b.seen["агент " + p.thread] = []; replies(b, {after, say: "Какие полки брать?"}); await b.begin(p.thread, [{type: "text", text}], from); await b.pass(3000); assert.ok(b.threads.get(p.thread)!.turn); };
+const waits = {initiator: "system", systemMessageKind: "child-needs-attention", senderThreadId: null, systemMessageSubject: {kind: "thread", threadId: KID, threadName: "Счёт"}};
+const letter = {initiator: "agent", senderThreadId: KID};
+const into = async (m: Awaited<ReturnType<typeof missed>>) => { if (!m.held) m.join(); };
+const WORDS: [string, Record<string, unknown>, RegExp][] = [["waits", waits, /Твой подтред ждёт внимания\. Обычный итог этого хода в чат не уйдёт\./],
+  ["ended", wordOf("completed"), /Твой подтред завершился\. Обычный итог этого хода в чат не уйдёт\./], ["wrote", letter, /Твой подтред написал\. Обычный итог этого хода в чат не уйдёт\. Что нужно человеку/]];
+every("a subthread's word joins a running turn that has no address in the chat: the agent is told once, in the words of what joined", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  for (const [who, from] of SERVICE) for (const [what, word, said] of WORDS) {
+    await service(b, p, from); const m = await missed(b, p, word, "слово " + who + what); if (m.held) { await b.pass(60_000); continue; } m.join(); await b.pass(60_000);
+    assert.equal(unsent(b, p).length, 1, who + ", " + what + ": " + JSON.stringify(inputs(b, p))); assert.match(unsent(b, p)[0], said); assert.doesNotMatch(unsent(b, p)[0], /Этот ход начал/);
+  }
+  // With recent messages in the chat it is one note as well, and it says both.
+  say(b, p, "посчитай ещё"); await b.pass(60_000); await service(b, p, SERVICE[0][1]); (await missed(b, p, waits, "при обращениях")).join(); await b.pass(60_000);
+  assert.equal(notes(b, p).length, 1, JSON.stringify(notes(b, p))); assert.match(notes(b, p)[0], /ждёт внимания[\s\S]*метка: /); unlabelled(b, p);
+  // Two words in one turn: one note.
+  await service(b, p, SERVICE[0][1], 60_000); (await missed(b, p, waits, "раз")).join(); await b.pass(8000); (await missed(b, p, wordOf("completed"), "два")).join(); await b.pass(90_000);
+  assert.equal(unsent(b, p).length, 1);
+}, [OWN]);
+every("the turn has an address or is read elsewhere: nothing more is said to it", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  for (const [, word] of WORDS) {
+    await busy(b, p, 30_000); unlabelled(b, p); await into(await missed(b, p, word, "слово в ход человека " + word.systemMessageKind)); await b.pass(60_000); assert.deepEqual(unsent(b, p), [], "a person's turn");
+    await service(b, p, {initiator: "user", originPluginId: "automations"}, 30_000, "[bb automation due:auto_demo]\nпроверь"); await into(await missed(b, p, word, "в запуск " + word.systemMessageKind)); await b.pass(60_000);
+    assert.deepEqual(unsent(b, p), [], "a schedule's run");
+    await service(b, p, {initiator: "user", originPluginId: null}); await into(await missed(b, p, word, "в ход из BB " + word.systemMessageKind)); await b.pass(60_000); assert.deepEqual(unsent(b, p), [], "begun in BB");
+  }
+}, [OWN]);
+every("the owner writes while the service turn goes on: the message waits for a turn of its own and is answered once; one that is in the turn gives it an address", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  const shelves = () => answers(b, p).filter(text => /полки/.test(text)).length;
+  for (const first of [true, false]) {
+    const was = shelves(); await service(b, p, SERVICE[0][1], 40_000);
+    if (first) { await say(b, p, "ещё вопрос"); await b.pass(3000); }
+    (await missed(b, p, waits, "слово " + first)).join(); await b.pass(8000);
+    if (!first) { await say(b, p, "и ещё"); await b.pass(3000); }
+    assert.equal(notes(b, p).length, 1); assert.match(notes(b, p)[0], /ждёт внимания\. Обычный итог этого хода в чат не уйдёт/); assert.equal(shelves(), was, "the service turn says nothing to the chat");
+    await b.pass(120_000); assert.equal(shelves(), was + 1, "the owner is answered once, by the turn of that message"); unlabelled(b, p);
+  }
+  // The owner's message as BB keeps it, taken into the service turn itself: its words may go to the chat.
+  const own = b.threads.get(p.thread)!.events.findLast((e: any) => e.type === "client/turn/requested" && e.data.originPluginId === "telegram-projects" && JSON.stringify(e.data.input).includes("и ещё")) as any;
+  await service(b, p, SERVICE[0][1]); b.join(p.thread, own.data.input, {initiator: "user", originPluginId: "telegram-projects"}); await b.pass(1000);
+  (await missed(b, p, waits, "после слова владельца")).join(); await b.pass(25_000); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
+every("a person's answer the bridge brought began the turn, and the subthread's word joins it: its final goes to the chat once and nothing is said, also before the bridge wrote the address down", async (b, p) => {
+  await working(b, p, false); unlabelled(b, p);
+  const goes = b.rows("reply:").map(row => row.value as any).find(v => v?.kind === "telegram" && v.chatId === OWNER && v.messageId); assert.ok(goes);
+  const store = {get: (key: string) => b.rows(key).find(row => row.key === key)?.value, put: (key: string, value: unknown) => b.put(key, value), del: (key: string) => b.del(key), list: (prefix: string) => b.rows(prefix)};
+  let n = 0;
+  for (const written of [true, false]) for (const [what, word] of WORDS) {
+    const id = `00000000-0000-4000-8000-00000000000${++n}`, final = "Мира выбрала полку " + n; recordAnswer(store as never, p.thread, MIRA, "a1b2c3d" + n, id, [], goes);
+    b.seen["агент " + p.thread] = []; replies(b, {after: 30_000, say: final});
+    await b.begin(p.thread, [{type: "text", text: "[Мост Telegram] Человек ответил на твой вопрос"}, {type: "text", visibility: "agent-only", text: answerMarkerText(id)}] as never, {initiator: "user", originPluginId: "telegram-projects"});
+    await b.pass(3000); const rows = b.rows("reply:child-words:"); assert.ok(rows.length);
+    if (!written) for (const row of rows) b.del(row.key);
+    const m = await missed(b, p, word, "слово при ответе " + n); if (!m.held) m.join(); await b.pass(15_000);
+    if (!written) for (const row of rows) b.put(row.key, row.value);
+    await b.pass(60_000); assert.deepEqual(unsent(b, p), [], what + ", written " + written); assert.equal(answers(b, p).filter(text => text.includes(final)).length, 1, what + ", written " + written);
+  }
+}, [OWN]);
+every("what joins a service turn needs no words of its own: with recent messages the agent is told of them once, without them nothing", async (b, p) => {
+  await working(b, p); const foreign = {initiator: "agent", senderThreadId: "thr_other"}, t = b.threads.get(KID)!; (b as any).end(t, t.turn!, "completed"); await b.pass(60_000);
+  // Another thread's letter joins only a turn that a thread began; the rest the bridge holds till the turn ends.
+  for (const [what, word, into] of [["another thread's letter", foreign, 2], ["the end of a task handed over", wordOf("completed"), 0], ["the same in the platform's turn", wordOf("completed"), 1]] as [string, Record<string, unknown>, number][]) {
+    const joins = async (text: string) => { await service(b, p, SERVICE[into][1]); const m = await missed(b, p, word, text); assert.equal(m.held, false, what); m.join(); await b.pass(60_000); };
+    say(b, p, "посчитай ещё"); await b.pass(60_000); await joins("при обращениях");
+    assert.equal(notes(b, p).length, 1, what + ": " + JSON.stringify(inputs(b, p))); assert.match(notes(b, p)[0], /метка: /); assert.equal(/Этот ход начат не из Telegram/.test(notes(b, p)[0]), word === foreign, what); assert.deepEqual(unsent(b, p), []);
+    unlabelled(b, p); await joins("без обращений"); assert.deepEqual(notes(b, p), [], what);
+  }
+}, [OWN]);
+every("a task handed over through the bridge ends within a service turn: its result the bridge asks for itself, nothing is said", async (b, p) => {
+  await working(b, p); unlabelled(b, p); await service(b, p, SERVICE[0][1]);
+  const t = b.threads.get(KID)!, turnId = t.turn!; (b as any).end(t, turnId, "completed"); (await missed(b, p, wordOf("completed"))).join(); await b.pass(25_000); assert.deepEqual(unsent(b, p), []);
+}, [OWN]);
 every("a task handed over through the bridge waits for somebody: nothing comes by itself yet, and the agent is told", async (b, p) => {
   await working(b, p);
   replies(b, {after: 15_000, say: "Досок 40."}); await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000);
   assert.deepEqual(answers(b, p), []); assert.equal(unsent(b, p).length, 1); assert.match(unsent(b, p)[0], /Твой подтред ждёт внимания/);
+}, [OWN]);
+every("the subthread's open question: the agent is given the form of the answer with its own numbers; not read — the note goes without them", async (b, p) => {
+  const asks = (id: string, questions: object[], more: object = {}) => b.interactions.push({id, threadId: KID, status: "pending", createdAt: Date.now(),
+    origin: {kind: "plugin", pluginId: "provider-codex", rendererId: "async-question"}, payload: {kind: "plugin", data: {questions}}, ...more});
+  const told = async () => { const had = unsent(b, p).length; replies(b, {after: 15_000, say: "NO_REPLY"});
+    await notice(b, p, "child-needs-attention", undefined); await b.pass(60_000); const all = unsent(b, p); assert.equal(all.length, had + 1); return all.at(-1)!; };
+  await working(b, p, false);
+  asks("ask-old", [{title: "Прежний", options: ["Да"]}], {status: "resolved"}); asks("ask-kid", [{title: "Какие крючки?", options: ["Малые", "Большие"]}]);
+  const text = await told();
+  assert.ok(text.includes(`respond ask-kid ${KID} --value "$(cat <<'JSON'\n{"answers":{"question-1":{"selected":["option-N"]}}}\nJSON\n)"`), text); assert.match(text, /option-2 «Большие»/); assert.doesNotMatch(text, /Прежний/);
+  // Two open at once, or a request of another kind: nothing is guessed.
+  asks("ask-two", [{title: "Ещё", options: ["Да"]}]); assert.match(await told(), /по навыку провайдера подтреда/);
+  b.interactions.splice(0, Infinity, {id: "ask-run", threadId: KID, status: "pending", createdAt: Date.now(), payload: {kind: "approval"}}); assert.match(await told(), /по навыку провайдера подтреда/);
 }, [OWN]);
 every("BB cannot show what the subthread did: the owner's next message is answered all the same", async (b, p) => {
   await working(b, p, false);
@@ -362,7 +481,7 @@ every("a word that is the result, then the end: the request names what was sent,
   await working(b, p); speaks(b, "Досок «40»,\n[шт].", "NO_REPLY");
   await tell(b, KID, p.thread, "сорок"); await b.pass(30_000); await over(b, p); await b.pass(20 * 60_000, 20_000);
   assert.deepEqual(answers(b, p), ["Досок «40»,\n[шт]."]); assert.equal(asks(b, p).length, 1, "NO_REPLY closes the request");
-  assert.match(asks(b, p)[0], /\(статус completed\)\. Владельцу уже отправлено: «Досок "40", шт \.»\. Сверь с результатом этого хода\. Есть новое или другое — напиши только его; всё уже сказано — ответь ровно NO_REPLY\./);
+  assert.ok(asks(b, p)[0].includes(`(статус completed). С начала этой работы владельцу отправлено: «Поручил, вернусь.»; «Досок "40", шт .». Если результата этого хода среди них нет, он другой или ушёл не весь — сообщи недостающее. Ушёл весь — ответь ровно NO_REPLY. Владельцу нужен один полный ответ. Короткая запись при закрытии дела его не заменяет: вопрос, вывод или файл, которых в чате ещё нет, напиши последним сообщением, только их: уже отправленное не повторяй. Весь результат уже отправлен в этом ходе командой — закончи ход ровно NO_REPLY. `), asks(b, p)[0]);
   assert.doesNotMatch(asks(b, p)[0], /Сообщи результат/);
 }, [OWN]);
 every("the same words to the request do not go again; a lone mark is not compared", async (b, p) => {
@@ -378,19 +497,19 @@ every("a lone mark answered the word and the request: both go", async (b, p) => 
 for (const status of ["completed", "failed", "interrupted"]) every(`a word half-way, then another result (${status}): both come`, async (b, p) => {
   await working(b, p); speaks(b, "Готова половина.", "Всего досок 40.");
   await tell(b, KID, p.thread, "половина"); await b.pass(60_000); await over(b, p, status); await b.pass(10 * 60_000, 20_000);
-  assert.deepEqual(answers(b, p), ["Готова половина.", "Всего досок 40."]); assert.ok(asks(b, p)[0].includes(`(статус ${status}). Владельцу уже отправлено: «Готова половина.»`));
+  assert.deepEqual(answers(b, p), ["Готова половина.", "Всего досок 40."]); assert.ok(asks(b, p)[0].includes(`(статус ${status}). С начала этой работы владельцу отправлено: «Поручил, вернусь.»; «Готова половина.».`));
 }, [OWN]);
 every("the end joins the turn its word began: the request names that answer", async (b, p) => {
   await working(b, p); speaks(b, "Досок 40.", "NO_REPLY", {after: 15_000});
   await tell(b, KID, p.thread, "сорок"); await b.pass(3000); assert.ok(b.threads.get(p.thread)!.turn); await over(b, p); await b.pass(10 * 60_000, 20_000);
-  assert.deepEqual(answers(b, p), ["Досок 40."]); assert.match(asks(b, p)[0], /Владельцу уже отправлено: «Досок 40\.»/);
+  assert.deepEqual(answers(b, p), ["Досок 40."]); assert.match(asks(b, p)[0], /владельцу отправлено: «Поручил, вернусь\.»; «Досок 40\.»\. Если/);
 }, [OWN]);
-every("the answer to the word waits for Telegram: the request waits too; Telegram refused it for good: the request is as it was", async (b, p) => {
+every("the answer to the word waits for Telegram: the request waits too; Telegram refused it for good: the request does not name it", async (b, p) => {
   await working(b, p); speaks(b, "Досок 40.", "Всего досок 40.");
   let busy = true; b.fail = (m, body) => m === "sendMessage" && body.text === "Досок 40." ? busy ? {code: 429, retry: 30} : {code: 400, description: "Bad Request: chat not found"} : undefined;
   await tell(b, KID, p.thread, "сорок"); await b.pass(20_000); await over(b, p); await b.pass(60_000); assert.equal(asks(b, p).length, 0);
   busy = false; await b.pass(10 * 60_000, 20_000);
-  assert.equal(asks(b, p).length, 1); assert.match(asks(b, p)[0], /Сообщи результат этого хода\./); assert.doesNotMatch(asks(b, p)[0], /уже отправлено/); assert.ok(answers(b, p).includes("Всего досок 40."));
+  assert.equal(asks(b, p).length, 1); assert.match(asks(b, p)[0], /отправлено: «Поручил, вернусь\.»\. Если/); assert.ok(answers(b, p).includes("Всего досок 40."));
 }, [OWN]);
 every("two turns of one subthread: the word of the first is not named in the request about the second", async (b, p) => {
   await working(b, p); speaks(b, "Досок 40.", "NO_REPLY"); await tell(b, KID, p.thread, "сорок"); await b.pass(30_000); await over(b, p); await b.pass(60_000);
@@ -399,7 +518,7 @@ every("two turns of one subthread: the word of the first is not named in the req
     await rpc(b, "sendDelegated", {parentThreadId: p.thread, routeToken: token, threadId: KID, text: "а гвозди?", deliveryId: "delivery-2"}); }}, {after: 1000, say: "Спрошу."}];
   say(b, p, "а гвозди?"); await b.pass(20_000); assert.ok(b.threads.get(KID)!.turn);
   speaks(b, "", "Гвоздей 200."); await over(b, p); await b.pass(10 * 60_000, 20_000);
-  assert.deepEqual(answers(b, p), ["Досок 40.", "Спрошу.", "Гвоздей 200."]); assert.match(asks(b, p).at(-1)!, /Сообщи результат этого хода\./);
+  assert.deepEqual(answers(b, p), ["Досок 40.", "Спрошу.", "Гвоздей 200."]); assert.match(asks(b, p).at(-1)!, /отправлено: «Спрошу\.»\. Если/);
 }, [OWN]);
 const logged = (b: Bridge) => ((b.host.harness.inspection as any).logEntries as unknown[]).map(line => JSON.stringify(line));
 every("the rights of such a turn are those it had", async (b, p) => {
@@ -428,6 +547,13 @@ every("sent by command, then the same words to the request: once; other words co
 every("sent by command, then other words to the request: both come", async (b, p) => {
   await working(b, p); sends(b, p, ["Досок 40."], "Досок 40, две с трещиной."); await over(b, p); await b.pass(10 * 60_000, 20_000);
   assert.deepEqual(answers(b, p), ["Досок 40.", "Досок 40, две с трещиной."]);
+  assert.match(asks(b, p)[0], /отправлено: «Поручил, вернусь\.»; «Досок 40\.»\. Если/, "the agent sees what it sent by command");
+}, [OWN]);
+every("the request shows the last five texts since the work began, files by name, nothing said before it", async (b, p) => {
+  await command(b, p, "Старое."); await b.pass(5000); b.seen["чат " + p.chat] = [];
+  await working(b, p); sends(b, p, ["Раз.", "Два.", "Три.", "Четыре."], "NO_REPLY"); const file = b.dir + "/смета.txt"; writeFileSync(file, "доски");
+  assert.equal((await b.cli(p.thread, "send", "--person", "owner", "--file", file)).exitCode, 0); await over(b, p); await b.pass(5 * 60_000, 20_000);
+  assert.match(asks(b, p)[0], /отправлено: файл «смета\.txt»; «Раз\.»; «Два\.»; «Три\.»; «Четыре\.»\. Если/);
 }, [OWN]);
 for (const why of ["before the subthread's turn", "its beginning is not known", "long ago"]) every(`the same words by command, ${why}: the result comes`, async (b, p) => {
   if (why.startsWith("before")) { await command(b, p, "Готово."); await b.pass(5000); b.seen["чат " + p.chat] = []; }
@@ -447,3 +573,21 @@ test("one message by command stands in for one result; the same result asked aga
   assert.equal(sentInstead(store, "t", {chat: 2, topic: 0}, "готово", "a", 0), undefined); assert.equal(sentInstead(store, "t", {chat: 1, topic: 7}, "готово", "a", 0), undefined);
   rememberOwnSend(store, "t", place, "👍"); assert.equal(sentInstead(store, "t", place, "", "d", 0), undefined, "empty words are not compared");
 });
+
+// A turn BB's word about a subthread began: the file its last message links to goes after the text; one that cannot go is named to the agent.
+const files = (b: Bridge, p: Place) => ((b.seen["чат " + p.chat] ?? []) as any[]).filter(m => m.method === "sendDocument");
+for (const how of ["its file", "no such file", "Telegram refuses it"]) every(`a subthread ended, the answer links to a file: ${how}`, async (b, p) => {
+  await working(b, p); mkdirSync(b.dir + "/outputs", {recursive: true});
+  if (how.startsWith("Telegram")) b.fail = m => m === "sendDocument" ? {code: 400, description: "Bad Request: file is wrong"} : undefined;
+  b.agent = words => String(words).includes("Файл не приложен") ? [{after: 1000, say: "NO_REPLY"}] :
+    [{after: 2000, run: async () => { if (how !== "no such file") writeFileSync(b.dir + "/outputs/смета.pdf", "доски"); }}, {after: 1000, say: "Готово: [смета](outputs/смета.pdf)."}];
+  await notice(b, p); await b.pass(3 * 60_000, 20_000);
+  assert.equal(answers(b, p).length, 1); assert.match(answers(b, p)[0], how === "no such file" ? /^Готово: смета \(файл не приложен\)\.$/ : /^Готово: смета\.$/);
+  assert.equal(files(b, p).length, how === "its file" ? 1 : 0);
+  const told = inputs(b, p).filter(text => text.includes("Файл не приложен")); assert.equal(told.length, how === "its file" ? 0 : 1); if (told[0]) assert.match(told[0], /смета\.pdf/);
+}, [PERSON, GROUPS]);
+every("the result the bridge asked for links to a file: it goes", async (b, p) => {
+  await working(b, p); mkdirSync(b.dir + "/outputs", {recursive: true}); writeFileSync(b.dir + "/outputs/смета.pdf", "доски");
+  speaks(b, "", "Готово: [смета](" + b.dir + "/outputs/смета.pdf)."); await over(b, p); await b.pass(3 * 60_000, 20_000);
+  assert.equal(files(b, p).length, 1);
+}, [OWN]);

@@ -4,7 +4,7 @@ import {deliverScheduledResults} from "../group-schedule";
 import {migrateGroupChat} from "../group-migration";
 import {moveSchedulePermissions} from "../legacy-group-schedules";
 import {TelegramFailure} from "../model";
-import {ReplyRoutes} from "../reply-routing";
+import {ReplyRoutes,routeMarker} from "../reply-routing";
 import {bindSchedule,parseBindArgs} from "../schedule-bind";
 import {HELD_NOTE,HELD_NOTE_MS,ScheduleDelivery,addressedRunActive,holdForSchedule,placeRight,placedByOthers,recordAddress} from "../schedule-delivery";
 import {recordScheduleRequester,scheduleRequesterKey,toOwnChat} from "../send-command";
@@ -25,7 +25,7 @@ function fixture() {
   store.put(`group:policy:${GROUP}:7`,{chatId:GROUP,topicId:7,threadId:"t",botId:BOT,ownerId:OWNER});
   store.put("group:thread:t",`group:policy:${GROUP}:7`);
   const events:Record<string,any[]>={t:[{seq:1,type:"turn/completed",scope:{kind:"turn",turnId:"old"},data:{status:"completed"},createdAt:1}]};
-  const f:any={store,events,sent:[] as any[],fail:undefined as undefined|((method:string,body:any)=>unknown),time:1_000_000,right:async()=>({}),reachable:()=>true,filesOf:[] as any[],queue:[] as any[],known:[{id:AUTO}] as any[]};
+  const f:any={store,events,sent:[] as any[],told:[] as any[],logged:[] as string[],fail:undefined as undefined|((method:string,body:any)=>unknown),time:1_000_000,right:async()=>({}),reachable:()=>true,filesOf:[] as any[],queue:[] as any[],known:[{id:AUTO}] as any[]};
   const ev=(thread:string,type:string,data:any,turnId?:string)=>(events[thread]??=[]).push({seq:(events[thread].length ?? 0)+1,type,data,createdAt:f.time,
     scope:turnId ? {kind:"turn",turnId} : {kind:"thread"}});
   const list=async(q:any)=>{
@@ -44,7 +44,7 @@ function fixture() {
     return row;
   }) as any;
   const make=()=>new ScheduleDelivery({store,bot:()=>BOT,owner:()=>OWNER,tg,events:list,now:()=>f.time,right:(a,p)=>f.right(a,p),reachable:p=>f.reachable(p),
-    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),queued:async()=>f.queue,schedules:async()=>f.known,
+    placeName:p=>`место ${p.chat}/${p.topic}`,scheduleName:async()=>"Отчёт",files:async(_t,_h,text)=>({text,files:f.filesOf}),log:(line:string)=>{ f.logged.push(line); },toAgent:async(thread:string,text:string)=>{ if (f.deaf) throw Error("404"); f.told.push([thread,text]); },queued:async()=>f.queue,schedules:async()=>f.known,
     read:async x=>{ const data=new Blob(["data"]); return {name:x.name,kind:x.photo ? "photo" : "document",data,sha256:"0",bytes:data.size}; }});
   f.d=make(); f.restart=()=>{f.d=make();};
   f.read=()=>deliverScheduledResults(store,{threads:{events:{list},get:async()=>({id:"child",parentThreadId:"t"})}} as any,tg,signal,()=>true,undefined,f.d);
@@ -116,13 +116,17 @@ test("NO_REPLY and an empty result are silent",async()=>{
   await f.run("a","NO_REPLY"); assert.equal(f.show().state,"silent"); assert.equal(f.sent.length,0);
 });
 test("a run that sent its result itself and ended with «отправил» gives one message; the rest is kept, not posted",async()=>{
-  for (const [last,unsent] of [["Отправил",true],["Итог готов.",false],["NO_REPLY",false]] as const) {
+  for (const [last,unsent] of [["Отправил",true],["Итог готов.",false],["NO_REPLY",false],["Отправил.\n\nNO_REPLY",false]] as const) {
     const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
     assert.equal(await f.cmd("a",{chat:OTHER},"**Итог** готов"),true); assert.equal(f.show().state,"running");
     f.end("a",last); await f.pass(); await f.pass(); f.restart(); await f.pass();
     assert.deepEqual(f.brief(),[[OTHER,0,"**Итог** готов"]],last);
     const [place]=f.show().places; assert.equal(f.show().state,"delivered"); assert.deepEqual(place.messageIds,[1]); assert.equal(place.sentByRun,true);
     assert.equal(place.unsentText,unsent ? last : undefined);
+    // The agent hears of it once; its NO_REPLY to that is the end.
+    assert.equal(f.told.length,unsent ? 1 : 0,last);
+    if (unsent) { f.ev("t","client/turn/requested",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:f.told[0][1]}]}); f.ev("t","turn/input/accepted",{clientRequestId:"n"},"n"); f.end("n","NO_REPLY"); }
+    await f.pass(); await f.pass(); assert.equal(f.sent.length,1); assert.equal(f.told.length,unsent ? 1 : 0);
   }
 });
 test("each place is counted apart: the last message goes only where the run did not write",async()=>{
@@ -130,6 +134,48 @@ test("each place is counted apart: the last message goes only where the run did 
   await f.cmd("a",{chat:OTHER},"Коротко"); f.end("a","Подробно"); await f.pass(); await f.pass();
   assert.deepEqual(f.brief(),[[OTHER,0,"Коротко"],[MIRA,0,"Подробно"]]);
   assert.deepEqual(f.show().places.map((p:any)=>[p.chat,p.state,p.unsentText]),[[OTHER,"delivered","Подробно"],[MIRA,"delivered",undefined]]);
+});
+test("a last message that differs from what the run sent is not posted, and the agent hears so once",async()=>{
+  const last="Отчёт разобран. Кому его передать?";
+  // With a recorded place and in the thread's own chat without a record.
+  for (const [place,to] of [[{chat:OTHER},"--chat "+OTHER],[{chat:MIRA},"--person "+MIRA],[undefined,`--chat ${GROUP} --topic 7`]] as const) {
+    const f=fixture(); if (place) f.to([place]); await f.pass(); f.start("a"); await f.pass();
+    await f.cmd("a",place ?? {chat:GROUP,topic:7},"Дело закрыто"); f.end("a",last); await f.pass(); await f.pass(); f.restart(); await f.pass();
+    assert.equal(f.sent.length,1); assert.equal(f.told.length,1,to); assert.equal(f.told[0][0],"t");
+    assert.match(f.told[0][1],/не ушёл.*«Отчёт разобран\. Кому его передать\?».*NO_REPLY/); assert.ok(f.told[0][1].includes("send "+to+"."),f.told[0][1]);
+    // The turn the note began is no run: nothing is said after it, whatever it ends with.
+    f.ev("t","client/turn/requested",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:f.told[0][1]}]}); f.ev("t","turn/input/accepted",{clientRequestId:"n"},"n");
+    f.end("n",place ? "NO_REPLY" : "Передать некому"); await f.pass(); await f.pass(); assert.equal(f.told.length,1);
+  }
+});
+test("the note carries no mark of the bridge, so the turn it begins has no address",async()=>{
+  const f=fixture(), routes=new ReplyRoutes(f.store); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Дело закрыто");
+  const id="0f6a1c3e-1111-4222-8333-944455556666", mark=routeMarker(id).text;
+  f.store.put("reply:ingress:"+id,{threadId:"t",route:{kind:"telegram",chatId:MIRA,topicId:0,messageId:5,updateId:5}});
+  f.end("a",`Кому передать? Адрес ${mark} и [telegram-answer:abcd] Ответ [/telegram-answer] ${"ещё ".repeat(200)}`); await f.pass(); await f.pass();
+  assert.equal(f.told.length,1); const note=f.told[0][1]; assert.match(note,/Кому передать\?/); assert.match(note,/показано начало/); assert.ok(note.length<800);
+  assert.doesNotMatch(note.replace("[Мост Telegram]",""),/[\[\]]/);
+  assert.notEqual(routes.requestedRoute("t",{requestId:"m",originPluginId:"telegram-projects",input:[{type:"text",visibility:"agent-only",text:mark}]} as any),undefined,"the mark itself is an address");
+  assert.equal(routes.requestedRoute("t",{requestId:"n",originPluginId:"telegram-projects",input:[{type:"text",text:note}]} as any),undefined);
+});
+test("no note when nothing is lost: the same words, NO_REPLY, a place the last message was not meant for, a place that has another thread now",async()=>{
+  for (const last of ["**Дело** закрыто.","NO_REPLY"]) {
+    const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Дело закрыто"); f.end("a",last); await f.pass(); await f.pass();
+    assert.deepEqual(f.told,[],last);
+  }
+  // It wrote to somebody on the way; the last message went where it should.
+  const g=fixture(); g.to([{chat:OTHER}]); await g.pass(); g.start("a"); await g.pass(); await g.cmd("a",{chat:MIRA},"Пришлите счёт"); g.end("a","Счёт запрошен"); await g.pass(); await g.pass();
+  assert.deepEqual(g.brief(),[[MIRA,0,"Пришлите счёт"],[OTHER,0,"Счёт запрошен"]]); assert.deepEqual(g.told,[]);
+  const h=fixture(); h.to([{chat:GROUP,topic:7}]); await h.pass(); h.start("a"); await h.pass(); await h.cmd("a",{chat:GROUP,topic:7},"Дело закрыто"); h.end("a","Кому передать?");
+  h.deaf=true; await h.pass(); h.deaf=false; assert.deepEqual(h.told,[]);
+  h.store.put(`group:policy:${GROUP}:7`,{...h.store.get(`group:policy:${GROUP}:7`),threadId:"new"}); h.time+=61_000; await h.pass(); await h.pass(); assert.deepEqual(h.told,[]);
+});
+test("a file named in the last message is not the words of the command; an unreachable thread is tried again, for a day",async()=>{
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Отчёт готов"); f.end("a","Отчёт готов [отчёт](outputs/a.pdf)");
+  f.deaf=true; await f.pass(); await f.pass(); assert.deepEqual(f.told,[]); f.deaf=false; await f.pass(); assert.deepEqual(f.told,[]);
+  f.time+=61_000; await f.pass(); await f.pass(); assert.equal(f.told.length,1); assert.equal(f.sent.length,1);
+  const g=fixture(); g.to([{chat:OTHER}]); await g.pass(); g.start("a"); await g.pass(); await g.cmd("a",{chat:OTHER},"Коротко"); g.end("a","Подробно"); g.deaf=true; await g.pass();
+  g.time+=25*60*60_000; await g.pass(); await g.pass(); assert.equal(g.logged.length,1); g.deaf=false; g.time+=61_000; await g.pass(); assert.deepEqual(g.told,[]);
 });
 test("a refused command does not count: it may be repeated, or the last message goes there",async()=>{
   const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
@@ -172,6 +218,20 @@ test("without a record the run's own chat works the same: written by command, th
 test("the failed turn of a run that had written stays failed; the place shows what went",async()=>{
   const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass(); await f.cmd("a",{chat:OTHER},"Итог"); f.end("a","обрыв","t","failed"); await f.pass();
   assert.equal(f.show().state,"failed"); assert.equal(f.show().places[0].state,"delivered"); assert.equal(f.sent.length,1);
+});
+test("a turn a subthread's end began: its file waits out a refusal for now, is not repeated after a stop, and the agent is told",async()=>{
+  const f=fixture(), child=(turn:string,text:string)=>{ f.time+=1; f.ev("t","client/turn/requested",{requestId:"r"+turn,initiator:"system",systemMessageKind:"child-completed",input:[]}); f.ev("t","turn/input/accepted",{clientRequestId:"r"+turn},turn); f.end(turn,text); };
+  const sent=()=>f.sent.filter((m:any)=>m.method==="sendDocument").length;
+  f.filesOf=[{path:"/x/a.pdf",name:"a.pdf",photo:false}]; await f.read();
+  f.fail=(m:string)=>m==="sendDocument" ? new TelegramFailure("telegram_429",5) : undefined;
+  child("a","Вот [смета](/x/a.pdf)"); await f.pass(); assert.equal(sent(),0); assert.equal(f.sent.filter((m:any)=>m.method==="sendMessage").length,1);
+  f.fail=undefined; await f.pass(); assert.equal(sent(),0,"not before its time"); f.time+=31_000; f.restart(); await f.pass(); await f.pass();
+  assert.equal(sent(),1); assert.equal(f.told.length,0); assert.equal(f.sent.filter((m:any)=>m.method==="sendMessage").length,1);
+  child("b","Вот [смета](/x/a.pdf)"); await f.read(); const [row]=f.store.list("group:turn-files:"); f.store.put(row.key,{...row.value,sending:true});
+  f.restart(); await f.pass(); await f.pass(); assert.equal(sent(),1); assert.deepEqual(f.told.map((t:any)=>t[0]),["t"]); assert.match(f.told[0][1],/a\.pdf: доставка не подтверждена, повтор не делался/);
+  assert.equal(f.store.list("group:turn-files:").length,0);
+  f.deaf=true; f.filesOf=[]; child("c","Вот [смета](/x/b.pdf)"); await f.pass(); f.time+=3600_000; await f.pass(); assert.equal(f.store.list("group:turn-files:").length,1,"the agent is told later");
+  f.time+=24*3600_000; await f.pass(); assert.equal(f.store.list("group:turn-files:").length,0,"not for ever"); assert.equal(f.logged.length,1); assert.equal(f.told.length,1);
 });
 test("files go with the text: a caption, an album, a document",async()=>{
   const photo=(n:number)=>({path:`/x/${n}.png`,name:`${n}.png`,photo:true});
@@ -706,4 +766,15 @@ test("without a record the same refusal is told once, also between silent runs a
   const g=fixture(); for (const turn of ["x","y","z"]) { g.time+=1; g.d.undelivered("t",turn,{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); }
   assert.equal(g.sent.length,1);
   g.time+=2*24*60*60_000; g.d.undelivered("t","w",{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); assert.equal(g.sent.length,2);
+});
+test("the word at the end of a run's result: a place it has not written to gets the words without it, and the file",async()=>{
+  for (const elsewhere of [false,true]) {
+    const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
+    if (elsewhere) assert.equal(await f.cmd("a",{chat:MIRA},"Взял"),true);
+    f.end("a","Итог готов\n\nNO_REPLY"); await f.pass(); await f.pass();
+    assert.deepEqual(f.brief().filter((x:any)=>x[0]===OTHER),[[OTHER,0,"Итог готов"]]); assert.equal(f.told.length,0);
+  }
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.filesOf=[{path:"/x/смета.pdf",name:"смета.pdf",photo:false}]; f.start("a"); await f.pass();
+  f.end("a","Смета готова\n\nNO_REPLY"); await f.pass(); await f.pass();
+  assert.deepEqual(f.sent.map((m:any)=>[m.method,m.caption ?? m.text]),[["sendDocument","Смета готова"]]);
 });

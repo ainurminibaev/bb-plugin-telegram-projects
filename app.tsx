@@ -66,11 +66,12 @@ function Panel() {
   const ready = Boolean(data) && settled(data);
   useEffect(() => {
     if (busy) return;
-    let gone = false;
-    const read = () => void rpc.call("status", null).then((s) => { if (!gone) setData(s); }, () => {});
-    if (tab === "overview") read();
-    const timer = ready ? undefined : setInterval(read, 3000);
-    return () => { gone = true; clearInterval(timer); };
+    let gone = false, timer: ReturnType<typeof setTimeout> | undefined;
+    // The next question waits for the answer to this one: a slow BB is not asked faster than it answers.
+    const later = () => { if (!gone && !ready) timer = setTimeout(read, 3000); };
+    const read = () => void rpc.call("status", null).then((s) => { if (!gone) setData(s); }, () => {}).then(later);
+    if (tab === "overview") read(); else later();
+    return () => { gone = true; clearTimeout(timer); };
   }, [tab, busy, ready]);
   async function action(fn: () => Promise<void>) {
     setBusy(true);

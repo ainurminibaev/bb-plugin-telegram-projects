@@ -17,6 +17,10 @@ export function bbMentionsOn(store: Store, setting: BbMentionsSetting | undefine
 export const BB_BUTTONS = new Set(["Открыть чат в BB", "Открыть BB", "Открыть в BB", "Чат BB"]);
 
 const EXACT: Record<string, string> = {
+  "Агент задал вопрос, но показать его здесь не вышло: не удалось узнать, к какой просьбе он относится. Ответить на него можно в BB.":
+    "Агент задал вопрос, но показать его здесь не вышло: не удалось узнать, к какой просьбе он относится. Спросите агента сообщением, что он хотел узнать.",
+  "Агент задал вопрос, но показать его здесь не вышло. Ответить на него можно в BB.":
+    "Агент задал вопрос, но показать его здесь не вышло. Спросите агента сообщением, что он хотел узнать.",
   "BB создал новый чат для этого сообщения, но работу в нём за 10 минут не начал. Больше его не жду. Повтори это сообщение — оно пойдёт в другой чат. Если первый чат всё же начнёт позже, поручение может выполниться дважды.":
     "Для этого сообщения открыт новый чат, но работа в нём за 10 минут не началась. Больше её не жду. Повтори это сообщение — оно пойдёт в другой чат. Если первый чат всё же начнёт позже, поручение может выполниться дважды.",
   "BB создал новый чат для этого сообщения, но работу в нём не начал. Начнёт ли позже, неизвестно. Сам второй раз не отправлю.":
@@ -65,6 +69,10 @@ export function withoutBB(text: string) {
 }
 
 const EXACT_EN: Record<string, string> = {
+  "The agent has asked a question, but it could not be shown here: which request it belongs to is not known. You can answer it in BB.":
+    "The agent has asked a question, but it could not be shown here: which request it belongs to is not known. Ask the agent in a message what it wanted to know.",
+  "The agent has asked a question, but it could not be shown here. You can answer it in BB.":
+    "The agent has asked a question, but it could not be shown here. Ask the agent in a message what it wanted to know.",
   "BB made a new chat for this message but has not begun work in it for 10 minutes. I am not waiting for it any longer. Send this message again: it goes to another chat. If the first chat does begin later, the request may be done twice.":
     "A new chat was opened for this message but work in it has not begun for 10 minutes. I am not waiting for it any longer. Send this message again: it goes to another chat. If the first chat does begin later, the request may be done twice.",
   "BB made a new chat for this message but has not begun work in it. Whether it will later is not known. I will not send it a second time.":

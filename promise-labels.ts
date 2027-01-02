@@ -1,3 +1,4 @@
+import {rememberOwnSend} from "./own-send";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./model";
 import { splitBusyAnswers, type BusyAnswer } from "./reply-routing";
@@ -147,6 +148,7 @@ export function markPromiseDelivered(store: Store, threadId: string, label: stri
   const entry = store.get<PromiseLabel>(key);
   if (!entry) return;
   store.put(key, { ...entry, lastDeliveredWords: normalizePromiseWords(body), lastDeliveredAt: Date.now() });
+  if (entry.chatId > 0) rememberOwnSend(store, threadId, {chat: entry.chatId, topic: entry.topicId}, body, Date.now(), {other: true});
 }
 
 /** The words delivered since then as a promised answer to this message, if any. */
@@ -164,11 +166,11 @@ export const noticeGoes = (kind: string | undefined): Notice | undefined =>
  * Where the last message of the turn goes: "chat" — to the person's message, "child" — to the chat, the thread's own
  * subthread began the turn (С142), "kept" — its own subthread began it, but the answer stays in BB, "nowhere" — stays in
  * BB, "ended", "attention", "about" — BB's word about its own subthread began it in the owner's chat, and the answer stays
- * in BB, "unsure" — BB did not say who began it.
+ * in BB, "wrote" — its own subthread wrote into a turn that has no address in the chat, "unsure" — BB did not say who began it.
  */
-export type TurnGoes = "chat" | "child" | "kept" | "nowhere" | Notice | "unsure";
+export type TurnGoes = "chat" | "child" | "kept" | "wrote" | "nowhere" | Notice | "unsure";
 /** Said in every such turn, recent messages or not: the standing rule alone would let the agent believe something else. */
-export const mustHear = (goes: TurnGoes | undefined): goes is "child" | "kept" | Notice | "unsure" =>
+export const mustHear = (goes: TurnGoes | undefined): goes is "child" | "kept" | "wrote" | Notice | "unsure" =>
   goes !== undefined && goes !== "chat" && goes !== "nowhere";
 const UNSENT = "Обычный итог этого хода в чат не уйдёт. Что нужно человеку и ещё не сказано — отправь командой{block}; нечего — ответь NO_REPLY. ";
 const GOES: Record<TurnGoes, string> = {
@@ -177,21 +179,44 @@ const GOES: Record<TurnGoes, string> = {
   child: "Этот ход начал твой подтред: последнее сообщение хода уйдёт в чат людям. Промежуточное, что людям не нужно, — ответь ровно NO_REPLY. " +
     "Когда подтред завершится, уже сказанное не повторяй. ",
   kept: "Этот ход начал твой подтред, но его итог в чат не уйдёт. Нужно людям — отправь командой. ",
+  wrote: "Твой подтред написал. " + UNSENT,
   ended: "Твой подтред завершился. " + UNSENT,
   attention: "Твой подтред ждёт внимания. Обычный итог этого хода в чат не уйдёт. Сначала разберись, что ему нужно. " +
     "Его вопрос человеку и запрос разрешения мост показывает в чате сам, только если ты передал поручение командой моста: тогда второй раз " +
     "не спрашивай. Запустил его обычной командой BB или не помнишь как — в чате их не видно: чего не решаешь сам, спроси у человека " +
-    "командой{block} и передай ответ подтреду. Разрешение на действие сам не давай, его даёт человек. Нужно от человека другое — тоже спроси. " +
+    "командой{block} и передай ответ подтреду. {form}Разрешение на действие сам не давай, его даёт человек. Нужно от человека другое — тоже спроси. " +
     "NO_REPLY — только если людям сказать нечего. ",
   about: "Пришло сообщение BB о твоём подтреде. " + UNSENT,
   nowhere: "Этот ход начат не из Telegram, поэтому его обычный итог в чат не уйдёт. Нужно людям — отправь командой. ",
   unsure: "Кто начал этот ход, мост не узнал: уйдёт ли его итог в чат, неизвестно. Нужно людям — проверь чат и, если итога там нет, отправь командой. ",
 };
+/** A subthread's open question: what its agent asks and the numbers BB knows it by. */
+export type ChildQuestion = {threadId: string; interactionId: string; questions: readonly {title: string; options: readonly string[] | null}[]};
+const quoted = (text: string) => { const line = text.replace(/[\s«»`]+/g, " ").trim(); return "«" + (line.length > 80 ? line.slice(0, 79) + "…" : line) + "»"; };
+/**
+ * How the person's answer is passed to the subthread. BB takes an answer of any form and says "answered", the subthread
+ * then waits for ever and the question cannot be answered again: the form is given exactly, and the agent looks at what came of it.
+ */
+function answerForm(asked?: ChildQuestion): string {
+  const child = asked?.threadId ?? "<подтред>";
+  const all = asked?.questions ?? [], told = all.length > 0 && all.length <= 5 && all.every(q => (q.options?.length ?? 0) <= 10);
+  const value = {answers: Object.fromEntries((told ? all : [{options: ["?"]}]).map((q, i) =>
+    ["question-" + (told ? i + 1 : "N"), q.options?.length ? {selected: ["option-N"]} : {selected: [], freeText: "ответ"}]))};
+  // A person's words are never a part of the command line: an apostrophe or $( ) in them would break it, or be run.
+  const command = `\n\`\`\`\nbb thread interactions respond ${asked?.interactionId ?? "<вопрос>"} ${child} --value "$(cat <<'JSON'\n${JSON.stringify(value)}\nJSON\n)"\n\`\`\`\n`;
+  return (told
+    ? `Вид ответа на его открытый вопрос:${command}Вместо option-N — номер того, что выбрал человек; слова подтреда: ` +
+      all.map((q, i) => `question-${i + 1} ${quoted(q.title)}` + (q.options?.length ? ": " + q.options.map((o, k) => `option-${k + 1} ${quoted(o)}`).join(", ") : "")).join("; ") + ". " +
+      `Ответил своими словами — "selected":[],"freeText":"его слова"; кавычки и переносы строк в них экранируй по правилам JSON, в строку команды слова не вставляй. ` + (all.length > 1 ? "На все вопросы — одной командой. " : "")
+    : `Вид ответа — по навыку провайдера подтреда (codex-provider, claude-code-provider). Вопрос Codex:${command}Номера возьми из самого вопроса; слова человека — в "freeText", по правилам JSON, не в строку команды. `) +
+    `BB молча примет и неверный вид, поэтому, передав, проверь, что подтред пошёл дальше (\`bb thread show ${child}\`). Стоит — второй раз на вопрос не отвечай, ` +
+    `отправь ответ обычным сообщением (\`bb thread tell ${child} --message-file - <<'ANSWER'\`, слова, последней строкой ANSWER); не помогло — скажи человеку. `;
+}
 /** turn — not given for a turn whose answer goes by a rule of its own (a schedule, BB's word that a subthread ended). */
-export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: TurnGoes): string {
+export function formatRecentLabelsNote(labels: readonly PromiseLabel[], turn?: TurnGoes, asked?: ChildQuestion): string {
   // Said without recent messages as well; a late "understood" would go to the people.
   const alone = mustHear(turn), last = alone ? "На эту записку не отвечай." : undefined;
-  const goes = turn ? GOES[turn].replace("{block}", labels.length ? " или блоком ниже" : "") : "";
+  const goes = turn ? GOES[turn].replace("{block}", labels.length ? " или блоком ниже" : "").replace("{form}", () => answerForm(asked)) : "";
   if (!labels.length) return alone ? PROMISE_NOTE_MARKER + "\n" + goes + last : "";
   const lines = labels.slice(0, MAX_RECENT_LABELS).map(l => {
     const who = l.senderName ? ` от ${l.senderName}` : "";

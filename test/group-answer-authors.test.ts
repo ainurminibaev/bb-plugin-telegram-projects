@@ -17,9 +17,9 @@ const inBench = (name: string, run: (b: Bridge) => Promise<void>, settings: any 
 });
 const tool = {type: "commandExecution"}, quiet = [{after: 500, say: "NO_REPLY"}];
 /** The owner has the agent of «Отчёты» ask in «Стройка». */
-async function ask(b: Bridge) {
+async function ask(b: Bridge, ...more: string[]) {
   let said: any;
-  b.agent = (_w, at) => at !== "thr_other" || said ? quiet : [{after: 1500, run: async () => { said = await b.cli("thr_other", "send", "--chat", String(GROUP), "--ask", "--text", "Какой номер пункта?"); }, tool}, ...quiet];
+  b.agent = (_w, at) => at !== "thr_other" || said ? quiet : [{after: 1500, run: async () => { said = await b.cli("thr_other", "send", "--chat", String(GROUP), "--ask", "--text", "Какой номер пункта?", ...more); }, tool}, ...quiet];
   b.say(OWNER, "@bot спроси номер в «Стройке» и внеси", {}, OTHER); await b.pass(15_000);
   assert.equal(said?.exitCode, 0, said?.stderr);
   return JSON.parse(said.stdout).ask as string;
@@ -105,4 +105,31 @@ inBench("a schedule in the turn of such an answer: a new one is set by its autho
   assert.notEqual((await answered(b, await ask(b), [MIRA], bind("auto_old"))).other.exitCode, 0);
   const r = (await answered(b, await ask(b), [MIRA], bind("auto_new"))).other;
   assert.equal(r.exitCode, 0, r.stderr); assert.equal(setBy(), MIRA);
+});
+inBench("asked where only people with access may write: an outsider's answer is refused aloud and the question stays open; one with access is heard", async b => {
+  const id = await ask(b); b.access(OTHER, {who: "access", data: "internal", workingTools: true}); let refused: any, passed: any, heard = 0;
+  b.agent = (_w, at) => at === "thr_other" ? (heard++, quiet) : at === "thr_group" ? [{after: 5000, run: async () => { const r = await b.cli("thr_group", "send", "--answer", id, "--text", "Номер 2.7"); if (refused) passed = r; else refused = r; }, tool}, ...quiet] : quiet;
+  b.say(GUEST, "@bot номер 2.7", {}, GROUP); await b.pass(25_000);
+  assert.equal(refused.exitCode, 1); assert.match(refused.stderr, /^not_admitted_there: /); assert.equal(heard, 0); assert.equal(b.rows(`send:ask:${BOT}:${id}`).length, 1);
+  b.say(MIRA, "@bot номер 2.7", {}, GROUP); await b.pass(25_000); assert.equal(passed.exitCode, 0, passed.stderr); assert.equal(heard, 1);
+});
+
+const asPlatform = (b: Bridge, name: string) => b.host.harness.behavior.callRpc(name, {threadId: "thr_other"}, {experimental_caller: {kind: "plugin", pluginId: "personal-assistant"}} as any) as Promise<any>;
+inBench("turnAnswer in a turn begun by an answer from another group: the question, who had it asked, and whether only the person asked speaks", async b => {
+  const look = async (whom: string[], who: number, more: {passing?: () => void; joins?: number} = {}) => {
+    let got: any, people: any; const id = await ask(b, ...whom);
+    await answered(b, id, [who], {passing: more.passing, run: async () => {
+      const turn = (b.threads.get("thr_other") as any).turn; if (more.joins) b.put(turnParticipantsKey("thr_other", turn), [more.joins]);
+      got = await asPlatform(b, "turnAnswer"); people = await asPlatform(b, "turnPeople").catch(() => "отказ");
+    }});
+    assert.equal(got.ask, id); assert.equal(got.askedBy, OWNER); assert.equal(got.askedByAccess, true);
+    // Installed platforms take named people for a turn of people, and an empty list for a turn of nobody: neither may be said here.
+    assert.ok(people === null || people === "отказ", JSON.stringify(people));
+    return got.onlyAnswer as boolean;
+  };
+  const both = () => { const turn = (b.threads.get("thr_group") as any).events.findLast((e: any) => e.scope?.turnId).scope.turnId; b.put(turnParticipantsKey("thr_group", turn), [MIRA, HELPER]); };
+  const mira = ["--whom", "Мира"];
+  assert.equal(await look(mira, MIRA), true);
+  assert.equal(await look(mira, HELPER), false, "somebody else answered"); assert.equal(await look(mira, MIRA, {passing: both}), false, "not only the person asked");
+  assert.equal(await look(mira, MIRA, {joins: GUEST}), false, "somebody joined"); assert.equal(await look([], MIRA), false, "nobody was named");
 });

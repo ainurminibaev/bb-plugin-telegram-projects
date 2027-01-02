@@ -3,6 +3,7 @@ import {successor} from "./successor";
 import {randomUUID} from "node:crypto";
 import {basename} from "node:path";
 import type {Store} from "./model";
+import type {ReplyRoute} from "./reply-routing";
 import type {Conversation} from "./archive-access";
 import {accessList,hasAccess} from "./rights";
 import {forumName} from "./forum-defaults";
@@ -42,6 +43,12 @@ export type Ask={id:string;target:number;origin:SendTarget;question:string;at:nu
   posted?:{chat:number;topic?:number;messages:number[];blind?:true};
   /** Asked in an ordinary turn of the owner's chat: the answer's turn tells him what was answered and what comes next. */
   tellOwner?:true;
+  /** The owner's own request it was asked in: the final of the answer's turn goes to that chat, while the thread leads it. An address, never a right. */
+  task?:Extract<ReplyRoute,{kind:"telegram"}>;
+  /** At whose request it was asked, when that is one known person. */
+  askedBy?:number;
+  /** Somebody without access to the agent has answered, and the answer was not passed on: when, never the words. */
+  outsider?:number;
   /** When the asking conversation hears that there is no answer yet, once (`late` — it has heard). */
   until?:number;
   late?:true;
@@ -59,6 +66,11 @@ export const NOTHING_YET="По этому вопросу сообщить пок
 export function markNothing(store:Store,bot:number,id:string) {
   const ask=store.get<Ask>(askPrefix(bot)+id);
   if (ask) store.put(askPrefix(bot)+id,{...ask,nothing:true} satisfies Ask);
+}
+/** The answer of somebody who may not write to the agent there was not passed on: the question stays open, `--status` tells of it. */
+export function markOutsider(store:Store,bot:number,id:string,now=Date.now()) {
+  const ask=store.get<Ask>(askPrefix(bot)+id);
+  if (ask) store.put(askPrefix(bot)+id,{...ask,outsider:now} satisfies Ask);
 }
 /** С183: a question that takes no answer any more: answered or taken back, and when. The answer itself is not kept. */
 export type ClosedAsk={ask:Ask;at:number;withdrawn?:true;/** Answered, the words stay with who answered (`--kept`). */kept?:true};
@@ -288,12 +300,13 @@ export async function sendTargets(store:Store,bot:number,owner:number,caller:Con
 }
 
 export function rememberAsk(store:Store,bot:number,target:number,origin:SendTarget,question:string,
-  route:Pick<Ask,"originThread" | "postedChat" | "postedTopic" | "labels" | "whom"> = {}) {
+  route:Pick<Ask,"originThread" | "postedChat" | "postedTopic" | "labels" | "whom" | "tellOwner" | "task" | "askedBy"> = {}) {
   // The same question to the same person from the same place stays one open question: one answer comes back once.
   const same=openAsks(store,bot,target).find(a=>a.origin.chat===origin.chat && a.origin.topic===origin.topic &&
     a.question===question && a.originThread===route.originThread && a.postedChat===route.postedChat && a.postedTopic===route.postedTopic && a.whom?.id===route.whom?.id &&
     a.labels?.yes===route.labels?.yes && a.labels?.no===route.labels?.no);   // other buttons may mean another thing by «да»
-  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,nothing:undefined,seen:undefined,at:Date.now()}); return same; }
+  if (same) { store.put(askPrefix(bot)+same.id,{...same,asker:undefined,nothing:undefined,seen:undefined,outsider:undefined,task:route.task,
+    askedBy:same.askedBy===route.askedBy ? same.askedBy : undefined,at:Date.now()}); return same; }
   const ask:Ask={id:randomUUID().slice(0,8),target,origin,question:question,at:Date.now(),...route};
   store.put(askPrefix(bot)+ask.id,ask);
   return ask;

@@ -96,9 +96,13 @@ const plain = (v: any): any => Array.isArray(v) ? v.map(plain) : v && typeof v =
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, plain(v[k])]).filter(([, x]) => x !== undefined && x !== null && x !== "")) : v;
 /** The whole answer, field by field; an empty field and none are the same. */
 export const sameAnswer = (a: unknown, b: unknown) => JSON.stringify(plain(a)) === JSON.stringify(plain(b));
+/** Was the question closed with this very answer? Of a plugin's question BB keeps only that it was answered, not the words: undefined — BB does not tell. */
+export const closedWith = (resolution: unknown, answer: unknown) =>
+  (resolution as {kind?: unknown} | undefined)?.kind === "plugin_submitted" ? undefined : sameAnswer(resolution, answer);
 export const closedNote = (title: string, answered: boolean) => `[Служебно: эти слова человек писал в ответ на твой вопрос${title}, но вопрос уже закрыт${
   answered ? " другим ответом" : ""}. Ответом или разрешением они не считаются, прими их как сведения.]`;
-export const maybeNote = (title: string) => `[Служебно: возможно, ты уже получил эти слова как ответ на вопрос${title}. Сначала проверь, что уже сделано; второй раз не выполняй.]`;
+export const maybeNote = (title: string, closed = false) => `[Служебно: возможно, ты уже получил эти слова как ответ на вопрос${title}.${
+  closed ? " Вопрос уже закрыт, этими ли словами — BB не сообщает." : ""} Сначала проверь, что уже сделано; второй раз не выполняй.]`;
 
 /** The person wrote it long before the agent reads it: «tomorrow» and «in an hour» count from then. */
 export const LONG_WAIT = 5 * 60_000;

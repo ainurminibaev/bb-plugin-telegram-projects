@@ -163,3 +163,11 @@ for (const [name, odd] of [["a list", []], ["a word", "making"]] as const) test(
   b.say(OWNER, "сделай смету"); await b.pass(400_000, 1000); assert.equal(b.spawned.length, 1); assert.equal(bound(b), undefined);
   b.metadata.get = kept; await b.pass(100_000, 500); assert.equal(b.spawned.length, 1); assert.equal(bound(b), b.spawned[0].id);
 }));
+
+for (const lost of [false, true]) test(`the folder of the new chat is made ready for longer than the bridge waits for a start${lost ? ", and BB's answer was lost" : ""}: one chat, each message once`, bench(async b => {
+  b.preparing = 11 * 60_000; if (lost) b.made = () => { b.made = () => {}; throw away(); };
+  b.say(OWNER, "сделай смету"); await b.pass(20_000, 500); const [{id}] = b.spawned.map((s: any) => ({id: s.id ?? [...b.threads.keys()].find(k => k.startsWith("thr_new"))}));
+  b.say(OWNER, "и график"); await b.pass(15 * 60_000, 2000);
+  assert.equal([...b.threads.keys()].filter(k => k.startsWith("thr_new")).length, 1); assert.equal(asked(b, id).filter(t => /сделай смету/.test(t)).length, 1); assert.equal(asked(b, id).filter(t => /и график/.test(t)).length, 1);
+  assert.ok(!own(b).some(t => /не начал/.test(t)), JSON.stringify(own(b)));
+}));

@@ -195,6 +195,14 @@ for (const taken of [true, false]) test(`an answer by a reply to the question, a
   assert.equal(asked(b).length - turns, taken ? 0 : 1); assert.equal(own(b).some(t => /ответом на него не стали/.test(t)), !taken); assert.deepEqual(inbox(b), []);
 }));
 
+test("a permission closed while BB broke off, and BB does not tell how: the words are no permission", bench(async b => {
+  b.agent = () => [{after: 500, ask: question("x", 0, "approval").payload as any}, {after: 500, say: "Готово."}];
+  b.say(OWNER, "удали файл"); await b.pass(9000); const row = b.interactions[0];
+  b.deaf = () => { if (row.status === "pending") { row.status = "resolved"; row.resolution = {kind: "plugin_submitted", description: {title: "Answered"}}; } return true; };
+  b.say(OWNER, "Разрешить один раз"); await b.pass(9000); b.deaf = () => false; await b.pass(200_000, 500);
+  const got = JSON.stringify(asked(b)); assert.match(got, /Ответом или разрешением они не считаются/); assert.doesNotMatch(got, /возможно, ты уже получил/);
+}));
+
 test("a press on «Не отправлять» does not promise what is not known: the words may have become the answer", bench(async b => {
   b.interactions.push(question("one", Date.now() - 60_000)); b.deaf = () => true;
   b.say(OWNER, "двадцать"); await b.pass(100_000, 500); await press(b); assert.match(own(b).at(-1)!, /^Не знаю, взял ли агент/);

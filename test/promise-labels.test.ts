@@ -163,11 +163,26 @@ test("the note tells the truth about the turn it joins", () => {
   // Without recent messages only what must be known is said.
   assert.deepEqual(["chat", "nowhere", undefined].map(goes => formatRecentLabelsNote([], goes as never)), ["", "", ""]);
   assert.match(said("kept"), /начал твой подтред, но его итог в чат не уйдёт\. Нужно людям — отправь командой[\s\S]*На эту записку не отвечай\.$/);
-  for (const goes of ["child", "kept", "ended", "attention", "about", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка|блоком|[{}]/);
-  for (const goes of ["ended", "attention", "about"] as const) assert.match(said(goes), /итог этого хода в чат не уйдёт\.[\s\S]*командой или блоком ниже[\s\S]*NO_REPLY[\s\S]*На эту записку не отвечай\.$/);
+  for (const goes of ["child", "kept", "wrote", "ended", "attention", "about", "unsure"] as const) assert.doesNotMatch(formatRecentLabelsNote([], goes), /метка|блоком|\{(?:block|form)\}/);
+  for (const goes of ["wrote", "ended", "attention", "about"] as const) assert.match(said(goes), /итог этого хода в чат не уйдёт\.[\s\S]*командой или блоком ниже[\s\S]*NO_REPLY[\s\S]*На эту записку не отвечай\.$/);
   // Waiting for somebody is not a reason to keep silent: first what it needs, then whom to ask.
   // The bridge shows the question of a subthread only when the work was handed over through it: the other one nobody would see.
   assert.match(said("attention"), /Сначала разберись, что ему нужно\. Его вопрос человеку[^.]*мост показывает в чате сам, только если ты передал поручение командой моста: тогда второй раз не спрашивай\. Запустил его обычной командой BB или не помнишь как — в чате их не видно: чего не решаешь сам, спроси у человека командой/);
   assert.match(said("attention"), /Разрешение на действие сам не давай, его даёт человек\. Нужно от человека другое — тоже спроси\. NO_REPLY — только если людям сказать нечего\./);
+  // BB takes an answer of any form, and a question answered so cannot be answered again: the form is given, what came of it is looked at.
+  const ask = (questions?: any) => formatRecentLabelsNote([], "attention", questions && {threadId: "thr_kid", interactionId: "int_1", questions});
+  const one = ask([{title: "Какие\nкрючки «брать»?", options: ["Малые", "Большие"]}]);
+  assert.ok(one.includes(`\nbb thread interactions respond int_1 thr_kid --value "$(cat <<'JSON'\n{"answers":{"question-1":{"selected":["option-N"]}}}\nJSON\n)"\n`), one);
+  assert.match(one, /Вместо option-N — номер того, что выбрал человек; слова подтреда: question-1 «Какие крючки брать \?»: option-1 «Малые», option-2 «Большие»\. /);
+  assert.match(one, /своими словами — "selected":\[\],"freeText":"его слова"; кавычки и переносы строк в них экранируй по правилам JSON, в строку команды слова не вставляй\. BB молча примет/);
+  assert.match(one, /проверь, что подтред пошёл дальше \(`bb thread show thr_kid`\)\. Стоит — второй раз на вопрос не отвечай, отправь ответ обычным сообщением \(`bb thread tell thr_kid --message-file - <<'ANSWER'`, слова, последней строкой ANSWER\); не помогло — скажи человеку\./);
+  const two = ask([{title: "Цвет", options: ["Белый"]}, {title: "Сколько", options: null}]);
+  assert.ok(two.includes(`\n{"answers":{"question-1":{"selected":["option-N"]},"question-2":{"selected":[],"freeText":"ответ"}}}\n`), two);
+  assert.match(two, /option-1 «Белый»; question-2 «Сколько»\. [\s\S]*На все вопросы — одной командой\./);
+  // Not read, or too long to be told: an example that cannot be sent as it is, and where the numbers are.
+  for (const text of [ask(), ask(Array.from({length: 6}, () => ({title: "Цвет", options: ["Белый"]})))]) {
+    assert.match(text, /по навыку провайдера подтреда \(codex-provider, claude-code-provider\)\. Вопрос Codex:\n```\n[^`]*"question-N":\{"selected":\["option-N"\]\}\}\}\nJSON\n\)"\n```\nНомера возьми из самого вопроса;/);
+    assert.doesNotMatch(text, /Цвет/);
+  }
   assert.deepEqual([undefined, "child-failed", "child-needs-attention", "child-tomorrow"].map(noticeGoes), [undefined, "ended", "attention", "about"]);
 });

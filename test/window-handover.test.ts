@@ -4,14 +4,14 @@ import Database from "better-sqlite3";
 import {openArchive} from "../archive";
 import {acceptGroupUpdate} from "../ingress";
 import {bindGroupTopic,processGroupInputs} from "../group-worker";
-import {VOICE_WITHOUT_WORDS,windowCharsKey,windowSeenKey,windowSinceLastKey} from "../turn-window";
+import {VOICE_WITHOUT_WORDS,handover,windowCharsKey,windowSeenKey,windowSinceLastKey} from "../turn-window";
 
 // 0.9.128: with «only new lines» on, the lines of a topic are put together when the turn is handed to the thread. All names are made up.
 const CHAT=-1001,TOPIC=3,BOT=5,OWNER=8,VERA=9;
 
 function setup(o:{archive?:boolean;on?:boolean;chars?:number}={}) {
   const rows=new Map<string,any>();
-  const archive=openArchive(new Database(":memory:") as any);
+  const db=new Database(":memory:") as any, archive=openArchive(db);
   let readable=o.archive!==false;
   const store:any={get:(k:string)=>rows.get(k),put:(k:string,v:unknown)=>{rows.set(k,v);},del:(k:string)=>{rows.delete(k);},atomic:(f:()=>void)=>f(),
     list:(prefix:string)=>[...rows].filter(([k])=>k.startsWith(prefix)).map(([key,value])=>({key,value})),
@@ -43,7 +43,7 @@ function setup(o:{archive?:boolean;on?:boolean;chars?:number}={}) {
   const times=(word:string)=>sent.reduce((n,q)=>n+q.input[0].text.split(word).length-1,0);
   /** Everything the thread was given in a turn, the note for a new conversation too. */
   const whole=(i=-1)=>(sent.at(i)?.input ?? []).map((p:any)=>String(p.text ?? "")).join("\n");
-  return {rows,store,archive,post,keep,answerTo,sent,work,text,whole,times,bind,setFail:(v:boolean)=>{fail=v;},setReadable:(v:boolean)=>{readable=v;},transcribed:()=>transcribed};
+  return {rows,store,archive,db,post,keep,answerTo,sent,work,text,whole,times,bind,setFail:(v:boolean)=>{fail=v;},setReadable:(v:boolean)=>{readable=v;},transcribed:()=>transcribed};
 }
 
 test("seven messages that wait one after another: each comes once, somebody else's line between them once too",async()=>{
@@ -89,7 +89,7 @@ test("another thread of the topic begins with the recent lines, whatever the for
   s.post(3,VERA,"вторая"); s.post(4,OWNER,"@bot два"); await s.work();
   assert.equal(s.sent.at(-1).threadId,"second");
   assert.match(s.text(),/вторая/);
-  assert.match(s.text(),/этой темы, более ранних, которых здесь нет: 2\./);   // the archive has them, the bridge's own lines went with the binding
+  assert.match(s.text(),/первая[\s\S]*@bot раз[\s\S]*вторая/); assert.doesNotMatch(s.text(),/[Нн]е показано/);   // from the archive: the bridge's own lines went with the binding
 });
 
 test("a new conversation in place of a lost one: the window and the note bring each line once, and the number not shown is true",async()=>{
@@ -105,8 +105,8 @@ test("a new conversation in place of a lost one: the window and the note bring e
     for (const word of ["первая","вторая","третья","слова бота","@bot раз"]) assert.ok(of(word)<=1,`${word}: ${of(word)}`);
     assert.equal(of("третья"),1); assert.equal(of("слова бота"),1);
     const lines=["первая","вторая","третья","@bot раз"].filter(w=>of(w)).length;
-    if (chars) { assert.ok(lines<4); assert.match(text,new RegExp(`которых здесь нет: ${4-lines}\\.`)); }
-    else { assert.equal(lines,4); assert.doesNotMatch(text,/здесь нет/); }
+    if (chars) { assert.ok(lines<4); assert.match(text,new RegExp(`Не показано сообщений: ${4-lines}\\.`)); }
+    else { assert.equal(lines,4); assert.doesNotMatch(text,/[Нн]е показано/); }
   }
 });
 
@@ -119,9 +119,7 @@ test("a week of a big group: the newest within the budget, and the number that i
   s.post(3540,OWNER,"@bot что решили?"); await s.work();
   const text=s.text(), shown=text.split("последняя реплика").length-1;
   assert.ok(shown>5 && shown<30,String(shown)); assert.match(text,/последняя реплика 3530/);
-  assert.match(text,new RegExp(`после твоего прошлого хода, которых здесь нет: ${3499+30-shown}\\.`));
-  assert.match(text,/Первое из них — №2 от \d{4}-\d\d-\d\d \d\d:\d\d UTC\./);
-  assert.match(text,/Их много: найди решение словами — bb telegram-projects search-history СЛОВА --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z, — а всё, что было после него, прочитай подряд, без слов: bb telegram-projects search-history --chat -1001 --topic 3 --from ДАТА_РЕШЕНИЯ --last 200\.[\s\S]*--replies-to -1001:НОМЕР[\s\S]*Не дочитал — скажи, что видел не всё/);
+  assert.match(text,new RegExp(`Не показано сообщений: ${3499+30-shown}\\. Если ответ зависит от них, найди решение словами и прочитай подряд всё после него: bb telegram-projects search-history --chat -1001 --topic 3 --from ДАТА --last 200\\n`));
   assert.ok(text.length<3200,String(text.length));
   s.post(3541,OWNER,"@bot ещё"); await s.work();
   assert.equal(s.text(),"@bot ещё");
@@ -132,11 +130,11 @@ test("no archive this conversation may read: no number and no advice to read it;
   s.post(1,OWNER,"@bot начало"); await s.work();
   assert.equal(s.text(),"@bot начало");
   s.post(2,VERA,"рядом"); s.post(3,OWNER,"@bot раз"); await s.work();
-  assert.match(s.text(),/рядом/); assert.doesNotMatch(s.text(),/неизвестно|здесь нет/);
+  assert.match(s.text(),/рядом/); assert.doesNotMatch(s.text(),/[Пп]оказано/);
   for (let i=4;i<=40;i++) s.post(i,VERA,"реплика "+i);
   s.post(41,OWNER,"@bot два"); await s.work();
-  assert.match(s.text(),/сколько не показано, неизвестно\. Прочитать их отсюда нельзя/);
-  assert.doesNotMatch(s.text(),/здесь нет: \d|search-history/);
+  assert.match(s.text(),/Показано, возможно, не всё\. Прочитать остальное отсюда нельзя\. Если ответ зависит от него, скажи, что видел не всё\./);
+  assert.doesNotMatch(s.text(),/показано[^\n]*: \d|search-history/);
 });
 
 test("an archive that began later, or lacks a line, is not believed",async()=>{
@@ -145,10 +143,10 @@ test("an archive that began later, or lacks a line, is not believed",async()=>{
   s.post(1,OWNER,"@bot начало"); await s.work(); s.archive.erase(BOT,CHAT,1);
   for (let i=2;i<=40;i++) s.post(i,VERA,"реплика "+i);
   s.setReadable(true); s.post(41,OWNER,"@bot раз"); await s.work();
-  assert.match(s.text(),/неизвестно\.\n[\s\S]*Ответ зависит от непоказанного/);
+  assert.match(s.text(),/Показано, возможно, не всё\. Если ответ зависит от них, сначала прочитай подряд: bb /);
   for (let i=42;i<=80;i++) s.post(i,VERA,"реплика "+i);
   s.archive.erase(BOT,CHAT,79); s.post(81,OWNER,"@bot два"); await s.work();
-  assert.match(s.text(),/неизвестно/); assert.doesNotMatch(s.text(),/здесь нет: \d/);
+  assert.match(s.text(),/Показано, возможно, не всё/); assert.doesNotMatch(s.text(),/показано[^\n]*: \d/);
 });
 
 test("a decision changed by an ordinary message outside the branch: the turn says what came after the answered message and how to read it",async()=>{
@@ -162,13 +160,12 @@ test("a decision changed by an ordinary message outside the branch: the turn say
   s.post(101,OWNER,"@bot как дела?"); await s.work();
   s.post(102,VERA,"новое"); s.post(103,OWNER,"@bot сколько решили?",s.answerTo(12,VERA,"решили: 100 тысяч")); await s.work();
   const text=s.text();
-  assert.match(text,/Ветка ответов[\s\S]*думаю, сто/); assert.doesNotMatch(text,/120|здесь нет/);
+  assert.match(text,/Ветка ответов[\s\S]*думаю, сто/); assert.doesNotMatch(text,/120|Не показано сообщений/);
   const shownBefore=(s.text(1).match(/о третьем \d+/g) ?? []).length;
-  assert.match(text,new RegExp(`После сообщения, на которое отвечают \\(№12\\), в теме есть сообщения, которых тебе здесь не показывали: ${88-shownBefore}\\.`));
-  assert.match(text,/без «Ответить» и другими словами[\s\S]*Подряд, без слов: bb telegram-projects search-history --chat -1001 --topic 3 --from \d{4}-[\dT:-]+Z --last 200\./);
+  assert.match(text,new RegExp(`После №12 не показано: ${88-shownBefore}\\. Если ответ зависит от них, сначала прочитай подряд: bb telegram-projects search-history --chat -1001 --topic 3 --from \\d{4}-[\\dT:-]+Z --last 200\\n`));
   // Answered is what came last, all of it seen: nothing to read on.
   s.post(104,OWNER,"@bot а это?",s.answerTo(102,VERA,"новое")); await s.work();
-  assert.doesNotMatch(s.text(),/не показывали|дочитай/);
+  assert.doesNotMatch(s.text(),/[Нн]е показано/);
 });
 
 test("a voice message stands with the transcript the archive has, or says there is none; nothing is transcribed for it",async()=>{
@@ -203,4 +200,77 @@ test("the branch of answers comes from the archive when it was not shown, once",
   assert.match(s.text(),/шум номер 160/);
   s.post(201,OWNER,"@bot точно?",s.answerTo(12,VERA,"он дешевле")); await s.work();
   assert.equal(s.times("берём синий"),1);
+});
+
+test("the only thing missed is a video without words: one ordinary line, no empty list, no instruction",async()=>{
+  const s=setup();
+  s.post(1,OWNER,"@bot начало"); await s.work();
+  s.post(2,VERA,undefined,{video:{file_id:"v",file_size:10}}); s.post(3,OWNER,"@bot что скажешь?"); await s.work();
+  const text=s.text(), line=JSON.parse(text.split("\n")[1]);
+  assert.deepEqual(line.map((l:any)=>[l.id,l.sender,l.name,typeof l.date,l.text]),[[2,VERA,"Ч9","number","[Видео без подписи]"]]);
+  assert.ok(text.length-"@bot что скажешь?".length-line[0].text.length<=200,String(text.length));
+  // Nothing missed: nothing added.
+  s.post(4,OWNER,"@bot ещё"); await s.work(); assert.equal(s.text(),"@bot ещё");
+  // Each kind says what it is, the file by its name, a voice message by its transcript.
+  s.post(5,VERA,undefined,{photo:[{file_id:"p"}]}); s.post(6,VERA,undefined,{document:{file_id:"d",file_name:"смета.xlsx"}}); s.post(7,VERA,undefined,{sticker:{file_id:"s"}});
+  s.post(8,VERA,undefined,{voice:{file_id:"g",duration:3}}); s.archive.transcript(BOT,CHAT,8,"берём синий"); s.post(9,VERA,undefined,{video_note:{file_id:"n"}});
+  s.post(10,OWNER,"@bot а теперь?"); await s.work();
+  assert.deepEqual(JSON.parse(s.text().split("\n")[1]).map((l:any)=>l.text),
+    ["[Фото без подписи]","[Файл без подписи: смета.xlsx]","[Стикер]","[Голосовое сообщение, расшифровка] берём синий","[Видеосообщение]"]);
+  assert.doesNotMatch(s.text(),/[Нн]е показано|search-history|\[\]/);
+});
+
+test("more messages than the bridge keeps, and they fit: they stand in the turn themselves, each once; with no room one short line",async()=>{
+  const s=setup(), long=-1009999999999;
+  s.post(1,OWNER,"@bot начало"); await s.work();
+  for (let i=2;i<=60;i++) s.post(i,VERA,i===20 ? "нет, давайте 120" : "реплика "+i+";",i===7 ? {video:{file_id:"v"},text:undefined} : {});
+  s.post(61,OWNER,"@bot сколько решили?"); await s.work();
+  assert.match(s.text(),/давайте 120/); for (const i of [2,8,36,37,60]) assert.equal(s.times(`реплика ${i};`),1);
+  assert.match(s.text(),/Видео без подписи/); assert.doesNotMatch(s.text(),/[Нн]е показано|search-history/);
+  // The line that stays when they do not fit is short even with the longest numbers.
+  const archive={covers:()=>true,missed:()=>({count:187,first:{id:1000001,date:1_800_000_000}}),lines:()=>Array.from({length:187},(_,i)=>({id:1000001+i,sender:VERA,name:"Ч",date:1_800_000_000,text:"ф".repeat(300)})),
+    place:{chat:long,topic:100000},missing:()=>[],transcripts:()=>new Map(),branch:()=>[]};
+  s.store.put(windowSeenKey("big"),1000000);
+  const ends=(count:number)=>handover(s.store,"big",[1000500],[],{archive:{...archive,missed:()=>({count,first:{id:1000001,date:1_800_000_000}})}}).text.trimEnd().split("\n").at(-1)!;
+  assert.match(ends(3504),/--from ДАТА --last 200$/); assert.ok(ends(3504).length<=250,String(ends(3504).length));
+  const last=ends(187);
+  assert.match(last,/^Не показано сообщений: 187\. .*--chat -1009999999999 --topic 100000 --from \S+ --last 200$/); assert.ok(last.length<=250,String(last.length));
+});
+
+test("a question about a decision: what came after it and was only counted in an earlier turn comes now, once",async()=>{
+  const s=setup({chars:1500});
+  s.post(1,OWNER,"@bot начало"); await s.work();
+  s.post(2,VERA,"решили: 100 тысяч"); s.post(3,VERA,"нет, давайте 120"); for (let i=4;i<=60;i++) s.post(i,VERA,"о другом "+i+";");
+  s.post(61,OWNER,"@bot как дела?"); await s.work(); assert.doesNotMatch(s.text(),/120/); assert.match(s.text(),/Не показано сообщений: \d+\./);
+  s.store.put(windowCharsKey,9000);
+  s.post(62,OWNER,"@bot сколько решили?",s.answerTo(2,VERA,"решили: 100 тысяч")); await s.work();
+  assert.match(s.text(),/давайте 120/); assert.doesNotMatch(s.text(),/[Нн]е показано/); assert.equal(s.times("о другом 4;"),1); assert.equal(s.times("о другом 60;"),1);
+  s.post(63,OWNER,"@bot точно?",s.answerTo(2,VERA,"решили: 100 тысяч")); await s.work(); assert.equal(s.times("давайте 120"),1);
+});
+
+test("only those whose words the bridge keeps stand in the turn: another bot, a channel and a line of an unknown sender are counted",async()=>{
+  const AGENT=77,OTHER=78,s=setup();
+  for (const [key,v] of s.rows) if (v && typeof v==="object" && v.revision==="group" && v.includeTopicContext) s.rows.set(key,{...v,agentBots:[AGENT]});
+  s.post(1,OWNER,"@bot начало"); await s.work();
+  const bot=(id:number)=>({from:{id,is_bot:true,first_name:"Б"+id}}), chat={from:{id:1087968824,is_bot:true,first_name:"Group"},sender_chat:{id:CHAT,type:"supergroup",title:"Г"}};
+  s.post(12,OTHER,"слова чужого бота",bot(OTHER)); s.post(13,AGENT,"слова коллеги",bot(AGENT)); s.post(14,VERA,"от имени группы",chat);
+  s.post(15,VERA,undefined,{video:{file_id:"v"},via_bot:{id:OTHER,is_bot:true,first_name:"Б"}}); s.post(16,123456,"слова гостя");
+  s.keep(17,VERA,"старая строка"); s.db.prepare("UPDATE archive SET sender_kind=NULL WHERE message=17").run();
+  s.post(18,OWNER,"@bot что нового?"); await s.work();
+  assert.deepEqual(JSON.parse(s.text().split("\n")[1]).map((l:any)=>[l.id,l.text]),[[13,"слова коллеги"],[15,"[Видео без подписи]"],[16,"слова гостя"]]);
+  assert.match(s.text(),/Не показано сообщений: 3\. Если ответ зависит от них, сначала прочитай подряд: /); assert.doesNotMatch(s.text(),/чужого|от имени|старая/);
+  // The same when what an earlier turn was only told of comes with a question about it.
+  s.post(19,OWNER,"@bot про это",s.answerTo(13,AGENT,"слова коллеги")); await s.work(); assert.doesNotMatch(s.text(),/чужого|от имени|старая/); assert.match(s.text(),/После №13 не показано: 2\./);
+});
+
+test("a base of an older version gets the column and works; the older version goes on writing into it",()=>{
+  const db=new Database(":memory:") as any, a=openArchive(db), row=(id:number)=>({message:{message_id:id,date:1_800_000_000,from:{id:VERA,first_name:"В"},chat:{id:CHAT,type:"supergroup",title:"Г"},is_topic_message:true,message_thread_id:TOPIC,text:"слова "+id}});
+  a.record(BOT,row(1)); db.exec("ALTER TABLE archive DROP COLUMN sender_kind");
+  const b=openArchive(db); b.record(BOT,row(2));
+  // As 0.9.127 and 0.9.129 write: they name their columns.
+  db.prepare("INSERT INTO archive(bot,chat,topic,message,date,sender,sender_name,chat_type,chat_title,text,search) VALUES(?,?,?,3,1800000000,?,'В','supergroup','Г','слова 3','слова 3')").run(BOT,CHAT,TOPIC,VERA);
+  const t=openArchive(db).topic(BOT,CHAT,TOPIC);
+  assert.deepEqual(t.lines(0,10,[],10,[]).map(l=>l.id),[2]); assert.equal(t.missed(0,10,[]).count,3);
+  // Edited, an old line is known too.
+  b.record(BOT,{edited_message:{...row(1).message,text:"исправлено"}}); assert.deepEqual(t.lines(0,10,[],10,[]).map(l=>l.text),["исправлено","слова 2"]);
 });

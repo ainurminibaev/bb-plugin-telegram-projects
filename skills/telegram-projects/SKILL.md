@@ -188,6 +188,27 @@ What you answer to a message your own subthread writes before it is done goes to
 the chat as well; reply exactly NO_REPLY when people do not need it. The answer to
 a message of any other thread stays in BB: use `send` when people need it.
 
+End a turn with NO_REPLY only when people have already been told everything: once the turn has sent something here by
+command, an answer or a question written next to that word does not reach the chat.
+
+A subthread started by plain `bb thread spawn` asks a person. In a group, a topic or another person's chat the bridge
+closes such a question itself and the subthread hands it back to you: ask the person, and pass the answer with
+`bb thread tell`; `respond` is not available there. In the owner's conversation give the answer in the form the skill
+of the subthread's provider names. Codex, with the numbers in the question's order (the person's own words instead of an
+option: `"selected":[],"freeText":"…"`, escaped as JSON):
+
+```bash
+bb thread interactions respond <question> <subthread> --value "$(cat <<'JSON'
+{"answers":{"question-1":{"selected":["option-2"]}}}
+JSON
+)"
+```
+
+Never put a person's words into the command line itself: a quote or `$( )` in them breaks it or is run. BB accepts a
+wrong form in silence and the question cannot be answered again, so then check with `bb thread show <subthread>` that
+it went on. It stands still: send the answer as an ordinary message (`bb thread tell <subthread> --message-file - <<'ANSWER'`);
+that did not help either — tell the person. A request for permission is never answered so: a person decides it.
+
 These methods attach delivery metadata to native send/spawn. BB owns execution,
 queue and retries. Successful submission is not completion: wait for the native
 child result and verify it. Never bypass an uncertain delivery error by changing
@@ -345,7 +366,8 @@ bb telegram-projects send --person owner --ask --request 120 --text-file outputs
   если мест несколько — в каждое.
 - Место, куда этот запуск уже написал командой, последнее сообщение хода не получает. Поэтому итог из нескольких частей
   отправляй весь командой, а важное не оставляй только в последнем сообщении: в чат оно уже не попадёт и сохранится лишь
-  в исходе запуска (`unsentText`).
+  в исходе запуска (`unsentText`). Слова там другие — мост один раз напишет тебе, что они не ушли: нового для людей нет —
+  ответь `NO_REPLY`, есть — отправь командой только новое. Короткая запись при закрытии дела — тоже отправка командой.
 - Сказать нечего — закончи ход строкой `NO_REPLY`.
 - В подтреде, который занят работой, статус отправляй командой, не дожидаясь конца хода: до трёх сообщений за запуск. Если
   в одном ходе сошлись запуски разных расписаний, назови место в команде.
@@ -368,7 +390,7 @@ When a turn says that messages are not shown, or a person asks what was agreed, 
 `search-history --around <chat>:<message> [--near N]` shows its neighbours, `search-history --replies-to <chat>:<message>` shows the
 answers to it and the answers to those, by time. A decision is changed by an ordinary message too, without «Reply» and in other words:
 after you have found it, or your own earlier answer about it, read what came after its date one after another, without words
-(`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again, or go on with the `--to` it names (always so when you read one after another). If
+(`search-history --chat C [--topic T] --from <its date> --last 200`), and name the last decision and its date. A change is an answer to the decision or what is clear from the messages around it: that is the decision, say it plainly, without reservations. Not clear even so — begin with it (who, when, what; not confirmed) and name the former one second. What you have read yourself before needs no second reading. Nobody asks about what is not shown and the answer does not depend on it — do not read and do not mention it. `cut` or `notShown` in the result means something was left out — narrow the words or the period and look again, or go on with the `--to` it names (always so when you read one after another). If
 you have not read everything the answer depends on, say so; do not speak as if you had.
 
 What was said over a period («что было за неделю») is read in a row: `bb telegram-projects search-history --short --chat C [--topic T]

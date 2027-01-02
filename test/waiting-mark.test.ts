@@ -141,6 +141,18 @@ test("scheduled delivery finishes while its decision is pending; commentary and 
   await run();assert.deepEqual(sent,["Отправить?"]);assert.equal(status(),false);
   assert.deepEqual(calls,["Отправить?"]);resolve("yes");await tick();assert.equal(status(),true);
 });
+test("a question sent by command, then words that end with NO_REPLY: the question is what the topic waits with",async()=>{
+  const {store,marks,calls}=setup(async()=>"yes"); store.waiting=marks; store.del(`group:policy:${chat}:0`);
+  const events:any[]=[], sent:string[]=[], at=Date.now(), sdk={threads:{events:{list:async(q:any)=>events.filter(e=>e.seq>Number(q.afterSeq ?? 0))}}};
+  const run=()=>deliverScheduledResults(store,sdk as never,()=>async(_m,p:any)=>{ sent.push(p.text); return {...p,message_id:62,chat:{id:chat}} as never; },new AbortController().signal,()=>true);
+  const event=(type:string,data:unknown)=>void events.push({seq:events.length+1,type,data,createdAt:at+events.length,scope:{kind:"turn",turnId:"fiction-run"}});
+  await run(); event("client/turn/requested",{requestId:"fiction-request",originPluginId:"automations"}); event("turn/input/accepted",{clientRequestId:"fiction-request"});
+  await run(); const policy=store.list<any>("group:policy:")[0].value;
+  store.put("group:sent-in-turn:"+policy.threadId,{chat:policy.chatId,topic:policy.topicId,at:at+2,sent:[{t:"отправить",at:at+2}]});
+  marks.delivered(policy.chatId,policy.topicId,61,"Отправить?",policy.threadId,"fiction-run"); await tick(); assert.deepEqual(calls,[]);
+  event("item/completed",{item:{type:"agentMessage",text:"Спросил.\n\nNO_REPLY"}}); event("turn/completed",{status:"completed"});
+  await run(); await tick(); assert.deepEqual(sent,[]); assert.deepEqual(calls,["Отправить?"]);
+});
 
 test("an interaction observed during an owner reply cannot put the mark back on the next poll",()=>{
   const {marks,status}=setup();

@@ -4,7 +4,7 @@ import {sameWords} from "./own-send";
 import {promisedWords,recordPromiseLabel,type PromiseLabel} from "./promise-labels";
 import {startOfRequest} from "./repeat-start";
 import {agentBots,hasToolsIn,trustIn} from "./rights";
-import {stripTelegramMarkers,type ReplyRoute,type ReplyRoutes} from "./reply-routing";
+import {answerOf,stripTelegramMarkers,type ReplyRoute,type ReplyRoutes} from "./reply-routing";
 import {startingRequest} from "./schedule-requester";
 import {turnAskers,turnAt,type AskersDeps} from "./turn-askers";
 
@@ -75,6 +75,7 @@ export const isWork=(item:{type:string})=>!["agentMessage","reasoning","userMess
 const silent=(text:string|undefined)=>["","NO_REPLY"].includes(stripTelegramMarkers(text ?? "").trim());
 /** One after another; an answer the agent has said again is not doubled. */
 function together(before:string,text:string) {
+  before=answerOf(before,false);   // something was added after all: the word has nothing to end any more
   const said=sameWords(before), now=sameWords(text);
   return now===said || said.length>=30 && now.includes(said) ? text : before+"\n\n"+text;
 }
@@ -109,10 +110,16 @@ export function follow(said:Said,e:Event,text?:string) {
     if (text!==undefined) Object.assign(said,{text,seq:e.seq,at:e.createdAt});
   }
 }
-/** The turn is over: its answer, or undefined — the agent has nothing to say. */
-export function finalOf(said:Said|undefined):{text:string;seq:number;at?:number}|undefined {
-  if (!said || silent(said.text)) return said?.kept;
-  return {text:said.kept ? together(said.kept.text,said.text!) : said.text!,seq:said.seq!,at:said.at};
+/**
+ * The turn is over: its answer, or undefined — the agent has nothing to say.
+ * `sentHere` — the turn has written to the same place by command: see answerOf.
+ */
+export function finalOf(said:Said|undefined,sentHere=false):{text:string;seq:number;at?:number}|undefined {
+  const own=(text:string|undefined)=>{const left=answerOf(text ?? "",sentHere); return silent(left) ? undefined : left;};
+  const text=own(said?.text), before=own(said?.kept?.text);
+  const kept=before===undefined ? undefined : {...said!.kept!,text:before};
+  if (text===undefined) return kept;
+  return {text:kept ? together(kept.text,text) : text,seq:said!.seq!,at:said!.at};
 }
 
 const LONG=400;
