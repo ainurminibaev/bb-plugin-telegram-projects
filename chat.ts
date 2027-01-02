@@ -4559,7 +4559,9 @@ export class ChatBridge {
           key.startsWith("chat:out:") && (value as Outbox).sentId || key.startsWith("chat:async-question:") || key.startsWith("chat:question-unshown:"));
         if (old || key.startsWith("chat:button:") && value?.expires && value.expires < now) this.s.del(key);
       }
-    } catch {}   // an unread record holds nothing else up; the next hour tries again
+    } catch (e) {   // holds nothing else up; the next hour tries again. Only the error's name: its text may quote the record
+      this.d.log?.(`old records not removed: ${(e as Error)?.name ?? "error"}`);
+    }
   }
   /** What still waits to be sent. The rows already sent stay for a week, hundreds of them: the base leaves them out itself. */
   private unsent() { return (this.s.unsent?.<Outbox>() ?? this.s.list<Outbox>("chat:out:")).filter(({value: o}) => !o.sentId); }

@@ -20,10 +20,11 @@ test("old records go at the start and then once an hour; fresh ones and those no
   await b.pass(11 * 60_000, 1000); assert.deepEqual(left(b, "2"), []);
 }));
 
-test("a record that cannot be read: the messages go on, and the next hour sweeps again", bench(async b => {
-  const db = (b as any).host.bb.storage.database(); db.prepare("INSERT INTO state VALUES ('chat:aaa', 'not json')").run();
+test("a record that cannot be read: the messages go on, the log tells of it without its words, and the next hour sweeps again", bench(async b => {
+  const db = (b as any).host.bb.storage.database(); db.prepare("INSERT INTO state VALUES ('chat:aaa', 'секретно')").run();
   b.agent = () => [{after: 1000, say: "Досок сорок."}]; old(b, "1"); b.start(); await b.pass(3000); assert.equal(left(b, "1").length, 3);
   b.say(OWNER, "сколько досок?"); await b.pass(20_000); assert.deepEqual(said(b), ["Досок сорок."]);
+  const log = JSON.stringify((b as any).host.harness.inspection.logEntries); assert.equal(log.match(/old records not removed: SyntaxError/g)?.length, 1); assert.doesNotMatch(log, /секретно|chat:aaa/);
   b.del("chat:aaa"); await b.pass(61 * 60_000, 1000); assert.deepEqual(left(b, "1"), []);
 }));
 
