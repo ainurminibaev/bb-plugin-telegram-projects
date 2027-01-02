@@ -852,7 +852,7 @@ export class ChatBridge {
     });
   }
   /** The same for a repeat of a broken turn, which BB names by the request it repeats. */
-  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, requestId)?.child; }
+  childAsked(threadId: string, requestId: string) { return !!this.routes.spokenBy(threadId, this.routes.startOf(threadId, requestId))?.child; }
   /** С142: which word of BB about a subthread begins a turn that is answered nowhere; undefined — the turn has its way to the chat. */
   async unansweredNotice(threadId: string, data: ChildNotice, at: number) {
     if (!childNoticeUnplaced(data)) return;
@@ -898,8 +898,8 @@ export class ChatBridge {
     }
     if (!this.routes.endedOf(threadId, data.requestId)) this.routes.ended(threadId, data.requestId, found);
   }
-  /** The same for a repeat of a broken turn. */
-  endedAsked(threadId: string, requestId: string) { const ended = this.routes.spokenBy(threadId, requestId)?.ended; return !!ended && !ended.note; }
+  /** The same for a repeat of a broken turn: BB names the last request it took, often the bridge's own note, not the one that began it. */
+  endedAsked(threadId: string, requestId: string) { const ended = this.routes.spokenBy(threadId, this.routes.startOf(threadId, requestId))?.ended; return !!ended && !ended.note; }
   begunByNotice(threadId: string, requestId: string) { return this.routes.begunByNotice(threadId, requestId); }
   private async observeChildRoutes(parent: Binding) {
     let caughtUp = true;
@@ -3751,7 +3751,8 @@ export class ChatBridge {
     }
     const retryLabel = retry ? this.retryWords(retry) :
       queueKnown ? "Автоповтор сейчас не запланирован. Перед повтором действия проверьте, успело ли оно выполниться." : "Пока не удалось проверить, запланирован ли автоповтор.";
-    const route = this.routes.destination(threadId,turnId);
+    // Only where the words go: a turn a subthread's end began has no request of the owner, but its failure is theirs to hear.
+    const route = this.routes.outlet(threadId,turnId);
     if (route?.kind !== "telegram" || route.chatId !== this.d.owner() || route.topicId !== b.topicId) return;
     const title = threadId === b.threadId ? "Помощник" : cleanAssistantText(threadTitle || "Отдельная задача").replace(/\s+/g, " ").slice(0,140);
     this.enqueue(b.topicId, `⚠️ ${title}: ${reason}. Итог поручения не подтверждён.\n${retryLabel}`, undefined,

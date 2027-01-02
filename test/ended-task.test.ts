@@ -67,9 +67,42 @@ own("a long turn that ends with NO_REPLY: its «⏳» line was there and is remo
   assert.equal(all().filter(m => m.method === "deleteMessage").length, all().filter(m => m.method === "sendMessage").length, JSON.stringify(all().map(m => [m.method, m.text])));
   assert.deepEqual(answers(b), []);
 });
-own("such a turn is stopped or fails: the owner is told under the task's chat, once", async b => {
+own("such a turn is stopped: the owner is told under the task's chat, once", async b => {
   await given(b); over(b); replies(b, {after: 60_000, say: "не дойдёт"}); await word(b); await b.pass(8000); b.halt(HOME, "manual-stop"); await b.pass(60_000);
   assert.deepEqual(answers(b), ["Остановлено."]);
+});
+// The model's limit, or another failure, cuts off the turn a subthread's word began: nobody else would tell the owner.
+const LIMIT = /^⚠️ Помощник: достигнут лимит модели[\s\S]*Автоматическая повторная попытка: примерно \d\d\.\d\d/;
+const limited = async (b: Bridge, meanwhile?: () => unknown, ...as: any[]) => {
+  replies(b, {after: 60_000, say: "не дойдёт"}); await (word as any)(b, ...as); await b.pass(5000);
+  if (meanwhile) { await meanwhile(); await b.pass(5000); }
+  b.limited = Date.now() + 15 * 60_000; b.cut(HOME); await b.pass(180_000, 10_000); assert.equal(b.waiting(HOME), 1, "BB repeats it later");
+};
+const opens = async (b: Bridge, ...steps: Step[]) => { b.limited = Date.now(); replies(b, ...steps); await b.release(HOME); await b.pass(90_000); };
+own("the model's limit: one line under the task with the time of the repeat, and the result once after it", async b => {
+  const task = await given(b); over(b); await limited(b);
+  assert.equal(answers(b).length, 1); assert.match(answers(b)[0], LIMIT); assert.deepEqual(under(b), [task]);
+  await opens(b, {after: 5000, say: "Досок 40."}); assert.deepEqual(answers(b).slice(1), ["Досок 40."]);
+  assert.equal(notes(b).length, 2); assert.match(notes(b)[1], /уйдёт в чат/); assert.doesNotMatch(notes(b)[1], /не уйдёт/);
+});
+for (const joins of [false, true]) own(`the same, and the owner's message ${joins ? "had joined the turn" : "waits behind it"}: one line, not two, and the answer to it after the repeat`, async b => {
+  const task = await given(b); over(b);
+  await limited(b, async () => {
+    write(b, "а полок сколько?"); await b.pass(8000); const [waits] = b.threads.get(HOME)!.queue; assert.ok(waits, "it is in the queue of BB");
+    if (joins) { b.threads.get(HOME)!.queue.shift(); b.join(HOME, waits.input, waits.from); }   // BB sent it into the running turn
+  });
+  assert.equal(answers(b).length, 1); assert.match(answers(b)[0], LIMIT); assert.deepEqual(under(b), [task]);
+  b.agent = words => [{after: 5000, say: joins ? "Досок 40, полок 7." : /полок/.test(words) ? "Полок 7." : "Досок 40."}];
+  b.limited = Date.now(); await b.release(HOME); await b.pass(90_000);
+  assert.deepEqual(answers(b).slice(1), joins ? ["Досок 40, полок 7."] : ["Досок 40.", "Полок 7."]);
+});
+own("a subthread that still works began the turn, and the limit cuts it off: one line", async b => {
+  const task = await given(b); await limited(b, undefined, [KID], "", "child-needs-attention");
+  assert.equal(answers(b).length, 1); assert.match(answers(b)[0], LIMIT); assert.deepEqual(under(b), [task]);
+});
+own("another failure: one line", async b => {
+  const task = await given(b); over(b); replies(b, {after: 60_000, say: "не дойдёт"}); await word(b); await b.pass(5000); b.cut(HOME); await b.pass(120_000, 10_000);
+  assert.equal(answers(b).length, 1); assert.match(answers(b)[0], /^⚠️ Помощник: /); assert.deepEqual(under(b), [task]);
 });
 own("the owner writes as the subthread ends: their answer and the result, each once and under its own message", async b => {
   const task = await given(b); over(b); replies(b, {after: 20_000, say: "Досок 40."}); await word(b); await b.pass(5000);
@@ -148,7 +181,8 @@ own("asked, and it writes by command again: its last words do not go, and it is 
 });
 own("the turn breaks and BB repeats it: once, under the task", async b => {
   const task = await given(b); over(b); replies(b, {after: 60_000, say: "не дойдёт"}); await word(b); await b.pass(5000);
-  replies(b, {after: 5000, say: "Досок 40."}); b.halt(HOME, "host-daemon-restarted"); await b.carryOn(HOME); await b.pass(60_000);
+  replies(b, {after: 5000, say: "Досок 40."}); b.halt(HOME, "host-daemon-restarted"); await b.carryOn(HOME); await b.pass(3000);
+  assert.deepEqual(answers(b), [], "it goes on by itself: no «⚠️»"); await b.pass(60_000);
   assert.deepEqual(answers(b), ["Досок 40."]); assert.deepEqual(under(b), [task]);
 });
 own("the bridge restarts between the end and the answer: once", async b => {
