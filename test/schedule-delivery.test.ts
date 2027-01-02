@@ -116,7 +116,7 @@ test("NO_REPLY and an empty result are silent",async()=>{
   await f.run("a","NO_REPLY"); assert.equal(f.show().state,"silent"); assert.equal(f.sent.length,0);
 });
 test("a run that sent its result itself and ended with «отправил» gives one message; the rest is kept, not posted",async()=>{
-  for (const [last,unsent] of [["Отправил",true],["Итог готов.",false],["NO_REPLY",false]] as const) {
+  for (const [last,unsent] of [["Отправил",true],["Итог готов.",false],["NO_REPLY",false],["Отправил.\n\nNO_REPLY",false]] as const) {
     const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
     assert.equal(await f.cmd("a",{chat:OTHER},"**Итог** готов"),true); assert.equal(f.show().state,"running");
     f.end("a",last); await f.pass(); await f.pass(); f.restart(); await f.pass();
@@ -766,4 +766,15 @@ test("without a record the same refusal is told once, also between silent runs a
   const g=fixture(); for (const turn of ["x","y","z"]) { g.time+=1; g.d.undelivered("t",turn,{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); }
   assert.equal(g.sent.length,1);
   g.time+=2*24*60*60_000; g.d.undelivered("t","w",{chat:GROUP,topic:7},{state:"failed",reason:"нет доступа",text:"Итог подтреда"}); await g.pass(); assert.equal(g.sent.length,2);
+});
+test("the word at the end of a run's result: a place it has not written to gets the words without it, and the file",async()=>{
+  for (const elsewhere of [false,true]) {
+    const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.start("a"); await f.pass();
+    if (elsewhere) assert.equal(await f.cmd("a",{chat:MIRA},"Взял"),true);
+    f.end("a","Итог готов\n\nNO_REPLY"); await f.pass(); await f.pass();
+    assert.deepEqual(f.brief().filter((x:any)=>x[0]===OTHER),[[OTHER,0,"Итог готов"]]); assert.equal(f.told.length,0);
+  }
+  const f=fixture(); f.to([{chat:OTHER}]); await f.pass(); f.filesOf=[{path:"/x/смета.pdf",name:"смета.pdf",photo:false}]; f.start("a"); await f.pass();
+  f.end("a","Смета готова\n\nNO_REPLY"); await f.pass(); await f.pass();
+  assert.deepEqual(f.sent.map((m:any)=>[m.method,m.caption ?? m.text]),[["sendDocument","Смета готова"]]);
 });

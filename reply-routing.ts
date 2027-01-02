@@ -85,11 +85,38 @@ export function splitBusyAnswers(text: string): {answers: BusyAnswer[]; rest: st
   const rest = outside.replace(strayBusyMarker, "").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
   return {answers, rest};
 }
-/** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
 /** The agreed word for «say nothing» with only invisible characters around it (seen 23.12: `NO_REPLY&ZeroWidthSpace;`).
  *  The alternatives must not overlap (`\s` already holds U+FEFF): a character that matches twice doubles the time. */
 const silentWord = /^(?:[\s\u200b-\u200d\u2060]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*NO_REPLY(?:[\s\u200b-\u200d\u2060]|&ZeroWidthSpace;|&#(?:8203|x200[bB]);)*$/;
 
+/** The text above a last line that holds only the agreed word; undefined — there is no such line. Code and quotes are text. */
+function aboveSilentWord(text: string) {
+  const lines = text.split("\n");
+  let at = lines.length - 1;
+  while (at >= 0 && !stripTelegramMarkers(lines[at]).trim()) at--;
+  if (at <= 0 || /^(?: {4}|\t)/.test(lines[at]) || !silentWord.test(stripTelegramMarkers(lines[at]))) return undefined;
+  let fence = "";
+  for (const line of lines.slice(0, at)) {
+    const mark = /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (mark) fence = !fence ? mark : mark[0] === fence[0] && mark.length >= fence.length ? "" : fence;
+  }
+  return fence ? undefined : lines.filter((_, i) => i !== at).join("\n").trimEnd();
+}
+/**
+ * A last message that ends with the agreed word on a line of its own. The turn has already written to this very place by
+ * command (`sentHere`): the agent says that there is nothing to add, and all of it stays in the thread. It has not: the
+ * words above go without that line, a lost answer is worse than an extra one.
+ */
+export function answerOf(text: string, sentHere: boolean): string {
+  let rest = text;
+  for (let above = aboveSilentWord(rest); above !== undefined; above = aboveSilentWord(rest)) {
+    if (sentHere) return "NO_REPLY";
+    rest = above;
+  }
+  return rest === text || stripTelegramMarkers(rest).trim() ? rest : "NO_REPLY";
+}
+
+/** Removes every service marker of the bridge, a broken one too. Ordinary comments and code stay; without markers the text is untouched. */
 export function stripTelegramMarkers(text: string) {
   if (silentWord.test(text)) return "NO_REPLY";
   if (!mayHoldMarker.test(text)) return text;

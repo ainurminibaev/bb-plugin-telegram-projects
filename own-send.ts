@@ -27,15 +27,15 @@ export const saidInShort=(text:string,max=SAID_MAX)=>{
   const line=text.replace(/[\[\]<>]/g," ").replace(/[«»]/g,'"').replace(/\s+/g," ").trim(), all=[...line];
   return "«"+all.slice(0,max).join("")+(all.length>max ? "…» (показано начало)" : "»");
 };
-export function ownSends(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined) {
+export function ownSends(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined,until=Infinity) {
   if (since===undefined) return [];
-  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since && !x.other).map(x=>x.t);
+  return (store.get<Sent[]>(key(threadId)) ?? []).filter(x=>x.chat===place.chat && x.topic===(place.topic ?? 0) && x.at>=since && x.at<=until && !x.other).map(x=>x.t);
 }
-/** The same for a group or a topic, whose sends are kept with the turn (sentInTurnKey), and for a person's chat. */
-export function sentHere(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined) {
+/** The same for a group or a topic, whose sends are kept with the turn (sentInTurnKey), and for a person's chat. `until` — the turn's end: what the next turn sent is not this one's. */
+export function sentHere(store:Store,threadId:string,place:{chat:number;topic?:number},since:number|undefined,until=Infinity) {
   const wrote=store.get<{chat:number;topic:number;sent?:{t:string;at:number}[]}>("group:sent-in-turn:"+threadId);
   const there=since!==undefined && wrote?.chat===place.chat && wrote.topic===(place.topic ?? 0) ? wrote.sent ?? [] : [];
-  return [...ownSends(store,threadId,place,since),...there.filter(x=>x.at>=since!).map(x=>x.t)];
+  return [...ownSends(store,threadId,place,since,until),...there.filter(x=>x.at>=since! && x.at<=until).map(x=>x.t)];
 }
 /**
  * The command's message that already said the result the bridge asked for, in these very words. One message stands in for

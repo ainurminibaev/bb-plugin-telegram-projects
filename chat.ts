@@ -12,7 +12,7 @@ import { newThreadEnvironment } from "./thread-environment";
 import { beginAnew, clearLost, handoverNote, handoverRead, keepRefusal, mayBeginAnew, noteRefusal, FAILED_CHECK_MS, ownerDue, probing, refusal, refusalOver, saidNo, tookIt, leftAsIs, lostIn, succeed, successor, leadsAgain, cleanWhy, whyWords } from "./lost-session";
 import type { TailLine } from "./archive";
 import { conversationMoved } from "./conversation-address";
-import { ownSends, rememberOwnSend, saidSince, sameWords, sentInstead, standsIn } from "./own-send";
+import { ownSends, rememberOwnSend, saidSince, sameWords, sentHere, sentInstead, standsIn } from "./own-send";
 import { childWork, fromOwnChild, writtenBy, type AgentRequest } from "./own-child";
 import { markPromiseDelivered, normalizePromiseWords, noticeGoes, promisedWords, resolvePromiseLabel } from "./promise-labels";
 import {ownerMayAttach} from "./attach-rules";
@@ -29,7 +29,7 @@ import {maxOutboundDocumentBytes,outboundMessagePayload,plainFromHtml,videoOrFil
 import {routedCaption} from "./routed-message";
 import {MAKING_MS, UNBEGUN_MS, waitedUnbegun, canMark, madeFor, markOf, refusedMaking, type Making} from "./thread-mark";
 import { codexAsyncAnswer, codexAsyncQuestions, codexAsyncQuestionTurn, interactionOpen, laterQuestionsNote, openQuestionsNote, questionTitle } from "./codex-async-question";
-import { splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, childEnds, childNoticeUnplaced, ReplyRoutes, type ChildNotice, routeMarker, type ReplyRoute } from "./reply-routing";
+import { answerOf, splitBusyAnswers, splitChildResultClaims, stripTelegramMarkers, childEnds, childNoticeUnplaced, ReplyRoutes, type ChildNotice, routeMarker, type ReplyRoute } from "./reply-routing";
 import { voiceHeader, acknowledge, react, SERVICE_REACTIONS, THINKING, stepLabel, firstLine, progressText, DEFAULT_REACTION_OPTIONS, type ReactionChooser, type ReactionOption, type Stage } from "./turn-feedback";
 import { coordinatorHandoffNote, syncCoordinator } from "./handoff-coordinator";
 import { TelegramHandoff, type HandoffJob } from "./handoff";
@@ -3923,7 +3923,8 @@ export class ChatBridge {
             const {answers, rest} = splitBusyAnswers(event.data.item.text);
             if (rest !== event.data.item.text) {
               const prefix = "event:" + b.revision + ":";
-              for (const reply of answers) {
+              for (const {label, body} of answers) {
+                const reply = {label, body: answerOf(body, false)};
                 const promiseEntry = this.d.owner()
                   ? resolvePromiseLabel(this.s, b.threadId, reply.label, {
                       chatId: this.d.owner()!, topicId: b.topicId, botId: 0,
@@ -3953,7 +3954,9 @@ export class ChatBridge {
           let how: End | undefined, final: ReturnType<typeof finalOf>;
           if (event.type === "turn/completed" && event.scope.kind === "turn") {
             how = await endOf(args => this.d.sdk.threads.events.list({...args, signal: this.d.signal}), b.threadId, event);
-            if (how === "done") final = finalOf(this.s.get<Said>(saidKey));
+            const to = this.routes.outlet(b.threadId, event.scope.turnId);
+            if (how === "done") final = finalOf(this.s.get<Said>(saidKey), to?.kind === "telegram" &&
+              sentHere(this.s, b.threadId, {chat: to.chatId, topic: to.topicId}, b.turnStartedAt, event.createdAt).length > 0);
             await turnOver(this.owedDeps(b), b.threadId, event.scope.turnId, {seq: event.seq, createdAt: event.createdAt, how},
               final && this.canDeliver(b, event.scope.turnId) ? final.text : undefined,
               how === "done" && !final ? this.unsaidIn(b, b.threadId, event.scope.turnId, this.s.get<Said>(saidKey)) : undefined);
@@ -4007,7 +4010,7 @@ export class ChatBridge {
             event.scope.kind === "turn"
           ) {
             // agentMessage is public assistant output, never a reasoning item.
-            const text = ownText ?? event.data.item.text;
+            const text = answerOf(ownText ?? event.data.item.text, false);
             b.activity = hasAssistantReply(text) ? cleanAssistantText(splitChildResultClaims(text).body).slice(0, 600) : undefined;
           }
           if (

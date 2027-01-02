@@ -602,19 +602,23 @@ export class ScheduleDelivery {
       if ((i>=KEEP_RUNS || this.now()-value.at>KEEP_MS) && !this.s.get(openPrefix(bot)+value.thread+":"+value.turn)) this.s.del(key);
   }
 
-  /** The run's turn ended. Everything needed to deliver is saved in one record before anything is sent. */
-  async finished(thread:string,turn:string,automation:string,status:string,answer:string,at=this.now()) {
+  /**
+   * The run's turn ended. Everything needed to deliver is saved in one record before anything is sent.
+   * `left` — what the agent still has to say where the run has written itself (finalOf).
+   */
+  async finished(thread:string,turn:string,automation:string,status:string,answer:string,at=this.now(),left=answer) {
     const bot=this.d.bot(), owner=this.d.owner(); if (!bot || !owner) return;
     const run=this.accepted(thread,turn,automation)!;
     this.ended(thread,turn);
     this.watch(bot,thread);
     if (run.ended) return;
     const said=stripTelegramMarkers(answer).trim(), text=cleanAssistantText(said).trim();
+    const leftSaid=stripTelegramMarkers(left).trim(), unsent=cleanAssistantText(leftSaid).trim();
     // Read again at the end: a command of this run may have been answered meanwhile.
     const end=(more:Partial<ScheduleRun>|((now:ScheduleRun)=>Partial<ScheduleRun>))=>{
       const now=this.run(bot,thread,turn) ?? run;
-      if (status==="completed" && text && text!==NO_REPLY && now.outs.length) {
-        now.unsent=text.slice(0,UNSENT_LIMIT); if (localArtifacts(said,{relative:true}).length) now.unsentFile=true;
+      if (status==="completed" && unsent && unsent!==NO_REPLY && now.outs.length) {
+        now.unsent=unsent.slice(0,UNSENT_LIMIT); if (localArtifacts(leftSaid,{relative:true}).length) now.unsentFile=true;
         this.leftover(now);
       }
       this.save(bot,{...now,ended:at,saved:this.now(),...(text && {text:text.slice(0,TEXT_HEAD)}),...(typeof more==="function" ? more(now) : more)});

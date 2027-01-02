@@ -9,7 +9,7 @@ import {childMessage,gone,type Child} from "./own-child";
 import {localArtifacts} from "./telegram-ux";
 import {sameWords,sentHere} from "./own-send";
 import {turnFilesMayGo,withTurnFiles} from "./turn-files";
-import {ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
+import {answerOf,ReplyRoutes,stripTelegramMarkers,splitBusyAnswers} from "./reply-routing";
 import {sendFormattedText,TextPartFailure} from "./outbound-message";
 import {failureWords,RETRY_LIMIT_MS,temporary,type ScheduleDelivery} from "./schedule-delivery";
 
@@ -126,20 +126,22 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
           follow(run[1].said??={...(run[1].text!==undefined && {text:run[1].text,seq:cursor.seq})},e as never,
             rest!==undefined && (rest===item!.text || stripTelegramMarkers(rest).trim()) ? rest : undefined);
         }
-        const words=run && e.type==="turn/completed" ? finalOf(run[1].said)?.text ?? (run[1].said ?? run[1]).text ?? "" : "";
+        // `sentHere`: the run has written to that place by command, and the word at the end keeps the rest to itself.
+        const ending=(sentHere:boolean)=>run && e.type==="turn/completed" ? run[1].said ? finalOf(run[1].said,sentHere)?.text ?? (run[1].said.text?.trim() ? NO_REPLY : "") : answerOf(run[1].text ?? "",sentHere) : "";
         if (run && e.type==="turn/completed") {
           for (const [id,r] of Object.entries(runs)) if (r.turnId===turnId) delete runs[id];
           const automation=run[1].automation;
           // A result already on its way stays this turn's own: whoever writes here, or names a place, before the next attempt.
           const trying=store.get<{parts:number;ids:number[];at:number}>(partKey(threadId,turnId));
           if (delivery && automation && !trying && delivery.addressed(automation)) {
-            await delivery.finished(threadId,turnId,automation,e.data.status,words,e.createdAt);
+            await delivery.finished(threadId,turnId,automation,e.data.status,ending(false),e.createdAt,ending(true));
             cursor={seq:e.seq,runs};
             store.put(cursorKey(threadId),cursor);
             continue;
           }
           if (!policy) continue;
-          const text=stripTelegramMarkers(words).trim();
+          const here={chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId};
+          const text=stripTelegramMarkers(ending(!trying && sentHere(store,threadId,here,run[1].at,e.createdAt).length>0)).trim();
           // A notice that joined a turn of a Telegram task (a subthread finished while the task ran): that task's own
           // delivery sends the answer; sending it here too gave the topic two identical messages. A turn the
           // run itself began is the run's: a person's message that joined it is answered in a block of its own.
@@ -152,7 +154,7 @@ export async function deliverScheduledResults(store:Store,sdk:Pick<BbPluginApi["
             delivery?.own(threadId,turnId,place,{state:e.data.status!=="completed" ? "failed" : telegramTask ? "with_answer" : "silent",text});
           // The very words the agent has sent here by command in this turn are not said again; a file or other words do not stand for them.
           const again=!trying && !automation && (alreadySaid(threadId,run[1],text) || !!run[1].told && !!sameWords(text) && !localArtifacts(text,{relative:true}).length &&
-            sentHere(store,threadId,{chat:policy.chatId,topic:policy.privateChat ? 0 : policy.topicId},run[1].at).includes(sameWords(text)));
+            sentHere(store,threadId,here,run[1].at).includes(sameWords(text)));
           const own=!telegramTask && e.data.status==="completed" && text && text!==NO_REPLY && !again && !store.get(sentKey(threadId,turnId));
           // С147: the run wrote here itself — its last message is not a second one. While Telegram answers it, look again later.
           const wrote=own && automation ? delivery?.servedOwn(threadId,turnId,place,text) : false;

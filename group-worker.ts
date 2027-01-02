@@ -20,7 +20,7 @@ import {awaitProjectProposal} from "./owner-selection";
 import {answerOfUpdate,groupAnswerAuthors} from "./owner-ask";
 import {NO_REPLY} from "./group-result";
 import {sendLater, tellUnsure, type Unsure} from "./unsure";
-import {ownSends,sameWords} from "./own-send";
+import {ownSends,sameWords,sentHere} from "./own-send";
 import {sourcesVisible} from "./source-access";
 import {randomUUID} from "node:crypto";
 import {statSync} from "node:fs";
@@ -1543,7 +1543,8 @@ export async function processGroupInputs(store:Store, sdk:BbPluginApi["sdk"],
               }
             }
             if (how==="done") limit.worked(r.threadId);
-            const final=how==="done" ? finalOf(said) : undefined, since=said.since ?? job.submittedAt;
+            const since=said.since ?? job.submittedAt;
+            const final=how==="done" ? finalOf(said,sentHere(store,r.threadId,{chat:r.chatId,topic:r.topicId},since,e.createdAt).length>0) : undefined;
             if (said.holder===undefined) {
               const live=(update:number)=>{const j=store.get<Job>(`group:in:${botId}:${update}`); return update===r.updateId || j?.state==="submitted";};
               const to=answerTo(store,routes,r.threadId,turn,{before:final?.seq,since,skip:route=>!live(route.updateId)}) ?? routes.destination(r.threadId,turn);
