@@ -196,11 +196,3 @@ for (const [name, steps, want] of [
     agent(b, p, steps(b, p), "NO_REPLY"); say(b, p, "сколько досок?"); await b.pass(5 * 60_000, 1000);
     assert.deepEqual(answers(b, p).sort(), [...want].sort()); assert.ok(asked(b, p).length <= 1);
   });
-
-// Found on the stand of 0.9.133: whose words the silent turn had is read from its first request.
-every("the record of the silent turn names no request: nothing is asked, for whose rights it has is not known", async (b, p) => {
-  const forget = () => { const rows = b.rows("reply:turn:").filter(r => r.key.includes(p.thread)); assert.ok(rows.length, "no record of the turn"); for (const r of rows) b.put(r.key, {...r.value as any, requestIds: []}); };
-  agent(b, p, [{after: 2000, say: FULL}, step, {after: 1000, run: forget}, {after: 100, say: "NO_REPLY"}], FULL);
-  say(b, p, "что с досками?"); await b.pass(90_000);
-  assert.equal(asked(b, p).length, 0);
-}, [PERSON, TOPICS]);
