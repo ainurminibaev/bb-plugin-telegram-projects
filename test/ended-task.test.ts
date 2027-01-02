@@ -59,6 +59,18 @@ own("NO_REPLY and an empty end stay silent", async b => {
   await given(b); over(b); replies(b, {after: 5000, say: "NO_REPLY"}); await word(b); await b.pass(10 * 60_000, 20_000);
   assert.deepEqual(answers(b), []); assert.deepEqual(asked(b), []);
 });
+own("a long turn that ends with NO_REPLY: its «⏳» line was there and is removed, nothing else comes", async b => {
+  await given(b); over(b); const step: Step = {after: 15_000, tool: {type: "commandExecution", id: "c", command: "ls"}};
+  replies(b, step, step, step, {after: 15_000, say: "NO_REPLY"}); await word(b); await b.pass(40_000);
+  const all = () => (b.seen["чат " + OWNER] ?? []) as any[], shown = all().filter(m => m.method === "sendMessage" && /^⏳/.test(m.text)).length;
+  assert.ok(shown > 0, "the line is shown while the agent works"); await b.pass(5 * 60_000, 5000);
+  assert.equal(all().filter(m => m.method === "deleteMessage").length, all().filter(m => m.method === "sendMessage").length, JSON.stringify(all().map(m => [m.method, m.text])));
+  assert.deepEqual(answers(b), []);
+});
+own("such a turn is stopped or fails: the owner is told under the task's chat, once", async b => {
+  await given(b); over(b); replies(b, {after: 60_000, say: "не дойдёт"}); await word(b); await b.pass(8000); b.halt(HOME, "manual-stop"); await b.pass(60_000);
+  assert.deepEqual(answers(b), ["Остановлено."]);
+});
 own("the owner writes as the subthread ends: their answer and the result, each once and under its own message", async b => {
   const task = await given(b); over(b); replies(b, {after: 20_000, say: "Досок 40."}); await word(b); await b.pass(5000);
   const other = write(b, "ты тут?"); await b.pass(3000); replies(b, {after: 4000, say: "Да."}); await b.pass(90_000);
