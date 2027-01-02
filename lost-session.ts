@@ -236,6 +236,7 @@ export function whyWords(why: string, owner = true, left = false) {
   if (why.startsWith(DELETED)) return "разговор этого чата удалён, а начать новый пока не вышло";
   if (sessionLost(why)) return "программа агента потеряла запись разговора, а начать новый пока не вышло";
   if (!owner) return UNNAMED;
+  if (/\bhost is not connected\b/i.test(why)) return "машина агента не на связи";
   const said = cleanWhy(why);
   return said ? `BB отвечает «${said}»` : "BB не объяснил причину";
 }

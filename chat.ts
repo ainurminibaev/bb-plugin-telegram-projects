@@ -2,7 +2,7 @@ import {repliedLine, repliedSchema, type Replied} from "./replied";
 import { ThreadLost, returnedThread, tellIfStillAway, threadAway, threadGone, threadMissing } from "./archived-thread";
 import {DECIDE_MS,RESUME_NOTE,cutOffNote} from "./limit-wait";
 import {holdRepeat} from "./repeat-people";
-import {AWAY,messageGiven,NOT_BEGUN,NOT_BEGUN_AWAY,NOT_GOT,NOT_GOT_AWAY,outageTold,startFailed,tellAway} from "./away-line";
+import {AWAY,messageGiven,NOT_BEGUN,NOT_BEGUN_AWAY,outageTold,startFailed,tellAway} from "./away-line";
 import {answerGiven,checkAnswers,notReached,type GivenAnswer} from "./codex-answer-check";
 import {noteRepeat} from "./turn-askers";
 import {carryOwed,forgetOwed,owedFor,settleOwed,turnOver,type OwedDeps} from "./limit-owed";
@@ -234,7 +234,7 @@ const DAY = 86400_000;
 /** Lines of the /stop question that call off a waiting message, at most. */
 const DROPS = 5;
 /** A message BB refused before any turn. Its words stay in BB: the refused request is read again when the message is given anew. */
-type Refused = {topicId: number; threadId: string; requestId: string; seq: number;
+type Refused = {/** The thread could not be made ready for it: the later messages of the chat go after it. */ unready?: true; topicId: number; threadId: string; requestId: string; seq: number;
   /** None: an answer to a question of the agent, given to it by the bridge. */ route?: Extract<ReplyRoute, {kind: "telegram"}>;
   at: number; /** Its turn had begun before and broke; what was refused is BB's repeat of it. */ again?: true;
   /** Being given anew: with this mark, to that thread. */ given?: {token: string; threadId: string; at?: number}};
@@ -1437,7 +1437,7 @@ export class ChatBridge {
     return has === "perhaps" ? undefined : has;
   }
   /** BB refused a request of this chat before any turn: the message is kept, and the conversation moves on if its session is lost. */
-  private async notTaken(b: Binding, thread: Awaited<ReturnType<ChatBridge["validThread"]>>, requestId: string, seq: number, at: number, why: string) {
+  private async notTaken(b: Binding, thread: Awaited<ReturnType<ChatBridge["validThread"]>>, requestId: string, seq: number, at: number, why: string, unready = false) {
     const threadId = b.threadId!, route = this.routes.routeOf(threadId, requestId), seenKey = refusalSeenKey(threadId, requestId);
     if (this.s.get(seenKey)) return;
     const mine = route?.kind === "telegram" && route.chatId === this.d.owner() && route.topicId === b.topicId ? route : undefined;
@@ -1463,7 +1463,7 @@ export class ChatBridge {
       this.enqueue(b.topicId, this.tr("Ответ на это сообщение не отправился из-за сбоя. Напишите, пожалуйста, ещё раз."), undefined, "refused-lost:" + requestId, false, undefined, mine);
       return;
     }
-    const kept: Refused = {topicId: b.topicId, threadId, requestId: first, seq: request.seq, ...(mine && {route: mine}), at: Date.now(), ...(first !== requestId && {again: true as const})};
+    const kept: Refused = {topicId: b.topicId, threadId, requestId: first, seq: request.seq, ...(mine && {route: mine}), at: Date.now(), ...(first !== requestId && {again: true as const}), ...(unready && {unready: true as const})};
     this.s.atomic(() => { this.s.put(seenKey, true); this.s.put(refusedKey(mine?.updateId ?? requestId), kept); });
     this.d.log?.(`message not taken: topic=${b.topicId} message=${mine?.messageId ?? "answer"} thread=${threadId}: ${cleanWhy(why)}`);
     if (lostIn(this.s, threadId, why)) try { if (await this.leaveLost(b, thread, at)) return; } catch (error) {
@@ -1586,7 +1586,8 @@ export class ChatBridge {
       .map(row => ({key: row.key, value: withEdits(row.value)}))
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
     const waiting = new Set<number>();
-    const returning = new Set(this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held && !row.value.behind || row.value.failed?.said || row.value.state === "uncertain" && row.value.making?.open).map(row => row.value.input.topicId));
+    const returning = new Set([...this.s.list<Inbox>("chat:in:").filter(row => row.value.returning || row.value.held && !row.value.behind || row.value.failed?.said || row.value.state === "uncertain" && row.value.making?.open).map(row => row.value.input.topicId),
+      ...this.s.list<Refused>("chat:refused:").filter(row => row.value.unready).map(row => row.value.topicId)]);
     for (const [index, {key, value}] of pending.entries()) {
       let r = value;
       if (r.drop) { this.callOff(key, r, ""); continue; }
@@ -3600,11 +3601,15 @@ export class ChatBridge {
       const end = sorted.find(e => e.type === "turn/completed");
       if (t.id === b.threadId && !b.questionOnly) {
         const none = await startFailed(this.d.sdk, t.id, this.d.signal), key = "chat:start-failed:" + t.id;
-        if (none && this.s.get<number>(key) !== none.seq) this.s.atomic(() => {
-          this.s.put(key, none.seq);
-          const to = none.request && this.routes.carriedRoute(t.id, none.request), mine = to && to.chatId === this.d.owner() && to.topicId === b.topicId && to.messageId ? to : undefined;
-          this.enqueue(b.topicId, this.tr(mine ? none.away ? NOT_GOT_AWAY : NOT_GOT : none.away ? NOT_BEGUN_AWAY : NOT_BEGUN), undefined, `start-failed:${t.id}:${none.seq}`, false, undefined, mine);
-        });
+        if (none && this.s.get<number>(key) !== none.seq) {
+          const to = none.request && this.routes.carriedRoute(t.id, none.request), mine = to && to.chatId === this.d.owner() && to.topicId === b.topicId && to.messageId;
+          // The owner's message is kept and goes again by itself, as any message BB did not take.
+          if (mine) await this.notTaken(b, t, none.request!.requestId, none.seq, none.at, none.why, true);
+          this.s.atomic(() => {
+            this.s.put(key, none.seq);
+            if (!mine) this.enqueue(b.topicId, this.tr(none.away ? NOT_BEGUN_AWAY : NOT_BEGUN), undefined, `start-failed:${t.id}:${none.seq}`, false);
+          });
+        }
         if (none) continue;
       }
       if (end?.type !== "turn/completed" || end.data.status !== "failed" || end.scope.kind !== "turn") continue;

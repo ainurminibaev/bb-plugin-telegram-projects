@@ -62,6 +62,8 @@ export class Bridge {
   asking: ((what: "thread" | "questions" | "project" | "threads" | "mark" | "host", id: string) => unknown) | undefined;
   /** Stands around the call that gives BB a message: it may fail after BB took it, or be taken later. */
   sending: ((a: any, give: (a: any) => Promise<any>) => Promise<any>) | undefined;
+  /** BB cannot make the thread ready for this message: why. */
+  unready: ((thread: string, text: string) => string | undefined) | undefined;
   /** BB takes a message and refuses it before any turn, with these words. */
   reject: ((thread: string, words: string) => string | undefined) | undefined;
   /** What clearing a thread's context does: BB may refuse it. */
@@ -315,6 +317,12 @@ export class Bridge {
     t.turn = turn; t.status = "active";
     this.overtake(t, from.retryOfRequestId);
     this.event(t, "client/turn/requested", {requestId: request, target: {kind: "new-turn"}, input, ...from});
+    const unready = this.unready?.(t.id, input.map((b: any) => b.text ?? "").join("\n"));
+    if (unready !== undefined) {   // BB has the request, cannot make the thread ready for it, and lets it go
+      setTimeout(() => { t.turn = undefined; t.status = "error";
+        this.event(t, "system/error", {code: "thread_provisioning_failed", message: "Provisioning thread failed", detail: unready}); }, 20_000);
+      return request;
+    }
     const message = this.reject?.(t.id, input.map((b: any) => b.text ?? "").join("\n"));
     if (message !== undefined) {
       setTimeout(() => { t.turn = undefined; t.status = "error"; this.event(t, "client/turn/rejected", {requestId: request, reason: "command_failed", message});
