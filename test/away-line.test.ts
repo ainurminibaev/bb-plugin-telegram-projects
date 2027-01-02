@@ -1,6 +1,7 @@
 // The machine of the agent is away: who hears that a message waits, how often; a conversation that has not begun; the button for messages that go together.
 import test from "node:test";
 import assert from "node:assert/strict";
+import {randomUUID} from "node:crypto";
 import {NOT_BEGUN, NOT_BEGUN_AWAY, NOT_GOT, NOT_GOT_AWAY} from "../away-line";
 import {translate} from "../locale";
 import {Bridge, OWNER} from "./whole-bridge";
@@ -54,6 +55,17 @@ test("which message it was is not known, or no person wrote it: no message is po
   unbegun(b, {requestId: "creq_foreign", input: [{type: "text", text: "пора"}]}, "Host is not connected"); await b.pass(60_000, 500);
   b.say(OWNER, "ещё"); await b.pass(15_000); unbegun(b, undefined, "git worktree failed"); await b.pass(60_000, 500);
   assert.deepEqual(notices(b), [["Агент не начал работу: его машина была не на связи.", undefined], ["Агент не начал работу: не удалось подготовить для него рабочее место.", undefined]]);
+}));
+
+test("the bridge's own request with the address of an earlier message: that message got to the agent, and it is not asked for again", () => bench(async b => {
+  const one = b.say(OWNER, "первое"); await b.pass(15_000); const own = request(b, /первое/), token = /bb-telegram-reply-route:([a-f0-9-]{36})/.exec(JSON.stringify(own.input))![1];
+  const row = b.rows("reply:ingress:").find(r => r.key.endsWith(token))!.value as object, db = (b as any).host.bb.storage.database();
+  const borrowed = (more: object) => { const id = randomUUID(); db.prepare("INSERT INTO state (key,value) VALUES (?,?)").run("reply:ingress:" + id, JSON.stringify({...row, requestId: undefined, ...more}));
+    return {...own, requestId: "creq_" + id, input: JSON.parse(JSON.stringify(own.input).replaceAll(token, id))}; };
+  const away = "Агент не начал работу: его машина была не на связи.";
+  for (const [more, told] of [[{}, [GONE, one]], [{again: own.requestId}, [away, undefined]], [{about: true}, [away, undefined]], [{reportKey: "report"}, [away, undefined]]] as const) {
+    const before = notices(b).length; unbegun(b, borrowed(more), "Host is not connected"); await b.pass(60_000, 500); assert.deepEqual(notices(b).slice(before), [told], JSON.stringify(more));
+  }
 }));
 
 test("the notices have both languages and promise nothing that does not happen", () => {

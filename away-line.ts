@@ -49,7 +49,7 @@ export async function startFailed(sdk: Sdk, threadId: string, signal: AbortSigna
   // The request the failure is about: the last one before it, and no turn has begun since. Sent again in vain, it is the new one.
   const [asked] = await sdk.threads.events.list({threadId, order: "desc", limit: "1", beforeSeq: String(last.seq), types: ["client/turn/requested", "turn/started"], signal}) as unknown as Row[];
   return {seq: last.seq, away: /not connected|disconnected|offline/i.test(`${last.data.message ?? ""} ${last.data.detail ?? ""}`),
-    request: asked?.type === "client/turn/requested" ? asked.data as unknown as Parameters<ReplyRoutes["requestedRoute"]>[1] : undefined};
+    request: asked?.type === "client/turn/requested" ? asked.data as unknown as Parameters<ReplyRoutes["carriedRoute"]>[1] : undefined};
 }
 export const NOT_GOT_AWAY = "Агент не получил это сообщение: его машина была не на связи. Отправь его ещё раз, лучше через пару минут.";
 export const NOT_GOT = "Агент не получил это сообщение: не удалось подготовить для него рабочее место. Отправь его ещё раз.";

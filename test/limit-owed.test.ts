@@ -47,6 +47,12 @@ for (const [name, other] of Object.entries(others)) {
   }));
 }
 
+test("the question about a broken turn could not begin: its message got to the agent and is not asked for again", bench(async b => {
+  await ask(b); open(b); await b.begin(thread, ...others["a schedule"]()); await b.pass(60_000); assert.equal(again(b).length, 1);
+  const t = b.threads.get(thread) as any, asked = structuredClone(t.events.filter((e: any) => e.type === "client/turn/requested" && /ответа ещё не было/.test(JSON.stringify(e.data.input))).at(-1).data);
+  t.status = "error"; t.turn = undefined; for (const [type, data] of [["client/turn/requested", asked], ["system/error", {code: "thread_provisioning_failed", message: "Host is not connected"}]] as const) (b as any).event(t, type, data);
+  await b.pass(60_000); assert.deepEqual(said(b).filter(m => /^Агент не /.test(m.text)), [{text: "Агент не начал работу: его машина была не на связи.", to: undefined}]);
+}));
 test("BB's own repeat answers: nothing is given besides", bench(async b => {
   const id = await ask(b); open(b); await b.release(thread); await b.pass(10 * 60_000, 5000);
   assert.deepEqual(answers(b), [{text: "196", to: id}]); assert.equal(given(b).length, 1); assert.equal(owed(b), 0);

@@ -119,7 +119,7 @@ export function routeMarker(id:string, owner = false) {
         (owner ? ownerResultInstructions() : "")};
 }
 type TurnRoutes = { requestIds: string[]; ambiguous: boolean; /** Where in the thread's events each was accepted. */ at?: Record<string, number> };
-type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true; again?: string};
+type Ingress = {threadId: string | null; route: ReplyRoute; requestId?: string; delegatedBy?: string; reportKey?: string; joins?: string; by?: number; aside?: true; again?: string; about?: true};
 const personIn = ({route, delegatedBy, reportKey}: Ingress) =>
   route.kind === "telegram" && route.updateId > 0 && route.messageId && !delegatedBy && !reportKey ? route : undefined;
 type FinalClaim = { route: ReplyRoute; outboxKey: string; writtenAt?: number; native?: boolean };
@@ -175,9 +175,10 @@ export class ReplyRoutes {
   }
   /**
    * `joins` — the turn this message is meant to join; `by` — who wrote it; `aside` — it was not said to the agent;
+   * `about` — the bridge's own words about a message given before: only its address is borrowed;
    * `again` — the first request of a turn that is over: this one asks about it, and speaks for everyone whose words were there.
    */
-  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true; again?: string}) {
+  markIngress(marker: {text: string}, more: {joins?: string; by?: number; aside?: true; again?: string; about?: true}) {
     const key = "reply:ingress:" + this.markerId([{type: "text", visibility: "agent-only", ...marker}]);
     this.store.put(key, {...this.store.get<object>(key)!, ...more});
   }
@@ -202,6 +203,12 @@ export class ReplyRoutes {
     if (ingress) return ingress.threadId === threadId ? personIn(ingress) : undefined;
     const kept = this.store.get<{person?: true}>(this.givenKey(threadId, data.requestId))?.person && this.routeOf(threadId, data.requestId);
     return kept && kept.kind === "telegram" ? kept : undefined;
+  }
+  /** The person's message whose words this very request carries; undefined also for the bridge's question or note about a message given before. */
+  carriedRoute(threadId: string, data: Parameters<ReplyRoutes["personRoute"]>[1]) {
+    const token = this.markerId(data.input ?? []);
+    const row = (token && this.store.get<Ingress>("reply:ingress:" + token)) || this.store.get<{again?: string; about?: true}>(this.givenKey(threadId, data.requestId));
+    return row?.again || row?.about ? undefined : this.personRoute(threadId, data);
   }
   /** The request this one goes on with: BB's own repeat, or the bridge's question about a turn that is over. */
   goesOnWith(threadId: string, data: {requestId: string; retryOfRequestId?: string | null; input?: readonly {type: string; text?: string; visibility?: string}[]}): string | undefined {
@@ -469,7 +476,7 @@ export class ReplyRoutes {
         (ingress.requestId && ingress.requestId !== data.requestId)) return false;
     this.record(threadId, data.requestId, ingress.route);
     this.store.put("reply:ingress:" + token, {...ingress, requestId: data.requestId});
-    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again}), ...(ingress.reportKey && {report: ingress.reportKey})});
+    this.store.put(this.givenKey(threadId, data.requestId), {...(personIn(ingress) && {person: true}), ...(ingress.joins && {joins: ingress.joins}), ...(ingress.by && {by: ingress.by}), ...(ingress.aside && {aside: true}), ...(ingress.again && {again: ingress.again}), ...(ingress.about && {about: true}), ...(ingress.reportKey && {report: ingress.reportKey})});
     // A persisted native request proves BB accepted the submission even if the
     // original SDK response was lost. Replaying this event is idempotent.
     if (ingress.reportKey) this.store.del(ingress.reportKey);

@@ -3469,7 +3469,7 @@ export class ChatBridge {
         // As with a question about a turn that is over: whose words that turn had is read first, the rights are theirs.
         if (holdRepeat(this.s, row.threadId, task.of, await noteRepeat(this.askers(), row.threadId, task.of))) return "later";
         const marker = this.routes.ingress(row.threadId, task.route);
-        this.routes.markIngress(marker, {again: task.of});
+        this.routes.markIngress(marker, {again: task.of, about: true});
         mark(/route:([^\]]+)/.exec(marker.text)![1]);
         await this.d.sdk.threads.send({threadId: row.threadId, mode: "queue-if-active", input: [{type: "text", text: words, mentions: []}, marker]});
         this.dirty.add(row.threadId);
@@ -3601,7 +3601,7 @@ export class ChatBridge {
         const none = await startFailed(this.d.sdk, t.id, this.d.signal), key = "chat:start-failed:" + t.id;
         if (none && this.s.get<number>(key) !== none.seq) this.s.atomic(() => {
           this.s.put(key, none.seq);
-          const to = none.request && this.routes.requestedRoute(t.id, none.request), mine = to?.kind === "telegram" && to.chatId === this.d.owner() && to.topicId === b.topicId && to.messageId ? to : undefined;
+          const to = none.request && this.routes.carriedRoute(t.id, none.request), mine = to && to.chatId === this.d.owner() && to.topicId === b.topicId && to.messageId ? to : undefined;
           this.enqueue(b.topicId, this.tr(mine ? none.away ? NOT_GOT_AWAY : NOT_GOT : none.away ? NOT_BEGUN_AWAY : NOT_BEGUN), undefined, `start-failed:${t.id}:${none.seq}`, false, undefined, mine);
         });
         if (none) continue;
