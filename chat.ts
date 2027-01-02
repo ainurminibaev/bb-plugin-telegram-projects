@@ -489,7 +489,8 @@ export class ChatBridge {
       destination: (thread, turn) => this.routes.destination(thread, turn),
       requestIds: (thread, turn) => this.routes.requestIds(thread, turn),
       retryBelongsToTurn: (thread, turn, retryOf) => this.routes.retryBelongsToTurn(thread, turn, retryOf),
-      ingress: (thread, route) => this.routes.ingress(thread, route) as never,
+      // The message was with the other agent already, and part of its work may be done: the address is borrowed.
+      ingress: (thread, route) => { const marker = this.routes.ingress(thread, route); this.routes.markIngress(marker, {about: true}); return marker as never; },
       available: async threadId => {
         const got = await this.d.sdk.threads.get({threadId});
         const t = ("thread" in got ? got.thread : got) as {providerId: string; environmentId: string | null};
