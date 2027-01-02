@@ -51,6 +51,11 @@ export async function startFailed(sdk: Sdk, threadId: string, signal: AbortSigna
   return {seq: last.seq, at: last.createdAt, why: last.data.detail || last.data.message || "", away: /not connected|disconnected|offline/i.test(`${last.data.message ?? ""} ${last.data.detail ?? ""}`),
     request: asked?.type === "client/turn/requested" ? asked.data as unknown as Parameters<ReplyRoutes["carriedRoute"]>[1] : undefined};
 }
+export const NOT_GOT = "Агент не получил это сообщение: не удалось подготовить для него рабочее место. Отправь его ещё раз.";
+/** The machine has been away for a day: the bridge tries no more. */
+export const NOT_GOT_DAY = "Агент так и не получил это сообщение: его машина не была на связи больше суток. Отправь его ещё раз, когда она вернётся.";
+/** Its conversation ended (a new one, another one, none) before the machine was back. */
+export const NOT_GOT_LEFT = "Агент не получил это сообщение: его разговор уже закончен. Если оно ещё нужно, отправь его снова.";
 /** Which message it was is not known, or no person began the conversation: nobody is asked to send anything. */
 export const NOT_BEGUN_AWAY = "Агент не начал работу: его машина была не на связи.";
 export const NOT_BEGUN = "Агент не начал работу: не удалось подготовить для него рабочее место.";
