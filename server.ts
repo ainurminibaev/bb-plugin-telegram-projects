@@ -856,7 +856,7 @@ export default async function plugin(rawBb: BbPluginApi) {
   const isPromiseNoteInput = (ctx: Parameters<typeof handoffDispatch>[1]) =>
     ctx.originPluginId === "telegram-projects" &&
     ctx.input.blocks.some(b => b.type === "text" && typeof b.text === "string" && b.text.startsWith(PROMISE_NOTE_MARKER));
-  type ChatOfThread = {store: Store; policy?: GroupTopicPolicy; ownerDm?: true; main?: true};
+  type ChatOfThread = {store: Store; policy?: GroupTopicPolicy; ownerDm?: true; main?: true; /** It led the owner's chat before /new: its subthreads still end. */ former?: true};
   /** The conversation this thread is, in Telegram or in another channel: only there does a turn have a chat to answer in. */
   const chatOfThread = (threadId: string): ChatOfThread | undefined => {
     const bot = botId(), owner = ownerId();
@@ -865,16 +865,23 @@ export default async function plugin(rawBb: BbPluginApi) {
       const policy = policyIn(store);
       if (policy && policy.botId === bot && (policy.ownerId === undefined || policy.ownerId === owner)) return {store, policy, main: true};
       if (store.list<{threadId?: string}>("chat:binding:").some(r => r.value?.threadId === threadId)) return {store, ownerDm: true, main: true};
+      if (store.list<{threadId?: string; owner?: number; questionOnly?: boolean}>("reply:watch:").some(({value: w}) => w?.threadId === threadId && w.owner === owner && !w.questionOnly))
+        return {store, ownerDm: true, main: true, former: true};
     }
     for (const port of channels?.ports() ?? []) { const policy = policyIn(port.store); if (policy) return {store: port.store, policy}; }
   };
+  /** BB's word about a subthread, with the owner's task it was given in or without. */
+  const placed = (goes: ReturnType<typeof noticeGoes>, chat: boolean | undefined): TurnGoes | undefined => goes && chat ? `${goes}-chat` : goes;
   /** С142: where a turn begun by this request is answered, by the very checks its delivery makes. */
   const whereTurnGoes = async (threadId: string, home: ChatOfThread, d: AgentRequest & {requestId?: string; retryOfRequestId?: string}, at: number): Promise<TurnGoes | undefined> => {
     if (d.retryOfRequestId)
       return (home.policy ? childAsked(home.store, threadId, d.retryOfRequestId) : bridge?.childAsked(threadId, d.retryOfRequestId)) ? "child"
-        : home.ownerDm ? noticeGoes(bridge?.begunByNotice(threadId, d.retryOfRequestId)) : undefined;
+        : home.ownerDm ? placed(noticeGoes(bridge?.begunByNotice(threadId, d.retryOfRequestId)), bridge?.endedAsked(threadId, d.retryOfRequestId)) : undefined;
     // С142: only in the owner's own chat does such a turn stay in BB; elsewhere its answer goes to the chat by itself.
-    if (home.ownerDm && d.initiator === "system") return noticeGoes(await bridge?.unansweredNotice(threadId, d, at));
+    if (home.ownerDm && d.initiator === "system") {
+      const goes = noticeGoes(await bridge?.unansweredNotice(threadId, d, at));
+      return goes && placed(goes, await bridge?.endedAddress(threadId, d, at));
+    }
     if (d.initiator === "agent") try {
       const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(4_500)]), {policy} = home;
       // The turn of its own subthread that stays in BB is named so: the rule the agent keeps says such turns go to the chat.
@@ -947,8 +954,8 @@ export default async function plugin(rawBb: BbPluginApi) {
     if (ctx.originPluginId === "telegram-projects" || (ctx.originPluginId === "personal-assistant" &&
         ctx.input.blocks.some(b=>b.type==="text" && b.visibility==="agent-only" && b.text.startsWith("[platform conversation refresh: ")))) return;
     const threadId = ctx.thread.id, home = chatOfThread(threadId);
-    if (!home) return;
-    const labels = home.main ? recentPromiseLabels(store, threadId) : [];
+    if (!home || home.former && (ctx.initiator !== "system" || ctx.attempt === "join-turn" && !late)) return;
+    const labels = home.main && !home.former ? recentPromiseLabels(store, threadId) : [];
     const starts = !!late || ctx.attempt !== "join-turn", retried = (ctx.queuedMessages ?? []).flatMap(({payload}) => payload?.kind === "retry" ? [payload.retryOfTurnRequestId] : [])[0];
     // What BB itself tells of, it does not say here: the turn's own request does.
     const told = starts && !retried && !!home.ownerDm && (!!late || ctx.initiator === "system");
@@ -988,10 +995,13 @@ export default async function plugin(rawBb: BbPluginApi) {
             const began = await startingEvent(bb.sdk.threads.events, threadId, turn, lifetime.signal).catch(() => undefined);
             // BB may write down a moment later what began the turn; still nothing — said as it is.
             if (!began && i < delays.length - 1) continue;
+            if (late?.joined) await bridge?.endedAddress(threadId, late.joined.data as never, late.joined.at);
             if (late?.joined && (!began || !await unaddressed(threadId, home, turn, began))) return;
             const word = late?.joined ?? began;
             goes = word ? await whereTurnGoes(threadId, home, word.data as never, word.at) : "unsure";
             if (late?.joined && (goes === "child" || goes === "kept")) goes = "wrote";
+            // Something else began this turn, and it has no way to the chat (unaddressed): the task of the word that joined does not give it one.
+            if (late?.joined && goes?.endsWith("-chat")) goes = goes.slice(0, -5) as TurnGoes;
             // followJoin says it in one note, with the recent messages.
             if (!late && !starts && goes === undefined && began && home.ownerDm && (ctx.initiator === "system" || ctx.initiator === "agent") && await unaddressed(threadId, home, turn, began)) return;
             const subject = (word?.data as {systemMessageSubject?: {kind?: string; threadId?: string} | null} | undefined)?.systemMessageSubject;
@@ -1001,7 +1011,7 @@ export default async function plugin(rawBb: BbPluginApi) {
             if (late && !must && !(late.joined && labels.length)) return;
           }
           // Its question is only a help with the form of an answer: not read — the note goes without it.
-          const asked = goes === "attention" && child ? await openChildQuestion(bb.sdk.threads, child, AbortSignal.any([lifetime.signal, AbortSignal.timeout(3_000)])).catch(() => undefined) : undefined;
+          const asked = (goes === "attention" || goes === "attention-chat") && child ? await openChildQuestion(bb.sdk.threads, child, AbortSignal.any([lifetime.signal, AbortSignal.timeout(3_000)])).catch(() => undefined) : undefined;
           const text = formatRecentLabelsNote(labels, goes, asked);
           if (!text) return;
           let noted = promiseNoted.get(threadId);

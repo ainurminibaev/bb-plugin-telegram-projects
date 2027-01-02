@@ -169,6 +169,19 @@ export function childEnds(data: ChildNotice): readonly ChildEnd[] | undefined {
   return subject.outcomes ?? (subject.kind === "thread" ? [{threadId: subject.threadId!,
     status: data.systemMessageKind === "child-completed" ? "completed" : data.systemMessageKind === "child-failed" ? "failed" : "interrupted"}] : []);
 }
+/**
+ * The owner's tasks whose subthreads a word of BB tells of, found once (ended-task.ts): only where the words go, the rights of the turn stay.
+ * No `routes` — looked for and not certain. `since` — what the agent sends here by command from then on is part of this work.
+ * `note` — not BB's word but the bridge's: it asks about a last message that did not go.
+ */
+export type Ended = {routes: TelegramRoute[]; ends: ChildResult[]; since: number; note?: true};
+type TelegramRoute = Extract<ReplyRoute, {kind: "telegram"}>;
+type Word = {route: ReplyRoute; child?: ChildResult; ended?: Ended};
+/** One address for several tasks of one chat: of different messages the answer goes under none. */
+const together = (routes: readonly TelegramRoute[]): TelegramRoute => {
+  const last = routes.at(-1)!;
+  return routes.every(one => one.messageId === last.messageId) ? last : {...last, messageId: undefined};
+};
 /** BB does not say which run it tells of: whose task it was cannot be told. */
 const runUnknown = (ends: readonly ChildEnd[]) => !ends.length || ends.some(end => !end.turnId);
 /** BB's word about a subthread that gives a turn no address, of whatever kind; asked by the delivery and by the note to the agent. */
@@ -771,7 +784,9 @@ export class ReplyRoutes {
     // An answer the bridge itself brought has no address of its own: the turn has no destination, only this way out.
     if (to?.kind === "bb" || !to && first && !this.routeOf(threadId, first)) {
       const word = this.spokenBy(threadId, first);
-      if (word) return word.route;
+      if (word && !word.ended) return word.route;
+      const ended = this.endedIn(threadId, turnId);
+      if (ended) return together(ended.routes);
     }
     if (to?.kind === "bb") return to;
     return to ?? (this.stoppedRoute(threadId, turnId) && this.askedIn(threadId, turnId).at(-1));
@@ -779,11 +794,30 @@ export class ReplyRoutes {
   private childWordsKey(threadId: string, requestId: string) { return "reply:child-words:" + JSON.stringify([threadId, requestId]); }
   /** С142: this message was written by the thread's own subthread while it worked on the task with this address; without `child` — a
    * person's answer to the question asked in that task. */
-  spoken(threadId: string, requestId: string, by: {route: ReplyRoute; child?: ChildResult}) { this.store.put(this.childWordsKey(threadId, requestId), by); }
+  spoken(threadId: string, requestId: string, by: Word) { this.store.put(this.childWordsKey(threadId, requestId), by); }
+  /** What was found for this word of BB, also that there is nothing certain; undefined — not looked for yet. */
+  endedOf(threadId: string, requestId: string) { return this.store.get<Word>(this.childWordsKey(threadId, requestId))?.ended; }
+  ended(threadId: string, requestId: string, ended: Ended) {
+    this.spoken(threadId, requestId, {route: ended.routes.length ? together(ended.routes) : {kind: "bb"}, ended});
+  }
+  /** The tasks a turn begun by BB's word about subthreads speaks of: those of every such word it took. */
+  endedIn(threadId: string, turnId: string): Ended | undefined {
+    const ids = this.requestIds(threadId, turnId), word = this.spokenBy(threadId, ids[0]);
+    if (!ids.length || !word?.ended && this.store.get<{kind: string}>(this.auxiliaryKey(threadId, this.workOf(threadId, ids[0])))?.kind !== "child-notice") return;
+    const all = ids.flatMap(id => this.spokenBy(threadId, id)?.ended ?? []);
+    return all.length ? {routes: all.flatMap(one => one.routes), ends: all.flatMap(one => one.ends), since: Math.min(...all.map(one => one.since)),
+      ...(word?.ended?.note && {note: true as const})} : undefined;
+  }
   /** The subthread's message or the answer this request brought, also through the repeats of a broken turn; nothing for a cancelled task. */
-  spokenBy(threadId: string, requestId: string | undefined) {
-    for (let id = requestId, left = 20; id && left > 0; id = this.repeatOf(threadId, id), left--) {
-      const by = this.store.get<{route: ReplyRoute; child?: ChildResult}>(this.childWordsKey(threadId, id));
+  spokenBy(threadId: string, requestId: string | undefined): Word | undefined {
+    // BB may name for the repeat a request that only joined the broken turn: the work is that of the one that began it.
+    const before = (id: string) => { const original = this.repeatOf(threadId, id); return original && this.startOf(threadId, original); };
+    for (let id = requestId, left = 20; id && left > 0; id = before(id), left--) {
+      const by = this.store.get<Word>(this.childWordsKey(threadId, id));
+      if (by?.ended) {
+        const routes = by.ended.routes.filter(one => !this.cancelled(one));
+        return routes.length ? {...by, route: together(routes), ended: {...by.ended, routes}} : undefined;
+      }
       if (by) return this.cancelled(by.route) ? undefined : by;
     }
   }
